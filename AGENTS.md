@@ -83,6 +83,7 @@ change.
 │       ├── external_links.py      # URL launching with surfaced failures
 │       ├── flatpak_dialog.py      # Flatpak apps & runtimes inventory
 │       ├── fonts.py               # Font scaling & labelled-font application
+│       ├── groups_dialog.py       # Browsable Fedora Comps groups & software collections
 │       ├── header.py              # Search bar, theme toggle, update/action bar
 │       ├── history_dialog.py      # DNF transaction history viewer
 │       ├── host_dialogs.py        # Host mode banner & local RPM inspection dialog

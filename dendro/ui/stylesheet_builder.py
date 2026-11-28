@@ -1383,6 +1383,86 @@ QFrame#SystemUpgradeNoticeCard[noticeTone="error"] QLabel#SystemUpgradeNoticeTex
     color: {c["badge_fg_missing"]};
 }}
 
+/* Fedora Comps Groups & Software Collections Browser */
+QFrame#CompsGroupDetailCard {{
+    background-color: {c["bg_card"]};
+    border: {card_border};
+    border-radius: 10px;
+}}
+
+QLabel#CompsGroupTitle {{
+    color: {c["text_primary"]};
+    font-weight: 800;
+}}
+
+QLabel#CompsGroupIdBadge {{
+    background-color: {c["bg_input"]};
+    border: {card_border};
+    border-radius: 6px;
+    color: {c["text_secondary"]};
+    padding: 2px 8px;
+}}
+
+QLabel#CompsGroupStatusBadge {{
+    background-color: {c["bg_hover"]};
+    border: {card_border};
+    border-radius: 6px;
+    color: {c["text_secondary"]};
+    font-weight: 700;
+    padding: 2px 9px;
+}}
+
+QLabel#CompsGroupStatusBadge[statusTone="installed"] {{
+    background-color: {c["badge_bg_installed"]};
+    border: {pill_border_inst};
+    color: {c["badge_fg_installed"]};
+}}
+
+QLabel#CompsGroupStatusBadge[statusTone="available"] {{
+    background-color: {c["badge_bg_update"]};
+    border: {pill_border_scope};
+    color: {c["badge_fg_update"]};
+}}
+
+QLabel#CompsGroupStatusBadge[statusTone="hidden"] {{
+    background-color: {c["badge_bg_queued_rm"]};
+    border: {pill_border_rm};
+    color: {c["badge_fg_queued_rm"]};
+}}
+
+QLabel#CompsGroupMetaLabel {{
+    color: {c["text_secondary"]};
+}}
+
+QFrame#CompsGroupsNoticeCard {{
+    background-color: {c["bg_card"]};
+    border: {card_border};
+    border-radius: 8px;
+}}
+
+QFrame#CompsGroupsNoticeCard[noticeTone="warn"] {{
+    background-color: {c["badge_bg_update"]};
+    border: 1px solid {c["badge_border_update"]};
+}}
+
+QFrame#CompsGroupsNoticeCard[noticeTone="error"] {{
+    background-color: {c["badge_bg_missing"]};
+    border: 1px solid {c["badge_border_missing"]};
+}}
+
+QLabel#CompsGroupsNoticeText {{
+    color: {c["text_secondary"]};
+    font-weight: 600;
+}}
+
+QFrame#CompsGroupsNoticeCard[noticeTone="warn"] QLabel#CompsGroupsNoticeText {{
+    color: {c["badge_fg_update"]};
+}}
+
+QFrame#CompsGroupsNoticeCard[noticeTone="error"] QLabel#CompsGroupsNoticeText {{
+    color: {c["badge_fg_missing"]};
+}}
+
 QLabel#LocalRpmStatusNotice[statusKind="installed"] {{
     background-color: {c["badge_bg_queued_in"]};
     border: {pill_border_update};

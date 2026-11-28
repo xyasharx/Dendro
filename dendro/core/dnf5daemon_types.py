@@ -983,6 +983,44 @@ def build_package_repo_versions(
     )
 
 
+COMPS_PACKAGE_TYPE_CONDITIONAL: Final[int] = 1 << 0
+COMPS_PACKAGE_TYPE_DEFAULT: Final[int] = 1 << 1
+COMPS_PACKAGE_TYPE_MANDATORY: Final[int] = 1 << 2
+COMPS_PACKAGE_TYPE_OPTIONAL: Final[int] = 1 << 3
+
+DEFAULT_COMPS_GROUP_ATTRIBUTES: Final[tuple[str, ...]] = (
+    "groupid",
+    "name",
+    "description",
+    "translated_name",
+    "translated_description",
+    "order_int",
+    "langonly",
+    "uservisible",
+    "default",
+    "installed",
+    "reason",
+    "repos",
+    "packages",
+)
+
+LEGACY_COMPS_GROUP_ATTRIBUTES: Final[tuple[str, ...]] = (
+    "groupid",
+    "name",
+    "description",
+    "installed",
+    "uservisible",
+    "repos",
+    "packages",
+)
+
+MINIMAL_COMPS_GROUP_ATTRIBUTES: Final[tuple[str, ...]] = (
+    "groupid",
+    "name",
+    "description",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class DnfCompsPackage:
     """One package member returned inside ``org.rpm.dnf.v0.comps.Group.list``."""
@@ -990,6 +1028,39 @@ class DnfCompsPackage:
     name: str
     package_type: int = 0
     condition: str = ""
+
+    @property
+    def is_mandatory(self) -> bool:
+        """Whether ``libdnf5::comps::PackageType::MANDATORY`` is set."""
+        return bool(self.package_type & COMPS_PACKAGE_TYPE_MANDATORY)
+
+    @property
+    def is_default(self) -> bool:
+        """Whether ``libdnf5::comps::PackageType::DEFAULT`` is set."""
+        return bool(self.package_type & COMPS_PACKAGE_TYPE_DEFAULT)
+
+    @property
+    def is_optional(self) -> bool:
+        """Whether ``libdnf5::comps::PackageType::OPTIONAL`` is set."""
+        return bool(self.package_type & COMPS_PACKAGE_TYPE_OPTIONAL)
+
+    @property
+    def is_conditional(self) -> bool:
+        """Whether ``libdnf5::comps::PackageType::CONDITIONAL`` is set."""
+        return bool(self.package_type & COMPS_PACKAGE_TYPE_CONDITIONAL)
+
+    @property
+    def type_tier(self) -> str:
+        """Normalized membership tier: mandatory, default, optional, or conditional."""
+        if self.is_mandatory:
+            return "mandatory"
+        if self.is_default:
+            return "default"
+        if self.is_optional:
+            return "optional"
+        if self.is_conditional:
+            return "conditional"
+        return "default"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1002,6 +1073,28 @@ class DnfCompsGroup:
     uservisible: bool = False
     repos: tuple[str, ...] = ()
     packages: tuple[DnfCompsPackage, ...] = ()
+    description: str = ""
+    translated_name: str = ""
+    translated_description: str = ""
+    order_int: int = 0
+    langonly: str = ""
+    is_default: bool = False
+    reason: str = ""
+
+    @property
+    def display_name(self) -> str:
+        """Prefer daemon-localized name, falling back to canonical name or id."""
+        return self.translated_name.strip() or self.name.strip() or self.groupid.strip()
+
+    @property
+    def display_description(self) -> str:
+        """Prefer daemon-localized description, falling back to canonical text."""
+        return self.translated_description.strip() or self.description.strip()
+
+    def packages_by_tier(self, tier: str) -> tuple[DnfCompsPackage, ...]:
+        """Return group packages whose normalized ``type_tier`` equals ``tier``."""
+        normalized = tier.strip().lower()
+        return tuple(pkg for pkg in self.packages if pkg.type_tier == normalized)
 
 
 @dataclass(frozen=True, slots=True)
