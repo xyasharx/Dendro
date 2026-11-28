@@ -649,6 +649,54 @@ QCheckBox#OfflineFinishPoweroffCheck {{
 }}
 
 /* --------------------------------------------------------------------------
+   Post-Update Restart & Service Impact Banner
+   -------------------------------------------------------------------------- */
+QFrame#RestartImpactBanner {{
+    background-color: {c["bg_card"]};
+    border: none;
+    border-left: 4px solid {c["accent"]};
+    border-bottom: 1px solid {header_bottom};
+}}
+
+QFrame#RestartImpactBanner[restartPhase="reboot"] {{
+    border-left: 4px solid {c["badge_fg_missing"]};
+}}
+
+QFrame#RestartImpactBanner[restartPhase="session"] {{
+    border-left: 4px solid {c["badge_fg_update"]};
+}}
+
+QFrame#RestartImpactBanner[restartPhase="services"] {{
+    border-left: 4px solid {c["accent"]};
+}}
+
+QLabel#RestartBannerTitle {{
+    background: transparent;
+    color: {c["text_primary"]};
+    font-weight: 700;
+}}
+
+QLabel#RestartBannerDetail {{
+    background: transparent;
+    color: {c["text_secondary"]};
+}}
+
+QLabel#RestartBannerBadge {{
+    background-color: {c["badge_bg_update"]};
+    border: 1px solid {c["badge_border_update"]};
+    border-radius: 5px;
+    color: {c["badge_fg_update"]};
+    font-weight: 700;
+    padding: 1px 7px;
+}}
+
+QFrame#RestartImpactBanner[restartPhase="reboot"] QLabel#RestartBannerBadge {{
+    background-color: {c["badge_bg_missing"]};
+    border: 1px solid {c["badge_border_missing"]};
+    color: {c["badge_fg_missing"]};
+}}
+
+/* --------------------------------------------------------------------------
    Sidebar Navigation
    -------------------------------------------------------------------------- */
 QListWidget#SidebarList {{

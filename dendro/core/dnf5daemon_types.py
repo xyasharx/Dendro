@@ -831,6 +831,9 @@ class DnfRepository:
     baseurl: str
     repo_file: str
     urls: tuple[str, ...] = ()
+    baseurls: tuple[str, ...] = ()
+    metalink: str = ""
+    mirrorlist: str = ""
 
 
 @dataclass(frozen=True, slots=True)

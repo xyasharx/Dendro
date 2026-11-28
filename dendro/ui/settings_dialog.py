@@ -37,6 +37,17 @@ from dendro.core.i18n import (
     iter_shipped_locales,
     tr,
 )
+from dendro.core.network_updates import (
+    BACKGROUND_CHECK_INTERVAL_OPTIONS,
+    BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE,
+    DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+    SKIP_METERED_UPDATES_PREFERENCE,
+    UPDATE_CHECK_INTERVAL_PREFERENCE,
+    ensure_network_information_backend,
+    format_network_status_hint,
+    normalize_check_interval_hours,
+    read_network_check_state,
+)
 from dendro.core.settings import get_app_settings
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
@@ -82,6 +93,16 @@ _PREFERENCES_MESSAGES: tuple[str, ...] = (
     "When this is off, Dendro shows the key's fingerprint and asks before "
     "trusting it, so you can accept one repository without trusting every "
     "future one. Turning this on skips that question for all repositories.",
+    "Scheduled background update checks",
+    "Pause automatic update checks on metered networks",
+    "Notify in system tray when scheduled updates are available",
+    "Dendro inspects desktop network status to defer automatic checks on "
+    "metered or tethered links and keeps tray alerts quiet when paused.",
+    "System backup and reproducible manifest",
+    "Export System Manifest…",
+    "Export explicitly installed RPMs, active third-party and COPR URLs, "
+    "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
+    "or Kickstart (.ks).",
 )
 
 
@@ -93,6 +114,10 @@ class DendroSettingsDialog(QDialog):
     epoch_display_toggled = pyqtSignal(bool)
     theme_changed = pyqtSignal(str)
     language_changed = pyqtSignal(str)
+    update_check_schedule_changed = pyqtSignal(int)
+    metered_network_policy_changed = pyqtSignal(bool)
+    tray_notifications_toggled = pyqtSignal(bool)
+    export_manifest_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -113,7 +138,7 @@ class DendroSettingsDialog(QDialog):
         self._translatable: list[tuple[QWidget, str, str]] = []
         #: (combobox, item data, message id) for combo entries whose text is
         #: translated. Endonyms are not listed: they stay in their own language.
-        self._combo_messages: list[tuple[QComboBox, str, str]] = []
+        self._combo_messages: list[tuple[QComboBox, object, str]] = []
 
         #: Owned timer, not ``QTimer.singleShot``: a static single-shot timer is
         #: parented to the event dispatcher, so it can outlive this dialog and
@@ -312,6 +337,135 @@ class DendroSettingsDialog(QDialog):
         key_layout.addWidget(self.chk_auto_import_keys)
         key_layout.addWidget(key_desc)
         prefs_layout.addWidget(key_group)
+
+        # Scheduled Background Updates & Metered Network Awareness
+        updates_group = QFrame()
+        updates_group.setObjectName("StatsFrame")
+        updates_layout = QVBoxLayout(updates_group)
+        updates_layout.setContentsMargins(12, 12, 12, 12)
+        updates_layout.setSpacing(6)
+
+        self._updates_title = QLabel()
+        self._translatable_text(
+            self._updates_title, "setText", "Scheduled background update checks"
+        )
+        self._updates_title.setObjectName("SectionHeadingLabel")
+        self.update_interval_selector = QComboBox()
+        self.update_interval_selector.setObjectName("UpdateIntervalSelector")
+        self.update_interval_selector.setAccessibleName(
+            tr("Scheduled background update checks")
+        )
+        self._updates_title.setBuddy(self.update_interval_selector)
+        for hours, label in BACKGROUND_CHECK_INTERVAL_OPTIONS:
+            self.update_interval_selector.addItem(tr(label), hours)
+            self._combo_messages.append((self.update_interval_selector, hours, label))
+
+        saved_interval = normalize_check_interval_hours(
+            self.settings.value(
+                UPDATE_CHECK_INTERVAL_PREFERENCE,
+                DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+            )
+        )
+        interval_index = self.update_interval_selector.findData(saved_interval)
+        self.update_interval_selector.setCurrentIndex(max(interval_index, 0))
+        self.update_interval_selector.currentIndexChanged.connect(
+            self._on_update_interval_changed
+        )
+
+        self.chk_skip_metered = QCheckBox()
+        self._translatable_text(
+            self.chk_skip_metered,
+            "setText",
+            "Pause automatic update checks on metered networks",
+        )
+        self.chk_skip_metered.setObjectName("SettingsCardCheckbox")
+        self.chk_skip_metered.setChecked(
+            self.settings.value(SKIP_METERED_UPDATES_PREFERENCE, True, type=bool)
+        )
+        self.chk_skip_metered.toggled.connect(self._on_skip_metered_toggled)
+
+        self.chk_tray_notifications = QCheckBox()
+        self._translatable_text(
+            self.chk_tray_notifications,
+            "setText",
+            "Notify in system tray when scheduled updates are available",
+        )
+        self.chk_tray_notifications.setObjectName("SettingsCardCheckbox")
+        self.chk_tray_notifications.setChecked(
+            self.settings.value(
+                BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, True, type=bool
+            )
+        )
+        self.chk_tray_notifications.toggled.connect(self._on_tray_notifications_toggled)
+
+        self._updates_network_status_label = QLabel()
+        self._updates_network_status_label.setObjectName("SubtleHelpLabel")
+        self._updates_network_status_label.setWordWrap(True)
+        self._refresh_network_status_hint()
+
+        updates_desc = QLabel()
+        self._translatable_text(
+            updates_desc,
+            "setText",
+            "Dendro inspects desktop network status to defer automatic checks on "
+            "metered or tethered links and keeps tray alerts quiet when paused.",
+        )
+        updates_desc.setWordWrap(True)
+        updates_desc.setObjectName("SubtleHelpLabel")
+
+        supports_updates = self._host_environment.supports_dnf5_daemon_queries
+        self.update_interval_selector.setEnabled(supports_updates)
+        self.chk_skip_metered.setEnabled(supports_updates)
+        self.chk_tray_notifications.setEnabled(supports_updates)
+
+        updates_layout.addWidget(self._updates_title)
+        updates_layout.addWidget(self.update_interval_selector)
+        updates_layout.addWidget(self.chk_skip_metered)
+        updates_layout.addWidget(self.chk_tray_notifications)
+        updates_layout.addWidget(self._updates_network_status_label)
+        updates_layout.addWidget(updates_desc)
+        prefs_layout.addWidget(updates_group)
+
+        # System Backup & Reproducible Manifest Export
+        manifest_group = QFrame()
+        manifest_group.setObjectName("StatsFrame")
+        manifest_layout = QVBoxLayout(manifest_group)
+        manifest_layout.setContentsMargins(12, 12, 12, 12)
+        manifest_layout.setSpacing(6)
+
+        self._manifest_title = QLabel()
+        self._translatable_text(
+            self._manifest_title, "setText", "System backup and reproducible manifest"
+        )
+        self._manifest_title.setObjectName("SectionHeadingLabel")
+
+        self.btn_export_manifest = QPushButton()
+        self._translatable_text(
+            self.btn_export_manifest, "setText", "Export System Manifest…"
+        )
+        self.btn_export_manifest.setObjectName("HeaderToolBtn")
+        self.btn_export_manifest.setIcon(
+            theme_icon("document-save-as", "document-export")
+        )
+        self.btn_export_manifest.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_manifest.clicked.connect(self._on_export_manifest_clicked)
+
+        manifest_desc = QLabel()
+        self._translatable_text(
+            manifest_desc,
+            "setText",
+            "Export explicitly installed RPMs, active third-party and COPR URLs, "
+            "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
+            "or Kickstart (.ks).",
+        )
+        manifest_desc.setWordWrap(True)
+        manifest_desc.setObjectName("SubtleHelpLabel")
+
+        manifest_layout.addWidget(self._manifest_title)
+        manifest_layout.addWidget(self.btn_export_manifest)
+        manifest_layout.addWidget(manifest_desc)
+        prefs_layout.addWidget(manifest_group)
+
         prefs_layout.addStretch(1)
 
         prefs_scroll = QScrollArea()
@@ -490,7 +644,11 @@ class DendroSettingsDialog(QDialog):
         self.setTabOrder(self.theme_selector, self.language_selector)
         self.setTabOrder(self.language_selector, self.chk_show_epoch)
         self.setTabOrder(self.chk_show_epoch, self.chk_auto_import_keys)
-        self.setTabOrder(self.chk_auto_import_keys, self._btn_github)
+        self.setTabOrder(self.chk_auto_import_keys, self.update_interval_selector)
+        self.setTabOrder(self.update_interval_selector, self.chk_skip_metered)
+        self.setTabOrder(self.chk_skip_metered, self.chk_tray_notifications)
+        self.setTabOrder(self.chk_tray_notifications, self.btn_export_manifest)
+        self.setTabOrder(self.btn_export_manifest, self._btn_github)
         self.setTabOrder(self._btn_github, self._btn_issues)
         self.setTabOrder(self._btn_issues, self._btn_close)
 
@@ -620,9 +778,13 @@ class DendroSettingsDialog(QDialog):
         if getattr(self, "_host_mode_label", None) is not None:
             self._host_mode_label.setText(self._host_environment.display_label())
 
+        self._refresh_network_status_hint()
         self.tabs.setAccessibleName(tr("Settings sections"))
         self.theme_selector.setAccessibleName(tr("Application appearance"))
         self.language_selector.setAccessibleName(tr("Application language"))
+        self.update_interval_selector.setAccessibleName(
+            tr("Scheduled background update checks")
+        )
         self.tabs.setTabText(self.tabs.indexOf(self._prefs_page), tr("Preferences"))
         self.tabs.setTabText(self.tabs.indexOf(self._about_page), tr("About && Legal"))
         self.setWindowTitle(tr("Preferences & About Dendro"))
@@ -661,3 +823,38 @@ class DendroSettingsDialog(QDialog):
 
     def _on_auto_import_keys_toggled(self, checked: bool):
         self.settings.setValue(AUTOMATIC_KEY_IMPORT_PREFERENCE, bool(checked))
+
+    def _refresh_network_status_hint(self) -> None:
+        if getattr(self, "_updates_network_status_label", None) is None:
+            return
+        info = ensure_network_information_backend()
+        state = read_network_check_state(info)
+        self._updates_network_status_label.setText(
+            format_network_status_hint(
+                skip_on_metered=self.chk_skip_metered.isChecked(),
+                network_state=state,
+            )
+        )
+
+    def _on_update_interval_changed(self, index: int) -> None:
+        hours = self.update_interval_selector.itemData(index)
+        if isinstance(hours, bool) or hours is None:
+            return
+        normalized = normalize_check_interval_hours(hours)
+        self.settings.setValue(UPDATE_CHECK_INTERVAL_PREFERENCE, normalized)
+        self.update_check_schedule_changed.emit(normalized)
+
+    def _on_skip_metered_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        self.settings.setValue(SKIP_METERED_UPDATES_PREFERENCE, enabled)
+        self._refresh_network_status_hint()
+        self.metered_network_policy_changed.emit(enabled)
+
+    def _on_tray_notifications_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        self.settings.setValue(BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, enabled)
+        self.tray_notifications_toggled.emit(enabled)
+
+    def _on_export_manifest_clicked(self) -> None:
+        self.accept()
+        self.export_manifest_requested.emit()

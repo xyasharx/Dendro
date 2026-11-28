@@ -59,6 +59,7 @@ change.
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup
 │   │   ├── models.py              # DependencyTreeModel, custom roles & tree nodes
+│   │   ├── network_updates.py     # Scheduled update checks & QNetworkInformation metered gating
 │   │   ├── operation_gate.py      # Serialization of host-affecting operations
 │   │   ├── package_classifier.py  # Two-phase taxonomy & removal guidance engine
 │   │   ├── package_filter_model.py# Proxy filtering & natural RPM version sorting
@@ -69,10 +70,12 @@ change.
 │   │   ├── process_utils.py       # Pure-stdlib sandbox, clean-env & subprocess helpers
 │   │   ├── repository_addition.py # Unprivileged HTTPS .repo fetch & helper flow
 │   │   ├── repository_deletion.py # Constrained third-party .repo deletion flow
+│   │   ├── restart_awareness.py   # Post-update reboot/service impact & dnf5 needs-restarting probe
 │   │   ├── rpm_inspection.py      # Thread-locked librpm/rpm local RPM & file lookup
 │   │   ├── rpm_workers.py         # QThreadPool librpm/rpm read-only package workers
 │   │   ├── rpmostree_status.py    # Unprivileged read-only rpm-ostreed state reader
 │   │   ├── settings.py            # Centralized QSettings organization/application factory
+│   │   ├── system_manifest.py     # Reproducible JSON, TOML & Kickstart manifest collector/export
 │   │   ├── system_reboot.py       # Unprivileged logind CanReboot/Reboot host control
 │   │   ├── taxonomy.py            # Taxonomy lookup API, sidebar rows & integrity checks
 │   │   ├── taxonomy_registry.py   # Declarative category specification table
@@ -101,8 +104,10 @@ change.
 │       ├── main_window.py         # Main controller, QThreadPool workers, tray
 │       ├── main_window_inspector.py # MainWindow mixin for inspector & dependency queries
 │       ├── main_window_transactions.py# MainWindow mixin for DNF5 transactions & dialogs
+│       ├── manifest_export_dialog.py # Reproducible JSON/TOML/Kickstart manifest export dialog
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
 │       ├── repo_dialog.py         # DNF5 repository manager & cache controls
+│       ├── restart_banner.py      # Post-update reboot, desktop session & service impact banner
 │       ├── settings_dialog.py     # Application preferences
 │       ├── sidebar.py             # Category tree & package counters
 │       ├── styles.py              # Theme resolution, QSS wiring & delegate palette access

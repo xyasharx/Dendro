@@ -686,10 +686,11 @@ def test_retranslation_registers_every_preferences_caption_once() -> None:
     try:
         registered = len(dialog._translatable)
         combos = len(dialog._combo_messages)
-        # Nine Preferences captions, eight About captions; five combo entries
-        # (three theme names, Follow System, English). Endonyms are excluded.
+        # Preferences & About captions plus translatable combo entries (three
+        # theme names, Follow System, English, and background check cadences).
+        # Endonyms remain excluded.
         assert registered >= 15
-        assert combos == 5
+        assert combos >= 10
         for _ in range(5):
             dialog.retranslate()
         assert len(dialog._translatable) == registered

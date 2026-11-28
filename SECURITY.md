@@ -67,7 +67,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Any code path allowing non-RPM distributions (Flatpak, AppImage, source checkout) to spawn or reach a host helper.
 
 2. **DNF5 Daemon Transactions, Offline Lifecycle & Operation Serialization**
-   (`dendro/core/dnf5daemon.py`, `dendro/core/transaction_controller.py`, `dendro/core/operation_gate.py`, `dendro/core/system_reboot.py`, `dendro/ui/transaction_plan_dialog.py`, `dendro/ui/offline_banner.py`)
+   (`dendro/core/dnf5daemon.py`, `dendro/core/transaction_controller.py`, `dendro/core/operation_gate.py`, `dendro/core/system_reboot.py`, `dendro/core/restart_awareness.py`, `dendro/ui/transaction_plan_dialog.py`, `dendro/ui/offline_banner.py`, `dendro/ui/restart_banner.py`)
    - Any ability to execute or stage a transaction different from the resolved and retained plan displayed to the user.
    - Bypasses of `/etc/dnf/protected.d/` protected-package removal warnings.
    - Any regression introducing privileged `dnf` CLI execution (`pkexec dnf ...` / `sudo dnf ...`) instead of `org.rpm.dnf.v0`.
@@ -101,7 +101,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Rendering unescaped repository advisory descriptions as HTML or building clickable CVE/Bugzilla links from unvalidated, unencoded identifiers.
 
 7. **Subprocess, Host-Environment & External Helper Invocation**
-   (`dendro/core/backend.py`, `dendro/core/host_environment.py`, `dendro/core/rpmostree_status.py`, `dendro/core/process_utils.py`, `dendro/ui/external_links.py`, Flatpak helpers)
+   (`dendro/core/backend.py`, `dendro/core/host_environment.py`, `dendro/core/rpmostree_status.py`, `dendro/core/restart_awareness.py`, `dendro/core/system_manifest.py`, `dendro/core/process_utils.py`, `dendro/ui/external_links.py`, Flatpak helpers)
    - Argument injection, unsafe shell invocation (`shell=True`), missing `--` option terminators, or leaking AppImage `LD_LIBRARY_PATH` / `PYTHONHOME` / `QT_PLUGIN_PATH` variables when launching external desktop URL handlers (`DENDRO_ORIG_*` restoration in `data/AppRun` / `dendro/core/process_utils.py`).
    - Any bypass allowing live `org.rpm.dnf.v0` mutations or `tools/dendro-repo-helper.py` execution on Fedora Atomic / OSTree (including unlocked `usroverlay`), native composefs `bootc` deployments (including `bootc usr-overlay`), or read-only `/usr` hosts, or allowing container-to-host system-bus cross-talk from an unbooted container.
    - Any code path in `dendro/core/rpmostree_status.py` performing privileged mutations, invoking root-privileged `bootc status`, connecting to `rpm-ostree` transaction sockets, or trusting caller environment variables for host capability gating.

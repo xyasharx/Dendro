@@ -691,8 +691,8 @@ _CATEGORY_SPECS: Final[tuple[CategorySpec, ...]] = (
         "queued",
         "Transaction Queue",
         "Packages you queued in this session to install, upgrade, or remove "
-        "when you click Apply Changes. Does not track running processes or "
-        "system restarts (run 'dnf5 needs-restarting' for that).",
+        "when you click Apply Changes. Post-update system reboot and affected "
+        "service restart impacts are reported separately after applying updates.",
         ("view-list-symbolic", "document-save", "dialog-ok-apply"),
         CategoryKind.FACET,
         pillar=PillarId.MAINTENANCE,

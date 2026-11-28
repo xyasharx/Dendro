@@ -148,8 +148,8 @@ def describe_empty_category_view(
             tr("Transaction Queue Is Empty"),
             tr(
                 "Packages you queue to install, upgrade, or remove in this session "
-                "appear here before you click Apply Changes. Service and system "
-                "restarts are tracked separately via 'dnf5 needs-restarting'."
+                "appear here before you click Apply Changes. Post-update system "
+                "reboot and service restart impacts appear after applying updates."
             ),
         )
 

@@ -99,7 +99,10 @@ jobs:
             dendro/core/host_environment.py \
             dendro/core/rpmostree_status.py \
             dendro/core/classification_audit.py \
-            dendro/core/build_provenance.py -lll
+            dendro/core/build_provenance.py \
+            dendro/core/network_updates.py \
+            dendro/core/restart_awareness.py \
+            dendro/core/system_manifest.py -lll
 
       - name: Run isolated Qt tests
         env:
