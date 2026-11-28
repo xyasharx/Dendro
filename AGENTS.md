@@ -47,7 +47,10 @@ change.
 │   │   ├── flatpak_cancel.py      # Cancellable subprocess runner
 │   │   ├── flatpak_common.py      # Shared Flatpak binary checks, validation & helpers
 │   │   ├── flatpak_inventory.py   # App/runtime enumeration & typed entries
+│   │   ├── flatpak_maintenance.py # Unused runtime preview/cleanup & update-all workers
+│   │   ├── flatpak_permissions.py # Sandbox permissions, per-user overrides & portals
 │   │   ├── flatpak_progress.py    # Streaming Flatpak progress parsing
+│   │   ├── flatpak_remotes.py     # Remote repo management & remote app install
 │   │   ├── flatpak_runtime_removal.py # Runtime removal with dependent-app checks
 │   │   ├── flatpak_system_uninstall.py# System-wide uninstall via Flatpak's helper
 │   │   ├── flatpak_system_update.py   # System-wide update via Flatpak's helper
@@ -81,7 +84,9 @@ change.
 │       ├── delegates.py           # Tree rendering & status delegates
 │       ├── downgrade_dialog.py    # Older repository version chooser for downgrades
 │       ├── external_links.py      # URL launching with surfaced failures
-│       ├── flatpak_dialog.py      # Flatpak apps & runtimes inventory
+│       ├── flatpak_dialog.py      # Flatpak apps, runtimes, remotes & permissions workspace
+│       ├── flatpak_permissions_widget.py # Per-user Flatpak overrides & portal permissions UI
+│       ├── flatpak_remotes_widget.py     # Flatpak remotes management & app browser UI
 │       ├── fonts.py               # Font scaling & labelled-font application
 │       ├── groups_dialog.py       # Browsable Fedora Comps groups & software collections
 │       ├── header.py              # Search bar, theme toggle, update/action bar
