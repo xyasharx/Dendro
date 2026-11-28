@@ -75,7 +75,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Concurrency/race conditions circumventing `dendro/core/operation_gate.py`.
 
 3. **Flatpak Privilege Path & System-Wide Operations**
-   (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`, `dendro/core/flatpak_runtime_removal.py`, `dendro/core/flatpak_uninstall.py`, `dendro/core/flatpak_cancel.py`)
+   (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`, `dendro/core/flatpak_runtime_removal.py`, `dendro/core/flatpak_uninstall.py`, `dendro/core/flatpak_maintenance.py`, `dendro/core/flatpak_remotes.py`, `dendro/core/flatpak_permissions.py`, `dendro/core/flatpak_cancel.py`)
    - Any attempt by Dendro to escalate privilege itself — `sudo`, `pkexec`, a setuid path, or `flatpak-spawn --host` — instead of letting **Flatpak's own Polkit helper** authorize the operation.
    - Dendro reading, storing, or echoing a password; or `--noninteractive` appearing on any **system-wide** Flatpak invocation, where it suppresses the Polkit prompt and fails the operation instead of authorizing it. (On `--user` operations the flag only suppresses progress output and is legitimate.)
    - A system-wide uninstall or update that does not route through `dendro/core/operation_gate.py`, and so can race a DNF5 transaction or another Flatpak operation.

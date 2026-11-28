@@ -2013,6 +2013,27 @@ QTableWidget#FlatpakInventoryTable QHeaderView::section {{
     padding: 8px 7px;
 }}
 
+QLabel#FlatpakSectionTitle {{
+    color: {c["text_primary"]};
+    font-weight: 600;
+}}
+
+QTableWidget#FlatpakRemotesTable::item,
+QTableWidget#FlatpakRemoteAppsTable::item {{
+    padding: 5px 8px;
+}}
+
+QTableWidget#FlatpakRemotesTable QHeaderView::section,
+QTableWidget#FlatpakRemoteAppsTable QHeaderView::section {{
+    padding: 7px 8px;
+}}
+
+QTabWidget#FlatpakWorkspaceTabs::pane {{
+    border: none;
+    border-top: 1px solid {header_bottom};
+    margin-top: 2px;
+}}
+
 QTableWidget::indicator {{
     width: 16px;
     height: 16px;

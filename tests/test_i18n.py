@@ -189,6 +189,7 @@ def test_german_uses_real_umlauts_not_asii_transliteration() -> None:
         "Aktueller",
         "Aktuellen",
         "Betreuerskripte",
+        "Bluetooth",
         "Daemon",
         "Daemons",
         "Paketbetreuer",

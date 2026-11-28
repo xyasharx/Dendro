@@ -1,0 +1,741 @@
+# dendro/ui/flatpak_remotes_widget.py
+"""
+Flatpak remotes management & remote app browser/installer panel.
+
+Embedded inside ``FlatpakInventoryDialog`` as the "Browse & Remotes" tab.
+All Flatpak queries and mutations run on ``QThreadPool`` workers and respect
+the parent dialog's busy lock, serial cancellation, and ``HostOperationGate``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Final
+
+from PyQt6.QtCore import Qt, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dendro.core.flatpak_cancel import CancellableRunner
+from dendro.core.flatpak_remotes import (
+    FLATHUB_REMOTE_NAME,
+    FLATHUB_REPO_URL,
+    FlatpakRemote,
+    FlatpakRemoteActionWorker,
+    FlatpakRemoteApp,
+    FlatpakRemoteAppsWorker,
+    FlatpakRemotesWorker,
+    run_flatpak_add_remote,
+    run_flatpak_delete_remote,
+    run_flatpak_install_app,
+    run_flatpak_toggle_remote,
+    validate_remote_name,
+    validate_remote_url,
+)
+from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
+from dendro.ui.table_rows import WholeRowFitter
+
+REMOTE_COLUMN_HEADERS: Final[tuple[str, ...]] = (
+    "Name",
+    "Title",
+    "Scope",
+    "Status",
+    "Filter",
+    "URL",
+    "Options",
+)
+
+APP_COLUMN_HEADERS: Final[tuple[str, ...]] = (
+    "Name",
+    "Application ID",
+    "Version",
+    "Branch",
+    "Origin",
+    "Download size",
+    "Description",
+)
+
+
+class _AddRemoteDialog(QDialog):
+    """Prompt for adding a Flatpak remote with HTTPS validation & Flathub preset."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(tr("Add Flatpak Remote"))
+        self.resize(520, 250)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        title = QLabel(tr("Add a Flatpak Remote Repository"))
+        title.setObjectName("DialogTitleLabel")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(title)
+
+        preset_row = QHBoxLayout()
+        preset_hint = QLabel(tr("Quick preset:"))
+        preset_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.flathub_btn = QPushButton(tr("Fill Flathub"))
+        self.flathub_btn.setToolTip(
+            tr("Pre-fill the official Flathub HTTPS repository definition.")
+        )
+        self.flathub_btn.clicked.connect(self._fill_flathub)
+        preset_row.addWidget(preset_hint)
+        preset_row.addWidget(self.flathub_btn)
+        preset_row.addStretch(1)
+        layout.addLayout(preset_row)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText(tr("Remote identifier (e.g. flathub)"))
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText(
+            "https://dl.flathub.org/repo/flathub.flatpakrepo"
+        )
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem(tr("User installation (no password)"), "user")
+        self.scope_combo.addItem(
+            tr("System-wide installation (administrator password)"), "system"
+        )
+        form.addRow(tr("Remote name:"), self.name_edit)
+        form.addRow(tr("HTTPS URL or .flatpakrepo:"), self.url_edit)
+        form.addRow(tr("Installation scope:"), self.scope_combo)
+        layout.addLayout(form)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("FlatpakSelectionHint")
+        self.error_label.setWordWrap(True)
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.error_label.setVisible(False)
+        layout.addWidget(self.error_label)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel_btn = QPushButton(tr("Cancel"))
+        cancel_btn.clicked.connect(self.reject)
+        self.add_btn = QPushButton(tr("Add Remote"))
+        self.add_btn.setDefault(True)
+        self.add_btn.clicked.connect(self._validate_and_accept)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(self.add_btn)
+        layout.addLayout(buttons)
+        apply_labelled_fonts(self)
+
+    def _fill_flathub(self) -> None:
+        if not self.name_edit.text().strip():
+            self.name_edit.setText(FLATHUB_REMOTE_NAME)
+        self.url_edit.setText(FLATHUB_REPO_URL)
+        self.error_label.setVisible(False)
+
+    def _validate_and_accept(self) -> None:
+        try:
+            validate_remote_name(self.name_edit.text())
+            validate_remote_url(self.url_edit.text())
+        except ValueError as error:
+            self.error_label.setText(str(error))
+            self.error_label.setVisible(True)
+            return
+        self.accept()
+
+    def values(self) -> tuple[str, str, str]:
+        return (
+            validate_remote_name(self.name_edit.text()),
+            validate_remote_url(self.url_edit.text()),
+            str(self.scope_combo.currentData()),
+        )
+
+
+class FlatpakRemotesWidget(QWidget):
+    """Manage Flatpak remotes and browse/install remote Flatpak apps."""
+
+    action_started = pyqtSignal(str, str, object)  # serial, operation, message, cancel
+    inventory_changed = pyqtSignal()
+
+    def __init__(
+        self,
+        parent_dialog: QWidget | None = None,
+        *,
+        on_begin_action: Callable[[str, str, Callable[[], None] | None], int]
+        | None = None,
+        on_action_progress: Callable[[int, object], bool] | None = None,
+        on_action_done: Callable[[int, str, str], bool] | None = None,
+        on_action_failed: Callable[[int, str, str], bool] | None = None,
+    ):
+        super().__init__(parent_dialog)
+        self._parent_dialog = parent_dialog
+        self._on_begin_action = on_begin_action
+        self._on_action_progress = on_action_progress
+        self._on_action_done = on_action_done
+        self._on_action_failed = on_action_failed
+
+        self._remotes_serial = 0
+        self._apps_serial = 0
+        self._remotes: tuple[FlatpakRemote, ...] = ()
+        self._remote_apps: tuple[FlatpakRemoteApp, ...] = ()
+        self._busy = False
+        self._remotes_loaded_once = False
+
+        self._init_ui()
+        apply_labelled_fonts(self)
+        self._update_controls()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 8, 0, 0)
+        layout.setSpacing(10)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+
+        # ---- Top: Remotes configuration ----
+        remotes_box = QWidget()
+        remotes_layout = QVBoxLayout(remotes_box)
+        remotes_layout.setContentsMargins(0, 0, 0, 0)
+        remotes_layout.setSpacing(6)
+
+        remotes_header = QHBoxLayout()
+        self.remotes_title = QLabel(tr("Configured Remotes"))
+        self.remotes_title.setObjectName("FlatpakSectionTitle")
+        self.remotes_title.setTextFormat(Qt.TextFormat.PlainText)
+
+        self.add_remote_btn = QPushButton(tr("Add Remote…"))
+        self.add_remote_btn.setObjectName("FlatpakAddRemoteButton")
+        self.add_remote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_remote_btn.clicked.connect(self._on_add_remote_clicked)
+
+        self.toggle_remote_btn = QPushButton(tr("Disable"))
+        self.toggle_remote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_remote_btn.clicked.connect(self._on_toggle_remote_clicked)
+
+        self.remove_remote_btn = QPushButton(tr("Remove…"))
+        self.remove_remote_btn.setObjectName("FlatpakUninstallButton")
+        self.remove_remote_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove_remote_btn.clicked.connect(self._on_remove_remote_clicked)
+
+        self.refresh_remotes_btn = QPushButton(tr("Reload Remotes"))
+        self.refresh_remotes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.refresh_remotes_btn.clicked.connect(self.refresh_remotes)
+
+        remotes_header.addWidget(self.remotes_title, stretch=1)
+        remotes_header.addWidget(self.add_remote_btn)
+        remotes_header.addWidget(self.toggle_remote_btn)
+        remotes_header.addWidget(self.remove_remote_btn)
+        remotes_header.addWidget(self.refresh_remotes_btn)
+        remotes_layout.addLayout(remotes_header)
+
+        self.remotes_table = QTableWidget(0, len(REMOTE_COLUMN_HEADERS))
+        self.remotes_table.setObjectName("FlatpakRemotesTable")
+        self.remotes_table.setAccessibleName(tr("Configured Flatpak remotes"))
+        self.remotes_table.setHorizontalHeaderLabels(
+            [tr(text) for text in REMOTE_COLUMN_HEADERS]
+        )
+        self.remotes_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.remotes_table.setShowGrid(False)
+        self.remotes_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.remotes_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.remotes_table.setAlternatingRowColors(True)
+        self.remotes_table.verticalHeader().setVisible(False)
+        self.remotes_table.horizontalHeader().setStretchLastSection(True)
+        self.remotes_table.itemSelectionChanged.connect(self._update_controls)
+        self._remotes_row_fitter = WholeRowFitter(self.remotes_table)
+        self.remotes_table.installEventFilter(self._remotes_row_fitter)
+        remotes_layout.addWidget(self.remotes_table, stretch=1)
+
+        # ---- Bottom: Remote app browser & installer ----
+        browser_box = QWidget()
+        browser_layout = QVBoxLayout(browser_box)
+        browser_layout.setContentsMargins(0, 4, 0, 0)
+        browser_layout.setSpacing(6)
+
+        browser_bar = QHBoxLayout()
+        self.browser_title = QLabel(tr("Browse Remote Apps"))
+        self.browser_title.setObjectName("FlatpakSectionTitle")
+        self.browser_title.setTextFormat(Qt.TextFormat.PlainText)
+
+        self.remote_picker = QComboBox()
+        self.remote_picker.setAccessibleName(tr("Remote to browse"))
+        self.remote_picker.setMinimumWidth(150)
+
+        self.load_apps_btn = QPushButton(tr("Load Catalog"))
+        self.load_apps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.load_apps_btn.clicked.connect(self._on_load_apps_clicked)
+
+        self.app_search = QLineEdit()
+        self.app_search.setClearButtonEnabled(True)
+        self.app_search.setPlaceholderText(
+            tr("Filter remote apps by name, ID, or description…")
+        )
+        self.app_search.textChanged.connect(self._apply_app_filter)
+
+        self.install_scope_combo = QComboBox()
+        self.install_scope_combo.setAccessibleName(tr("Target installation scope"))
+        self.install_scope_combo.addItem(tr("Install: User"), "user")
+        self.install_scope_combo.addItem(tr("Install: System"), "system")
+
+        self.install_btn = QPushButton(tr("Install App"))
+        self.install_btn.setObjectName("FlatpakUpdateButton")
+        self.install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.install_btn.clicked.connect(self._on_install_app_clicked)
+
+        browser_bar.addWidget(self.browser_title)
+        browser_bar.addWidget(self.remote_picker)
+        browser_bar.addWidget(self.load_apps_btn)
+        browser_bar.addWidget(self.app_search, stretch=1)
+        browser_bar.addWidget(self.install_scope_combo)
+        browser_bar.addWidget(self.install_btn)
+        browser_layout.addLayout(browser_bar)
+
+        self.browser_status = QLabel(
+            tr("Select an enabled remote and click Load Catalog to browse apps.")
+        )
+        self.browser_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.browser_status.setFont(scaled_font(DETAIL_PT_DELTA))
+        self.browser_status.setWordWrap(True)
+        browser_layout.addWidget(self.browser_status)
+
+        self.apps_table = QTableWidget(0, len(APP_COLUMN_HEADERS))
+        self.apps_table.setObjectName("FlatpakRemoteAppsTable")
+        self.apps_table.setAccessibleName(tr("Available remote Flatpak apps"))
+        self.apps_table.setHorizontalHeaderLabels(
+            [tr(text) for text in APP_COLUMN_HEADERS]
+        )
+        self.apps_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.apps_table.setShowGrid(False)
+        self.apps_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.apps_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.apps_table.setAlternatingRowColors(True)
+        self.apps_table.verticalHeader().setVisible(False)
+        self.apps_table.setSortingEnabled(True)
+        self.apps_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive
+        )
+        self.apps_table.horizontalHeader().setStretchLastSection(True)
+        self.apps_table.itemSelectionChanged.connect(self._update_controls)
+        self._apps_row_fitter = WholeRowFitter(self.apps_table)
+        self.apps_table.installEventFilter(self._apps_row_fitter)
+        browser_layout.addWidget(self.apps_table, stretch=1)
+
+        splitter.addWidget(remotes_box)
+        splitter.addWidget(browser_box)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        layout.addWidget(splitter, stretch=1)
+
+    def _gate(self):
+        return getattr(self._parent_dialog, "host_operation_gate", None)
+
+    def set_parent_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._update_controls()
+
+    def ensure_loaded(self) -> None:
+        if not self._remotes_loaded_once:
+            self.refresh_remotes()
+
+    def selected_remote(self) -> FlatpakRemote | None:
+        items = self.remotes_table.selectedItems()
+        if not items:
+            return None
+        remote = items[0].data(Qt.ItemDataRole.UserRole)
+        return remote if isinstance(remote, FlatpakRemote) else None
+
+    def selected_remote_app(self) -> FlatpakRemoteApp | None:
+        items = self.apps_table.selectedItems()
+        if not items:
+            return None
+        app = items[0].data(Qt.ItemDataRole.UserRole)
+        return app if isinstance(app, FlatpakRemoteApp) else None
+
+    def _update_controls(self) -> None:
+        idle = not self._busy
+        remote = self.selected_remote()
+        app = self.selected_remote_app()
+        self.add_remote_btn.setEnabled(idle)
+        self.refresh_remotes_btn.setEnabled(idle)
+        self.toggle_remote_btn.setEnabled(idle and remote is not None)
+        if remote is not None and not remote.enabled:
+            self.toggle_remote_btn.setText(tr("Enable"))
+        else:
+            self.toggle_remote_btn.setText(tr("Disable"))
+        self.remove_remote_btn.setEnabled(idle and remote is not None)
+        has_remote_choice = self.remote_picker.count() > 0
+        self.load_apps_btn.setEnabled(idle and has_remote_choice)
+        self.install_btn.setEnabled(idle and app is not None and bool(app.origin))
+
+    def retranslate(self) -> None:
+        self.remotes_title.setText(tr("Configured Remotes"))
+        self.add_remote_btn.setText(tr("Add Remote…"))
+        self.remove_remote_btn.setText(tr("Remove…"))
+        self.refresh_remotes_btn.setText(tr("Reload Remotes"))
+        self.remotes_table.setAccessibleName(tr("Configured Flatpak remotes"))
+        self.remotes_table.setHorizontalHeaderLabels(
+            [tr(text) for text in REMOTE_COLUMN_HEADERS]
+        )
+        self.browser_title.setText(tr("Browse Remote Apps"))
+        self.remote_picker.setAccessibleName(tr("Remote to browse"))
+        self.load_apps_btn.setText(tr("Load Catalog"))
+        self.app_search.setPlaceholderText(
+            tr("Filter remote apps by name, ID, or description…")
+        )
+        self.install_scope_combo.setItemText(0, tr("Install: User"))
+        self.install_scope_combo.setItemText(1, tr("Install: System"))
+        self.install_btn.setText(tr("Install App"))
+        self.apps_table.setAccessibleName(tr("Available remote Flatpak apps"))
+        self.apps_table.setHorizontalHeaderLabels(
+            [tr(text) for text in APP_COLUMN_HEADERS]
+        )
+        self._update_controls()
+
+    # ------------------------------------------------------------------
+    # Load remotes & catalog
+    # ------------------------------------------------------------------
+    def refresh_remotes(self) -> None:
+        self._remotes_loaded_once = True
+        self._remotes_serial += 1
+        serial = self._remotes_serial
+        self.browser_status.setText(tr("Loading Flatpak remotes…"))
+        worker = FlatpakRemotesWorker(serial)
+        worker.signals.loaded.connect(self._on_remotes_loaded)
+        worker.signals.failed.connect(self._on_remotes_failed)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
+
+    @pyqtSlot(int, object)
+    def _on_remotes_loaded(
+        self, serial: int, remotes: tuple[FlatpakRemote, ...]
+    ) -> None:
+        if serial != self._remotes_serial:
+            return
+        self._remotes = remotes
+        self._populate_remotes_table(remotes)
+        current_key = self.remote_picker.currentData()
+        self.remote_picker.blockSignals(True)
+        self.remote_picker.clear()
+        for remote in remotes:
+            if remote.enabled:
+                label = f"{remote.title} ({remote.name}, {remote.installation})"
+                self.remote_picker.addItem(label, (remote.name, remote.installation))
+        if current_key is not None:
+            idx = self.remote_picker.findData(current_key)
+            if idx >= 0:
+                self.remote_picker.setCurrentIndex(idx)
+        self.remote_picker.blockSignals(False)
+        if remotes:
+            self.browser_status.setText(
+                tr("Select an enabled remote and click Load Catalog to browse apps.")
+            )
+        else:
+            self.browser_status.setText(
+                tr(
+                    "No Flatpak remotes are configured yet. Click Add Remote… to add one."
+                )
+            )
+        self._update_controls()
+
+    @pyqtSlot(int, str)
+    def _on_remotes_failed(self, serial: int, detail: str) -> None:
+        if serial != self._remotes_serial:
+            return
+        self.browser_status.setText(detail)
+        self._update_controls()
+
+    def _populate_remotes_table(self, remotes: tuple[FlatpakRemote, ...]) -> None:
+        self.remotes_table.setRowCount(len(remotes))
+        for row, remote in enumerate(remotes):
+            status_text = tr("Enabled") if remote.enabled else tr("Disabled")
+            filter_parts: list[str] = []
+            if remote.subset:
+                filter_parts.append(f"subset={remote.subset}")
+            if remote.filter_path:
+                filter_parts.append(remote.filter_path)
+            if remote.is_oci:
+                filter_parts.append("OCI")
+            if not remote.gpg_verify:
+                filter_parts.append("no-gpg-verify")
+            filter_text = ", ".join(filter_parts) if filter_parts else "—"
+            opts_text = ", ".join(remote.options) if remote.options else "—"
+            values = (
+                remote.name,
+                remote.title,
+                remote.installation,
+                status_text,
+                filter_text,
+                remote.url or "—",
+                opts_text,
+            )
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setToolTip(text)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, remote)
+                self.remotes_table.setItem(row, col, item)
+        self.remotes_table.resizeColumnsToContents()
+        self._remotes_row_fitter.fit()
+
+    def _on_load_apps_clicked(self) -> None:
+        choice = self.remote_picker.currentData()
+        if not isinstance(choice, tuple) or len(choice) != 2:
+            return
+        remote_name, scope = choice
+        self._apps_serial += 1
+        serial = self._apps_serial
+        self.browser_status.setText(
+            tr("Loading app catalog from {remote}…").format(remote=remote_name)
+        )
+        worker = FlatpakRemoteAppsWorker(serial, remote_name, scope=scope)
+        worker.signals.loaded.connect(self._on_remote_apps_loaded)
+        worker.signals.failed.connect(self._on_remote_apps_failed)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
+
+    @pyqtSlot(int, object)
+    def _on_remote_apps_loaded(
+        self, serial: int, apps: tuple[FlatpakRemoteApp, ...]
+    ) -> None:
+        if serial != self._apps_serial:
+            return
+        self._remote_apps = apps
+        self._apply_app_filter()
+
+    @pyqtSlot(int, str)
+    def _on_remote_apps_failed(self, serial: int, detail: str) -> None:
+        if serial != self._apps_serial:
+            return
+        self._remote_apps = ()
+        self.apps_table.setRowCount(0)
+        self.browser_status.setText(detail)
+        self._update_controls()
+
+    def _apply_app_filter(self) -> None:
+        needle = self.app_search.text().strip().lower()
+        if needle:
+            visible = tuple(
+                app
+                for app in self._remote_apps
+                if needle in app.name.lower()
+                or needle in app.application_id.lower()
+                or needle in app.description.lower()
+            )
+        else:
+            visible = self._remote_apps
+        self._populate_apps_table(visible)
+        total_formatted = format_number(len(self._remote_apps))
+        shown_formatted = format_number(len(visible))
+        if needle:
+            self.browser_status.setText(
+                tr("Showing {shown} of {total} apps matching filter.").format(
+                    shown=shown_formatted,
+                    total=total_formatted,
+                )
+            )
+        elif self._remote_apps:
+            self.browser_status.setText(
+                tr_plural(
+                    "{count} app available in remote.",
+                    "{count} apps available in remote.",
+                    len(self._remote_apps),
+                ).format(count=total_formatted)
+            )
+
+    def _populate_apps_table(self, apps: tuple[FlatpakRemoteApp, ...]) -> None:
+        self.apps_table.setSortingEnabled(False)
+        self.apps_table.setRowCount(len(apps))
+        for row, app in enumerate(apps):
+            values = (
+                app.name,
+                app.application_id,
+                app.version or "—",
+                app.branch or "—",
+                app.origin or "—",
+                app.download_size_text or app.installed_size_text or "—",
+                app.description or "—",
+            )
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setToolTip(text)
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, app)
+                self.apps_table.setItem(row, col, item)
+        self.apps_table.setSortingEnabled(True)
+        self.apps_table.resizeColumnsToContents()
+        self._apps_row_fitter.fit()
+        self._update_controls()
+
+    # ------------------------------------------------------------------
+    # Mutations (routed through parent dialog busy & gate lifecycle)
+    # ------------------------------------------------------------------
+    def _start_mutation(
+        self,
+        operation: str,
+        status_text: str,
+        action_fn: Callable[[], str],
+        *,
+        cancel: Callable[[], None] | None = None,
+        with_progress: bool = False,
+        refresh_remotes_after: bool = True,
+    ) -> None:
+        if self._on_begin_action is None:
+            return
+        serial = self._on_begin_action(operation, status_text, cancel)
+        self._active_mutation_op = operation
+        self._refresh_remotes_after_mutation = refresh_remotes_after
+        worker = FlatpakRemoteActionWorker(serial, operation, action=action_fn)
+        if with_progress and self._on_action_progress is not None:
+            worker.signals.progress.connect(self._on_action_progress)
+        worker.signals.succeeded.connect(self._on_mutation_succeeded)
+        worker.signals.failed.connect(self._on_mutation_failed)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
+
+    @pyqtSlot(int, str)
+    def _on_mutation_succeeded(self, res_serial: int, msg: str) -> None:
+        op = getattr(self, "_active_mutation_op", "remote")
+        refresh = getattr(self, "_refresh_remotes_after_mutation", True)
+        if self._on_action_done is not None:
+            self._on_action_done(res_serial, op, msg)
+        if refresh:
+            self.refresh_remotes()
+
+    @pyqtSlot(int, str)
+    def _on_mutation_failed(self, res_serial: int, detail: str) -> None:
+        op = getattr(self, "_active_mutation_op", "remote")
+        refresh = getattr(self, "_refresh_remotes_after_mutation", True)
+        if self._on_action_failed is not None:
+            self._on_action_failed(res_serial, op, detail)
+        if refresh:
+            self.refresh_remotes()
+
+    def _on_add_remote_clicked(self) -> None:
+        dlg = _AddRemoteDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, url, scope = dlg.values()
+        gate = self._gate()
+        self._start_mutation(
+            "remote",
+            tr("Adding Flatpak remote {name}…").format(name=name),
+            lambda: run_flatpak_add_remote(name, url, scope=scope, gate=gate),
+        )
+
+    def _on_toggle_remote_clicked(self) -> None:
+        remote = self.selected_remote()
+        if remote is None:
+            return
+        new_enabled = not remote.enabled
+        gate = self._gate()
+        status = (
+            tr("Enabling remote {name}…").format(name=remote.name)
+            if new_enabled
+            else tr("Disabling remote {name}…").format(name=remote.name)
+        )
+        self._start_mutation(
+            "remote",
+            status,
+            lambda: run_flatpak_toggle_remote(
+                remote.name,
+                enabled=new_enabled,
+                scope=remote.installation,
+                gate=gate,
+            ),
+        )
+
+    def _on_remove_remote_clicked(self) -> None:
+        remote = self.selected_remote()
+        if remote is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            tr("Remove Flatpak Remote"),
+            tr(
+                "Remove remote {name} ({scope})? Installed apps from this remote will lose future updates from it."
+            ).format(
+                name=remote.name,
+                scope=remote.installation,
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        gate = self._gate()
+        self._start_mutation(
+            "remote",
+            tr("Removing remote {name}…").format(name=remote.name),
+            lambda: run_flatpak_delete_remote(
+                remote.name, scope=remote.installation, gate=gate
+            ),
+        )
+
+    def _on_install_app_clicked(self) -> None:
+        app = self.selected_remote_app()
+        if app is None or not app.origin:
+            return
+        scope = str(self.install_scope_combo.currentData() or "user")
+        gate = self._gate()
+        runner = CancellableRunner()
+        cancel_fn = runner.cancel if scope == "system" else None
+        worker_holder: list[FlatpakRemoteActionWorker] = []
+
+        def _install() -> str:
+            def _progress(snapshot) -> None:
+                if worker_holder:
+                    worker_holder[0].report_progress(snapshot)
+
+            return run_flatpak_install_app(
+                app.origin,
+                app.ref or app.application_id,
+                app_display_name=app.name,
+                scope=scope,
+                gate=gate,
+                cancellable=runner,
+                on_progress=_progress,
+            )
+
+        if self._on_begin_action is None:
+            return
+        serial = self._on_begin_action(
+            "install",
+            tr("Installing {name}…").format(name=app.name),
+            cancel_fn,
+        )
+        self._active_mutation_op = "install"
+        self._refresh_remotes_after_mutation = False
+        worker = FlatpakRemoteActionWorker(serial, "install", action=_install)
+        worker_holder.append(worker)
+        if self._on_action_progress is not None:
+            worker.signals.progress.connect(self._on_action_progress)
+        worker.signals.succeeded.connect(self._on_mutation_succeeded)
+        worker.signals.failed.connect(self._on_mutation_failed)
+        pool = QThreadPool.globalInstance()
+        if pool is not None:
+            pool.start(worker)
