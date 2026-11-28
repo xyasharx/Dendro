@@ -148,7 +148,8 @@ jobs:
               tail -25 "/tmp/$(basename "$test_file").log"
             elif [ $file_status -ne 0 ]; then
               failed="$failed $test_file"
-              echo "::error title=test failures::nonzero exit in $test_file"
+              failure_tail=$(tail -35 "/tmp/$(basename "$test_file").log" | tr '\n' '~')
+              echo "::error title=test failures::nonzero exit in $test_file ($file_status): $failure_tail"
               grep -E "^(FAILED|ERROR)" "/tmp/$(basename "$test_file").log" | head -20
             fi
           done
