@@ -94,7 +94,11 @@ from dendro.core.dnf5daemon import (
     PackageRepoVersions,
     RepositoryListWorker,
 )
-from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.host_environment import (
+    HostEnvironment,
+    HostEnvironmentKind,
+    detect_host_environment,
+)
 from dendro.core.i18n import (
     active_locale,
     format_number,
@@ -113,9 +117,27 @@ from dendro.core.models import (
     TreeItem,
     query_has_explicit_category_filter,
 )
+from dendro.core.network_updates import (
+    BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE,
+    DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+    SKIP_METERED_UPDATES_PREFERENCE,
+    UPDATE_CHECK_INTERVAL_PREFERENCE,
+    MeteredNetworkMonitor,
+    NetworkCheckState,
+    evaluate_scheduled_check_gate,
+    interval_milliseconds,
+    normalize_check_interval_hours,
+    read_network_check_state,
+    should_show_tray_notification,
+)
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.repository_addition import RepositoryAdditionRunner
 from dendro.core.repository_deletion import RepositoryDeletionRunner
+from dendro.core.restart_awareness import (
+    PlanChangeSnapshot,
+    RestartImpactReport,
+    RestartImpactWorker,
+)
 from dendro.core.rpmostree_status import (
     RpmOstreeHostStatus,
     RpmOstreeOriginKind,
@@ -147,8 +169,10 @@ from dendro.ui.inspector_panel import PackageInspectorPanel
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.main_window_inspector import MainWindowInspectorMixin
 from dendro.ui.main_window_transactions import MainWindowTransactionsMixin
+from dendro.ui.manifest_export_dialog import SystemManifestDialog
 from dendro.ui.offline_banner import OfflineUpdateBanner
 from dendro.ui.repo_dialog import RepoManagerDialog
+from dendro.ui.restart_banner import RestartImpactBanner
 from dendro.ui.sidebar import CategorySidebar
 from dendro.ui.styles import _debug_log, is_system_reduced_motion
 from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
@@ -259,6 +283,7 @@ class MainWindow(
         self._tray_action_upgrade: QAction | None = None
         self._tray_action_system_upgrade: QAction | None = None
         self._tray_action_flatpak: QAction | None = None
+        self._tray_action_manifest: QAction | None = None
         self._tray_action_quit: QAction | None = None
         self._active_repo_dialog: RepoManagerDialog | None = None
         self._repo_dialog_op_kind = ""
@@ -270,6 +295,17 @@ class MainWindow(
         self._pending_transaction_kind = ""
         self._last_transaction_upgrades: list[str] = []
         self._last_transaction_removals: list[PackageInfo] = []
+        self._last_transaction_plan_items: tuple[PlanChangeSnapshot, ...] = ()
+        self._restart_impact_report: RestartImpactReport | None = None
+        self.current_restart_impact_worker: RestartImpactWorker | None = None
+        self._restart_impact_request_serial = 0
+        self._deferred_scheduled_update_check = False
+        self._background_update_timer = QTimer(self)
+        self._background_update_timer.setSingleShot(False)
+        self._background_update_timer.timeout.connect(
+            self._on_scheduled_update_timer_tick
+        )
+        self._network_monitor: MeteredNetworkMonitor | None = None
 
         # Result caches to prevent asynchronous race conditions
         self._catalog_loaded = False
@@ -286,6 +322,8 @@ class MainWindow(
         self._connect_signals()
         self._init_theming()
         self._init_system_tray()
+        self._configure_network_monitor()
+        self._sync_background_update_timer()
         self._load_packages()
 
     def _init_ui(self):
@@ -307,6 +345,9 @@ class MainWindow(
 
         self.offline_banner = OfflineUpdateBanner()
         root_layout.addWidget(self.offline_banner)
+
+        self.restart_banner = RestartImpactBanner()
+        root_layout.addWidget(self.restart_banner)
 
         # 2. Main Horizontal Splitter
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -660,6 +701,9 @@ class MainWindow(
             activated=self._open_system_release_upgrade_dialog,
         )
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self._open_local_rpm_dialog)
+        QShortcut(
+            QKeySequence("Ctrl+E"), self, activated=self._open_manifest_export_dialog
+        )
         QShortcut(QKeySequence("Ctrl+I"), self, activated=self._toggle_inspector_panel)
         space_shortcut = QShortcut(QKeySequence("Space"), self.tree_view)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -778,6 +822,15 @@ class MainWindow(
         )
         self.offline_banner.reboot_requested.connect(self._on_offline_reboot_requested)
 
+        # 7. Post-Update Restart & Service Impact Banner
+        self.restart_banner.reboot_requested.connect(
+            self._on_post_update_reboot_requested
+        )
+        self.restart_banner.command_copied.connect(
+            lambda message: self.status_bar.showMessage(message, 6000)
+        )
+        self.restart_banner.dismissed.connect(self._on_restart_banner_dismissed)
+
     def _on_inspector_metadata_expanded_changed(self, expanded: bool) -> None:
         self.settings.setValue("inspector/metadata_expanded", bool(expanded))
 
@@ -844,6 +897,9 @@ class MainWindow(
             self._tray_action_flatpak = tray_menu.addAction(tr("Manage Flatpaks"))
             self._tray_action_flatpak.triggered.connect(self._open_flatpak_dialog)
 
+        self._tray_action_manifest = tray_menu.addAction(tr("Export System Manifest…"))
+        self._tray_action_manifest.triggered.connect(self._open_manifest_export_dialog)
+
         tray_menu.addSeparator()
         self._tray_action_quit = tray_menu.addAction(tr("Quit"))
         self._tray_action_quit.triggered.connect(QApplication.instance().quit)
@@ -866,7 +922,126 @@ class MainWindow(
 
     def _trigger_background_update_check(self):
         """Run one user-requested, daemon-backed update check from the tray."""
-        self._start_update_check(force_refresh=False, notify=True)
+        self._start_update_check(force_refresh=False, notify=True, user_initiated=True)
+
+    def _configure_network_monitor(self) -> None:
+        """Initialize Qt 6 ``QNetworkInformation`` metered/reachability monitoring."""
+        if getattr(self, "_network_monitor", None) is not None:
+            return
+        self._network_monitor = MeteredNetworkMonitor(self)
+        self._network_monitor.network_state_changed.connect(
+            self._on_network_state_changed
+        )
+
+    def _current_network_check_state(self) -> NetworkCheckState:
+        monitor = getattr(self, "_network_monitor", None)
+        if monitor is not None:
+            return monitor.current_state()
+        return read_network_check_state()
+
+    def _sync_background_update_timer(self) -> None:
+        """Start, reschedule, or stop the periodic background update timer."""
+        timer = getattr(self, "_background_update_timer", None)
+        if timer is None:
+            return
+        environment = _window_host_environment(self)
+        if not environment.supports_dnf5_daemon_queries:
+            timer.stop()
+            return
+        interval_hours = normalize_check_interval_hours(
+            self.settings.value(
+                UPDATE_CHECK_INTERVAL_PREFERENCE,
+                DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+            )
+        )
+        if interval_hours <= 0:
+            timer.stop()
+            return
+        timer.start(interval_milliseconds(interval_hours))
+
+    def _update_tray_tooltip_for_network(self, decision_summary: str = "") -> None:
+        if not hasattr(self, "tray_icon"):
+            return
+        base = tr("Dendro Package Manager")
+        if decision_summary:
+            self.tray_icon.setToolTip(f"{base}\n{decision_summary}")
+        else:
+            self.tray_icon.setToolTip(base)
+
+    def _on_scheduled_update_timer_tick(self) -> None:
+        """Run scheduled background update check unless paused on metered/offline link."""
+        environment = _window_host_environment(self)
+        if not environment.supports_dnf5_daemon_queries:
+            return
+        interval_hours = normalize_check_interval_hours(
+            self.settings.value(
+                UPDATE_CHECK_INTERVAL_PREFERENCE,
+                DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+            )
+        )
+        skip_on_metered = self.settings.value(
+            SKIP_METERED_UPDATES_PREFERENCE, True, type=bool
+        )
+        decision = evaluate_scheduled_check_gate(
+            interval_hours=interval_hours,
+            skip_on_metered=skip_on_metered,
+            network_state=self._current_network_check_state(),
+        )
+        if not decision.allowed:
+            if decision.reason in {"metered", "offline"}:
+                self._deferred_scheduled_update_check = True
+                self._update_tray_tooltip_for_network(decision.summary)
+            return
+        self._deferred_scheduled_update_check = False
+        self._update_tray_tooltip_for_network()
+        self._start_update_check(
+            force_refresh=True,
+            notify=True,
+            user_initiated=False,
+        )
+
+    def _on_network_state_changed(self, state: NetworkCheckState) -> None:
+        """Resume deferred scheduled checks quietly once network becomes unmetered."""
+        skip_on_metered = self.settings.value(
+            SKIP_METERED_UPDATES_PREFERENCE, True, type=bool
+        )
+        interval_hours = normalize_check_interval_hours(
+            self.settings.value(
+                UPDATE_CHECK_INTERVAL_PREFERENCE,
+                DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+            )
+        )
+        decision = evaluate_scheduled_check_gate(
+            interval_hours=interval_hours,
+            skip_on_metered=skip_on_metered,
+            network_state=state,
+        )
+        if not decision.allowed:
+            if decision.reason in {"metered", "offline"}:
+                self._update_tray_tooltip_for_network(decision.summary)
+            return
+        self._update_tray_tooltip_for_network()
+        if getattr(self, "_deferred_scheduled_update_check", False):
+            self._deferred_scheduled_update_check = False
+            self._start_update_check(
+                force_refresh=True,
+                notify=True,
+                user_initiated=False,
+            )
+
+    def _on_update_schedule_changed(self, hours: int) -> None:
+        self.settings.setValue(
+            UPDATE_CHECK_INTERVAL_PREFERENCE,
+            normalize_check_interval_hours(hours),
+        )
+        self._sync_background_update_timer()
+
+    def _on_metered_policy_changed(self, skip_metered: bool) -> None:
+        self.settings.setValue(SKIP_METERED_UPDATES_PREFERENCE, bool(skip_metered))
+        self._on_network_state_changed(self._current_network_check_state())
+
+    def _on_tray_notifications_toggled(self, enabled: bool) -> None:
+        self.settings.setValue(BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, bool(enabled))
 
     # -------------------------------------------------------------------------
     # Local .rpm File Inspection & Installation
@@ -1265,7 +1440,13 @@ class MainWindow(
         self.current_orphan_worker = None
         self._on_query_error(pkg_name, message)
 
-    def _start_update_check(self, *, force_refresh: bool, notify: bool) -> None:
+    def _start_update_check(
+        self,
+        *,
+        force_refresh: bool,
+        notify: bool,
+        user_initiated: bool = True,
+    ) -> None:
         """Start one identified update request and ignore stale worker callbacks."""
         environment = _window_host_environment(self)
         if not environment.supports_dnf5_daemon_queries:
@@ -1291,8 +1472,10 @@ class MainWindow(
             )
         )
         worker.signals.system_updates_loaded.connect(
-            lambda updates, source=worker, serial=request_serial, show_notification=notify: (
-                self._on_updates_loaded(source, serial, updates, show_notification)
+            lambda updates, source=worker, serial=request_serial, show_notification=notify, explicit=user_initiated: (
+                self._on_updates_loaded(
+                    source, serial, updates, show_notification, explicit
+                )
             )
         )
         try:
@@ -1339,6 +1522,7 @@ class MainWindow(
         request_serial: int,
         updates_map: dict[str, AvailableUpdateInfo],
         show_notification: bool,
+        user_initiated: bool = True,
     ) -> None:
         if (
             request_serial != self._update_request_serial
@@ -1389,8 +1573,20 @@ class MainWindow(
         else:
             self.status_bar.showMessage(tr("Your system is completely up to date."))
 
+        tray_notifications_enabled = self.settings.value(
+            BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, True, type=bool
+        )
+        skip_on_metered = self.settings.value(
+            SKIP_METERED_UPDATES_PREFERENCE, True, type=bool
+        )
         if (
-            show_notification
+            should_show_tray_notification(
+                notify_requested=show_notification,
+                tray_notifications_enabled=tray_notifications_enabled,
+                skip_on_metered=skip_on_metered,
+                network_state=self._current_network_check_state(),
+                user_initiated=user_initiated,
+            )
             and count > 0
             and hasattr(self, "tray_icon")
             and self.tray_icon.isVisible()
@@ -1481,6 +1677,7 @@ class MainWindow(
         offline_banner = getattr(self, "offline_banner", None)
         if offline_banner is not None:
             offline_banner.update_status(status, environment, capability)
+        self._sync_restart_banner()
 
         should_prompt = self._prompt_reboot_after_offline_refresh
         self._prompt_reboot_after_offline_refresh = False
@@ -2058,6 +2255,70 @@ class MainWindow(
     # -------------------------------------------------------------------------
     # Preferences and About Dialog
     # -------------------------------------------------------------------------
+    def _start_restart_impact_check(
+        self, changes: tuple[PlanChangeSnapshot, ...]
+    ) -> None:
+        """Assess post-update reboot, desktop session, and service impacts."""
+        environment = _window_host_environment(self)
+        self._restart_impact_request_serial += 1
+        request_serial = self._restart_impact_request_serial
+        worker = RestartImpactWorker(
+            changes,
+            environment=environment,
+            probe_cli=(
+                environment.kind is HostEnvironmentKind.TRADITIONAL_FEDORA
+                and not environment.is_flatpak
+                and not environment.usr_read_only
+            ),
+        )
+        self.current_restart_impact_worker = worker
+        worker.signals.completed.connect(
+            lambda report, source=worker, serial=request_serial: (
+                self._on_restart_impact_ready(source, serial, report)
+            )
+        )
+        try:
+            self.thread_pool.start(worker)
+        except Exception as error:
+            if (
+                request_serial == self._restart_impact_request_serial
+                and worker is self.current_restart_impact_worker
+            ):
+                self.current_restart_impact_worker = None
+                LOGGER.info("Could not start restart-impact check: %s", error)
+
+    def _on_restart_impact_ready(
+        self,
+        worker: RestartImpactWorker,
+        request_serial: int,
+        report: object,
+    ) -> None:
+        if (
+            request_serial != self._restart_impact_request_serial
+            or worker is not self.current_restart_impact_worker
+        ):
+            return
+        self.current_restart_impact_worker = None
+        if not isinstance(report, RestartImpactReport):
+            return
+        self._restart_impact_report = report
+        self._sync_restart_banner()
+
+    def _sync_restart_banner(self) -> None:
+        banner = getattr(self, "restart_banner", None)
+        if banner is None:
+            return
+        banner.set_restart_report(
+            getattr(self, "_restart_impact_report", None),
+            environment=_window_host_environment(self),
+            reboot_capability=getattr(
+                self, "_reboot_capability", RebootCapability.UNAVAILABLE
+            ),
+        )
+
+    def _on_restart_banner_dismissed(self) -> None:
+        self._restart_impact_report = None
+
     def _open_settings_dialog(self):
         from dendro.ui.settings_dialog import DendroSettingsDialog
 
@@ -2067,7 +2328,22 @@ class MainWindow(
         dlg.epoch_display_toggled.connect(self.tree_model.set_show_epoch)
         dlg.theme_changed.connect(self._set_theme_choice)
         dlg.language_changed.connect(self._apply_language_choice)
+        dlg.update_check_schedule_changed.connect(self._on_update_schedule_changed)
+        dlg.metered_network_policy_changed.connect(self._on_metered_policy_changed)
+        dlg.tray_notifications_toggled.connect(self._on_tray_notifications_toggled)
+        dlg.export_manifest_requested.connect(self._open_manifest_export_dialog)
         dlg.exec()
+
+    def _open_manifest_export_dialog(self) -> None:
+        """Open the reproducible JSON / TOML / Kickstart manifest export dialog."""
+        dialog = SystemManifestDialog(
+            packages=getattr(self, "_all_packages_cache", ()),
+            rpmostree_status=getattr(self, "_rpmostree_status", None),
+            host_environment=_window_host_environment(self),
+            thread_pool=self.thread_pool,
+            parent=self,
+        )
+        dialog.exec()
 
     def _apply_language_choice(self, preference: str) -> None:
         """Switch languages live and repaint the window in the new locale.
@@ -3061,6 +3337,8 @@ class MainWindow(
             self._tray_action_system_upgrade.setText(tr("System Release Upgrade…"))
         if getattr(self, "_tray_action_flatpak", None) is not None:
             self._tray_action_flatpak.setText(tr("Manage Flatpaks"))
+        if getattr(self, "_tray_action_manifest", None) is not None:
+            self._tray_action_manifest.setText(tr("Export System Manifest…"))
         if getattr(self, "_tray_action_quit", None) is not None:
             self._tray_action_quit.setText(tr("Quit"))
         _refresh_window_empty_state(self)
@@ -3189,6 +3467,8 @@ class MainWindow(
             self.current_userinstalled_worker.cancel()
         if self.current_updates_worker:
             self.current_updates_worker.cancel()
+        if getattr(self, "_background_update_timer", None) is not None:
+            self._background_update_timer.stop()
         offline_worker = getattr(self, "current_offline_status_worker", None)
         if offline_worker:
             offline_worker.cancel()
@@ -3258,10 +3538,13 @@ __all__ = (
     "RepoManagerDialog",
     "RepositoryKeyImportDialog",
     "RepositoryListWorker",
+    "RestartImpactBanner",
+    "RestartImpactWorker",
     "ReverseDependencyWorker",
     "SQLiteCapabilityCache",
     "SecurityAdvisoryDialog",
     "SecurityAdvisoryWorker",
+    "SystemManifestDialog",
     "SystemRebootWorker",
     "SystemReleaseUpgradeDialog",
     "TransactionPlanReviewDialog",

@@ -612,7 +612,7 @@ def test_transaction_queue_and_repository_sources_are_distinct_peer_views() -> N
 
     assert queued.label == "Transaction Queue"
     assert "Pending Changes" not in queued.label
-    assert "'dnf5 needs-restarting'" in queued.tooltip
+    assert "restart impacts" in queued.tooltip
     assert queued.sidebar_section == "maintenance"
     assert queued.is_subcategory is False
 
@@ -781,7 +781,7 @@ def test_sidebar_widget_preserves_hierarchy_roles_and_host_tooltips(qtbot) -> No
     assert queued_item.text() == "Transaction Queue"
     assert queued_item.data(SidebarRoles.IsSubcategoryRole) is False
     assert queued_item.data(SidebarRoles.ParentTagRole) == ""
-    assert "'dnf5 needs-restarting'" in queued_item.toolTip()
+    assert "restart impacts" in queued_item.toolTip()
 
     assert repo_item.data(SidebarRoles.IsSubcategoryRole) is False
     assert repo_item.data(SidebarRoles.ParentTagRole) == ""
@@ -804,7 +804,7 @@ def test_sidebar_widget_preserves_hierarchy_roles_and_host_tooltips(qtbot) -> No
     assert "read-only" in items_by_tag["queued"].toolTip().casefold()
 
     sidebar.configure_host_environment(HostEnvironment.traditional())
-    assert "'dnf5 needs-restarting'" in items_by_tag["queued"].toolTip()
+    assert "restart impacts" in items_by_tag["queued"].toolTip()
 
 
 def test_empty_category_view_explains_transaction_queue_and_renders_cleanly(
@@ -816,7 +816,7 @@ def test_empty_category_view_explains_transaction_queue_and_renders_cleanly(
         environment=HostEnvironment.traditional(),
     )
     assert title == "Transaction Queue Is Empty"
-    assert "'dnf5 needs-restarting'" in detail
+    assert "restart impacts" in detail
 
     atomic_env = HostEnvironment(
         kind=HostEnvironmentKind.ATOMIC_OSTREE,

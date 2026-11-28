@@ -51,6 +51,7 @@ from dendro.core.dnf5daemon import (
     build_reverse_transaction_preview,
 )
 from dendro.core.i18n import active_locale, format_number, tr, tr_plural
+from dendro.core.restart_awareness import snapshot_plan_items
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.groups_dialog import CompsGroupsDialog
@@ -1623,6 +1624,7 @@ class MainWindowTransactionsMixin:
                 *request.distro_syncs,
             ]
             self._last_transaction_removals = self.tree_model.queued_removal_packages()
+            self._last_transaction_plan_items = ()
             self._open_transaction_drawer()
             self.status_bar.showMessage(
                 tr("Resolving transaction through Fedora's DNF5 daemon…")
@@ -1635,6 +1637,7 @@ class MainWindowTransactionsMixin:
             self._pending_transaction_kind = ""
             self._last_transaction_upgrades = []
             self._last_transaction_removals = []
+            self._last_transaction_plan_items = ()
             self.transaction_drawer.finish_execution_mode(False)
             self._show_transaction_error(error.title, error.detail)
 
@@ -1661,9 +1664,11 @@ class MainWindowTransactionsMixin:
         )
         dialog = plan_dialog_cls(plan=plan, parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            self._last_transaction_plan_items = ()
             self.transaction_controller.discard_ready_plan()
             return
 
+        self._last_transaction_plan_items = snapshot_plan_items(plan)
         installs, removals, upgrades, reinstalls, downgrades = plan.grouped_names()
         if reinstalls or downgrades:
             self.transaction_drawer.set_transaction_preview(
@@ -1851,6 +1856,11 @@ class MainWindowTransactionsMixin:
                     )
                 if callable(refresh_offline):
                     refresh_offline(prompt_reboot_if_ready=False)
+                plan_items = tuple(getattr(self, "_last_transaction_plan_items", ()))
+                self._last_transaction_plan_items = ()
+                restart_check = getattr(self, "_start_restart_impact_check", None)
+                if callable(restart_check):
+                    restart_check(plan_items)
         else:
             self.status_bar.showMessage(
                 tr("Transaction failed or was cancelled: {detail}").format(
@@ -1994,6 +2004,25 @@ class MainWindowTransactionsMixin:
         if not isinstance(status, OfflineTransactionStatus):
             return
         self._prompt_reboot_to_apply_offline_update(status)
+
+    def _on_post_update_reboot_requested(self) -> None:
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        if not environment.supports_host_reboot_control:
+            return
+        reply = QMessageBox.question(
+            self,
+            tr("Restart System to Complete Live Updates?"),
+            tr(
+                "Core system packages (such as the kernel, glibc, or systemd) were "
+                "updated in the running system.\n\n"
+                "Save all open work before restarting now."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._start_system_reboot()
 
     def _prompt_reboot_to_apply_offline_update(
         self, status: OfflineTransactionStatus

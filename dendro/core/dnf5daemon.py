@@ -2025,6 +2025,21 @@ class Dnf5DaemonClient:
                     "Repository.list returned an enabled state that is not boolean.",
                 )
             baseurl, repo_urls = _extract_repository_urls(raw)
+            raw_baseurl = raw.get("baseurl")
+            if isinstance(raw_baseurl, str):
+                explicit_baseurls = (
+                    (raw_baseurl.strip(),) if raw_baseurl.strip() else ()
+                )
+            elif isinstance(raw_baseurl, Sequence) and not isinstance(
+                raw_baseurl, (bytes, bytearray)
+            ):
+                explicit_baseurls = tuple(
+                    entry.strip()
+                    for entry in raw_baseurl
+                    if isinstance(entry, str) and entry.strip()
+                )
+            else:
+                explicit_baseurls = ()
             repositories.append(
                 DnfRepository(
                     identifier=repo_id,
@@ -2033,6 +2048,9 @@ class Dnf5DaemonClient:
                     baseurl=baseurl,
                     repo_file=_as_text(raw.get("repofile", "")),
                     urls=repo_urls,
+                    baseurls=explicit_baseurls,
+                    metalink=_as_text(raw.get("metalink", "")).strip(),
+                    mirrorlist=_as_text(raw.get("mirrorlist", "")).strip(),
                 )
             )
         return tuple(

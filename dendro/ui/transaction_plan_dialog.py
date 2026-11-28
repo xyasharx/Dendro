@@ -27,6 +27,10 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.dnf5daemon import TransactionPlan, _signed_size, format_byte_size
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.restart_awareness import (
+    analyze_changes_restart_impact,
+    analyze_transaction_plan_restart_impact,
+)
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 
 
@@ -70,6 +74,10 @@ class TransactionPlanReviewDialog(QDialog):
     def _sync_offline_controls(self) -> None:
         staged = self.stage_checkbox.isChecked()
         self.offline_options_frame.setVisible(staged)
+        if getattr(self, "restart_impact_note", None) is not None:
+            self.restart_impact_note.setVisible(
+                not staged and self._restart_impact.has_any_impact
+            )
         if not self._plan.has_critical_system_removal:
             if not staged:
                 self.execute_button.setText(tr("Execute and Authenticate"))
@@ -340,6 +348,20 @@ class TransactionPlanReviewDialog(QDialog):
 
         self.offline_options_frame.setVisible(False)
         layout.addWidget(self.offline_options_frame)
+
+        self._restart_impact = (
+            analyze_changes_restart_impact(())
+            if self._plan.request.is_system_upgrade
+            else analyze_transaction_plan_restart_impact(self._plan)
+        )
+        self.restart_impact_note: QLabel | None = None
+        if self._restart_impact.has_any_impact:
+            self.restart_impact_note = QLabel(
+                f"{self._restart_impact.headline()}. {self._restart_impact.detail_text()}"
+            )
+            self.restart_impact_note.setObjectName("SubtleHelpLabel")
+            self.restart_impact_note.setWordWrap(True)
+            layout.addWidget(self.restart_impact_note)
 
         button_layout = QHBoxLayout()
         cancel_button = QPushButton(tr("Discard Plan"))

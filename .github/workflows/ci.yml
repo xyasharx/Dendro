@@ -99,7 +99,10 @@ jobs:
             dendro/core/host_environment.py \
             dendro/core/rpmostree_status.py \
             dendro/core/classification_audit.py \
-            dendro/core/build_provenance.py -lll
+            dendro/core/build_provenance.py \
+            dendro/core/network_updates.py \
+            dendro/core/restart_awareness.py \
+            dendro/core/system_manifest.py -lll
 
       - name: Run isolated Qt tests
         env:
@@ -145,7 +148,8 @@ jobs:
               tail -25 "/tmp/$(basename "$test_file").log"
             elif [ $file_status -ne 0 ]; then
               failed="$failed $test_file"
-              echo "::error title=test failures::nonzero exit in $test_file"
+              failure_tail=$(tail -35 "/tmp/$(basename "$test_file").log" | tr '\n' '~')
+              echo "::error title=test failures::nonzero exit in $test_file ($file_status): $failure_tail"
               grep -E "^(FAILED|ERROR)" "/tmp/$(basename "$test_file").log" | head -20
             fi
           done
