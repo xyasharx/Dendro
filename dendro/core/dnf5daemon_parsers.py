@@ -10,6 +10,10 @@ from typing import Any
 
 from dendro.core.dnf5daemon_transport import _unwrap_dbus_value
 from dendro.core.dnf5daemon_types import (
+    COMPS_PACKAGE_TYPE_CONDITIONAL,
+    COMPS_PACKAGE_TYPE_DEFAULT,
+    COMPS_PACKAGE_TYPE_MANDATORY,
+    COMPS_PACKAGE_TYPE_OPTIONAL,
     TRANSACTION_ERROR,
     Dnf5DaemonCallError,
     Dnf5DaemonUnsupportedError,
@@ -659,6 +663,36 @@ def _parse_recent_changes(response: tuple[Any, ...]) -> RecentChangesSummary:
     )
 
 
+_COMPS_PACKAGE_TYPE_LABELS: dict[str, int] = {
+    "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
+    "default": COMPS_PACKAGE_TYPE_DEFAULT,
+    "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
+    "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
+}
+
+
+def _parse_comps_package_type(raw_type: Any) -> int:
+    """Decode ``libdnf5::comps::PackageType`` bitmasks or string tier names."""
+    if isinstance(raw_type, bool):
+        return 0
+    if isinstance(raw_type, int):
+        return int(raw_type)
+    if isinstance(raw_type, str):
+        text = raw_type.strip().lower()
+        if not text:
+            return 0
+        if text.isdigit():
+            return int(text)
+        flags = 0
+        for token in re.split(r"[,|+\s]+", text):
+            flags |= _COMPS_PACKAGE_TYPE_LABELS.get(token, 0)
+        return flags
+    try:
+        return int(raw_type or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
     """Decode ``org.rpm.dnf.v0.comps.Group.list`` output into typed groups."""
     if len(response) != 1:
@@ -681,6 +715,24 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
                 "A comps group entry is missing its groupid.",
             )
         name = _as_text(_unwrap_dbus_value(raw.get("name", ""))).strip()
+        description = _as_text(_unwrap_dbus_value(raw.get("description", ""))).strip()
+        translated_name = _as_text(
+            _unwrap_dbus_value(raw.get("translated_name", ""))
+        ).strip()
+        translated_description = _as_text(
+            _unwrap_dbus_value(raw.get("translated_description", ""))
+        ).strip()
+        raw_order_int = _unwrap_dbus_value(raw.get("order_int", 0))
+        if isinstance(raw_order_int, bool):
+            order_int = 0
+        else:
+            try:
+                order_int = int(raw_order_int or 0)
+            except (TypeError, ValueError):
+                order_int = 0
+        langonly = _as_text(_unwrap_dbus_value(raw.get("langonly", ""))).strip()
+        is_default = bool(_unwrap_dbus_value(raw.get("default", False)))
+        reason = _as_text(_unwrap_dbus_value(raw.get("reason", ""))).strip()
         installed = bool(_unwrap_dbus_value(raw.get("installed", False)))
         uservisible = bool(_unwrap_dbus_value(raw.get("uservisible", False)))
 
@@ -712,13 +764,7 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
                 if not pkg_name:
                     continue
                 raw_type = _unwrap_dbus_value(pkg_entry.get("type", 0))
-                if isinstance(raw_type, bool):
-                    package_type = 0
-                else:
-                    try:
-                        package_type = int(raw_type or 0)
-                    except (TypeError, ValueError):
-                        package_type = 0
+                package_type = _parse_comps_package_type(raw_type)
                 condition = _as_text(
                     _unwrap_dbus_value(pkg_entry.get("condition", ""))
                 ).strip()
@@ -738,6 +784,13 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
                 uservisible=uservisible,
                 repos=tuple(repos),
                 packages=tuple(packages),
+                description=description,
+                translated_name=translated_name,
+                translated_description=translated_description,
+                order_int=order_int,
+                langonly=langonly,
+                is_default=is_default,
+                reason=reason,
             )
         )
     return tuple(groups)

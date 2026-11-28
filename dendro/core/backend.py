@@ -39,10 +39,16 @@ from dendro.core.backend_parsers import (
 )
 from dendro.core.capability_cache import SQLiteCapabilityCache
 from dendro.core.dnf5daemon import (
+    COMPS_PACKAGE_TYPE_CONDITIONAL,
+    COMPS_PACKAGE_TYPE_DEFAULT,
+    COMPS_PACKAGE_TYPE_MANDATORY,
+    COMPS_PACKAGE_TYPE_OPTIONAL,
     Dnf5DaemonClient,
     Dnf5DaemonError,
     Dnf5DaemonUnavailable,
     Dnf5DaemonUnsupportedError,
+    DnfCompsGroup,
+    DnfCompsPackage,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
     RecentChangesSummary,
@@ -50,6 +56,10 @@ from dendro.core.dnf5daemon import (
 )
 from dendro.core.dnf_workers import (
     _DEFAULT_GET_DNF_BINARY_PATH,
+    CompsGroupPackageMetadataSignals,
+    CompsGroupPackageMetadataWorker,
+    CompsGroupsQueryWorker,
+    CompsGroupsSignals,
     DnfHistoryInfoWorker,
     DnfHistoryWorker,
     OfflineStatusQueryWorker,
@@ -165,6 +175,10 @@ RemovalRiskLevel = _taxonomy.RemovalRiskLevel
 RemovalSafetyAssessment = _taxonomy.RemovalSafetyAssessment
 
 __all__ = (
+    "COMPS_PACKAGE_TYPE_CONDITIONAL",
+    "COMPS_PACKAGE_TYPE_DEFAULT",
+    "COMPS_PACKAGE_TYPE_MANDATORY",
+    "COMPS_PACKAGE_TYPE_OPTIONAL",
     "CVE_REGEX_PATTERN",
     "DEFAULT_FEDORA_CORE_PACKAGES",
     "DEFAULT_SYSTEM_ROOT_PILLARS",
@@ -188,6 +202,10 @@ __all__ = (
     "BackendSignals",
     "ClassificationDecision",
     "ClassificationEvidence",
+    "CompsGroupPackageMetadataSignals",
+    "CompsGroupPackageMetadataWorker",
+    "CompsGroupsQueryWorker",
+    "CompsGroupsSignals",
     "CurrentFedoraRelease",
     "DependencyNode",
     "DependencyTreeWorker",
@@ -196,6 +214,8 @@ __all__ = (
     "Dnf5DaemonError",
     "Dnf5DaemonUnavailable",
     "Dnf5DaemonUnsupportedError",
+    "DnfCompsGroup",
+    "DnfCompsPackage",
     "DnfHistoryInfoWorker",
     "DnfHistoryWorker",
     "FedoraCompsCatalog",

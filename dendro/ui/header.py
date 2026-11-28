@@ -808,6 +808,7 @@ class HeaderBar(QWidget):
     toggle_inspector_clicked = pyqtSignal()
     history_clicked = pyqtSignal()
     advisories_clicked = pyqtSignal()
+    groups_clicked = pyqtSignal()
     flatpak_clicked = pyqtSignal()
     reload_clicked = pyqtSignal()
     repos_clicked = pyqtSignal()
@@ -922,8 +923,11 @@ class HeaderBar(QWidget):
         if not hasattr(self, "sidebar_toggle_btn"):
             return
         icon_btn_w = max(28, self.fontMetrics().height() + 12)
-        self.sidebar_toggle_btn.setMinimumWidth(icon_btn_w)
-        self.sidebar_toggle_btn.setMaximumWidth(icon_btn_w + 8)
+        for btn_name in ("sidebar_toggle_btn", "reload_btn", "settings_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setMinimumWidth(icon_btn_w)
+                btn.setMaximumWidth(icon_btn_w + 8)
 
     @staticmethod
     def _default_search_tooltip() -> str:
@@ -1131,11 +1135,14 @@ class HeaderBar(QWidget):
         # ---------------------------------------------------------------------
         # 3. Secondary Tool Actions (Individually Wrappable)
         # ---------------------------------------------------------------------
-        self.reload_btn = QPushButton(tr("Reload"))
+        self.reload_btn = QPushButton()
         reload_icon = app_icon("header-reload", "view-refresh")
         if not reload_icon.isNull():
             self.reload_btn.setIcon(reload_icon)
-        self.reload_btn.setObjectName("HeaderToolBtn")
+        else:
+            self.reload_btn.setText("R")
+        self.reload_btn.setObjectName("HeaderIconBtn")
+        self.reload_btn.setAccessibleName(tr("Reload"))
         self.reload_btn.setToolTip(
             tr("Reload and re-index system RPM database (Ctrl+R)")
         )
@@ -1164,6 +1171,21 @@ class HeaderBar(QWidget):
         )
         self.advisories_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.advisories_btn.clicked.connect(self.advisories_clicked.emit)
+
+        self.groups_btn = QPushButton(tr("Groups"))
+        groups_icon = app_icon(
+            "header-groups", "applications-other", "system-software-install"
+        )
+        if not groups_icon.isNull():
+            self.groups_btn.setIcon(groups_icon)
+        self.groups_btn.setObjectName("HeaderToolBtn")
+        self.groups_btn.setToolTip(
+            tr(
+                "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
+            )
+        )
+        self.groups_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.groups_btn.clicked.connect(self.groups_clicked.emit)
 
         self.repos_btn = QPushButton(tr("Repos"))
         self.repos_btn.setIcon(
@@ -1204,11 +1226,16 @@ class HeaderBar(QWidget):
         self.system_upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.system_upgrade_btn.clicked.connect(self.system_upgrade_requested.emit)
 
-        self.settings_btn = QPushButton(tr("Settings"))
-        self.settings_btn.setIcon(
-            app_icon("header-settings", "preferences-system", "emblem-system")
+        self.settings_btn = QPushButton()
+        settings_icon = app_icon(
+            "header-settings", "preferences-system", "emblem-system"
         )
-        self.settings_btn.setObjectName("HeaderToolBtn")
+        if not settings_icon.isNull():
+            self.settings_btn.setIcon(settings_icon)
+        else:
+            self.settings_btn.setText("S")
+        self.settings_btn.setObjectName("HeaderIconBtn")
+        self.settings_btn.setAccessibleName(tr("Settings"))
         self.settings_btn.setToolTip(tr("Preferences and About Dendro (Ctrl+,)"))
         self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_btn.clicked.connect(self.settings_clicked.emit)
@@ -1270,11 +1297,12 @@ class HeaderBar(QWidget):
         main_layout.addWidget(self.reload_btn)
         main_layout.addWidget(self.history_btn)
         main_layout.addWidget(self.advisories_btn)
+        main_layout.addWidget(self.groups_btn)
         main_layout.addWidget(self.repos_btn)
         main_layout.addWidget(self.flatpak_btn)
         main_layout.addWidget(self.system_upgrade_btn)
-        main_layout.addWidget(self.settings_btn)
         main_layout.addWidget(self.inspector_btn)
+        main_layout.addWidget(self.settings_btn)
         main_layout.addWidget(sep)
         main_layout.addWidget(self.discard_btn)
         main_layout.addWidget(self.apply_btn)
@@ -1291,11 +1319,12 @@ class HeaderBar(QWidget):
             self.reload_btn,
             self.history_btn,
             self.advisories_btn,
+            self.groups_btn,
             self.repos_btn,
             self.flatpak_btn,
             self.system_upgrade_btn,
-            self.settings_btn,
             self.inspector_btn,
+            self.settings_btn,
             self.discard_btn,
             self.apply_btn,
         ]
@@ -1560,13 +1589,12 @@ class HeaderBar(QWidget):
             (self.upgrade_context_btn, None),
             (self.queue_security_updates_btn, "Queue Security Updates Only"),
             (self.refresh_live_btn, "Check Mirrors"),
-            (self.reload_btn, "Reload"),
             (self.history_btn, "History"),
             (self.advisories_btn, "Security"),
+            (self.groups_btn, "Groups"),
             (self.repos_btn, "Repos"),
             (self.flatpak_btn, "Flatpak"),
             (self.system_upgrade_btn, "OS Upgrade…"),
-            (self.settings_btn, "Settings"),
             (self.inspector_btn, "Details"),
             (self.discard_btn, "Discard"),
         ):
@@ -1589,12 +1617,18 @@ class HeaderBar(QWidget):
                 "Expire cached repository metadata and query mirrors for the latest updates"
             )
         )
+        self.reload_btn.setAccessibleName(tr("Reload"))
         self.reload_btn.setToolTip(
             tr("Reload and re-index system RPM database (Ctrl+R)")
         )
         self.history_btn.setToolTip(tr("View past DNF package transactions (Ctrl+H)"))
         self.advisories_btn.setToolTip(
             tr("Show security advisories that affect installed packages")
+        )
+        self.groups_btn.setToolTip(
+            tr(
+                "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
+            )
         )
         self.repos_btn.setToolTip(
             tr("Manage software repositories, RPM Fusion & COPR channels")
@@ -1607,6 +1641,7 @@ class HeaderBar(QWidget):
         self.system_upgrade_btn.setToolTip(
             tr("Upgrade to a newer Fedora system release via DNF5 (Ctrl+Shift+U)")
         )
+        self.settings_btn.setAccessibleName(tr("Settings"))
         self.settings_btn.setToolTip(tr("Preferences and About Dendro (Ctrl+,)"))
         self.inspector_btn.setToolTip(
             tr("Toggle package detail inspector panel (Ctrl+I)")
@@ -1700,6 +1735,16 @@ class HeaderBar(QWidget):
                 tr("read security advisories")
             )
             self.advisories_btn.setToolTip(advisory_reason)
+            _title, groups_reason = environment.dnf5_daemon_unavailable(
+                tr("browse Fedora Comps groups")
+            )
+            self.groups_btn.setToolTip(groups_reason)
+        else:
+            self.groups_btn.setToolTip(
+                tr(
+                    "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
+                )
+            )
 
     def update_queue_badge(self, count: int):
         self._queued_count = count

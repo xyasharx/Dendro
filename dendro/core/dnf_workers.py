@@ -33,6 +33,7 @@ from dendro.core.dnf5daemon import (
     Dnf5DaemonError,
     Dnf5DaemonUnavailable,
     Dnf5DaemonUnsupportedError,
+    DnfCompsGroup,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
     RecentChangesSummary,
@@ -1468,6 +1469,248 @@ class PackageVersionsQueryWorker(ShutdownSafeRunnable):
             self.signals.loaded.emit(self.package_name, versions)
 
 
+class CompsGroupsSignals(QObject):
+    """Typed signals for ``org.rpm.dnf.v0.comps.Group.list`` background queries."""
+
+    groups_loaded = pyqtSignal(tuple, str)
+    failed = pyqtSignal(str, str)
+
+
+class CompsGroupsQueryWorker(ShutdownSafeRunnable):
+    """Load Fedora Comps groups via ``org.rpm.dnf.v0.comps.Group.list``."""
+
+    def __init__(
+        self,
+        *,
+        scope: str = "all",
+        with_hidden: bool = True,
+        patterns: tuple[str, ...] = (),
+        contains_pkgs: tuple[str, ...] = (),
+        lang: str = "",
+        client_factory: Callable[[], Dnf5DaemonClient] = Dnf5DaemonClient,
+    ) -> None:
+        super().__init__()
+        self.signals = CompsGroupsSignals()
+        self.scope = str(scope or "all").strip().lower()
+        self.with_hidden = bool(with_hidden)
+        self.patterns = tuple(p for p in patterns if str(p).strip())
+        self.contains_pkgs = tuple(p for p in contains_pkgs if str(p).strip())
+        self.lang = str(lang or "").strip()
+        self._client_factory = client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    def _load_local_fallback(self) -> tuple[DnfCompsGroup, ...]:
+        catalog = FedoraCompsCatalog(load_comps=False)
+        groups = catalog.load_local_comps_groups(lang=self.lang)
+        if self.scope == "installed":
+            groups = tuple(group for group in groups if group.installed)
+        elif self.scope == "available":
+            groups = tuple(group for group in groups if not group.installed)
+        if not self.with_hidden:
+            groups = tuple(group for group in groups if group.uservisible)
+        return groups
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+
+        _in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, client_factory = (
+            _effective_runtime(self._client_factory)
+        )
+        custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+
+        if not effective_env.supports_dnf5_daemon_queries and not custom_client:
+            local_groups = self._load_local_fallback()
+            if self._is_cancelled.is_set():
+                return
+            if local_groups:
+                self.signals.groups_loaded.emit(
+                    local_groups,
+                    tr("Showing local cached Comps metadata in read-only mode."),
+                )
+            else:
+                self.signals.failed.emit(
+                    tr("Fedora Comps groups unavailable"),
+                    effective_env.feature_unavailable("Fedora Comps groups"),
+                )
+            return
+
+        client: Any = None
+        try:
+            client = client_factory()
+            groups = tuple(
+                client.list_groups(
+                    scope=self.scope,
+                    with_hidden=self.with_hidden,
+                    patterns=self.patterns,
+                    contains_pkgs=self.contains_pkgs,
+                    lang=self.lang,
+                )
+            )
+            if self._is_cancelled.is_set():
+                return
+            sorted_groups = tuple(
+                sorted(
+                    groups,
+                    key=lambda g: (
+                        g.order_int,
+                        g.display_name.casefold(),
+                        g.groupid.casefold(),
+                    ),
+                )
+            )
+            self.signals.groups_loaded.emit(sorted_groups, "")
+        except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError) as exc:
+            if self._is_cancelled.is_set():
+                return
+            if not custom_client:
+                local_groups = self._load_local_fallback()
+                if self._is_cancelled.is_set():
+                    return
+                if local_groups:
+                    self.signals.groups_loaded.emit(
+                        local_groups,
+                        tr(
+                            "Showing local cached Comps metadata in read-only mode "
+                            "(DNF5 daemon unavailable)."
+                        ),
+                    )
+                    return
+            self.signals.failed.emit(exc.title, exc.detail)
+        except Dnf5DaemonError as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(exc.title, exc.detail)
+        except Exception as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    tr("Could not load Fedora Comps groups"),
+                    f"{type(exc).__name__}: {exc}",
+                )
+        finally:
+            if client is not None:
+                _close_client_quietly(client)
+
+
+class CompsGroupPackageMetadataSignals(QObject):
+    """Typed signals for lazy per-group package metadata enrichment."""
+
+    loaded = pyqtSignal(str, dict)
+    failed = pyqtSignal(str, str)
+
+
+class CompsGroupPackageMetadataWorker(ShutdownSafeRunnable):
+    """Enrich uninstalled group member packages via ``Rpm.list_fd``."""
+
+    def __init__(
+        self,
+        groupid: str,
+        package_names: tuple[str, ...],
+        *,
+        client_factory: Callable[[], Dnf5DaemonClient] = Dnf5DaemonClient,
+    ) -> None:
+        super().__init__()
+        self.signals = CompsGroupPackageMetadataSignals()
+        self.groupid = str(groupid or "").strip()
+        self.package_names = tuple(
+            dict.fromkeys(
+                str(name).strip() for name in package_names if str(name).strip()
+            )
+        )
+        self._client_factory = client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set() or not self.package_names:
+            return
+
+        _in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, client_factory = (
+            _effective_runtime(self._client_factory)
+        )
+        custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+        if not effective_env.supports_dnf5_daemon_queries and not custom_client:
+            return
+
+        try:
+            host_arch = os.uname().machine
+        except OSError:
+            host_arch = ""
+
+        client: Any = None
+        try:
+            client = client_factory()
+            records = client.list_packages_fd(
+                scope="available",
+                patterns=self.package_names,
+                latest_limit=1,
+                package_attrs=(
+                    "name",
+                    "epoch",
+                    "version",
+                    "release",
+                    "arch",
+                    "repo_id",
+                    "install_size",
+                    "summary",
+                ),
+                with_src=False,
+                with_nevra=True,
+                with_provides=False,
+                with_filenames=False,
+                with_binaries=False,
+                icase=False,
+                load_system_repo=False,
+                load_available_repos=True,
+                cancel_event=self._is_cancelled,
+            )
+            if self._is_cancelled.is_set():
+                return
+
+            enriched: dict[str, dict[str, Any]] = {}
+            for rec in records:
+                name = str(rec.get("name", "") or "").strip()
+                if not name:
+                    continue
+                arch = str(rec.get("arch", "") or "").strip()
+                existing = enriched.get(name)
+                if existing is not None:
+                    prev_arch = str(existing.get("arch", ""))
+                    prev_rank = (
+                        2
+                        if prev_arch == host_arch
+                        else (1 if prev_arch == "noarch" else 0)
+                    )
+                    new_rank = (
+                        2 if arch == host_arch else (1 if arch == "noarch" else 0)
+                    )
+                    if new_rank <= prev_rank:
+                        continue
+                enriched[name] = {
+                    "name": name,
+                    "epoch": str(rec.get("epoch", "0") or "0").strip() or "0",
+                    "version": str(rec.get("version", "") or "").strip(),
+                    "release": str(rec.get("release", "") or "").strip(),
+                    "arch": arch,
+                    "repo_id": str(rec.get("repo_id", "") or "").strip(),
+                    "install_size": int(rec.get("install_size", 0) or 0),
+                    "summary": str(rec.get("summary", "") or "").strip(),
+                }
+            self.signals.loaded.emit(self.groupid, enriched)
+        except Exception as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.groupid, f"{type(exc).__name__}: {exc}")
+        finally:
+            if client is not None:
+                _close_client_quietly(client)
+
+
 class SystemRebootSignals(QObject):
     """Typed signals for asynchronous ``org.freedesktop.login1`` reboot requests."""
 
@@ -1519,6 +1762,10 @@ class SystemRebootWorker(ShutdownSafeRunnable):
 
 __all__ = (
     "_DEFAULT_GET_DNF_BINARY_PATH",
+    "CompsGroupPackageMetadataSignals",
+    "CompsGroupPackageMetadataWorker",
+    "CompsGroupsQueryWorker",
+    "CompsGroupsSignals",
     "DnfHistoryInfoWorker",
     "DnfHistoryWorker",
     "OfflineStatusQueryWorker",

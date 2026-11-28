@@ -45,6 +45,8 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.backend import (
     AvailableUpdateInfo,
+    CompsGroupPackageMetadataWorker,
+    CompsGroupsQueryWorker,
     DependencyNode,
     DependencyTreeWorker,
     DnfHistoryInfoWorker,
@@ -121,6 +123,7 @@ from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
 from dendro.ui.downgrade_dialog import DowngradePackageDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.fonts import apply_labelled_fonts
+from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.header import HeaderBar, is_file_lookup_query
 from dendro.ui.host_dialogs import HostModeBanner, LocalRpmInstallDialog, _field_name
 from dendro.ui.i18n import install as install_locale
@@ -219,6 +222,12 @@ class MainWindow(
         self._package_versions_request_serial = 0
         self.current_fedora_releases_worker: FedoraReleasesQueryWorker | None = None
         self._fedora_releases_request_serial = 0
+        self.current_groups_worker: CompsGroupsQueryWorker | None = None
+        self._groups_request_serial = 0
+        self.current_group_metadata_worker: CompsGroupPackageMetadataWorker | None = (
+            None
+        )
+        self._group_metadata_request_serial = 0
         self._package_tree_generation = 0
         self._inspector_generation = 0
         self._inspector_request_serials: dict[str, int] = {}
@@ -574,6 +583,7 @@ class MainWindow(
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._load_packages)
         QShortcut(QKeySequence("Ctrl+H"), self, activated=self._open_history_dialog)
+        QShortcut(QKeySequence("Ctrl+G"), self, activated=self._open_groups_dialog)
         QShortcut(
             QKeySequence("Ctrl+Shift+U"),
             self,
@@ -609,6 +619,7 @@ class MainWindow(
         self.header.clear_filter_clicked.connect(self._reset_to_all_packages)
         self.header.history_clicked.connect(self._open_history_dialog)
         self.header.advisories_clicked.connect(self._open_advisories_dialog)
+        self.header.groups_clicked.connect(self._open_groups_dialog)
         self.header.flatpak_clicked.connect(self._open_flatpak_dialog)
         self.header.repos_clicked.connect(self._open_repo_dialog)
         self.header.settings_clicked.connect(self._open_settings_dialog)
@@ -2721,6 +2732,12 @@ class MainWindow(
         releases_worker = getattr(self, "current_fedora_releases_worker", None)
         if releases_worker:
             releases_worker.cancel()
+        groups_worker = getattr(self, "current_groups_worker", None)
+        if groups_worker:
+            groups_worker.cancel()
+        group_meta_worker = getattr(self, "current_group_metadata_worker", None)
+        if group_meta_worker:
+            group_meta_worker.cancel()
         cancel_gsettings_fallback = getattr(
             self, "_cancel_async_gsettings_fallback", None
         )
@@ -2740,6 +2757,9 @@ class MainWindow(
 
 
 __all__ = (
+    "CompsGroupPackageMetadataWorker",
+    "CompsGroupsDialog",
+    "CompsGroupsQueryWorker",
     "DependencyTreeWorker",
     "DnfHistoryInfoWorker",
     "DnfHistoryWorker",

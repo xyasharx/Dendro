@@ -1766,6 +1766,249 @@ class FedoraCompsCatalog:
         with self._instance_lock:
             return self.package_to_comps.get(package_name.lower())
 
+    def load_local_comps_groups(self, *, lang: str = "") -> tuple[Any, ...]:
+        """Parse full ``DnfCompsGroup`` metadata from local Comps XML caches."""
+        from dendro.core.dnf5daemon_types import (
+            COMPS_PACKAGE_TYPE_CONDITIONAL,
+            COMPS_PACKAGE_TYPE_DEFAULT,
+            COMPS_PACKAGE_TYPE_MANDATORY,
+            COMPS_PACKAGE_TYPE_OPTIONAL,
+            DnfCompsGroup,
+            DnfCompsPackage,
+        )
+
+        xml_lang_attr = "{http://www.w3.org/XML/1998/namespace}lang"
+        tier_map = {
+            "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
+            "default": COMPS_PACKAGE_TYPE_DEFAULT,
+            "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
+            "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
+        }
+        normalized_lang = str(lang or "").strip().replace("-", "_")
+        lang_candidates: list[str] = []
+        if normalized_lang:
+            lang_candidates.append(normalized_lang.casefold())
+            if "_" in normalized_lang:
+                lang_candidates.append(normalized_lang.split("_", 1)[0].casefold())
+
+        def _pick_localized(
+            values: dict[str, str],
+        ) -> str:
+            for candidate in lang_candidates:
+                matched = values.get(candidate, "")
+                if matched:
+                    return matched
+            return ""
+
+        files = self._discover_local_comps_files()
+        merged: dict[str, dict[str, Any]] = {}
+        reported_unsupported_codecs: set[str] = set()
+
+        for file_path in files:
+            try:
+                with open_compressed_xml_metadata(file_path) as stream:
+                    element_stack: list[str] = []
+                    current: dict[str, Any] | None = None
+                    for event, element in ET.iterparse(stream, events=("start", "end")):
+                        tag = _local_name(element.tag)
+                        if event == "start":
+                            element_stack.append(tag)
+                            if tag == "group" and len(element_stack) == 2:
+                                current = {
+                                    "groupid": "",
+                                    "name": "",
+                                    "names_by_lang": {},
+                                    "description": "",
+                                    "descs_by_lang": {},
+                                    "uservisible": True,
+                                    "is_default": False,
+                                    "order_int": 0,
+                                    "langonly": "",
+                                    "packages": {},
+                                }
+                            continue
+
+                        parent_tag = element_stack[-2] if len(element_stack) > 1 else ""
+                        if current is not None:
+                            text = (element.text or "").strip()
+                            if tag == "id" and parent_tag == "group" and text:
+                                current["groupid"] = text
+                            elif tag == "name" and parent_tag == "group" and text:
+                                el_lang = (
+                                    (element.attrib.get(xml_lang_attr) or "")
+                                    .strip()
+                                    .replace("-", "_")
+                                    .casefold()
+                                )
+                                if el_lang:
+                                    current["names_by_lang"][el_lang] = text
+                                elif not current["name"]:
+                                    current["name"] = text
+                            elif (
+                                tag == "description" and parent_tag == "group" and text
+                            ):
+                                el_lang = (
+                                    (element.attrib.get(xml_lang_attr) or "")
+                                    .strip()
+                                    .replace("-", "_")
+                                    .casefold()
+                                )
+                                if el_lang:
+                                    current["descs_by_lang"][el_lang] = text
+                                elif not current["description"]:
+                                    current["description"] = text
+                            elif (
+                                tag == "uservisible" and parent_tag == "group" and text
+                            ):
+                                current["uservisible"] = text.casefold() in {
+                                    "true",
+                                    "1",
+                                    "yes",
+                                }
+                            elif tag == "default" and parent_tag == "group" and text:
+                                current["is_default"] = text.casefold() in {
+                                    "true",
+                                    "1",
+                                    "yes",
+                                }
+                            elif (
+                                tag == "display_order"
+                                and parent_tag == "group"
+                                and text
+                            ):
+                                with suppress(ValueError):
+                                    current["order_int"] = int(text)
+                            elif tag == "langonly" and parent_tag == "group" and text:
+                                current["langonly"] = text
+                            elif tag == "packagereq" and text:
+                                raw_type = (
+                                    (element.attrib.get("type") or "default")
+                                    .strip()
+                                    .casefold()
+                                )
+                                pkg_type = tier_map.get(
+                                    raw_type, COMPS_PACKAGE_TYPE_DEFAULT
+                                )
+                                cond = (element.attrib.get("requires") or "").strip()
+                                existing_pkg = current["packages"].get(text)
+                                if existing_pkg is None:
+                                    current["packages"][text] = (pkg_type, cond)
+                                else:
+                                    current["packages"][text] = (
+                                        existing_pkg[0] | pkg_type,
+                                        existing_pkg[1] or cond,
+                                    )
+                            elif tag == "group" and parent_tag == "comps":
+                                gid = current["groupid"]
+                                if gid:
+                                    bucket = merged.setdefault(
+                                        gid,
+                                        {
+                                            "groupid": gid,
+                                            "name": "",
+                                            "names_by_lang": {},
+                                            "description": "",
+                                            "descs_by_lang": {},
+                                            "uservisible": current["uservisible"],
+                                            "is_default": current["is_default"],
+                                            "order_int": current["order_int"],
+                                            "langonly": current["langonly"],
+                                            "packages": {},
+                                        },
+                                    )
+                                    if not bucket["name"] and current["name"]:
+                                        bucket["name"] = current["name"]
+                                    bucket["names_by_lang"].update(
+                                        current["names_by_lang"]
+                                    )
+                                    if (
+                                        not bucket["description"]
+                                        and current["description"]
+                                    ):
+                                        bucket["description"] = current["description"]
+                                    bucket["descs_by_lang"].update(
+                                        current["descs_by_lang"]
+                                    )
+                                    if current["order_int"] and not bucket["order_int"]:
+                                        bucket["order_int"] = current["order_int"]
+                                    if current["langonly"] and not bucket["langonly"]:
+                                        bucket["langonly"] = current["langonly"]
+                                    bucket["uservisible"] = (
+                                        bucket["uservisible"] or current["uservisible"]
+                                    )
+                                    bucket["is_default"] = (
+                                        bucket["is_default"] or current["is_default"]
+                                    )
+                                    for pname, (ptype, pcond) in current[
+                                        "packages"
+                                    ].items():
+                                        prev = bucket["packages"].get(pname)
+                                        if prev is None:
+                                            bucket["packages"][pname] = (ptype, pcond)
+                                        else:
+                                            bucket["packages"][pname] = (
+                                                prev[0] | ptype,
+                                                prev[1] or pcond,
+                                            )
+                                current = None
+                                element.clear()
+                        if tag not in self._COMPS_STREAM_KEEP_TAGS:
+                            element.clear()
+                        element_stack.pop()
+            except UnsupportedMetadataCompression as exc:
+                reason = str(exc)
+                if reason not in reported_unsupported_codecs:
+                    LOGGER.info(
+                        "Skipping local Fedora Comps metadata %s: %s",
+                        file_path,
+                        reason,
+                    )
+                    reported_unsupported_codecs.add(reason)
+            except (
+                OSError,
+                EOFError,
+                ET.ParseError,
+                DefusedXmlException,
+                UnicodeError,
+                ValueError,
+                *_ZSTD_ERROR_TYPES,
+            ):
+                LOGGER.warning(
+                    "Could not parse local Fedora Comps metadata %s; skipping.",
+                    file_path,
+                    exc_info=True,
+                )
+
+        result: list[DnfCompsGroup] = []
+        for gid, item in merged.items():
+            packages = tuple(
+                DnfCompsPackage(
+                    name=pname,
+                    package_type=ptype,
+                    condition=pcond,
+                )
+                for pname, (ptype, pcond) in item["packages"].items()
+            )
+            result.append(
+                DnfCompsGroup(
+                    groupid=gid,
+                    name=item["name"],
+                    installed=False,
+                    uservisible=bool(item["uservisible"]),
+                    repos=(),
+                    packages=packages,
+                    description=item["description"],
+                    translated_name=_pick_localized(item["names_by_lang"]),
+                    translated_description=_pick_localized(item["descs_by_lang"]),
+                    order_int=int(item["order_int"]),
+                    langonly=item["langonly"],
+                    is_default=bool(item["is_default"]),
+                    reason="",
+                )
+            )
+        result.sort(key=lambda g: (g.order_int, g.display_name.casefold(), g.groupid))
+        return tuple(result)
+
 
 def _xdg_data_home() -> str:
     """Resolve ``XDG_DATA_HOME`` dynamically so runtime/test env changes apply."""

@@ -60,11 +60,18 @@ from dendro.core.dnf5daemon_types import (
     ADVISORY_INTERFACE,
     AUTOMATIC_KEY_IMPORT_PREFERENCE,
     BASE_INTERFACE,
+    COMPS_PACKAGE_TYPE_CONDITIONAL,
+    COMPS_PACKAGE_TYPE_DEFAULT,
+    COMPS_PACKAGE_TYPE_MANDATORY,
+    COMPS_PACKAGE_TYPE_OPTIONAL,
+    DEFAULT_COMPS_GROUP_ATTRIBUTES,
     GOAL_INTERFACE,
     GROUP_INTERFACE,
     HISTORY_INTERFACE,
     KEY_IMPORT_REQUEST_SIGNAL,
     KEY_IMPORTED_SIGNAL,
+    LEGACY_COMPS_GROUP_ATTRIBUTES,
+    MINIMAL_COMPS_GROUP_ATTRIBUTES,
     NO_CLIENT_SIDE_TIMEOUT_MS,
     OFFLINE_INTERFACE,
     REPOSITORY_INTERFACE,
@@ -1509,16 +1516,13 @@ class Dnf5DaemonClient:
         *,
         scope: str = "all",
         with_hidden: bool = True,
-        attributes: Sequence[str] = (
-            "groupid",
-            "name",
-            "installed",
-            "uservisible",
-            "repos",
-            "packages",
-        ),
+        attributes: Sequence[str] | None = None,
         patterns: Sequence[str] = (),
         contains_pkgs: Sequence[str] = (),
+        match_group_id: bool = True,
+        match_group_name: bool = False,
+        lang: str = "",
+        interactive: bool = False,
         load_system_repo: bool = True,
         load_available_repos: bool = True,
     ) -> tuple[DnfCompsGroup, ...]:
@@ -1530,26 +1534,87 @@ class Dnf5DaemonClient:
                 "Invalid group query scope",
                 f"Unsupported Comps group scope {scope!r}.",
             )
-        options: dict[str, Any] = {
+
+        base_options: dict[str, Any] = {
             "scope": normalized_scope,
             "with_hidden": bool(with_hidden),
-            "interactive": False,
+            "interactive": bool(interactive),
         }
-        if attributes:
-            options["attributes"] = tuple(attributes)
         if patterns:
-            options["patterns"] = tuple(patterns)
+            base_options["patterns"] = tuple(patterns)
         if contains_pkgs:
-            options["contains_pkgs"] = tuple(contains_pkgs)
+            base_options["contains_pkgs"] = tuple(contains_pkgs)
+        if not match_group_id:
+            base_options["match_group_id"] = False
+        if match_group_name:
+            base_options["match_group_name"] = True
+        cleaned_lang = str(lang or "").strip()
+        if cleaned_lang:
+            base_options["lang"] = cleaned_lang
+
+        if attributes is not None:
+            attr_tiers: tuple[tuple[str, ...], ...] = (tuple(attributes),)
+        else:
+            attr_tiers = (
+                DEFAULT_COMPS_GROUP_ATTRIBUTES,
+                LEGACY_COMPS_GROUP_ATTRIBUTES,
+                MINIMAL_COMPS_GROUP_ATTRIBUTES,
+            )
+
+        def _is_unsupported_group_option_error(exc: Dnf5DaemonCallError) -> bool:
+            detail_lower = exc.detail.casefold()
+            return any(
+                marker in detail_lower
+                for marker in (
+                    "not supported",
+                    "unsupported",
+                    "unknown attribute",
+                    "invalid option",
+                    "unknown option",
+                    "lang",
+                )
+            )
+
+        def _query_groups_in_session(session_path: str) -> tuple[Any, ...]:
+            current_lang = cleaned_lang
+            last_error: Dnf5DaemonCallError | None = None
+            for idx, attr_tier in enumerate(attr_tiers):
+                while True:
+                    options = dict(base_options)
+                    if current_lang:
+                        options["lang"] = current_lang
+                    else:
+                        options.pop("lang", None)
+                    if attr_tier:
+                        options["attributes"] = attr_tier
+                    try:
+                        return self._call(
+                            session_path,
+                            GROUP_INTERFACE,
+                            "list",
+                            ("a{sv}",),
+                            (options,),
+                        )
+                    except Dnf5DaemonUnsupportedError:
+                        raise
+                    except Dnf5DaemonCallError as exc:
+                        last_error = exc
+                        if current_lang and "lang" in exc.detail.casefold():
+                            current_lang = ""
+                            continue
+                        if idx + 1 < len(
+                            attr_tiers
+                        ) and _is_unsupported_group_option_error(exc):
+                            if "translated_name" not in attr_tiers[idx + 1]:
+                                current_lang = ""
+                            break
+                        raise
+            if last_error is not None:
+                raise last_error
+            return ((),)
 
         response = self._with_session(
-            lambda session_path: self._call(
-                session_path,
-                GROUP_INTERFACE,
-                "list",
-                ("a{sv}",),
-                (options,),
-            ),
+            _query_groups_in_session,
             load_system_repo=load_system_repo,
             load_available_repos=load_available_repos,
         )
@@ -2083,11 +2148,18 @@ __all__ = (
     "ADVISORY_INTERFACE",
     "AUTOMATIC_KEY_IMPORT_PREFERENCE",
     "BASE_INTERFACE",
+    "COMPS_PACKAGE_TYPE_CONDITIONAL",
+    "COMPS_PACKAGE_TYPE_DEFAULT",
+    "COMPS_PACKAGE_TYPE_MANDATORY",
+    "COMPS_PACKAGE_TYPE_OPTIONAL",
+    "DEFAULT_COMPS_GROUP_ATTRIBUTES",
     "GOAL_INTERFACE",
     "GROUP_INTERFACE",
     "HISTORY_INTERFACE",
     "KEY_IMPORTED_SIGNAL",
     "KEY_IMPORT_REQUEST_SIGNAL",
+    "LEGACY_COMPS_GROUP_ATTRIBUTES",
+    "MINIMAL_COMPS_GROUP_ATTRIBUTES",
     "NO_CLIENT_SIDE_TIMEOUT_MS",
     "OFFLINE_INTERFACE",
     "REPOSITORY_INTERFACE",
