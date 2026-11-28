@@ -1044,8 +1044,8 @@ def test_full_application_gui_launch_and_render(qapp):
         window._apply_theme("auto")
 
         assert hasattr(window, "inspector_panel")
-        # 5 tabs: Overview, Files, Required By, Changelog, Scripts
-        assert window.inspector_panel.tabs.count() == 5
+        # 6 tabs: Overview, Capabilities, Files, Required By, Changelog, Scripts
+        assert window.inspector_panel.tabs.count() == 6
 
         window.show()
         qapp.processEvents()

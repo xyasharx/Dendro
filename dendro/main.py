@@ -19,6 +19,7 @@ from datetime import datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 if __package__ in (None, ""):
     _PACKAGE_PARENT = str(Path(__file__).resolve().parents[1])
@@ -127,6 +128,18 @@ def _argument_parser_options() -> dict[str, object]:
         options["color"] = False
 
     return options
+
+
+def _normalize_rpm_cli_path(raw_path: str | None) -> str | None:
+    """Resolve optional ``file://`` URIs passed by desktop handlers to local paths."""
+    if not raw_path:
+        return raw_path
+    clean = raw_path.strip()
+    if clean.lower().startswith("file://"):
+        parsed = urlsplit(clean)
+        if parsed.scheme.lower() == "file" and parsed.netloc in ("", "localhost"):
+            return unquote(parsed.path)
+    return clean
 
 
 def _activate_saved_language() -> None:
@@ -273,7 +286,8 @@ def main() -> int:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
     # Reject non-RPM or nonexistent files from CLI instead of launching GUI
-    if args.file and (not args.file.endswith(".rpm") or not os.path.isfile(args.file)):
+    rpm_file = _normalize_rpm_cli_path(args.file)
+    if rpm_file and (not rpm_file.endswith(".rpm") or not os.path.isfile(rpm_file)):
         parser.error(f"'{args.file}' is not a valid or existing .rpm package file.")
 
     _configure_qt_logging_environment(os.environ, debug_flag=args.debug)
@@ -384,8 +398,8 @@ def main() -> int:
         _log_startup_diagnostics(app, window)
 
     # Post local RPM opener to the event queue immediately after initial window map (0ms)
-    if args.file and args.file.endswith(".rpm") and os.path.isfile(args.file):
-        QTimer.singleShot(0, lambda: window.open_local_rpm(args.file))
+    if rpm_file and rpm_file.endswith(".rpm") and os.path.isfile(rpm_file):
+        QTimer.singleShot(0, lambda path=rpm_file: window.open_local_rpm(path))
 
     return app.exec()
 

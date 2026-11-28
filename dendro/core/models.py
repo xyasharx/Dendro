@@ -61,6 +61,9 @@ class CustomUserRoles:
 # =============================================================================
 
 
+MAX_DEPENDENCY_TREE_DEPTH: Final[int] = 8
+
+
 class TreeItem:
     __slots__ = (
         "_row",
@@ -90,6 +93,13 @@ class TreeItem:
         if isinstance(data_payload, PackageInfo):
             self.dependencies_loaded = not getattr(
                 data_payload, "has_dependencies", True
+            )
+        elif is_dependency and isinstance(data_payload, DependencyNode):
+            self.dependencies_loaded = (
+                is_reverse_dep
+                or data_payload.is_cycle
+                or (not data_payload.is_satisfied)
+                or bool(data_payload.sub_dependencies)
             )
         self.is_loading_dependencies: bool = False
         self._row: int = row
@@ -133,6 +143,26 @@ class TreeItem:
             curr = curr.parent_item
         return curr
 
+    def depth(self) -> int:
+        """Return nesting depth below the invisible root (0 for package rows)."""
+        level = 0
+        curr = self.parent_item
+        while curr is not None and curr.parent_item is not None:
+            level += 1
+            curr = curr.parent_item
+        return level
+
+    def ancestor_names(self) -> tuple[str, ...]:
+        """Return package/node names from root package down to this item."""
+        chain: list[str] = []
+        curr: TreeItem | None = self
+        while curr is not None and curr.parent_item is not None:
+            if curr.name:
+                chain.append(curr.name)
+            curr = curr.parent_item
+        chain.reverse()
+        return tuple(chain)
+
     @property
     def name(self) -> str:
         if isinstance(self.payload, PackageInfo):
@@ -169,6 +199,10 @@ class TreeItem:
         if isinstance(self.payload, DependencyNode):
             if self.is_reverse_dep:
                 return tr("Depends on: {requirement}").format(
+                    requirement=self.payload.raw_requirement
+                )
+            if self.payload.is_cycle:
+                return tr("Cyclic dependency ({requirement})").format(
                     requirement=self.payload.raw_requirement
                 )
             return tr("Required by: {requirement}").format(
@@ -568,7 +602,19 @@ class DependencyTreeModel(QAbstractItemModel):
         if item is None:
             return False
 
-        if item.is_dependency or not isinstance(item.payload, PackageInfo):
+        if item.is_dependency:
+            if item.child_count() > 0:
+                return True
+            return (
+                isinstance(item.payload, DependencyNode)
+                and not item.is_reverse_dep
+                and not item.payload.is_cycle
+                and item.payload.is_satisfied
+                and not item.dependencies_loaded
+                and item.depth() < MAX_DEPENDENCY_TREE_DEPTH
+            )
+
+        if not isinstance(item.payload, PackageInfo):
             return item.child_count() > 0
 
         # If this package is known to have 0 dependencies, never draw an expander arrow
@@ -584,11 +630,21 @@ class DependencyTreeModel(QAbstractItemModel):
             return False
 
         item: TreeItem = parent.internalPointer()
-        if (
-            item is None
-            or item.is_dependency
-            or not isinstance(item.payload, PackageInfo)
-        ):
+        if item is None:
+            return False
+
+        if item.is_dependency:
+            return (
+                isinstance(item.payload, DependencyNode)
+                and not item.is_reverse_dep
+                and not item.payload.is_cycle
+                and item.payload.is_satisfied
+                and not item.dependencies_loaded
+                and not item.is_loading_dependencies
+                and item.depth() < MAX_DEPENDENCY_TREE_DEPTH
+            )
+
+        if not isinstance(item.payload, PackageInfo):
             return False
 
         # Cannot fetch more if it has zero dependencies
@@ -602,17 +658,47 @@ class DependencyTreeModel(QAbstractItemModel):
             return
 
         item: TreeItem = parent.internalPointer()
-        if (
-            item is None
-            or item.is_dependency
-            or not isinstance(item.payload, PackageInfo)
-        ):
+        if item is None:
+            return
+
+        if item.is_dependency:
+            if (
+                not isinstance(item.payload, DependencyNode)
+                or item.depth() >= MAX_DEPENDENCY_TREE_DEPTH
+            ):
+                return
+            if not item.dependencies_loaded and not item.is_loading_dependencies:
+                item.is_loading_dependencies = True
+                pindex = QPersistentModelIndex(parent)
+                self.fetch_dependencies_requested.emit(item.name, pindex)
+            return
+
+        if not isinstance(item.payload, PackageInfo):
             return
 
         if not item.dependencies_loaded and not item.is_loading_dependencies:
             item.is_loading_dependencies = True
             pindex = QPersistentModelIndex(parent)
             self.fetch_dependencies_requested.emit(item.name, pindex)
+
+    def _populate_dependency_subtree(
+        self, parent_item: TreeItem, dep_nodes: list[DependencyNode]
+    ) -> None:
+        """Recursively populate nested ``DependencyNode.sub_dependencies`` rows."""
+        for idx, dep in enumerate(dep_nodes):
+            child = TreeItem(
+                data_payload=dep,
+                parent=parent_item,
+                is_dependency=True,
+                is_reverse_dep=dep.is_reverse,
+                row=idx,
+            )
+            parent_item.append_child(child)
+            if dep.sub_dependencies:
+                child.dependencies_loaded = True
+                self._populate_dependency_subtree(child, dep.sub_dependencies)
+            elif child.depth() >= MAX_DEPENDENCY_TREE_DEPTH:
+                child.dependencies_loaded = True
 
     @pyqtSlot(str, list, object)
     def attach_dependencies(
@@ -656,16 +742,62 @@ class DependencyTreeModel(QAbstractItemModel):
             return
 
         self.beginInsertRows(parent_index, 0, len(dependencies) - 1)
-        for idx, dep in enumerate(dependencies):
-            child = TreeItem(
-                data_payload=dep,
-                parent=parent_item,
-                is_dependency=True,
-                is_reverse_dep=dep.is_reverse,
-                row=idx,
-            )
-            parent_item.append_child(child)
+        self._populate_dependency_subtree(parent_item, dependencies)
         self.endInsertRows()
+
+    def set_packages_queue_state_batch(
+        self,
+        indexes: Iterable[QModelIndex],
+        target_state: PackageState,
+        *,
+        allowed_from: frozenset[PackageState] | None = None,
+    ) -> int:
+        """Apply ``target_state`` across many top-level package indexes in one signal."""
+        updated = 0
+        min_row: int | None = None
+        max_row: int | None = None
+        seen_rows: set[int] = set()
+
+        for index in indexes:
+            if not index.isValid():
+                continue
+            item: TreeItem = index.internalPointer()
+            if (
+                item is None
+                or item.is_dependency
+                or not isinstance(item.payload, PackageInfo)
+            ):
+                continue
+            row = item.row()
+            if row in seen_rows:
+                continue
+            seen_rows.add(row)
+            pkg = item.payload
+            if allowed_from is not None and pkg.state not in allowed_from:
+                continue
+            if pkg.state == target_state:
+                continue
+            pkg.state = target_state
+            pkg.queued_target_spec = ""
+            pkg.queued_target_version = ""
+            updated += 1
+            min_row = row if min_row is None else min(min_row, row)
+            max_row = row if max_row is None else max(max_row, row)
+
+        if updated > 0 and min_row is not None and max_row is not None:
+            top_left = self.index(min_row, 0)
+            bottom_right = self.index(max_row, self.COL_COUNT - 1)
+            self.dataChanged.emit(
+                top_left,
+                bottom_right,
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.ToolTipRole,
+                    CustomUserRoles.PackageStateRole,
+                ],
+            )
+            self.queue_state_changed.emit()
+        return updated
 
     @pyqtSlot(str, list)
     def attach_reverse_dependencies(

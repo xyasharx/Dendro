@@ -232,6 +232,7 @@ _DISPLAY_TABLES = {
     "THEME_DISPLAY_OPTIONS": 1,
     "SEARCH_FILTER_ROWS": 0,
     "_RECENT_SCOPE_OPTIONS": 1,
+    "_CAPABILITY_SECTIONS": 1,
 }
 
 #: Display tables whose *values* are interface text, keyed by table name and the

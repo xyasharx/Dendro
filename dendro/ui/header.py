@@ -72,6 +72,9 @@ VALID_FILTER_KEYS = {
     "metadata",
     "security",
     "severity",
+    "provides",
+    "whatprovides",
+    "whatrequires",
 }
 
 VALID_FILTER_VALUES = {
@@ -233,6 +236,9 @@ FILTER_AUTOCOMPLETE_ITEMS = [
     "repo:fusion",
     "license:gpl",
     "license:mit",
+    "provides:libssl.so.3",
+    "whatprovides:/usr/bin/",
+    "whatrequires:openssl-libs",
 ]
 
 #: Search-filter reference, as rows rather than one block of markup. The rules
@@ -305,6 +311,11 @@ SEARCH_FILTER_ROWS: tuple[tuple[str, str, bool], ...] = (
         "<code>size:</code> {}",
         True,
     ),
+    (
+        "provides:, whatprovides:, and whatrequires: match capabilities locally and query enabled repositories on Enter ({provides_ex}, {whatprovides_ex}, {whatrequires_ex}).",
+        "<code>provides:</code> / <code>whatprovides:</code> / <code>whatrequires:</code> {}",
+        True,
+    ),
     ("Special file lookup", "<b>{}</b>", False),
     (
         "Use {file_token} by itself to select the package that owns that file.",
@@ -355,6 +366,9 @@ SEARCH_FILTER_VALUES: dict[str, str] = {
     "gt": "<code>size:&gt;100M</code>",
     "lt": "<code>size:&lt;50K</code>",
     "eq": "<code>size:=1G</code>",
+    "provides_ex": "<code>provides:libssl.so.3</code>",
+    "whatprovides_ex": "<code>whatprovides:/usr/bin/jq</code>",
+    "whatrequires_ex": "<code>whatrequires:openssl-libs</code>",
     "file_token": "<code>file:/path/to/file</code>",
 }
 
@@ -651,11 +665,20 @@ def is_structured_filter_query(query: str) -> bool:
 
 
 def should_trigger_remote_search_on_enter(query: str) -> bool:
-    """Return True only when Enter should dispatch a remote repository search."""
+    """Return True when Enter should dispatch a remote repository search."""
     clean = query.strip()
     if not clean:
         return False
-    return not (is_file_lookup_query(clean) or is_structured_filter_query(clean))
+    if is_file_lookup_query(clean):
+        return False
+    tokens = clean.split()
+    if any(
+        token.lower().startswith(("provides:", "whatprovides:", "whatrequires:"))
+        and token.split(":", 1)[1].strip()
+        for token in tokens
+    ):
+        return True
+    return not is_structured_filter_query(clean)
 
 
 class SearchFilterHelpDialog(QDialog):
@@ -684,6 +707,9 @@ class SearchFilterHelpDialog(QDialog):
         "cat:cli_general",
         "repo:copr",
         "license:gpl",
+        "provides:libssl.so.3",
+        "whatprovides:/usr/bin/jq",
+        "whatrequires:openssl-libs",
         "file:/usr/bin/git",
     )
 
@@ -810,6 +836,7 @@ class HeaderBar(QWidget):
     advisories_clicked = pyqtSignal()
     groups_clicked = pyqtSignal()
     flatpak_clicked = pyqtSignal()
+    open_rpm_clicked = pyqtSignal()
     reload_clicked = pyqtSignal()
     repos_clicked = pyqtSignal()
     settings_clicked = pyqtSignal()
@@ -923,7 +950,12 @@ class HeaderBar(QWidget):
         if not hasattr(self, "sidebar_toggle_btn"):
             return
         icon_btn_w = max(28, self.fontMetrics().height() + 12)
-        for btn_name in ("sidebar_toggle_btn", "reload_btn", "settings_btn"):
+        for btn_name in (
+            "sidebar_toggle_btn",
+            "reload_btn",
+            "open_rpm_btn",
+            "settings_btn",
+        ):
             btn = getattr(self, btn_name, None)
             if btn is not None:
                 btn.setMinimumWidth(icon_btn_w)
@@ -1226,6 +1258,20 @@ class HeaderBar(QWidget):
         self.system_upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.system_upgrade_btn.clicked.connect(self.system_upgrade_requested.emit)
 
+        self.open_rpm_btn = QPushButton()
+        open_rpm_icon = app_icon(
+            "header-open_rpm", "document-open", "application-x-rpm"
+        )
+        if not open_rpm_icon.isNull():
+            self.open_rpm_btn.setIcon(open_rpm_icon)
+        else:
+            self.open_rpm_btn.setText("O")
+        self.open_rpm_btn.setObjectName("HeaderIconBtn")
+        self.open_rpm_btn.setAccessibleName(tr("Open RPM"))
+        self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
+        self.open_rpm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_rpm_btn.clicked.connect(self.open_rpm_clicked.emit)
+
         self.settings_btn = QPushButton()
         settings_icon = app_icon(
             "header-settings", "preferences-system", "emblem-system"
@@ -1302,6 +1348,7 @@ class HeaderBar(QWidget):
         main_layout.addWidget(self.flatpak_btn)
         main_layout.addWidget(self.system_upgrade_btn)
         main_layout.addWidget(self.inspector_btn)
+        main_layout.addWidget(self.open_rpm_btn)
         main_layout.addWidget(self.settings_btn)
         main_layout.addWidget(sep)
         main_layout.addWidget(self.discard_btn)
@@ -1324,6 +1371,7 @@ class HeaderBar(QWidget):
             self.flatpak_btn,
             self.system_upgrade_btn,
             self.inspector_btn,
+            self.open_rpm_btn,
             self.settings_btn,
             self.discard_btn,
             self.apply_btn,
@@ -1641,6 +1689,8 @@ class HeaderBar(QWidget):
         self.system_upgrade_btn.setToolTip(
             tr("Upgrade to a newer Fedora system release via DNF5 (Ctrl+Shift+U)")
         )
+        self.open_rpm_btn.setAccessibleName(tr("Open RPM"))
+        self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
         self.settings_btn.setAccessibleName(tr("Settings"))
         self.settings_btn.setToolTip(tr("Preferences and About Dendro (Ctrl+,)"))
         self.inspector_btn.setToolTip(
@@ -1726,6 +1776,14 @@ class HeaderBar(QWidget):
 
         if not environment.supports_dnf_cli_queries and not environment.is_flatpak:
             self.history_btn.setToolTip(environment.feature_unavailable("DNF history"))
+        if environment.is_flatpak:
+            self.open_rpm_btn.setEnabled(False)
+            self.open_rpm_btn.setToolTip(
+                tr("Opening local .rpm files is unavailable inside Flatpak.")
+            )
+        else:
+            self.open_rpm_btn.setEnabled(True)
+            self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
         if not environment.supports_dnf5_daemon_queries:
             _title, repo_reason = environment.dnf5_daemon_unavailable(
                 tr("manage DNF5 repositories")

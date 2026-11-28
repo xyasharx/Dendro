@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -20,8 +21,11 @@ from dendro.core.package_classifier import DEFAULT_SYSTEM_ROOT_PILLARS
 from dendro.core.package_metadata import PackagePhysicalAnatomy
 from dendro.core.package_types import (
     LocalRpmInspectionResult,
+    PackageCapabilities,
     PackageInfo,
     PackageState,
+    RpmSignatureReport,
+    RpmSignatureState,
     _decode_rpm_str,
     _normalise_rpm_epoch,
 )
@@ -49,6 +53,340 @@ def _backend_hook(name: str, default: Any) -> Any:
     """Resolve optional monkeypatches applied to ``core.backend`` in tests."""
     facade = sys.modules.get("dendro.core.backend")
     return getattr(facade, name, default) if facade is not None else default
+
+
+def _format_rpm_capability_list(
+    hdr: Any,
+    rpm_mod: Any,
+    name_tag_attr: str,
+    flag_tag_attr: str,
+    ver_tag_attr: str,
+    *,
+    filter_bitmask: int | None = None,
+    exclude_bitmask: int | None = None,
+) -> tuple[str, ...]:
+    """Read and format ``name [op ver]`` capabilities from one librpm header."""
+    name_tag = getattr(rpm_mod, name_tag_attr, None)
+    if name_tag is None:
+        return ()
+    try:
+        names = hdr[name_tag] or []
+    except (KeyError, IndexError, TypeError):
+        return ()
+
+    flag_tag = getattr(rpm_mod, flag_tag_attr, None)
+    ver_tag = getattr(rpm_mod, ver_tag_attr, None)
+    try:
+        flags = (hdr[flag_tag] or []) if flag_tag is not None else []
+    except (KeyError, IndexError, TypeError):
+        flags = []
+    try:
+        versions = (hdr[ver_tag] or []) if ver_tag is not None else []
+    except (KeyError, IndexError, TypeError):
+        versions = []
+
+    sense_less = int(getattr(rpm_mod, "RPMSENSE_LESS", 0) or 0)
+    sense_greater = int(getattr(rpm_mod, "RPMSENSE_GREATER", 0) or 0)
+    sense_equal = int(getattr(rpm_mod, "RPMSENSE_EQUAL", 0) or 0)
+
+    formatted: list[str] = []
+    for idx, raw_name in enumerate(names):
+        cap_name = _decode_rpm_str(raw_name).strip()
+        if not cap_name:
+            continue
+        flag = int(flags[idx]) if idx < len(flags) and flags[idx] is not None else 0
+        if filter_bitmask is not None and not (flag & filter_bitmask):
+            continue
+        if exclude_bitmask is not None and (flag & exclude_bitmask):
+            continue
+        ver_str = _decode_rpm_str(versions[idx]).strip() if idx < len(versions) else ""
+        op = ""
+        if ver_str:
+            if (flag & sense_less) and (flag & sense_equal):
+                op = "<="
+            elif (flag & sense_greater) and (flag & sense_equal):
+                op = ">="
+            elif flag & sense_less:
+                op = "<"
+            elif flag & sense_greater:
+                op = ">"
+            elif flag & sense_equal:
+                op = "="
+        formatted.append(f"{cap_name} {op} {ver_str}" if op else cap_name)
+    return tuple(dict.fromkeys(formatted))
+
+
+def extract_header_capabilities(hdr: Any, rpm_mod: Any) -> PackageCapabilities:
+    """Extract all 9 RPM capability/dependency sections from one librpm header."""
+    prereq_mask = int(getattr(rpm_mod, "RPMSENSE_PREREQ", 0) or 0) | int(
+        getattr(rpm_mod, "RPMSENSE_SCRIPT_PRE", 0) or 0
+    )
+    if prereq_mask:
+        requires = _format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_REQUIRENAME",
+            "RPMTAG_REQUIREFLAGS",
+            "RPMTAG_REQUIREVERSION",
+            exclude_bitmask=prereq_mask,
+        )
+        requires_pre = _format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_REQUIRENAME",
+            "RPMTAG_REQUIREFLAGS",
+            "RPMTAG_REQUIREVERSION",
+            filter_bitmask=prereq_mask,
+        )
+    else:
+        requires = _format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_REQUIRENAME",
+            "RPMTAG_REQUIREFLAGS",
+            "RPMTAG_REQUIREVERSION",
+        )
+        requires_pre = ()
+
+    return PackageCapabilities(
+        provides=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_PROVIDENAME",
+            "RPMTAG_PROVIDEFLAGS",
+            "RPMTAG_PROVIDEVERSION",
+        ),
+        requires=requires,
+        requires_pre=requires_pre,
+        recommends=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_RECOMMENDNAME",
+            "RPMTAG_RECOMMENDFLAGS",
+            "RPMTAG_RECOMMENDVERSION",
+        ),
+        suggests=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_SUGGESTNAME",
+            "RPMTAG_SUGGESTFLAGS",
+            "RPMTAG_SUGGESTVERSION",
+        ),
+        enhances=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_ENHANCENAME",
+            "RPMTAG_ENHANCEFLAGS",
+            "RPMTAG_ENHANCEVERSION",
+        ),
+        supplements=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_SUPPLEMENTNAME",
+            "RPMTAG_SUPPLEMENTFLAGS",
+            "RPMTAG_SUPPLEMENTVERSION",
+        ),
+        conflicts=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_CONFLICTNAME",
+            "RPMTAG_CONFLICTFLAGS",
+            "RPMTAG_CONFLICTVERSION",
+        ),
+        obsoletes=_format_rpm_capability_list(
+            hdr,
+            rpm_mod,
+            "RPMTAG_OBSOLETENAME",
+            "RPMTAG_OBSOLETEFLAGS",
+            "RPMTAG_OBSOLETEVERSION",
+        ),
+    )
+
+
+def parse_rpmkeys_output(
+    stdout: str, stderr: str, returncode: int
+) -> RpmSignatureReport:
+    """Parse C-locale ``rpmkeys -Kv`` output across both RPM 4 and RPM 6."""
+    combined_lines = [
+        line.strip() for line in f"{stdout}\n{stderr}".splitlines() if line.strip()
+    ]
+    key_id_matches: list[str] = []
+    saw_ok_signature = False
+    saw_bad = False
+    saw_nokey = False
+    saw_nottrusted = False
+    saw_notfound = False
+
+    key_pattern = re.compile(r"\bkey\s+ID\s+([0-9A-Fa-f]{6,40})\b", re.IGNORECASE)
+    for line in combined_lines:
+        key_id_matches.extend(
+            match.group(1).lower() for match in key_pattern.finditer(line)
+        )
+        upper = line.upper()
+        if ":" not in line:
+            continue
+        _label, status_part = line.rsplit(":", 1)
+        tokens = {
+            tok.strip("()[]{}").upper() for tok in status_part.replace(",", " ").split()
+        }
+        is_signature_line = any(
+            marker in upper
+            for marker in ("PGP", "RSA", "DSA", "OPENPGP", "SIG", "V3", "V4", "V6")
+        )
+        if "BAD" in tokens or "CORRUPT" in tokens:
+            saw_bad = True
+        elif "NOKEY" in tokens:
+            saw_nokey = True
+        elif "NOTTRUSTED" in tokens:
+            saw_nottrusted = True
+        elif "NOTFOUND" in tokens and is_signature_line:
+            saw_notfound = True
+        elif "OK" in tokens and is_signature_line:
+            saw_ok_signature = True
+
+    key_ids = tuple(dict.fromkeys(key_id_matches))
+    details = tuple(combined_lines)
+
+    if saw_bad:
+        return RpmSignatureReport(
+            state=RpmSignatureState.INVALID_OR_TAMPERED,
+            summary="Signature verification failed (corrupt or tampered package).",
+            details=details,
+            key_ids=key_ids,
+        )
+    if saw_nokey or saw_nottrusted:
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNTRUSTED_OR_MISSING_KEY,
+            summary=(
+                "Signed by an untrusted or unimported OpenPGP key."
+                if saw_nottrusted
+                else "Signed, but the signing OpenPGP key is not trusted in the RPM keyring."
+            ),
+            details=details,
+            key_ids=key_ids,
+        )
+    if saw_ok_signature and returncode == 0:
+        return RpmSignatureReport(
+            state=RpmSignatureState.TRUSTED,
+            summary="Verified OpenPGP signature against trusted RPM keyring.",
+            details=details,
+            key_ids=key_ids,
+        )
+    if saw_notfound and not saw_ok_signature:
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNSIGNED,
+            summary="This RPM package has no OpenPGP signature.",
+            details=details,
+            key_ids=key_ids,
+        )
+    if returncode == 0 and any(": OK" in line.upper() for line in combined_lines):
+        return RpmSignatureReport(
+            state=RpmSignatureState.TRUSTED,
+            summary="Verified package digests against RPM header.",
+            details=details,
+            key_ids=key_ids,
+        )
+    if returncode != 0:
+        return RpmSignatureReport(
+            state=RpmSignatureState.INVALID_OR_TAMPERED,
+            summary="Package signature verification failed.",
+            details=details,
+            key_ids=key_ids,
+        )
+    return RpmSignatureReport(
+        state=RpmSignatureState.UNAVAILABLE,
+        summary="Signature verification did not return a recognized verdict.",
+        details=details,
+        key_ids=key_ids,
+    )
+
+
+def verify_rpm_file_signature(file_path: str) -> RpmSignatureReport:
+    """Verify OpenPGP and payload integrity for a local ``.rpm`` file safely."""
+    in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
+    if in_flatpak():
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNAVAILABLE,
+            summary=flatpak_read_only_unavailable("RPM signature verification"),
+        )
+    if not file_path or not os.path.isfile(file_path):
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNAVAILABLE,
+            summary=f"RPM file does not exist: {file_path}",
+        )
+
+    clean_env = get_clean_env()
+    clean_env["LC_ALL"] = "C"
+    clean_env["LANG"] = "C"
+
+    try:
+        proc = subprocess.run(
+            ["rpmkeys", "-Kv", "--", file_path],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=clean_env,
+            check=False,
+            timeout=8,
+        )
+    except FileNotFoundError:
+        return _fallback_header_signature_presence(file_path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNAVAILABLE,
+            summary=f"Could not execute rpmkeys: {describe_subprocess_failure(exc)}",
+        )
+
+    return parse_rpmkeys_output(proc.stdout, proc.stderr, proc.returncode)
+
+
+def _fallback_header_signature_presence(file_path: str) -> RpmSignatureReport:
+    """Fallback when ``rpmkeys`` is absent: inspect header signature tag presence."""
+    create_ts = _backend_hook("create_rpm_transaction_set", create_rpm_transaction_set)
+    rpm_mod = _backend_hook("rpm", rpm)
+    ts = create_ts()
+    if ts is None:
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNAVAILABLE,
+            summary="rpmkeys is unavailable on this system to verify signatures.",
+        )
+    has_sig_tags = False
+    with RPM_GLOBAL_LOCK:
+        try:
+            with open(file_path, "rb") as fd:
+                hdr = ts.hdrFromFdno(fd.fileno())
+            if hdr is not None:
+                for tag_name in (
+                    "RPMTAG_OPENPGP",
+                    "RPMTAG_RSAHEADER",
+                    "RPMTAG_DSAHEADER",
+                    "RPMTAG_SIGPGP",
+                    "RPMTAG_SIGGPG",
+                ):
+                    tag = getattr(rpm_mod, tag_name, None)
+                    if tag is not None:
+                        try:
+                            if hdr[tag]:
+                                has_sig_tags = True
+                                break
+                        except (KeyError, IndexError, TypeError):
+                            continue
+        except Exception:
+            return RpmSignatureReport(
+                state=RpmSignatureState.UNAVAILABLE,
+                summary="Could not inspect header signature tags.",
+            )
+        finally:
+            del ts
+    if has_sig_tags:
+        return RpmSignatureReport(
+            state=RpmSignatureState.UNTRUSTED_OR_MISSING_KEY,
+            summary="Package contains signature tags, but rpmkeys could not verify trust.",
+        )
+    return RpmSignatureReport(
+        state=RpmSignatureState.UNSIGNED,
+        summary="This RPM package has no OpenPGP signature.",
+    )
 
 
 def _create_read_only_rpm_transaction_set_unlocked() -> object:
@@ -228,6 +566,7 @@ def inspect_local_rpm_file(
         mapped_file_paths: list[str] = []
         is_installed = False
         installed_ver = ""
+        native_caps: PackageCapabilities | None = None
 
         # Hold RPM_GLOBAL_LOCK strictly for librpm C API calls; manifest anatomy,
         # catalog lookups, and classification run after releasing the lock.
@@ -319,6 +658,10 @@ def inspect_local_rpm_file(
                         )
                     except (KeyError, IndexError, TypeError):
                         source_rpm = ""
+                    try:
+                        native_caps = extract_header_capabilities(hdr, rpm_mod)
+                    except Exception:
+                        native_caps = None
 
                 matches = ts.dbMatch("name", name)
                 for inst_hdr in matches:
@@ -391,6 +734,7 @@ def inspect_local_rpm_file(
                 classification=classification,
                 is_already_installed=is_installed,
                 installed_version=installed_ver,
+                capabilities=native_caps,
             )
 
     record_separator = "\x1e"
@@ -650,6 +994,26 @@ class LocalRpmInspectionWorker(ShutdownSafeRunnable):
                 )
         else:
             if not self._is_cancelled.is_set():
+                if isinstance(result, LocalRpmInspectionResult):
+                    if result.capabilities is None:
+                        result.capabilities = PackageCapabilities.from_sequences(
+                            provides=result.provides,
+                            requires=result.requires,
+                        )
+                    if result.signature_report is None and os.path.isfile(
+                        self.file_path
+                    ):
+                        try:
+                            sig_fn = _backend_hook(
+                                "verify_rpm_file_signature", verify_rpm_file_signature
+                            )
+                            result.signature_report = sig_fn(self.file_path)
+                        except Exception:
+                            LOGGER.warning(
+                                "Signature verification failed unexpectedly for %r.",
+                                self.file_path,
+                                exc_info=True,
+                            )
                 self.signals.inspected.emit(self.file_path, result)
 
 

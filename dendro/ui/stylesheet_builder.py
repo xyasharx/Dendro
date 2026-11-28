@@ -1004,7 +1004,7 @@ QTabBar::tab:only-one {{
    while letting the shared :selected, :hover, and :focus rules apply cleanly
    without ID-specificity overrides. */
 QTabWidget#InspectorTabs > QTabBar::tab {{
-    padding: 4px 6px;
+    padding: 4px 5px;
     margin: 2px 1px;
     font-weight: 600;
     text-transform: none;
@@ -2118,6 +2118,65 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {c["bg_selected"]};
     color: {c["text_primary"]};
+}}
+
+/* --------------------------------------------------------------------------
+   Batch Multi-Selection Action Bar & Capabilities Tree
+   -------------------------------------------------------------------------- */
+QFrame#BatchSelectionBar {{
+    background-color: {c["bg_surface"]};
+    border-top: 1px solid {header_bottom};
+    border-bottom: 1px solid {header_bottom};
+}}
+
+QLabel#BatchSelectionLabel {{
+    color: {c["text_primary"]};
+    font-weight: 600;
+}}
+
+QTreeWidget#InspectorCapabilitiesTree {{
+    background-color: {c["bg_card"]};
+    border: {card_border};
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::item {{
+    padding: 3px 6px;
+    border-radius: 5px;
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::item:selected {{
+    background-color: {c["bg_selected"]};
+    color: {c["text_primary"]};
+}}
+
+QLabel#LocalRpmSignatureNotice {{
+    border-radius: 8px;
+    padding: 7px 10px;
+    background-color: {c["bg_card"]};
+    border: {card_border};
+    color: {c["text_primary"]};
+}}
+
+QLabel#LocalRpmSignatureNotice[sigTone="verified"] {{
+    background-color: {c["badge_bg_installed"]};
+    color: {c["badge_fg_installed"]};
+    border: 1px solid {c["badge_fg_installed"]};
+}}
+
+QLabel#LocalRpmSignatureNotice[sigTone="warning"],
+QLabel#LocalRpmSignatureNotice[sigTone="unsigned"] {{
+    background-color: {c["badge_bg_update"]};
+    color: {c["badge_fg_update"]};
+    border: 1px solid {c["badge_fg_update"]};
+}}
+
+QLabel#LocalRpmSignatureNotice[sigTone="error"] {{
+    background-color: {c["badge_bg_missing"]};
+    color: {c["badge_fg_missing"]};
+    border: 1px solid {c["badge_fg_missing"]};
 }}
 
 /* --------------------------------------------------------------------------

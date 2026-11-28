@@ -11,6 +11,7 @@ from PyQt6.QtCore import QItemSelection, QModelIndex, QPersistentModelIndex
 from dendro.core.backend import (
     DependencyNode,
     DependencyTreeWorker,
+    PackageCapabilitiesWorker,
     PackageChangelogWorker,
     PackageFilesWorker,
     PackageInfo,
@@ -167,9 +168,17 @@ class MainWindowInspectorMixin:
         if not source_index.isValid():
             return
         item: TreeItem = source_index.internalPointer()
+        if item is None:
+            return
         if (
-            item
-            and isinstance(item.payload, PackageInfo)
+            isinstance(item.payload, PackageInfo)
+            and not item.dependencies_loaded
+            and not item.is_loading_dependencies
+        ) or (
+            isinstance(item.payload, DependencyNode)
+            and not item.is_reverse_dep
+            and not item.payload.is_cycle
+            and item.payload.is_satisfied
             and not item.dependencies_loaded
             and not item.is_loading_dependencies
         ):
@@ -178,7 +187,11 @@ class MainWindowInspectorMixin:
             self._on_fetch_dependencies_requested(item.name, pindex)
 
     def _on_fetch_dependencies_requested(
-        self, pkg_name: str, target_index: QPersistentModelIndex
+        self,
+        pkg_name: str,
+        target_index: QPersistentModelIndex,
+        *,
+        max_depth: int = 1,
     ):
         tree_generation = self._package_tree_generation
         target_item = (
@@ -192,12 +205,18 @@ class MainWindowInspectorMixin:
             and isinstance(target_item.payload, PackageInfo)
             else None
         )
+        ancestor_names = (
+            target_item.ancestor_names() if isinstance(target_item, TreeItem) else ()
+        )
+        base_depth = target_item.depth() + 1 if isinstance(target_item, TreeItem) else 1
         worker_cls = _mw_hook("DependencyTreeWorker", DependencyTreeWorker)
         worker = worker_cls(
             root_package=pkg_name,
-            max_depth=1,
+            max_depth=max_depth,
             target_index=target_index,
             package_info=package_info,
+            ancestor_names=ancestor_names,
+            base_depth=base_depth,
         )
         worker.signals.dependencies_resolved.connect(
             lambda root, dependencies, index, generation=tree_generation: (
@@ -320,6 +339,46 @@ class MainWindowInspectorMixin:
             package_name,
         ):
             self.inspector_panel.set_reverse_dependencies(package_name, dependencies)
+
+    def _on_fetch_capabilities_requested(self, package: PackageInfo | str):
+        pkg_name, package_info = self._inspector_package_target(package)
+        inspector_generation, request_serial = self._begin_inspector_request(
+            "capabilities"
+        )
+        worker_cls = _mw_hook("PackageCapabilitiesWorker", PackageCapabilitiesWorker)
+        worker = worker_cls(package_name=pkg_name, package_info=package_info)
+        worker.signals.package_capabilities_loaded.connect(
+            lambda package_id, caps, generation=inspector_generation, serial=request_serial: (
+                self._on_inspector_query_result(
+                    "capabilities",
+                    generation,
+                    serial,
+                    package_id,
+                    caps,
+                    self.inspector_panel.set_package_capabilities,
+                )
+            )
+        )
+        worker.signals.error_occurred.connect(
+            lambda package_id, detail, generation=inspector_generation, serial=request_serial: (
+                self._on_inspector_query_error(
+                    "capabilities",
+                    generation,
+                    serial,
+                    package_id,
+                    detail,
+                    self.inspector_panel.set_package_capabilities_error,
+                )
+            )
+        )
+        self._start_inspector_worker(
+            worker,
+            "capabilities",
+            inspector_generation,
+            request_serial,
+            pkg_name,
+            self.inspector_panel.set_package_capabilities_error,
+        )
 
     def _on_inspect_files_requested(self, package: PackageInfo | str):
         pkg_name, package_info = self._inspector_package_target(package)
@@ -493,7 +552,17 @@ class MainWindowInspectorMixin:
     def _on_tree_selection_changed(
         self, selected: QItemSelection, _deselected: QItemSelection
     ):
+        sync_batch = getattr(self, "_sync_batch_selection_bar", None)
+        if callable(sync_batch):
+            sync_batch()
+
         indexes = selected.indexes()
+        if not indexes:
+            sel_model = getattr(self.tree_view, "selectionModel", lambda: None)()
+            if sel_model is not None:
+                selected_rows = sel_model.selectedRows()
+                if selected_rows:
+                    indexes = [selected_rows[-1]]
         if not indexes:
             return
 
