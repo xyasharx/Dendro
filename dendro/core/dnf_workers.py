@@ -984,6 +984,40 @@ class SystemUpdatesCheckWorker(ShutdownSafeRunnable):
             self.signals.system_updates_loaded.emit(updates_map)
 
 
+def parse_remote_search_query(query: str) -> tuple[str, str]:
+    """Parse ``query`` into ``(mode, pattern)`` for remote DNF queries.
+
+    Returns ``('whatprovides', value)``, ``('whatrequires', value)``, or
+    ``('patterns', glob_spec)``.
+    """
+    clean = str(query or "").strip()
+    lowered = clean.casefold()
+    for prefix in ("whatprovides:", "provides:"):
+        if lowered.startswith(prefix):
+            target = clean[len(prefix) :].strip()
+            return ("whatprovides", target) if target else ("patterns", "")
+    if lowered.startswith("whatrequires:"):
+        target = clean[len("whatrequires:") :].strip()
+        return ("whatrequires", target) if target else ("patterns", "")
+
+    for token in clean.split():
+        token_l = token.casefold()
+        for prefix in ("whatprovides:", "provides:"):
+            if token_l.startswith(prefix) and len(token) > len(prefix):
+                return "whatprovides", token[len(prefix) :].strip()
+        if token_l.startswith("whatrequires:") and len(token) > len("whatrequires:"):
+            return "whatrequires", token[len("whatrequires:") :].strip()
+
+    words = clean.split()
+    if len(words) > 1 and not any(c in clean for c in ("*", "?")):
+        spec = f"*{'*'.join(words)}*"
+    elif "*" in clean or "?" in clean:
+        spec = clean
+    else:
+        spec = f"*{clean}*"
+    return "patterns", spec
+
+
 class RemotePackageSearchWorker(ShutdownSafeRunnable):
     """Query remote enabled repositories via ``Rpm.list_fd`` with CLI fallback."""
 
@@ -1068,6 +1102,13 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     repository=record.repository or "Repositories",
                     provides=list(record.provides),
                     requires=list(record.requires),
+                    requires_pre=record.requires_pre,
+                    recommends=record.recommends,
+                    suggests=record.suggests,
+                    enhances=record.enhances,
+                    supplements=record.supplements,
+                    conflicts=record.conflicts,
+                    obsoletes=record.obsoletes,
                     **fields_fn(decision),
                 )
             )
@@ -1095,13 +1136,10 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             )
             return
 
-        words = self.query.split()
-        if len(words) > 1 and not any(c in self.query for c in ("*", "?")):
-            spec = f"*{'*'.join(words)}*"
-        elif "*" in self.query or "?" in self.query:
-            spec = self.query
-        else:
-            spec = f"*{self.query}*"
+        search_mode, spec = parse_remote_search_query(self.query)
+        if not spec:
+            self.signals.remote_search_finished.emit(self.query, [])
+            return
 
         if effective_env.supports_dnf5_daemon_queries or custom_client:
             client: Any = None
@@ -1112,10 +1150,9 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     )
                 )
                 client = client_factory()
-                raw_records = client.list_packages_fd(
-                    scope="available",
-                    patterns=(spec,),
-                    package_attrs=(
+                list_kwargs: dict[str, Any] = {
+                    "scope": "available",
+                    "package_attrs": (
                         "name",
                         "epoch",
                         "version",
@@ -1132,20 +1169,40 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                         "url",
                         "provides",
                         "requires",
+                        *(
+                            (
+                                "requires_pre",
+                                "recommends",
+                                "suggests",
+                                "enhances",
+                                "supplements",
+                                "conflicts",
+                                "obsoletes",
+                            )
+                            if search_mode != "patterns"
+                            else ()
+                        ),
                         "files",
                     ),
-                    latest_limit=1,
-                    with_src=True,
-                    with_nevra=True,
-                    with_provides=False,
-                    with_filenames=False,
-                    with_binaries=False,
-                    icase=True,
-                    load_system_repo=False,
-                    load_available_repos=True,
-                    optional_metadata_types=("filelists",),
-                    cancel_event=self._is_cancelled,
-                )
+                    "latest_limit": 1,
+                    "with_src": True,
+                    "with_nevra": True,
+                    "with_provides": False,
+                    "with_filenames": False,
+                    "with_binaries": False,
+                    "icase": True,
+                    "load_system_repo": False,
+                    "load_available_repos": True,
+                    "optional_metadata_types": ("filelists",),
+                    "cancel_event": self._is_cancelled,
+                }
+                if search_mode == "whatprovides":
+                    list_kwargs["whatprovides"] = (spec,)
+                elif search_mode == "whatrequires":
+                    list_kwargs["whatrequires"] = (spec,)
+                else:
+                    list_kwargs["patterns"] = (spec,)
+                raw_records = client.list_packages_fd(**list_kwargs)
                 if self._is_cancelled.is_set():
                     return
                 records = _parse_remote_fd_records(raw_records)
@@ -1245,6 +1302,11 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             *(("--latest-limit=1",) if use_dnf5_capabilities else ()),
             "-q",
             f"--queryformat={qf}",
+            *(
+                ("--whatprovides",)
+                if search_mode == "whatprovides"
+                else (("--whatrequires",) if search_mode == "whatrequires" else ())
+            ),
             "--",
             spec,
         ]

@@ -15,6 +15,7 @@ import os
 from PyQt6.QtCore import (
     QEvent,
     QModelIndex,
+    QPersistentModelIndex,
     QPoint,
     Qt,
     QThreadPool,
@@ -24,18 +25,26 @@ from PyQt6.QtGui import (
     QAction,
     QClipboard,
     QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
     QGuiApplication,
     QIcon,
     QKeySequence,
     QShortcut,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QHeaderView,
+    QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSplitter,
     QStatusBar,
     QSystemTrayIcon,
@@ -57,6 +66,7 @@ from dendro.core.backend import (
     LocalRpmInspectionWorker,
     OfflineStatusQueryWorker,
     OrphanQueryWorker,
+    PackageCapabilitiesWorker,
     PackageChangelogWorker,
     PackageFilesWorker,
     PackageInfo,
@@ -76,6 +86,7 @@ from dendro.core.backend import (
     detect_current_fedora_release,
     get_system_protected_packages,
     is_running_in_flatpak,
+    parse_remote_search_query,
 )
 from dendro.core.dnf5daemon import (
     Dnf5DaemonClient,
@@ -124,7 +135,11 @@ from dendro.ui.downgrade_dialog import DowngradePackageDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.groups_dialog import CompsGroupsDialog
-from dendro.ui.header import HeaderBar, is_file_lookup_query
+from dendro.ui.header import (
+    HeaderBar,
+    is_file_lookup_query,
+    should_trigger_remote_search_on_enter,
+)
 from dendro.ui.host_dialogs import HostModeBanner, LocalRpmInstallDialog, _field_name
 from dendro.ui.i18n import install as install_locale
 from dendro.ui.icons import theme_icon
@@ -314,6 +329,9 @@ class MainWindow(
         self.tree_view.setAnimated(not is_system_reduced_motion(allow_blocking=False))
         self.tree_view.setExpandsOnDoubleClick(True)
         self.tree_view.setItemsExpandable(True)
+        self.tree_view.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
 
         self.tree_model = DependencyTreeModel(self)
         self.proxy_model = PackageFilterProxyModel(self)
@@ -365,8 +383,9 @@ class MainWindow(
         inspector_default = max(340, self._inspector_dock_preferred_width())
 
         def balanced_sizes() -> list[int]:
-            tree_w = max(480, 1260 - 260 - inspector_default)
-            return [260, tree_w, inspector_default]
+            sidebar_w = 220
+            tree_w = max(360, 1260 - sidebar_w - inspector_default)
+            return [sidebar_w, tree_w, inspector_default]
 
         saved_main_splitter = self.settings.value("main_splitter_state")
         if saved_main_splitter:
@@ -445,6 +464,57 @@ class MainWindow(
         self.repository_addition_runner.finished.connect(
             self._on_repository_addition_finished
         )
+
+        self.batch_bar = QFrame()
+        self.batch_bar.setObjectName("BatchSelectionBar")
+        batch_layout = QHBoxLayout(self.batch_bar)
+        batch_layout.setContentsMargins(14, 6, 14, 6)
+        batch_layout.setSpacing(8)
+        self.batch_summary_label = QLabel()
+        self.batch_summary_label.setObjectName("BatchSelectionLabel")
+        self.batch_summary_label.setTextFormat(Qt.TextFormat.PlainText)
+        batch_layout.addWidget(self.batch_summary_label, stretch=1)
+
+        self.batch_install_btn = QPushButton(tr("Queue Install"))
+        self.batch_install_btn.setObjectName("ApplyButton")
+        self.batch_install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_install_btn.clicked.connect(
+            lambda: self._batch_queue_packages(PackageState.QUEUED_INSTALL)
+        )
+        batch_layout.addWidget(self.batch_install_btn)
+
+        self.batch_upgrade_btn = QPushButton(tr("Queue Upgrade"))
+        self.batch_upgrade_btn.setObjectName("UpdatesIndicatorBtn")
+        self.batch_upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_upgrade_btn.clicked.connect(
+            lambda: self._batch_queue_packages(PackageState.QUEUED_UPGRADE)
+        )
+        batch_layout.addWidget(self.batch_upgrade_btn)
+
+        self.batch_remove_btn = QPushButton(tr("Queue Remove"))
+        self.batch_remove_btn.setObjectName("HeaderDangerBtn")
+        self.batch_remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_remove_btn.clicked.connect(
+            lambda: self._batch_queue_packages(PackageState.QUEUED_REMOVE)
+        )
+        batch_layout.addWidget(self.batch_remove_btn)
+
+        self.batch_unqueue_btn = QPushButton(tr("Clear Queue"))
+        self.batch_unqueue_btn.setObjectName("HeaderToolBtn")
+        self.batch_unqueue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_unqueue_btn.clicked.connect(self._batch_clear_queued)
+        batch_layout.addWidget(self.batch_unqueue_btn)
+
+        self.batch_clear_selection_btn = QPushButton(tr("Clear Selection"))
+        self.batch_clear_selection_btn.setObjectName("HeaderToolBtn")
+        self.batch_clear_selection_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_clear_selection_btn.clicked.connect(self.tree_view.clearSelection)
+        batch_layout.addWidget(self.batch_clear_selection_btn)
+
+        self.batch_bar.hide()
+        root_layout.addWidget(self.batch_bar)
+
+        self.setAcceptDrops(True)
 
         self.status_bar = QStatusBar()
         self.status_bar.setAccessibleName(tr("Status bar"))
@@ -589,6 +659,7 @@ class MainWindow(
             self,
             activated=self._open_system_release_upgrade_dialog,
         )
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._open_local_rpm_dialog)
         QShortcut(QKeySequence("Ctrl+I"), self, activated=self._toggle_inspector_panel)
         space_shortcut = QShortcut(QKeySequence("Space"), self.tree_view)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -621,6 +692,7 @@ class MainWindow(
         self.header.advisories_clicked.connect(self._open_advisories_dialog)
         self.header.groups_clicked.connect(self._open_groups_dialog)
         self.header.flatpak_clicked.connect(self._open_flatpak_dialog)
+        self.header.open_rpm_clicked.connect(self._open_local_rpm_dialog)
         self.header.repos_clicked.connect(self._open_repo_dialog)
         self.header.settings_clicked.connect(self._open_settings_dialog)
         self.header.updates_clicked.connect(self._toggle_updates_view)
@@ -663,6 +735,12 @@ class MainWindow(
         self.inspector_panel.history_requested.connect(self._open_history_dialog)
         self.inspector_panel.package_navigate_requested.connect(
             self._navigate_to_package
+        )
+        self.inspector_panel.capabilities_requested.connect(
+            self._on_fetch_capabilities_requested
+        )
+        self.inspector_panel.filter_query_requested.connect(
+            self._on_inspector_filter_query_requested
         )
         self.inspector_panel.file_inspection_requested.connect(
             self._on_inspect_files_requested
@@ -1760,10 +1838,24 @@ class MainWindow(
                 8000,
             )
 
+    def _on_inspector_filter_query_requested(self, query: str) -> None:
+        """Apply a capability filter emitted by the inspector and trigger remote lookup when enabled."""
+        clean = query.strip()
+        if not clean:
+            return
+        self.header.search_input.setText(clean)
+        self.header.debounce_timer.stop()
+        self._on_search_query_changed(clean)
+        if should_trigger_remote_search_on_enter(clean) and (
+            _window_host_environment(self).supports_dnf_cli_queries
+        ):
+            self._on_remote_search_requested(clean)
+
     def _on_remote_search_requested(self, query: str):
         """Dispatches an on-demand background query for uninstalled packages in DNF repositories."""
         clean = query.strip()
-        if len(clean) < 2:
+        search_mode, spec = parse_remote_search_query(clean)
+        if len(clean) < 2 or len(spec.strip("*?")) < 2:
             self.status_bar.showMessage(
                 tr("Please enter at least 2 characters to search remote repositories."),
                 3500,
@@ -1783,9 +1875,22 @@ class MainWindow(
             # the old request stale, then accept only this new worker's result.
             self.current_remote_search_worker.cancel()
         self._set_busy_state(True, "remote-search")
-        self.status_bar.showMessage(
-            tr("Searching remote repositories for '{query}'...").format(query=clean)
-        )
+        if search_mode == "whatprovides":
+            self.status_bar.showMessage(
+                tr("Searching remote repositories for providers of '{spec}'...").format(
+                    spec=spec
+                )
+            )
+        elif search_mode == "whatrequires":
+            self.status_bar.showMessage(
+                tr(
+                    "Searching remote repositories for packages requiring '{spec}'..."
+                ).format(spec=spec)
+            )
+        else:
+            self.status_bar.showMessage(
+                tr("Searching remote repositories for '{query}'...").format(query=clean)
+            )
 
         worker = RemotePackageSearchWorker(query=clean)
         self.current_remote_search_worker = worker
@@ -1830,6 +1935,8 @@ class MainWindow(
             return
 
         added = self.tree_model.merge_remote_packages(packages)
+        if hasattr(self.proxy_model, "record_remote_query_matches"):
+            self.proxy_model.record_remote_query_matches(query, packages)
         sidebar = getattr(self, "sidebar", None)
         if sidebar is not None and hasattr(sidebar, "select_category"):
             sidebar.select_category("all", emit=False)
@@ -2006,6 +2113,258 @@ class MainWindow(
     # -------------------------------------------------------------------------
     # UI Interactions, Selection & Context Menu
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _extract_dropped_rpm_paths(event) -> list[str]:
+        """Extract local existing ``.rpm`` file paths from a Qt drag/drop event."""
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            local_path = url.toLocalFile()
+            if local_path.lower().endswith(".rpm") and os.path.isfile(local_path):
+                paths.append(local_path)
+        return paths
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._extract_dropped_rpm_paths(event):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = self._extract_dropped_rpm_paths(event)
+        if not paths:
+            super().dropEvent(event)
+            return
+        event.acceptProposedAction()
+        self.open_local_rpm(paths[0])
+
+    def _open_local_rpm_dialog(self) -> None:
+        """Let the user choose a local ``.rpm`` package file for inspection/install."""
+        if _window_host_environment(self).is_flatpak:
+            QMessageBox.information(
+                self,
+                tr("Local RPM Installation Is Unavailable"),
+                tr(
+                    "Flatpak Dendro does not expose the host filesystem or run host commands. "
+                    "Open this RPM with an RPM-host Dendro installation instead."
+                ),
+            )
+            return
+        path, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            tr("Open Local RPM Package"),
+            "",
+            tr("RPM Packages (*.rpm)"),
+        )
+        if path:
+            self.open_local_rpm(path)
+
+    def _selected_package_rows(self) -> list[tuple[QModelIndex, TreeItem]]:
+        """Return unique selected top-level package ``(source_index, item)`` pairs."""
+        sel_model = getattr(self.tree_view, "selectionModel", lambda: None)()
+        if sel_model is None:
+            return []
+        rows: list[tuple[QModelIndex, TreeItem]] = []
+        seen_rows: set[int] = set()
+        for proxy_idx in sel_model.selectedRows():
+            src_idx = self.proxy_model.mapToSource(proxy_idx)
+            if not src_idx.isValid():
+                continue
+            item: TreeItem = src_idx.internalPointer()
+            if (
+                item is None
+                or item.is_dependency
+                or not isinstance(item.payload, PackageInfo)
+            ):
+                continue
+            row = item.row()
+            if row in seen_rows:
+                continue
+            seen_rows.add(row)
+            rows.append((src_idx, item))
+        return rows
+
+    def _sync_batch_selection_bar(self) -> None:
+        """Show contextual batch controls only when 2+ top-level packages are selected."""
+        bar = getattr(self, "batch_bar", None)
+        if bar is None:
+            return
+        selected = self._selected_package_rows()
+        if len(selected) < 2:
+            bar.hide()
+            return
+
+        installable = sum(
+            1 for _, it in selected if it.payload.state == PackageState.AVAILABLE
+        )
+        upgradable = sum(
+            1
+            for _, it in selected
+            if it.payload.state == PackageState.INSTALLED and it.payload.has_update
+        )
+        removable = sum(
+            1 for _, it in selected if it.payload.state == PackageState.INSTALLED
+        )
+        queued = sum(
+            1
+            for _, it in selected
+            if it.payload.state == PackageState.QUEUED_INSTALL
+            or it.payload.state in QUEUED_INSTALLED_STATES
+        )
+
+        allows_mutations = _window_host_environment(self).supports_dnf5_daemon_mutations
+        self.batch_summary_label.setText(
+            tr_plural(
+                "{count} package selected",
+                "{count} packages selected",
+                len(selected),
+            ).format(count=format_number(len(selected)))
+        )
+
+        self.batch_install_btn.setText(
+            tr("Queue Install ({count})").format(count=format_number(installable))
+        )
+        self.batch_install_btn.setVisible(allows_mutations and installable > 0)
+
+        self.batch_upgrade_btn.setText(
+            tr("Queue Upgrade ({count})").format(count=format_number(upgradable))
+        )
+        self.batch_upgrade_btn.setVisible(allows_mutations and upgradable > 0)
+
+        self.batch_remove_btn.setText(
+            tr("Queue Remove ({count})").format(count=format_number(removable))
+        )
+        self.batch_remove_btn.setVisible(allows_mutations and removable > 0)
+
+        self.batch_unqueue_btn.setText(
+            tr("Clear Queue ({count})").format(count=format_number(queued))
+        )
+        self.batch_unqueue_btn.setVisible(allows_mutations and queued > 0)
+
+        self.batch_clear_selection_btn.setText(tr("Clear Selection"))
+        bar.show()
+
+    def _batch_queue_packages(self, target_state: PackageState) -> None:
+        """Stage a uniform action across all qualifying selected packages."""
+        env = _window_host_environment(self)
+        if not env.supports_dnf5_daemon_mutations:
+            _title, detail = env.dnf5_daemon_unavailable(tr("stage package changes"))
+            self.status_bar.showMessage(detail, 6000)
+            return
+
+        selected = self._selected_package_rows()
+        if not selected:
+            return
+
+        if target_state == PackageState.QUEUED_INSTALL:
+            indexes = [
+                idx
+                for idx, it in selected
+                if it.payload.state == PackageState.AVAILABLE
+            ]
+        elif target_state == PackageState.QUEUED_UPGRADE:
+            indexes = [
+                idx
+                for idx, it in selected
+                if it.payload.state == PackageState.INSTALLED and it.payload.has_update
+            ]
+        elif target_state == PackageState.QUEUED_REMOVE:
+            candidates = [
+                (idx, it)
+                for idx, it in selected
+                if it.payload.state == PackageState.INSTALLED
+            ]
+            protected = [
+                it.payload.name for _idx, it in candidates if it.payload.is_protected
+            ]
+            if protected:
+                warning_body = "\n\n".join(
+                    (
+                        tr(
+                            "The current selection includes critical system package(s): {packages}."
+                        ).format(packages=", ".join(protected[:5])),
+                        tr("Queue all selected installed packages for removal?"),
+                    )
+                )
+                reply = QMessageBox.warning(
+                    self,
+                    tr("Protected System Packages Selected"),
+                    warning_body,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            indexes = [idx for idx, _it in candidates]
+        else:
+            return
+
+        changed = self.tree_model.set_packages_queue_state_batch(indexes, target_state)
+        if changed > 0:
+            self.status_bar.showMessage(
+                tr_plural(
+                    "Updated transaction queue for {count} selected package.",
+                    "Updated transaction queue for {count} selected packages.",
+                    changed,
+                ).format(count=format_number(changed)),
+                4000,
+            )
+
+    def _batch_clear_queued(self) -> None:
+        """Restore queued selected packages back to their base installed/available states."""
+        selected = self._selected_package_rows()
+        if not selected:
+            return
+        restore_installed = [
+            idx for idx, it in selected if it.payload.state in QUEUED_INSTALLED_STATES
+        ]
+        restore_available = [
+            idx
+            for idx, it in selected
+            if it.payload.state == PackageState.QUEUED_INSTALL
+        ]
+        changed = 0
+        if restore_installed:
+            changed += self.tree_model.set_packages_queue_state_batch(
+                restore_installed, PackageState.INSTALLED
+            )
+        if restore_available:
+            changed += self.tree_model.set_packages_queue_state_batch(
+                restore_available, PackageState.AVAILABLE
+            )
+        if changed > 0:
+            self.status_bar.showMessage(
+                tr_plural(
+                    "Cleared queued state for {count} package.",
+                    "Cleared queued state for {count} packages.",
+                    changed,
+                ).format(count=format_number(changed)),
+                4000,
+            )
+
+    def _batch_copy_names(self) -> None:
+        names = [it.payload.name for _idx, it in self._selected_package_rows()]
+        if names:
+            self._copy_to_clipboard("\n".join(names))
+
+    def _expand_dependency_subtree(
+        self, source_index: QModelIndex, max_depth: int = 4
+    ) -> None:
+        """Resolve and visually expand multi-hop dependencies for one tree row."""
+        item: TreeItem | None = source_index.internalPointer()
+        if item is None:
+            return
+        item.is_loading_dependencies = True
+        pindex = QPersistentModelIndex(source_index)
+        self._on_fetch_dependencies_requested(item.name, pindex, max_depth=max_depth)
+        proxy_idx = self.proxy_model.mapFromSource(source_index)
+        if proxy_idx.isValid():
+            self.tree_view.expandRecursively(proxy_idx, max_depth)
+
     def _toggle_queue_selected_row(self):
         environment = _window_host_environment(self)
         if not environment.supports_dnf5_daemon_mutations:
@@ -2015,8 +2374,14 @@ class MainWindow(
             self.status_bar.showMessage(detail, 6000)
             return
         indexes = self.tree_view.selectionModel().selectedRows()
-        if indexes:
+        if not indexes:
+            return
+        if len(indexes) == 1:
             source_idx = self.proxy_model.mapToSource(indexes[0])
+            self.tree_model.toggle_queue_state(source_idx)
+            return
+        for proxy_idx in indexes:
+            source_idx = self.proxy_model.mapToSource(proxy_idx)
             self.tree_model.toggle_queue_state(source_idx)
 
     def _on_inspector_queue_action(self, package: object):
@@ -2094,6 +2459,7 @@ class MainWindow(
 
         # Keep inspector panel action buttons synchronized without discarding loaded tabs
         self._refresh_active_inspector_status()
+        self._sync_batch_selection_bar()
 
     def _on_tree_context_menu(self, position: QPoint):
         proxy_index = self.tree_view.indexAt(position)
@@ -2112,6 +2478,90 @@ class MainWindow(
 
         environment = _window_host_environment(self)
         allows_mutations = environment.supports_dnf5_daemon_mutations
+
+        selected_rows = self._selected_package_rows()
+        if not item.is_dependency and len(selected_rows) > 1:
+            installable = sum(
+                1
+                for _, it in selected_rows
+                if it.payload.state == PackageState.AVAILABLE
+            )
+            upgradable = sum(
+                1
+                for _, it in selected_rows
+                if it.payload.state == PackageState.INSTALLED and it.payload.has_update
+            )
+            removable = sum(
+                1
+                for _, it in selected_rows
+                if it.payload.state == PackageState.INSTALLED
+            )
+            queued = sum(
+                1
+                for _, it in selected_rows
+                if it.payload.state == PackageState.QUEUED_INSTALL
+                or it.payload.state in QUEUED_INSTALLED_STATES
+            )
+            if allows_mutations:
+                if installable > 0:
+                    act_install = QAction(
+                        tr("Queue Install ({count} Selected)").format(
+                            count=format_number(installable)
+                        ),
+                        self,
+                    )
+                    act_install.setIcon(QIcon.fromTheme("list-add"))
+                    act_install.triggered.connect(
+                        lambda: self._batch_queue_packages(PackageState.QUEUED_INSTALL)
+                    )
+                    menu.addAction(act_install)
+                if upgradable > 0:
+                    act_upgrade = QAction(
+                        tr("Queue Upgrade ({count} Selected)").format(
+                            count=format_number(upgradable)
+                        ),
+                        self,
+                    )
+                    act_upgrade.setIcon(QIcon.fromTheme("system-software-update"))
+                    act_upgrade.triggered.connect(
+                        lambda: self._batch_queue_packages(PackageState.QUEUED_UPGRADE)
+                    )
+                    menu.addAction(act_upgrade)
+                if removable > 0:
+                    act_remove = QAction(
+                        tr("Queue Removal ({count} Selected)").format(
+                            count=format_number(removable)
+                        ),
+                        self,
+                    )
+                    act_remove.setIcon(QIcon.fromTheme("list-remove"))
+                    act_remove.triggered.connect(
+                        lambda: self._batch_queue_packages(PackageState.QUEUED_REMOVE)
+                    )
+                    menu.addAction(act_remove)
+                if queued > 0:
+                    act_clear = QAction(
+                        tr("Remove {count} Selected from Queue").format(
+                            count=format_number(queued)
+                        ),
+                        self,
+                    )
+                    act_clear.setIcon(QIcon.fromTheme("edit-undo"))
+                    act_clear.triggered.connect(self._batch_clear_queued)
+                    menu.addAction(act_clear)
+                menu.addSeparator()
+
+            act_copy_many = QAction(
+                tr("Copy {count} Package Names").format(
+                    count=format_number(len(selected_rows))
+                ),
+                self,
+            )
+            act_copy_many.setIcon(QIcon.fromTheme("edit-copy"))
+            act_copy_many.triggered.connect(self._batch_copy_names)
+            menu.addAction(act_copy_many)
+            menu.exec(self.tree_view.viewport().mapToGlobal(position))
+            return
 
         if not item.is_dependency:
             state = item.state
@@ -2213,6 +2663,13 @@ class MainWindow(
                 lambda: self._copy_dependency_chain(source_index)
             )
             menu.addAction(copy_chain_act)
+
+            expand_subtree_act = QAction(tr("Expand Full Dependency Tree"), self)
+            expand_subtree_act.setIcon(theme_icon("view-list-tree", "go-down"))
+            expand_subtree_act.triggered.connect(
+                lambda: self._expand_dependency_subtree(source_index, max_depth=4)
+            )
+            menu.addAction(expand_subtree_act)
 
             menu.addSeparator()
 
@@ -2465,24 +2922,41 @@ class MainWindow(
             self.tree_model.queue_state_changed.emit()
 
     def _copy_dependency_chain(self, source_index: QModelIndex):
-        """Formats the dependency tree of the selected item into plain indented text."""
+        """Formats the loaded multi-hop dependency tree into indented plain text."""
         item: TreeItem | None = source_index.internalPointer()
         if not item:
             return
 
         lines: list[str] = [f"{item.name} {item.version}"]
-        for child in item.child_items:
-            req_note = (
-                " ("
-                + tr("requires {requirement}").format(
-                    requirement=child.payload.raw_requirement
-                )
-                + ")"
-                if isinstance(child.payload, DependencyNode)
-                else ""
-            )
-            lines.append(f"  └── {child.name} [{child.version}]{req_note}")
 
+        def _append_children(parent_item: TreeItem, prefix: str) -> None:
+            children = parent_item.child_items
+            for idx, child in enumerate(children):
+                is_last = idx == len(children) - 1
+                branch = "└── " if is_last else "├── "
+                req_note = (
+                    " ("
+                    + tr("requires {requirement}").format(
+                        requirement=child.payload.raw_requirement
+                    )
+                    + ")"
+                    if isinstance(child.payload, DependencyNode)
+                    else ""
+                )
+                cycle_note = (
+                    f" [{tr('Cycle')}]"
+                    if isinstance(child.payload, DependencyNode)
+                    and child.payload.is_cycle
+                    else ""
+                )
+                lines.append(
+                    f"{prefix}{branch}{child.name} [{child.version}]{req_note}{cycle_note}"
+                )
+                if child.child_items:
+                    next_prefix = prefix + ("    " if is_last else "│   ")
+                    _append_children(child, next_prefix)
+
+        _append_children(item, "  ")
         self._copy_to_clipboard("\n".join(lines))
 
     def _show_clipboard_status(self, text: str) -> None:
@@ -2591,6 +3065,7 @@ class MainWindow(
             self._tray_action_quit.setText(tr("Quit"))
         _refresh_window_empty_state(self)
         self._refresh_active_inspector_status()
+        self._sync_batch_selection_bar()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -2773,6 +3248,7 @@ __all__ = (
     "MainWindow",
     "OfflineStatusQueryWorker",
     "OfflineUpdateBanner",
+    "PackageCapabilitiesWorker",
     "PackageChangelogWorker",
     "PackageFilesWorker",
     "PackageScriptletsWorker",

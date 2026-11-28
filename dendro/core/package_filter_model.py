@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -75,6 +76,28 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
         # Splitting once per query avoids allocating/parsing the same tokens for
         # every visible tree row during filtering.
         self._search_tokens: tuple[SearchToken, ...] = ()
+        # Remote whatprovides/whatrequires lookups can match files or virtual
+        # capabilities absent from cached summaries; keep authoritative remote
+        # query hits visible for their query.
+        self._remote_query_matches: dict[str, set[str]] = {}
+
+    def record_remote_query_matches(
+        self, query: str, packages: list[PackageInfo] | tuple[PackageInfo, ...]
+    ) -> None:
+        """Remember ``name_arch`` keys matched remotely by ``query``."""
+        norm = query.strip().casefold()
+        if not norm:
+            return
+        matched = {pkg.name_arch for pkg in packages if pkg.name_arch}
+        if not matched:
+            return
+        scoped = self._begin_row_filter_change()
+        existing = self._remote_query_matches.setdefault(norm, set())
+        existing.update(matched)
+        self._end_row_filter_change(scoped)
+
+    def clear_remote_query_matches(self) -> None:
+        self._remote_query_matches.clear()
 
     @property
     def category_filter(self) -> str:
@@ -187,6 +210,49 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
             # let the normal invalid-filter path show no matches instead of
             # allowing an input event to raise from the GUI thread.
             return None
+
+    def _matches_capability_filter(
+        self, root_pkg: PackageInfo, val_lower: str, *, kind: str
+    ) -> bool:
+        """Match local/cached capabilities or authoritative remote query hits."""
+        if not val_lower:
+            return False
+
+        norm_query = self._search_term.strip().casefold()
+        remote_hits = self._remote_query_matches.get(norm_query)
+        if remote_hits and root_pkg.name_arch in remote_hits:
+            return True
+
+        # Also support single-token keys keyed by ``kind:value`` or normalized spec
+        keyed_hits = self._remote_query_matches.get(f"{kind}:{val_lower}")
+        if keyed_hits and root_pkg.name_arch in keyed_hits:
+            return True
+
+        use_glob = "*" in val_lower or "?" in val_lower
+
+        def _entry_matches(entry: str) -> bool:
+            low = entry.strip().casefold()
+            if not low:
+                return False
+            if use_glob:
+                return fnmatch.fnmatchcase(low, val_lower) or fnmatch.fnmatchcase(
+                    low.split(" ", 1)[0], val_lower
+                )
+            return val_lower in low
+
+        if kind == "provides":
+            if _entry_matches(root_pkg.name):
+                return True
+            if any(_entry_matches(cap) for cap in root_pkg.provides):
+                return True
+            return any(_entry_matches(f.path) for f in root_pkg.files)
+
+        if kind == "requires":
+            if any(_entry_matches(cap) for cap in root_pkg.requires):
+                return True
+            return any(_entry_matches(cap) for cap in root_pkg.requires_pre)
+
+        return False
 
     def _matches_search(self, item: TreeItem, root_pkg: PackageInfo) -> bool:
         if not self._search_term:
@@ -432,6 +498,18 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                     norm_target = _SEVERITY_FILTER_ALIASES.get(val_lower, val_lower)
                     norm_pkg_sev = _SEVERITY_FILTER_ALIASES.get(pkg_sev, pkg_sev)
                     if norm_pkg_sev != norm_target:
+                        return False
+
+                elif key in ("provides", "whatprovides"):
+                    if not self._matches_capability_filter(
+                        root_pkg, val_lower, kind="provides"
+                    ):
+                        return False
+
+                elif key == "whatrequires":
+                    if not self._matches_capability_filter(
+                        root_pkg, val_lower, kind="requires"
+                    ):
                         return False
                 else:
                     return False

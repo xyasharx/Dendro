@@ -129,6 +129,7 @@ from dendro.core.dnf5daemon_types import (
     format_byte_size,
 )
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.package_types import PackageCapabilities
 from dendro.core.settings import get_app_settings
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
@@ -1476,6 +1477,17 @@ class Dnf5DaemonClient:
         with_filenames: bool = True,
         with_binaries: bool = True,
         icase: bool = True,
+        whatprovides: Sequence[str] = (),
+        whatrequires: Sequence[str] = (),
+        whatdepends: Sequence[str] = (),
+        whatrecommends: Sequence[str] = (),
+        whatsuggests: Sequence[str] = (),
+        whatenhances: Sequence[str] = (),
+        whatsupplements: Sequence[str] = (),
+        whatobsoletes: Sequence[str] = (),
+        whatconflicts: Sequence[str] = (),
+        repo: Sequence[str] = (),
+        arch: Sequence[str] = (),
         load_system_repo: bool = True,
         load_available_repos: bool = False,
         optional_metadata_types: Sequence[str] = (),
@@ -1497,6 +1509,22 @@ class Dnf5DaemonClient:
         }
         if patterns:
             options["patterns"] = tuple(patterns)
+        for option_name, values in (
+            ("whatprovides", whatprovides),
+            ("whatrequires", whatrequires),
+            ("whatdepends", whatdepends),
+            ("whatrecommends", whatrecommends),
+            ("whatsuggests", whatsuggests),
+            ("whatenhances", whatenhances),
+            ("whatsupplements", whatsupplements),
+            ("whatobsoletes", whatobsoletes),
+            ("whatconflicts", whatconflicts),
+            ("repo", repo),
+            ("arch", arch),
+        ):
+            cleaned = tuple(str(v).strip() for v in values if str(v).strip())
+            if cleaned:
+                options[option_name] = cleaned
         if package_attrs:
             options["package_attrs"] = tuple(package_attrs)
         if latest_limit is not None:
@@ -1509,6 +1537,171 @@ class Dnf5DaemonClient:
             load_system_repo=load_system_repo,
             load_available_repos=load_available_repos,
             optional_metadata_types=optional_metadata_types,
+        )
+
+    def query_package_capabilities(
+        self,
+        package_name: str,
+        *,
+        arch: str = "",
+        epoch: str = "",
+        version: str = "",
+        release: str = "",
+        repo_id: str = "",
+        scope: str = "available",
+        cancel_event: threading.Event | None = None,
+    ) -> PackageCapabilities:
+        """Query structured RPM capabilities for one package via ``Rpm.list_fd``."""
+        name_clean = str(package_name or "").strip()
+        if not name_clean:
+            raise Dnf5DaemonValidationError(
+                "Invalid package name",
+                "Package name is required to query capabilities.",
+            )
+        arch_clean = str(arch or "").strip()
+        pattern = f"{name_clean}.{arch_clean}" if arch_clean else name_clean
+        normalized_scope = scope.strip().lower()
+        if normalized_scope not in {"all", "installed", "available"}:
+            normalized_scope = "available"
+        load_system = normalized_scope in {"all", "installed"}
+        load_available = normalized_scope in {"all", "available"}
+
+        extra_kwargs: dict[str, Any] = {}
+        repo_clean = str(repo_id or "").strip()
+        if (
+            repo_clean
+            and normalized_scope != "installed"
+            and repo_clean
+            not in {
+                "Repositories",
+                "Fedora Project",
+                "Fedora / Red Hat",
+                "RPM Fusion",
+                "Fedora COPR",
+                "Third-Party / Local",
+                "@System",
+            }
+        ):
+            extra_kwargs["repo"] = (repo_clean,)
+
+        records = self.list_packages_fd(
+            scope=normalized_scope,
+            patterns=(pattern,),
+            package_attrs=(
+                "name",
+                "epoch",
+                "version",
+                "release",
+                "arch",
+                "repo_id",
+                "provides",
+                "requires",
+                "requires_pre",
+                "recommends",
+                "suggests",
+                "enhances",
+                "supplements",
+                "conflicts",
+                "obsoletes",
+            ),
+            latest_limit=1 if not (version and release) else None,
+            with_src=False,
+            with_nevra=True,
+            with_provides=False,
+            with_filenames=False,
+            with_binaries=False,
+            icase=False,
+            load_system_repo=load_system,
+            load_available_repos=load_available,
+            cancel_event=cancel_event,
+            **extra_kwargs,
+        )
+        if not records and extra_kwargs:
+            records = self.list_packages_fd(
+                scope=normalized_scope,
+                patterns=(pattern,),
+                package_attrs=(
+                    "name",
+                    "epoch",
+                    "version",
+                    "release",
+                    "arch",
+                    "repo_id",
+                    "provides",
+                    "requires",
+                    "requires_pre",
+                    "recommends",
+                    "suggests",
+                    "enhances",
+                    "supplements",
+                    "conflicts",
+                    "obsoletes",
+                ),
+                latest_limit=1 if not (version and release) else None,
+                with_src=False,
+                with_nevra=True,
+                with_provides=False,
+                with_filenames=False,
+                with_binaries=False,
+                icase=False,
+                load_system_repo=load_system,
+                load_available_repos=load_available,
+                cancel_event=cancel_event,
+            )
+        if not records:
+            raise Dnf5DaemonCallError(
+                "Package capabilities unavailable",
+                f"No metadata record matched '{pattern}' in enabled DNF5 repositories.",
+            )
+
+        selected: Mapping[str, Any] = records[0]
+        target_epoch = str(epoch or "").strip()
+        if target_epoch in {"", "(none)"}:
+            target_epoch = "0"
+        target_version = str(version or "").strip()
+        target_release = str(release or "").strip()
+        for candidate in records:
+            if str(candidate.get("name") or "").strip() != name_clean:
+                continue
+            if arch_clean and str(candidate.get("arch") or "").strip() != arch_clean:
+                continue
+            cand_epoch = str(candidate.get("epoch") or "").strip() or "0"
+            cand_ver = str(candidate.get("version") or "").strip()
+            cand_rel = str(candidate.get("release") or "").strip()
+            if target_version and target_release:
+                if (
+                    cand_ver == target_version
+                    and cand_rel == target_release
+                    and cand_epoch == target_epoch
+                ):
+                    selected = candidate
+                    break
+            else:
+                selected = candidate
+                break
+
+        def _cap_list(field: str) -> tuple[str, ...]:
+            raw_val = selected.get(field, ())
+            if isinstance(raw_val, str):
+                return tuple(
+                    line.strip() for line in raw_val.splitlines() if line.strip()
+                )
+            if isinstance(raw_val, Sequence) and not isinstance(
+                raw_val, (bytes, bytearray)
+            ):
+                return tuple(str(item).strip() for item in raw_val if str(item).strip())
+            return ()
+
+        return PackageCapabilities.from_sequences(
+            provides=_cap_list("provides"),
+            requires=_cap_list("requires"),
+            requires_pre=_cap_list("requires_pre"),
+            recommends=_cap_list("recommends"),
+            suggests=_cap_list("suggests"),
+            enhances=_cap_list("enhances"),
+            supplements=_cap_list("supplements"),
+            conflicts=_cap_list("conflicts"),
+            obsoletes=_cap_list("obsoletes"),
         )
 
     def list_groups(

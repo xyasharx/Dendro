@@ -358,6 +358,13 @@ class _RemotePackageRecord:
     url: str = ""
     provides: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
+    requires_pre: tuple[str, ...] = ()
+    recommends: tuple[str, ...] = ()
+    suggests: tuple[str, ...] = ()
+    enhances: tuple[str, ...] = ()
+    supplements: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    obsoletes: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
 
 
@@ -612,6 +619,27 @@ def _parse_remote_fd_records(
         requires = _parse_remote_list_field(
             raw.get("requires", ()), field_name="requires"
         )
+        requires_pre = _parse_remote_list_field(
+            raw.get("requires_pre", ()), field_name="requires_pre"
+        )
+        recommends = _parse_remote_list_field(
+            raw.get("recommends", ()), field_name="recommends"
+        )
+        suggests = _parse_remote_list_field(
+            raw.get("suggests", ()), field_name="suggests"
+        )
+        enhances = _parse_remote_list_field(
+            raw.get("enhances", ()), field_name="enhances"
+        )
+        supplements = _parse_remote_list_field(
+            raw.get("supplements", ()), field_name="supplements"
+        )
+        conflicts = _parse_remote_list_field(
+            raw.get("conflicts", ()), field_name="conflicts"
+        )
+        obsoletes = _parse_remote_list_field(
+            raw.get("obsoletes", ()), field_name="obsoletes"
+        )
         files = _parse_remote_list_field(raw.get("files", ()), field_name="files")
 
         records.append(
@@ -634,6 +662,13 @@ def _parse_remote_fd_records(
                 url=str(raw.get("url") or "").strip(),
                 provides=provides,
                 requires=requires,
+                requires_pre=requires_pre,
+                recommends=recommends,
+                suggests=suggests,
+                enhances=enhances,
+                supplements=supplements,
+                conflicts=conflicts,
+                obsoletes=obsoletes,
                 files=files,
             )
         )

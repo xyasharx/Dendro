@@ -18,9 +18,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from dendro.core.backend import LocalRpmInspectionResult
+from dendro.core.backend import LocalRpmInspectionResult, RpmSignatureState
 from dendro.core.host_environment import HostEnvironment
-from dendro.core.i18n import tr
+from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.taxonomy import category_label, classification_evidence_label
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
@@ -65,7 +65,7 @@ class LocalRpmInstallDialog(QDialog):
             else HostEnvironment.traditional()
         )
         self._refresh_window_title()
-        self.resize(620, 400)
+        self.resize(640, 470)
         self._init_ui()
         apply_labelled_fonts(self)
 
@@ -144,6 +144,39 @@ class LocalRpmInstallDialog(QDialog):
         status_box.setWordWrap(True)
         layout.addWidget(status_box)
 
+        sig_report = getattr(self.inspection_result, "signature_report", None)
+        if sig_report is not None:
+            sig_tone = "neutral"
+            if sig_report.state == RpmSignatureState.TRUSTED:
+                sig_tone = "verified"
+            elif sig_report.state == RpmSignatureState.UNTRUSTED_OR_MISSING_KEY:
+                sig_tone = "warning"
+            elif sig_report.state == RpmSignatureState.UNSIGNED:
+                sig_tone = "unsigned"
+            elif sig_report.state == RpmSignatureState.INVALID_OR_TAMPERED:
+                sig_tone = "error"
+
+            esc_sig = html.escape(sig_report.summary, quote=True)
+            self.signature_notice_label = QLabel(
+                f"<b>{tr('GPG Signature:')}</b> {esc_sig}"
+            )
+            self.signature_notice_label.setObjectName("LocalRpmSignatureNotice")
+            self.signature_notice_label.setProperty("sigTone", sig_tone)
+            self.signature_notice_label.setTextFormat(Qt.TextFormat.RichText)
+            self.signature_notice_label.setWordWrap(True)
+            tooltip_parts: list[str] = []
+            if sig_report.key_ids:
+                tooltip_parts.append(
+                    tr("Signing Keys: {keys}").format(
+                        keys=", ".join(sig_report.key_ids)
+                    )
+                )
+            if sig_report.details:
+                tooltip_parts.extend(sig_report.details)
+            if tooltip_parts:
+                self.signature_notice_label.setToolTip("\n".join(tooltip_parts))
+            layout.addWidget(self.signature_notice_label)
+
         # Package Details Grid
         grid = QGridLayout()
         grid.setSpacing(6)
@@ -187,9 +220,28 @@ class LocalRpmInstallDialog(QDialog):
         grid.addWidget(path_lbl, 3, 1, 1, 3)
         layout.addLayout(grid)
 
+        req_title_row = QHBoxLayout()
         req_title = QLabel(tr("Package Dependencies (Requirements):"))
         req_title.setObjectName("SectionHeadingLabel")
-        layout.addWidget(req_title)
+        req_title_row.addWidget(req_title, stretch=1)
+        caps = getattr(self.inspection_result, "capabilities", None)
+        provides_count = (
+            len(caps.provides)
+            if caps is not None
+            else len(getattr(self.inspection_result, "provides", ()) or ())
+        )
+        if provides_count > 0:
+            self.provides_count_label = QLabel(
+                tr_plural(
+                    "Provides {count} capability",
+                    "Provides {count} capabilities",
+                    provides_count,
+                ).format(count=format_number(provides_count))
+            )
+            self.provides_count_label.setObjectName("InspectorPackagerLabel")
+            self.provides_count_label.setTextFormat(Qt.TextFormat.PlainText)
+            req_title_row.addWidget(self.provides_count_label)
+        layout.addLayout(req_title_row)
 
         self.req_box = QTextEdit()
         self.req_box.setObjectName("LocalRpmReqBox")

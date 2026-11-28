@@ -23,6 +23,7 @@ from PyQt6.QtCore import (
     pyqtSlot,
 )
 from PyQt6.QtGui import (
+    QAction,
     QColor,
     QFont,
     QFontMetrics,
@@ -40,8 +41,10 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -50,6 +53,8 @@ from PyQt6.QtWidgets import (
     QTabWidget,
     QTextBrowser,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -57,6 +62,7 @@ from PyQt6.QtWidgets import (
 from dendro.core.backend import (
     DependencyNode,
     FileVerificationResult,
+    PackageCapabilities,
     PackageChangelogEntry,
     PackageFileInfo,
     PackageInfo,
@@ -117,6 +123,18 @@ _STATS_CARD_MESSAGES: Final[tuple[str, ...]] = (
     "Type",
     "Installed",
     "Status",
+)
+
+_CAPABILITY_SECTIONS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("provides", "Provides", "whatrequires"),
+    ("requires", "Requires", "provides"),
+    ("requires_pre", "Pre-Requires", "provides"),
+    ("recommends", "Recommends", "provides"),
+    ("suggests", "Suggests", "provides"),
+    ("supplements", "Supplements", "provides"),
+    ("enhances", "Enhances", "provides"),
+    ("conflicts", "Conflicts", "provides"),
+    ("obsoletes", "Obsoletes", "provides"),
 )
 
 
@@ -470,6 +488,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
     reinstall_requested = pyqtSignal(object)
     history_requested = pyqtSignal(str)
     package_navigate_requested = pyqtSignal(str)
+    capabilities_requested = pyqtSignal(object)
+    filter_query_requested = pyqtSignal(str)
     reverse_deps_requested = pyqtSignal(str)
     file_inspection_requested = pyqtSignal(str)
     file_verification_requested = pyqtSignal(str)
@@ -493,6 +513,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._all_files: list[PackageFileInfo] = []
         self._files_loaded: bool = False
         self._files_requested: bool = False
+        self._capabilities_requested: bool = False
+        self._current_capabilities: PackageCapabilities | None = None
         self._reverse_deps_requested: bool = False
         self._changelog_requested: bool = False
         self._scriptlets_requested: bool = False
@@ -1032,7 +1054,13 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._tab_titles.append("Overview")
         self.tabs.addTab(self.tab_overview, tr("Overview"))
 
-        # Tab 2: Files Manifest & Verification
+        # Tab 2: RPM Capabilities (Provides, Requires, Weak Deps, Conflicts)
+        self.tab_capabilities = QWidget()
+        self._init_capabilities_tab()
+        self._tab_titles.append("Capabilities")
+        self.tabs.addTab(self.tab_capabilities, tr("Capabilities"))
+
+        # Tab 3: Files Manifest & Verification
         self.tab_files = QWidget()
         self._init_files_tab()
         self._tab_titles.append("Files")
@@ -1466,6 +1494,11 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             tr("View DNF transaction history affecting this package")
         )
         self.tabs.setAccessibleName(tr("Package inspector sections"))
+        self.capabilities_search_input.setAccessibleName(tr("Filter capabilities"))
+        self.capabilities_search_input.setPlaceholderText(
+            tr("Filter capabilities (libssl, python3, /usr/bin/...)")
+        )
+        self.capabilities_tree.setAccessibleName(tr("RPM capabilities"))
         self.file_search_input.setAccessibleName(tr("Filter installed files"))
         self.file_search_input.setPlaceholderText(
             tr("Filter installed files (/bin, /etc, ...)")
@@ -1530,6 +1563,16 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                     self._render_changelog()
                 if self._current_scriptlets is not None:
                     self._render_scriptlets(self._current_scriptlets)
+            if self._current_capabilities is not None:
+                self._populate_capabilities_tree(self._current_capabilities)
+            elif self._capabilities_requested:
+                self.capabilities_status_label.setText(
+                    tr("Loading package capabilities…")
+                )
+            else:
+                self.capabilities_status_label.setText(
+                    tr("Provides, requires & weak dependencies")
+                )
         else:
             self.clear()
         self._sync_metadata_toggle_ui()
@@ -1542,6 +1585,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._all_files = []
         self._files_loaded = False
         self._files_requested = False
+        self._capabilities_requested = False
+        self._current_capabilities = None
         self._reverse_deps_requested = False
         self._changelog_requested = False
         self._scriptlets_requested = False
@@ -1549,6 +1594,18 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._current_scriptlets = None
         self._last_verification = None
         self._current_reverse_deps = None
+
+        self.capabilities_tree.clear()
+        self.capabilities_search_input.clear()
+        self.capabilities_search_input.setEnabled(False)
+        self.capabilities_status_label.setText(
+            tr("Provides, requires & weak dependencies")
+        )
+        self.capabilities_status_label.setStyleSheet("")
+        self.capabilities_status_label.setToolTip("")
+        self.capabilities_empty_label.setText(
+            tr("Select a package to inspect capabilities.")
+        )
 
         self.pkg_name_label.setText(tr("Package Details"))
         self.summary_label.setText(tr("Select a package to inspect full metadata."))
@@ -1616,6 +1673,232 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             history_btn.setFixedSize(side, side)
             icon_side = max(14, side - 10)
             history_btn.setIconSize(QSize(icon_side, icon_side))
+
+    def _init_capabilities_tab(self):
+        layout = QVBoxLayout(self.tab_capabilities)
+        layout.setContentsMargins(0, 4, 0, 2)
+        layout.setSpacing(8)
+
+        self.capabilities_status_label = QLabel(
+            tr("Provides, requires & weak dependencies")
+        )
+        self.capabilities_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.capabilities_status_label.setWordWrap(True)
+        layout.addWidget(self.capabilities_status_label)
+
+        self.capabilities_search_input = QLineEdit()
+        self.capabilities_search_input.setObjectName("InspectorCapabilityFilterInput")
+        self.capabilities_search_input.setAccessibleName(tr("Filter capabilities"))
+        self.capabilities_search_input.setPlaceholderText(
+            tr("Filter capabilities (libssl, python3, /usr/bin/...)")
+        )
+        self.capabilities_search_input.setClearButtonEnabled(True)
+        self.capabilities_search_input.setEnabled(False)
+        self.capabilities_search_input.textChanged.connect(
+            self._filter_capabilities_tree
+        )
+        layout.addWidget(self.capabilities_search_input)
+
+        self.capabilities_tree = QTreeWidget()
+        self.capabilities_tree.setObjectName("InspectorCapabilitiesTree")
+        self.capabilities_tree.setAccessibleName(tr("RPM capabilities"))
+        self.capabilities_tree.setHeaderHidden(True)
+        self.capabilities_tree.setUniformRowHeights(True)
+        self.capabilities_tree.setRootIsDecorated(True)
+        self.capabilities_tree.setIndentation(18)
+        self.capabilities_tree.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.capabilities_tree.itemActivated.connect(self._on_capability_item_activated)
+        self.capabilities_tree.customContextMenuRequested.connect(
+            self._on_capabilities_context_menu
+        )
+
+        caps_container = QWidget()
+        caps_stack = QVBoxLayout(caps_container)
+        caps_stack.setContentsMargins(0, 0, 0, 0)
+        caps_stack.setSpacing(0)
+        caps_stack.addWidget(self.capabilities_tree, stretch=1)
+
+        self.capabilities_empty_label = QLabel(
+            tr("Select a package to inspect capabilities.")
+        )
+        self.capabilities_empty_label.setProperty(
+            "messageId", "Select a package to inspect capabilities."
+        )
+        self.capabilities_empty_label.setObjectName("InspectorEmptyState")
+        self.capabilities_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.capabilities_empty_label.setWordWrap(True)
+        caps_stack.addWidget(self.capabilities_empty_label, stretch=1)
+
+        layout.addWidget(caps_container, stretch=1)
+
+    @staticmethod
+    def _capability_filter_target(entry: str) -> str:
+        """Extract the capability token before any version comparator."""
+        clean = (entry or "").strip()
+        if not clean:
+            return ""
+        for sep in (" >= ", " <= ", " == ", " = ", " > ", " < "):
+            if sep in clean:
+                return clean.split(sep, 1)[0].strip()
+        return clean
+
+    def _populate_capabilities_tree(self, caps: PackageCapabilities) -> None:
+        self.capabilities_tree.clear()
+        total_entries = 0
+        for attr_name, label, default_filter_key in _CAPABILITY_SECTIONS:
+            entries = getattr(caps, attr_name, ()) or ()
+            if not entries:
+                continue
+            section_title = tr(label)
+            group_item = QTreeWidgetItem(
+                [f"{section_title} ({format_number(len(entries))})"]
+            )
+            group_font = group_item.font(0)
+            group_font.setWeight(QFont.Weight.DemiBold)
+            group_item.setFont(0, group_font)
+            group_item.setFlags(group_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            for entry in entries:
+                child = QTreeWidgetItem([entry])
+                child.setFont(0, scaled_fixed_font())
+                child.setToolTip(0, entry)
+                child.setData(
+                    0,
+                    Qt.ItemDataRole.UserRole,
+                    (entry, default_filter_key),
+                )
+                group_item.addChild(child)
+                total_entries += 1
+            self.capabilities_tree.addTopLevelItem(group_item)
+            group_item.setExpanded(attr_name in ("provides", "requires"))
+
+        if total_entries > 0:
+            self.capabilities_status_label.setText(
+                tr_plural(
+                    "Loaded {count} capability entry across {sections} group.",
+                    "Loaded {count} capability entries across {sections} groups.",
+                    total_entries,
+                ).format(
+                    count=format_number(total_entries),
+                    sections=format_number(self.capabilities_tree.topLevelItemCount()),
+                )
+            )
+            self.capabilities_status_label.setStyleSheet("")
+            self.capabilities_search_input.setEnabled(True)
+            self._filter_capabilities_tree(self.capabilities_search_input.text())
+        else:
+            self.capabilities_status_label.setText(
+                tr("No explicit capabilities recorded for this package.")
+            )
+            self.capabilities_status_label.setStyleSheet("")
+            self.capabilities_empty_label.setText(
+                tr("No explicit capabilities recorded for this package.")
+            )
+            self.capabilities_search_input.setEnabled(False)
+        self._sync_empty_states()
+
+    def _filter_capabilities_tree(self, query: str) -> None:
+        term = query.strip().casefold()
+        for top_idx in range(self.capabilities_tree.topLevelItemCount()):
+            group_item = self.capabilities_tree.topLevelItem(top_idx)
+            if group_item is None:
+                continue
+            visible_children = 0
+            for child_idx in range(group_item.childCount()):
+                child = group_item.child(child_idx)
+                if child is None:
+                    continue
+                matches = not term or term in child.text(0).casefold()
+                child.setHidden(not matches)
+                if matches:
+                    visible_children += 1
+            group_item.setHidden(visible_children == 0)
+            if term and visible_children > 0:
+                group_item.setExpanded(True)
+
+    def _on_capability_item_activated(self, item: QTreeWidgetItem, _col: int) -> None:
+        payload = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(payload, tuple) or len(payload) != 2:
+            return
+        entry, filter_key = payload
+        target = self._capability_filter_target(entry)
+        if target:
+            self.filter_query_requested.emit(f"{filter_key}:{target}")
+
+    def _on_capabilities_context_menu(self, position) -> None:
+        item = self.capabilities_tree.itemAt(position)
+        if item is None:
+            return
+        payload = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(payload, tuple) or len(payload) != 2:
+            return
+        entry, _filter_key = payload
+        target = self._capability_filter_target(entry)
+        if not target:
+            return
+        menu = QMenu(self)
+        act_provides = QAction(
+            tr("Find Packages Providing '{target}'").format(target=target), self
+        )
+        act_provides.triggered.connect(
+            lambda: self.filter_query_requested.emit(f"whatprovides:{target}")
+        )
+        menu.addAction(act_provides)
+
+        act_requires = QAction(
+            tr("Find Packages Requiring '{target}'").format(target=target), self
+        )
+        act_requires.triggered.connect(
+            lambda: self.filter_query_requested.emit(f"whatrequires:{target}")
+        )
+        menu.addAction(act_requires)
+
+        menu.addSeparator()
+        act_copy = QAction(tr("Copy Capability"), self)
+        act_copy.triggered.connect(lambda: self._copy_capability_text(entry))
+        menu.addAction(act_copy)
+        menu.exec(self.capabilities_tree.viewport().mapToGlobal(position))
+
+    def _copy_capability_text(self, text: str) -> None:
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self.text_copied.emit(text)
+
+    @pyqtSlot(str, object)
+    def set_package_capabilities(self, pkg_name: str, capabilities: Any) -> None:
+        """Render resolved RPM provides/requires/weak-dependency capabilities."""
+        if not self._current_package or self._current_package.name != pkg_name:
+            return
+        if not isinstance(capabilities, PackageCapabilities):
+            return
+        self._capabilities_requested = True
+        self._current_capabilities = capabilities
+        self._populate_capabilities_tree(capabilities)
+
+    @pyqtSlot(str, str)
+    def set_package_capabilities_error(self, pkg_name: str, detail: str) -> None:
+        """Surface capability lookup failure without claiming zero capabilities."""
+        if not self._current_package or self._current_package.name != pkg_name:
+            return
+        self._capabilities_requested = True
+        pal = get_delegate_palette(self._current_theme)
+        self.capabilities_status_label.setText(
+            tr("Could not inspect package capabilities.")
+        )
+        style_text(
+            self.capabilities_status_label,
+            delta=DETAIL_PT_DELTA,
+            bold=True,
+            color=pal["badge_fg_missing"].name(),
+        )
+        self.capabilities_status_label.setToolTip(detail)
+        if self.capabilities_tree.topLevelItemCount() == 0:
+            self.capabilities_empty_label.setText(
+                tr("Capability information could not be loaded.")
+            )
+        self._sync_empty_states()
 
     def _init_reverse_tab(self):
         layout = QVBoxLayout(self.tab_reverse)
@@ -1743,6 +2026,11 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self.reverse_list.setVisible(not reverse_empty)
         self.reverse_empty_label.setVisible(reverse_empty)
 
+        if hasattr(self, "capabilities_tree"):
+            caps_empty = self.capabilities_tree.topLevelItemCount() == 0
+            self.capabilities_tree.setVisible(not caps_empty)
+            self.capabilities_empty_label.setVisible(caps_empty)
+
     @staticmethod
     def _placeholder_document(message: str, colour: QColor) -> str:
         """Render a centred, muted message for an empty content surface."""
@@ -1794,6 +2082,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self._render_changelog()
         if self._current_scriptlets is not None:
             self._render_scriptlets(self._current_scriptlets)
+        if self._current_capabilities is not None:
+            self._populate_capabilities_tree(self._current_capabilities)
 
     def refresh_package_status(self, pkg: PackageInfo) -> None:
         """Refresh dynamic status, safety, provenance, and queue controls in place."""
@@ -2074,12 +2364,20 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._all_files = []
         self._files_loaded = False
         self._files_requested = False
+        self._capabilities_requested = False
+        self._current_capabilities = None
         self._reverse_deps_requested = False
         self._changelog_requested = False
         self._scriptlets_requested = False
         self.files_model.clear()
         self.file_search_input.clear()
         self.files_status_label.setToolTip("")
+        self.capabilities_tree.clear()
+        self.capabilities_search_input.clear()
+        self.capabilities_search_input.setEnabled(False)
+        self.capabilities_status_label.setStyleSheet("")
+        self.capabilities_status_label.setToolTip("")
+        self.capabilities_empty_label.setText(tr("Loading package capabilities…"))
         self.reverse_list.clear()
         self.reverse_empty_label.setText(tr("No reverse dependencies reported yet."))
         self.rev_status_label.setStyleSheet("")
@@ -2088,12 +2386,35 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._current_changelog_entries = []
         self._current_scriptlets = None
         self._current_reverse_deps = None
-        # Both surfaces are now empty, so the empty states are accurate.
-        self._sync_empty_states()
+
+        cached_caps = PackageCapabilities(
+            provides=list(pkg.provides),
+            requires=list(pkg.requires),
+            requires_pre=list(pkg.requires_pre),
+            recommends=list(pkg.recommends),
+            suggests=list(pkg.suggests),
+            supplements=list(pkg.supplements),
+            enhances=list(pkg.enhances),
+            conflicts=list(pkg.conflicts),
+            obsoletes=list(pkg.obsoletes),
+        )
+        if not cached_caps.is_empty:
+            self._current_capabilities = cached_caps
+            self._populate_capabilities_tree(cached_caps)
+        else:
+            self.capabilities_status_label.setText(
+                tr("Provides, requires & weak dependencies")
+            )
+            self._sync_empty_states()
 
         if not installed_for_inspection:
             self._apply_unavailable_inspection_state()
+            if self.tabs.currentWidget() is self.tab_capabilities:
+                self._query_debounce_timer.start()
             return
+
+        if cached_caps.is_empty:
+            self.capabilities_status_label.setText(tr("Loading package capabilities…"))
 
         self.files_status_label.setText(tr("Loading installed file manifest…"))
         self.files_status_label.setStyleSheet("")
@@ -2128,10 +2449,37 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
     def _dispatch_active_tab_query(self) -> None:
         """Emit only the RPM/DB worker needed by the currently visible tab."""
         pkg = self._current_package
-        if pkg is None or pkg.state not in _INSTALLED_INSPECTION_STATES:
+        if pkg is None:
             return
 
         current_tab = self.tabs.currentWidget()
+        if current_tab is self.tab_capabilities and not self._capabilities_requested:
+            has_extended = any(
+                (
+                    pkg.requires_pre,
+                    pkg.recommends,
+                    pkg.suggests,
+                    pkg.supplements,
+                    pkg.enhances,
+                    pkg.conflicts,
+                    pkg.obsoletes,
+                )
+            )
+            if pkg.state in _INSTALLED_INSPECTION_STATES or (
+                not has_extended and (not pkg.provides and not pkg.requires)
+            ):
+                self._capabilities_requested = True
+                if self.capabilities_tree.topLevelItemCount() == 0:
+                    self.capabilities_status_label.setText(
+                        tr("Loading package capabilities…")
+                    )
+                    self.capabilities_status_label.setStyleSheet("")
+                self.capabilities_requested.emit(pkg)
+            return
+
+        if pkg.state not in _INSTALLED_INSPECTION_STATES:
+            return
+
         if current_tab is self.tab_files and not self._files_requested:
             self._files_requested = True
             self.files_status_label.setText(tr("Loading installed file manifest…"))

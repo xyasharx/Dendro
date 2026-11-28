@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
 from dendro.core.backend import RepoInfo
 from dendro.core.dnf5daemon import Dnf5DaemonError, DnfRepository
 from dendro.core.i18n import format_number, tr, tr_plural
-from dendro.core.repository_addition import validate_repository_configuration_url
+from dendro.core.repository_addition import resolve_repository_input
 from dendro.core.repository_deletion import (
     can_delete_repository_file,
     is_package_owned_repository_file,
@@ -114,9 +114,9 @@ class RepoManagerDialog(QDialog):
         self.capability_label = QLabel(
             tr(
                 "Repository enable/disable uses Fedora's DNF5 daemon. To add a repository, provide a direct HTTPS "
-                ".repo configuration address; Dendro downloads it as your user account, validates it, and asks its "
-                "fixed Polkit helper to create one new configuration file. Direct COPR repository-file addresses "
-                "work here."
+                ".repo configuration address or a Fedora COPR shorthand (copr:owner/project or owner/project); "
+                "Dendro downloads it as your user account, validates it, and asks its fixed Polkit helper to create "
+                "one new configuration file."
             )
         )
         self.capability_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -130,7 +130,7 @@ class RepoManagerDialog(QDialog):
         add_layout.setContentsMargins(10, 8, 10, 8)
         add_layout.setSpacing(5)
         self.add_label = QLabel(
-            tr("Add direct HTTPS repository configuration (.repo) address")
+            tr("Add HTTPS repository URL (.repo) or COPR project (copr:owner/project)")
         )
         self.add_label.setObjectName("SectionHeadingLabel")
         self.add_label.setWordWrap(True)
@@ -144,12 +144,13 @@ class RepoManagerDialog(QDialog):
         self.repo_address_input.setMaxLength(4096)
         self.repo_address_input.setClearButtonEnabled(True)
         self.repo_address_input.setPlaceholderText(
-            tr("https://example.org/path/repository.repo")
+            tr("https://example.org/path/repository.repo or copr:owner/project")
         )
         self.repo_address_input.setToolTip(
             tr(
-                "Use the direct HTTPS URL of a .repo configuration file. Dendro does not run dnf, dnf5, "
-                "or a shell for this action."
+                "Enter a direct HTTPS URL of a .repo file or Fedora COPR shorthand "
+                "(copr:owner/project, owner/project, or @group/project). Dendro does not "
+                "run dnf, dnf5, or a shell for this action."
             )
         )
         self.add_label.setBuddy(self.repo_address_input)
@@ -340,22 +341,23 @@ class RepoManagerDialog(QDialog):
             self.capability_label.setText(
                 tr(
                     "Repository enable/disable uses Fedora's DNF5 daemon. To add a repository, provide a direct HTTPS "
-                    ".repo configuration address; Dendro downloads it as your user account, validates it, and asks its "
-                    "fixed Polkit helper to create one new configuration file. Direct COPR repository-file addresses "
-                    "work here."
+                    ".repo configuration address or a Fedora COPR shorthand (copr:owner/project or owner/project); "
+                    "Dendro downloads it as your user account, validates it, and asks its fixed Polkit helper to create "
+                    "one new configuration file."
                 )
             )
         self.add_label.setText(
-            tr("Add direct HTTPS repository configuration (.repo) address")
+            tr("Add HTTPS repository URL (.repo) or COPR project (copr:owner/project)")
         )
         self.repo_address_input.setAccessibleName(tr("Repository configuration URL"))
         self.repo_address_input.setPlaceholderText(
-            tr("https://example.org/path/repository.repo")
+            tr("https://example.org/path/repository.repo or copr:owner/project")
         )
         self.repo_address_input.setToolTip(
             tr(
-                "Use the direct HTTPS URL of a .repo configuration file. Dendro does not run dnf, dnf5, "
-                "or a shell for this action."
+                "Enter a direct HTTPS URL of a .repo file or Fedora COPR shorthand "
+                "(copr:owner/project, owner/project, or @group/project). Dendro does not "
+                "run dnf, dnf5, or a shell for this action."
             )
         )
         self.btn_add_repo.setText(tr("Add Repo"))
@@ -706,27 +708,47 @@ class RepoManagerDialog(QDialog):
             )
 
     def _on_add_repo_clicked(self) -> None:
-        address = self.repo_address_input.text()
-        if not address.strip():
+        raw_input = self.repo_address_input.text()
+        if not raw_input.strip():
             QMessageBox.information(
                 self,
                 tr("Repository Address Required"),
-                tr("Enter the direct HTTPS URL of a .repo configuration file."),
+                tr(
+                    "Enter a direct HTTPS URL of a .repo configuration file or a Fedora "
+                    "COPR shorthand (copr:owner/project or owner/project)."
+                ),
             )
             return
         try:
-            address = validate_repository_configuration_url(address)
+            address, copr_slug = resolve_repository_input(raw_input)
         except Dnf5DaemonError as error:
             QMessageBox.warning(self, error.title, error.detail)
             return
-        reply = QMessageBox.question(
-            self,
-            tr("Add Repository Configuration"),
-            tr(
+
+        if copr_slug is not None:
+            prompt_text = "\n\n".join(
+                (
+                    tr("Fedora COPR shorthand '{shorthand}' resolved to: {url}").format(
+                        shorthand=copr_slug, url=address
+                    ),
+                    tr(
+                        "Dendro will download the entered configuration as your current user, validate its HTTPS sources and "
+                        "signature policy, then request authorization to create one new .repo file. It will not run dnf, dnf5, "
+                        "or a shell."
+                    ),
+                )
+            )
+        else:
+            prompt_text = tr(
                 "Dendro will download the entered configuration as your current user, validate its HTTPS sources and "
                 "signature policy, then request authorization to create one new .repo file. It will not run dnf, dnf5, "
                 "or a shell."
-            ),
+            )
+
+        reply = QMessageBox.question(
+            self,
+            tr("Add Repository Configuration"),
+            prompt_text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:

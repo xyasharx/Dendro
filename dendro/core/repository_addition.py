@@ -54,6 +54,9 @@ NETWORK_TIMEOUT_SECONDS = 30
 NETWORK_TOTAL_TIMEOUT_SECONDS = 60
 _monotonic = time.monotonic
 _FILENAME_SAFE = re.compile(r"[^a-z0-9._-]+")
+COPR_HOST = "copr.fedorainfracloud.org"
+_COPR_SLUG_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_RELEASEVER_SAFE_PATTERN = re.compile(r"^(?:rawhide|[0-9]+)$")
 
 
 class RepositoryConfigDownloadError(Dnf5DaemonValidationError):
@@ -67,6 +70,178 @@ class DownloadedRepositoryConfiguration:
     source_url: str
     destination_filename: str
     payload: bytes
+
+
+def detect_fedora_releasever(*, os_release_path: str = "/etc/os-release") -> str:
+    """Detect the host Fedora ``releasever`` (e.g. ``'44'`` or ``'rawhide'``)."""
+    fields: dict[str, str] = {}
+    try:
+        with open(os_release_path, encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, raw_val = line.split("=", 1)
+                val = raw_val.strip().strip('"').strip("'")
+                fields[key.strip()] = val
+    except OSError:
+        return ""
+
+    distro_id = fields.get("ID", "").strip().casefold()
+    id_like = {part.strip().casefold() for part in fields.get("ID_LIKE", "").split()}
+    if distro_id and distro_id != "fedora" and "fedora" not in id_like:
+        return ""
+
+    codename = fields.get("VERSION_CODENAME", "").strip().casefold()
+    version_text = fields.get("VERSION", "").strip().casefold()
+    support_ver = fields.get("REDHAT_SUPPORT_PRODUCT_VERSION", "").strip().casefold()
+    if codename == "rawhide" or "rawhide" in version_text or support_ver == "rawhide":
+        return "rawhide"
+
+    version_id = fields.get("VERSION_ID", "").strip().casefold()
+    if _RELEASEVER_SAFE_PATTERN.fullmatch(version_id):
+        return version_id
+    return ""
+
+
+def _parse_copr_slug(spec: str) -> tuple[bool, str, str]:
+    """Parse ``owner/project`` or ``@group/project`` into ``(is_group, owner, project)``."""
+    cleaned = spec.strip()
+    is_group = cleaned.startswith("@")
+    owner_part = cleaned[1:] if is_group else cleaned
+    if "/" not in owner_part:
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR repository reference",
+            "Enter a COPR repository as 'copr:owner/project', 'owner/project', or '@group/project'.",
+        )
+    parts = owner_part.split("/")
+    if len(parts) != 2:
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR repository reference",
+            "COPR repository references must contain exactly one '/' between owner and project.",
+        )
+    owner, project = parts
+    if (
+        ".." in owner
+        or ".." in project
+        or not _COPR_SLUG_SEGMENT_PATTERN.fullmatch(owner)
+        or not _COPR_SLUG_SEGMENT_PATTERN.fullmatch(project)
+    ):
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR repository reference",
+            "COPR owner and project names may only contain letters, digits, '.', '_', and '-'.",
+        )
+    return is_group, owner, project
+
+
+def resolve_copr_shorthand(
+    spec: str,
+    *,
+    releasever: str = "",
+    host: str = COPR_HOST,
+) -> tuple[str, str]:
+    """Expand a COPR shorthand into ``(https_repo_url, canonical_slug)``.
+
+    Matches ``dnf5``'s ``copr_plugin`` repository URL convention for Fedora:
+    - user repo: ``https://<host>/coprs/<owner>/<project>/repo/fedora-<ver>/<owner>-<project>-fedora-<ver>.repo``
+    - group repo (``@group/project``): ``https://<host>/coprs/g/<group>/<project>/repo/fedora-<ver>/group_<group>-<project>-fedora-<ver>.repo``
+    """
+    if not isinstance(spec, str) or not spec.strip():
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR repository reference",
+            "Enter a COPR repository as 'copr:owner/project' or 'owner/project'.",
+        )
+    trimmed = spec.strip()
+    if trimmed != spec or any(
+        ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in trimmed
+    ):
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR repository reference",
+            "COPR repository references cannot contain whitespace or control characters.",
+        )
+
+    lowered = trimmed.casefold()
+    if lowered.startswith("copr:"):
+        body = trimmed[5:]
+        if body.startswith("//"):
+            raise RepositoryConfigDownloadError(
+                "Invalid COPR repository reference",
+                "Use 'copr:owner/project' without '//'.",
+            )
+        # Accept optional host prefix like copr:copr.fedorainfracloud.org/owner/project
+        host_prefix = f"{host.casefold()}/"
+        if body.casefold().startswith(host_prefix):
+            body = body[len(host_prefix) :]
+        slug = body
+    else:
+        slug = trimmed
+
+    is_group, owner, project = _parse_copr_slug(slug)
+    canonical_slug = f"@{owner}/{project}" if is_group else f"{owner}/{project}"
+
+    resolved_releasever = (
+        str(releasever).strip().casefold() if releasever else detect_fedora_releasever()
+    )
+    if not resolved_releasever or not _RELEASEVER_SAFE_PATTERN.fullmatch(
+        resolved_releasever
+    ):
+        raise RepositoryConfigDownloadError(
+            "Could not determine Fedora release version",
+            "Dendro could not detect the Fedora release version from /etc/os-release "
+            "to expand this COPR shorthand. Enter the full https://...repo URL instead.",
+        )
+
+    chroot = f"fedora-{resolved_releasever}"
+    if is_group:
+        url = (
+            f"https://{host}/coprs/g/{owner}/{project}/repo/"
+            f"{chroot}/group_{owner}-{project}-{chroot}.repo"
+        )
+    else:
+        url = (
+            f"https://{host}/coprs/{owner}/{project}/repo/"
+            f"{chroot}/{owner}-{project}-{chroot}.repo"
+        )
+    return validate_repository_configuration_url(url), canonical_slug
+
+
+def resolve_repository_input(
+    value: str,
+    *,
+    releasever: str = "",
+    host: str = COPR_HOST,
+) -> tuple[str, str | None]:
+    """Resolve either a direct HTTPS ``.repo`` URL or a COPR shorthand.
+
+    Returns ``(validated_https_url, copr_slug_or_none)``.
+    """
+    if not isinstance(value, str) or not value:
+        raise RepositoryConfigDownloadError(
+            "Invalid repository address",
+            "Enter a direct HTTPS .repo URL or a COPR shorthand such as copr:owner/project.",
+        )
+    if value != value.strip():
+        raise RepositoryConfigDownloadError(
+            "Invalid repository address",
+            "Repository addresses cannot have leading or trailing whitespace.",
+        )
+    lowered = value.casefold()
+    if "://" in value or lowered.startswith(("http:", "https:", "file:", "ftp:")):
+        return validate_repository_configuration_url(value), None
+
+    if lowered.startswith("copr:") or (
+        "/" in value
+        and "\\" not in value
+        and "?" not in value
+        and "#" not in value
+        and ":" not in value
+    ):
+        resolved_url, slug = resolve_copr_shorthand(
+            value, releasever=releasever, host=host
+        )
+        return resolved_url, slug
+
+    return validate_repository_configuration_url(value), None
 
 
 def validate_repository_configuration_url(value: str) -> str:

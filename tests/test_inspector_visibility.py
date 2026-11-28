@@ -700,7 +700,7 @@ def test_narrow_window_keeps_inspector_header_and_vertical_scrollbar_visible(
         window.resize(1280, 800)
         qtbot.waitUntil(lambda: window.width() == 1280 and window.height() == 800)
         pref = window.inspector_panel.preferred_dock_width()
-        window.main_splitter.setSizes([260, max(480, 1260 - 260 - pref), pref])
+        window.main_splitter.setSizes([220, max(360, 1260 - 220 - pref), pref])
         for _ in range(6):
             app.processEvents()
 

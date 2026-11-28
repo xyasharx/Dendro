@@ -42,6 +42,7 @@ from dendro.core.package_metadata import (
 from dendro.core.package_types import (
     DependencyNode,
     FileVerificationResult,
+    PackageCapabilities,
     PackageChangelogEntry,
     PackageFileInfo,
     PackageInfo,
@@ -63,6 +64,7 @@ from dendro.core.rpm_inspection import (
     _header_matches_package,
     _rpm_query_target,
     create_rpm_transaction_set,
+    extract_header_capabilities,
     get_system_protected_packages,
     read_rpm_size_bytes,
     rpm,
@@ -193,6 +195,7 @@ class BackendSignals(QObject):
     package_changelog_loaded = pyqtSignal(str, list)
     package_verification_finished = pyqtSignal(str, list)
     package_scriptlets_loaded = pyqtSignal(str, object)
+    package_capabilities_loaded = pyqtSignal(str, object)
     remote_search_finished = pyqtSignal(str, list)
     system_updates_loaded = pyqtSignal(dict)
     repo_list_loaded = pyqtSignal(list)
@@ -509,6 +512,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     ),
                     has_dependencies=has_real_deps,
                     dependencies_loaded=(not has_real_deps),
+                    provides=list(record.provides),
+                    requires=list(record.requires),
                     **fields_fn(decision),
                 )
             )
@@ -700,6 +705,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     ),
                     has_dependencies=has_real_deps,
                     dependencies_loaded=(not has_real_deps),
+                    provides=list(raw_provs),
+                    requires=list(raw_reqs),
                     **fields_fn(decision),
                 )
             )
@@ -714,13 +721,20 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
         max_depth: int = 1,
         target_index: Any | None = None,
         package_info: PackageInfo | None = None,
+        *,
+        ancestor_names: tuple[str, ...] = (),
+        base_depth: int = 1,
+        max_nodes: int = 250,
     ):
         super().__init__()
         self.signals = BackendSignals()
         self.root_package = root_package
-        self.max_depth = max_depth
+        self.max_depth = max(1, int(max_depth))
         self.target_index = target_index
         self.package_info = package_info
+        self.ancestor_names = tuple(ancestor_names)
+        self.base_depth = max(1, int(base_depth))
+        self.max_nodes = max(1, int(max_nodes))
         self._is_cancelled = threading.Event()
         cache_cls = _backend_hook("SQLiteCapabilityCache", SQLiteCapabilityCache)
         self.cache = cache_cls.get_instance()
@@ -738,74 +752,33 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
             )
             return
 
+        if (
+            self.package_info is not None
+            and self.package_info.state == PackageState.AVAILABLE
+        ):
+            self._run_available_package_dependencies()
+            return
+
         create_ts = _backend_hook(
             "create_rpm_transaction_set", create_rpm_transaction_set
         )
         rpm_mod = _backend_hook("rpm", rpm)
         ts = create_ts()
         try:
-            _raw_reqs, parsed_reqs = self._fetch_package_requires(
-                self.root_package, ts, self.package_info
-            )
-            if not parsed_reqs or self._is_cancelled.is_set():
-                self.signals.dependencies_resolved.emit(
-                    self.root_package, [], self.target_index
-                )
-                return
-
-            caps_to_query: list[str] = []
-            for _, cap_name, _ in parsed_reqs:
-                cached = self.cache.get(cap_name)
-                if cached is None:
-                    caps_to_query.append(cap_name)
-
-            if caps_to_query and not self._is_cancelled.is_set():
-                self._resolve_capabilities_batch(caps_to_query, ts)
-
-            resolved_nodes: list[DependencyNode] = []
-            seen_clean_names: set[str] = {self.root_package}
-
+            ancestor_set = set(self.ancestor_names) | {self.root_package}
+            remaining_budget = [self.max_nodes]
             provider_versions: dict[str, str] = {}
-            if ts is not None:
-                with RPM_GLOBAL_LOCK:
-                    for _, cap_name, _ in parsed_reqs:
-                        cached = self.cache.get(cap_name)
-                        p_name = cached[1] if cached else cap_name
-                        if p_name and p_name not in provider_versions:
-                            match = None
-                            try:
-                                match = ts.dbMatch("name", p_name)
-                                for hdr in match:
-                                    v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
-                                    r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
-                                    provider_versions[p_name] = f"{v}-{r}" if r else v
-                                    break
-                            finally:
-                                del match
-
-            for raw_req, cap_name, constraint in parsed_reqs:
-                if self._is_cancelled.is_set():
-                    return
-
-                cached = self.cache.get(cap_name)
-                is_sat, provider = cached or (False, cap_name)
-
-                if provider in seen_clean_names:
-                    continue
-                seen_clean_names.add(provider)
-
-                inst_ver = provider_versions.get(provider, "")
-
-                resolved_nodes.append(
-                    DependencyNode(
-                        raw_requirement=raw_req,
-                        resolved_package_name=provider,
-                        version_constraint=constraint,
-                        is_satisfied=is_sat,
-                        is_cycle=False,
-                        installed_version=inst_ver,
-                    )
-                )
+            resolved_nodes = self._resolve_installed_hop(
+                self.root_package,
+                ts=ts,
+                rpm_mod=rpm_mod,
+                package_info=self.package_info,
+                ancestor_set=ancestor_set,
+                depth=self.base_depth,
+                remaining_depth=self.max_depth,
+                remaining_budget=remaining_budget,
+                provider_versions=provider_versions,
+            )
 
             if not self._is_cancelled.is_set():
                 self.signals.dependencies_resolved.emit(
@@ -820,6 +793,206 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
         finally:
             if ts is not None:
                 del ts
+
+    def _run_available_package_dependencies(self) -> None:
+        """Resolve one dependency hop for a remote/available package."""
+        try:
+            raw_reqs = list(self.package_info.requires) if self.package_info else []
+            if not raw_reqs and self.package_info is not None:
+                from dendro.core.dnf5daemon import Dnf5DaemonClient
+
+                client_cls = _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
+                client = client_cls()
+                try:
+                    caps = client.query_package_capabilities(
+                        self.package_info.name,
+                        arch=self.package_info.arch,
+                        epoch=self.package_info.epoch,
+                        version=self.package_info.version,
+                        release=self.package_info.release,
+                        repo_id=self.package_info.repository,
+                        scope="available",
+                        cancel_event=self._is_cancelled,
+                    )
+                    raw_reqs = list(caps.requires)
+                finally:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+            parsed_reqs: list[tuple[str, str, str]] = []
+            for req in raw_reqs:
+                clean_req = str(req).strip()
+                if not clean_req or clean_req.startswith(
+                    ("rpmlib(", "config(", "/", "rtld(", "(")
+                ):
+                    continue
+                tokens = re.split(r"([<>=]+)", clean_req, maxsplit=1)
+                cap_name = tokens[0].strip()
+                constraint = (tokens[1] + tokens[2]).strip() if len(tokens) == 3 else ""
+                if cap_name:
+                    parsed_reqs.append((clean_req, cap_name, constraint))
+
+            if not parsed_reqs or self._is_cancelled.is_set():
+                self.signals.dependencies_resolved.emit(
+                    self.root_package, [], self.target_index
+                )
+                return
+
+            create_ts = _backend_hook(
+                "create_rpm_transaction_set", create_rpm_transaction_set
+            )
+            ts = create_ts()
+            try:
+                caps_to_query = [
+                    cap for _, cap, _ in parsed_reqs if self.cache.get(cap) is None
+                ]
+                if caps_to_query and not self._is_cancelled.is_set():
+                    self._resolve_capabilities_batch(caps_to_query, ts)
+            finally:
+                if ts is not None:
+                    del ts
+
+            resolved: list[DependencyNode] = []
+            seen_names: set[str] = {self.root_package}
+            for raw_req, cap_name, constraint in parsed_reqs:
+                if self._is_cancelled.is_set():
+                    return
+                cached = self.cache.get(cap_name)
+                is_sat, provider = cached or (False, cap_name)
+                if provider in seen_names:
+                    continue
+                seen_names.add(provider)
+                resolved.append(
+                    DependencyNode(
+                        raw_requirement=raw_req,
+                        resolved_package_name=provider,
+                        version_constraint=constraint,
+                        is_satisfied=is_sat,
+                        is_cycle=provider in self.ancestor_names,
+                        depth=self.base_depth,
+                    )
+                )
+            if not self._is_cancelled.is_set():
+                self.signals.dependencies_resolved.emit(
+                    self.root_package, resolved, self.target_index
+                )
+        except Exception as ex:
+            self.signals.error_occurred.emit(
+                self.root_package,
+                tr("Dependency error: {detail}").format(detail=str(ex)),
+            )
+
+    def _resolve_installed_hop(
+        self,
+        pkg_name: str,
+        *,
+        ts: object | None,
+        rpm_mod: Any,
+        package_info: PackageInfo | None,
+        ancestor_set: set[str],
+        depth: int,
+        remaining_depth: int,
+        remaining_budget: list[int],
+        provider_versions: dict[str, str],
+        expanded_subtrees: dict[str, list[DependencyNode]] | None = None,
+    ) -> list[DependencyNode]:
+        if self._is_cancelled.is_set() or remaining_budget[0] <= 0:
+            return []
+        if expanded_subtrees is None:
+            expanded_subtrees = {}
+
+        _raw_reqs, parsed_reqs = self._fetch_package_requires(
+            pkg_name, ts, package_info
+        )
+        if not parsed_reqs or self._is_cancelled.is_set():
+            return []
+
+        caps_to_query: list[str] = []
+        for _, cap_name, _ in parsed_reqs:
+            if self.cache.get(cap_name) is None:
+                caps_to_query.append(cap_name)
+
+        if caps_to_query and not self._is_cancelled.is_set():
+            self._resolve_capabilities_batch(caps_to_query, ts)
+
+        if ts is not None:
+            with RPM_GLOBAL_LOCK:
+                for _, cap_name, _ in parsed_reqs:
+                    cached = self.cache.get(cap_name)
+                    p_name = cached[1] if cached else cap_name
+                    if p_name and p_name not in provider_versions:
+                        match = None
+                        try:
+                            match = ts.dbMatch("name", p_name)
+                            for hdr in match:
+                                v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
+                                r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
+                                provider_versions[p_name] = f"{v}-{r}" if r else v
+                                break
+                        finally:
+                            del match
+
+        resolved_nodes: list[DependencyNode] = []
+        seen_clean_names: set[str] = {pkg_name}
+        ancestor_only = ancestor_set - {pkg_name}
+
+        for raw_req, cap_name, constraint in parsed_reqs:
+            if self._is_cancelled.is_set() or remaining_budget[0] <= 0:
+                break
+
+            cached = self.cache.get(cap_name)
+            is_sat, provider = cached or (False, cap_name)
+
+            if provider in seen_clean_names:
+                continue
+            seen_clean_names.add(provider)
+
+            is_cycle = provider in ancestor_only
+            inst_ver = provider_versions.get(provider, "")
+            remaining_budget[0] -= 1
+
+            sub_deps: list[DependencyNode] = []
+            if (
+                remaining_depth > 1
+                and is_sat
+                and not is_cycle
+                and remaining_budget[0] > 0
+                and provider not in expanded_subtrees
+            ):
+                next_ancestors = ancestor_set | {provider}
+                try:
+                    sub_deps = self._resolve_installed_hop(
+                        provider,
+                        ts=ts,
+                        rpm_mod=rpm_mod,
+                        package_info=None,
+                        ancestor_set=next_ancestors,
+                        depth=depth + 1,
+                        remaining_depth=remaining_depth - 1,
+                        remaining_budget=remaining_budget,
+                        provider_versions=provider_versions,
+                        expanded_subtrees=expanded_subtrees,
+                    )
+                    expanded_subtrees[provider] = sub_deps
+                except LookupError:
+                    sub_deps = []
+
+            resolved_nodes.append(
+                DependencyNode(
+                    raw_requirement=raw_req,
+                    resolved_package_name=provider,
+                    version_constraint=constraint,
+                    is_satisfied=is_sat,
+                    is_cycle=is_cycle,
+                    installed_version=inst_ver,
+                    relation_kind="requires",
+                    depth=depth,
+                    sub_dependencies=sub_deps,
+                )
+            )
+
+        return resolved_nodes
 
     def _fetch_package_requires(
         self,
@@ -1835,9 +2008,283 @@ class PackageVerifyWorker(ShutdownSafeRunnable):
         self.signals.package_verification_finished.emit(self.package_name, results)
 
 
+class PackageCapabilitiesWorker(ShutdownSafeRunnable):
+    """Fetch structured RPM capabilities for installed or remote packages."""
+
+    def __init__(
+        self,
+        package_name: str,
+        package_info: PackageInfo | None = None,
+        *,
+        client_factory: Any = None,
+    ):
+        super().__init__()
+        self.signals = BackendSignals()
+        self.package_name = package_name
+        self.package_info = package_info
+        self._client_factory = client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+
+        in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
+        if in_flatpak():
+            self.signals.error_occurred.emit(
+                self.package_name,
+                flatpak_read_only_unavailable("Capability inspection"),
+            )
+            return
+
+        if (
+            self.package_info is not None
+            and self.package_info.state == PackageState.AVAILABLE
+        ):
+            self._run_remote_capabilities()
+            return
+
+        create_ts = _backend_hook(
+            "create_rpm_transaction_set", create_rpm_transaction_set
+        )
+        rpm_mod = _backend_hook("rpm", rpm)
+        ts = create_ts()
+        if ts is not None:
+            try:
+                package_found = False
+                caps: PackageCapabilities | None = None
+                with RPM_GLOBAL_LOCK:
+                    matches = None
+                    try:
+                        matches = ts.dbMatch("name", self.package_name)
+                        for hdr in matches:
+                            if not _header_matches_package(hdr, self.package_info):
+                                continue
+                            package_found = True
+                            caps = extract_header_capabilities(hdr, rpm_mod)
+                            break
+                    finally:
+                        del matches
+                if not package_found or caps is None:
+                    raise LookupError(
+                        f"Package '{self.package_name}' is not installed."
+                    )
+            except Exception as ex:
+                if not self._is_cancelled.is_set():
+                    self.signals.error_occurred.emit(
+                        self.package_name,
+                        tr("Could not inspect capabilities: {detail}").format(
+                            detail=str(ex)
+                        ),
+                    )
+                return
+            finally:
+                del ts
+
+            if not self._is_cancelled.is_set():
+                self.signals.package_capabilities_loaded.emit(self.package_name, caps)
+            return
+
+        # Fallback: single `rpm -q --queryformat` query for all 8 RPM dependency tags.
+        field_sep = "\x1f"
+        list_sep = "\x07"
+        tag_blocks = []
+        for name_tag, flag_tag, ver_tag in (
+            ("PROVIDENAME", "PROVIDEFLAGS", "PROVIDEVERSION"),
+            ("REQUIRENAME", "REQUIREFLAGS", "REQUIREVERSION"),
+            ("RECOMMENDNAME", "RECOMMENDFLAGS", "RECOMMENDVERSION"),
+            ("SUGGESTNAME", "SUGGESTFLAGS", "SUGGESTVERSION"),
+            ("ENHANCENAME", "ENHANCEFLAGS", "ENHANCEVERSION"),
+            ("SUPPLEMENTNAME", "SUPPLEMENTFLAGS", "SUPPLEMENTVERSION"),
+            ("CONFLICTNAME", "CONFLICTFLAGS", "CONFLICTVERSION"),
+            ("OBSOLETENAME", "OBSOLETEFLAGS", "OBSOLETEVERSION"),
+        ):
+            tag_blocks.append(
+                f"[%{{{name_tag}}} %{{{flag_tag}:depflags}} %{{{ver_tag}}}{list_sep}]"
+            )
+        query_format = field_sep.join(tag_blocks)
+        cmd = [
+            "rpm",
+            "-q",
+            "--queryformat",
+            query_format,
+            "--",
+            _rpm_query_target(self.package_name, self.package_info),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                env=get_clean_env(),
+                check=False,
+                timeout=8,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not inspect capabilities: {detail}").format(
+                        detail=describe_subprocess_failure(exc)
+                    ),
+                )
+            return
+
+        if proc.returncode != 0:
+            detail = (
+                proc.stderr.strip()
+                or f"rpm capability query exited with status {proc.returncode}."
+            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not inspect capabilities: {detail}").format(
+                        detail=detail
+                    ),
+                )
+            return
+
+        sections = proc.stdout.split(field_sep)
+        if len(sections) != 8:
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not inspect capabilities: {detail}").format(
+                        detail="rpm returned a malformed capability record."
+                    ),
+                )
+            return
+
+        def _split_entries(raw: str) -> tuple[str, ...]:
+            return tuple(
+                dict.fromkeys(
+                    " ".join(entry.split())
+                    for entry in raw.split(list_sep)
+                    if entry.strip()
+                )
+            )
+
+        caps = PackageCapabilities(
+            provides=_split_entries(sections[0]),
+            requires=_split_entries(sections[1]),
+            recommends=_split_entries(sections[2]),
+            suggests=_split_entries(sections[3]),
+            enhances=_split_entries(sections[4]),
+            supplements=_split_entries(sections[5]),
+            conflicts=_split_entries(sections[6]),
+            obsoletes=_split_entries(sections[7]),
+        )
+        if not self._is_cancelled.is_set():
+            self.signals.package_capabilities_loaded.emit(self.package_name, caps)
+
+    def _run_remote_capabilities(self) -> None:
+        from dendro.core.dnf5daemon import (
+            Dnf5DaemonClient,
+            Dnf5DaemonError,
+            Dnf5DaemonUnavailable,
+            Dnf5DaemonUnsupportedError,
+        )
+
+        pkg = self.package_info
+        assert pkg is not None
+        factory = (
+            self._client_factory
+            if self._client_factory is not None
+            else _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
+        )
+        host_env_fn = _backend_hook("get_host_environment", _get_host_environment)
+        environment = host_env_fn()
+
+        if self._client_factory is not None or environment.supports_dnf5_daemon_queries:
+            client = None
+            try:
+                client = factory()
+                caps = client.query_package_capabilities(
+                    pkg.name,
+                    arch=pkg.arch,
+                    epoch=pkg.epoch,
+                    version=pkg.version,
+                    release=pkg.release,
+                    repo_id=pkg.repository,
+                    scope="available",
+                    cancel_event=self._is_cancelled,
+                )
+            except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError):
+                pass
+            except Dnf5DaemonError as exc:
+                cached_caps = pkg.capabilities()
+                if not cached_caps.is_empty:
+                    if not self._is_cancelled.is_set():
+                        self.signals.package_capabilities_loaded.emit(
+                            self.package_name, cached_caps
+                        )
+                    return
+                if not self._is_cancelled.is_set():
+                    self.signals.error_occurred.emit(
+                        self.package_name,
+                        tr("Could not inspect capabilities: {detail}").format(
+                            detail=exc.detail
+                        ),
+                    )
+                return
+            except Exception as exc:
+                cached_caps = pkg.capabilities()
+                if not cached_caps.is_empty:
+                    if not self._is_cancelled.is_set():
+                        self.signals.package_capabilities_loaded.emit(
+                            self.package_name, cached_caps
+                        )
+                    return
+                if not self._is_cancelled.is_set():
+                    self.signals.error_occurred.emit(
+                        self.package_name,
+                        tr("Could not inspect capabilities: {detail}").format(
+                            detail=f"{type(exc).__name__}: {exc}"
+                        ),
+                    )
+                return
+            else:
+                if not self._is_cancelled.is_set():
+                    self.signals.package_capabilities_loaded.emit(
+                        self.package_name, caps
+                    )
+                return
+            finally:
+                if client is not None:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            LOGGER.debug(
+                                "Could not close DNF5 daemon client cleanly.",
+                                exc_info=True,
+                            )
+
+        cached_caps = pkg.capabilities()
+        if not cached_caps.is_empty:
+            if not self._is_cancelled.is_set():
+                self.signals.package_capabilities_loaded.emit(
+                    self.package_name, cached_caps
+                )
+            return
+
+        if not self._is_cancelled.is_set():
+            self.signals.error_occurred.emit(
+                self.package_name,
+                environment.feature_unavailable("Remote capability inspection"),
+            )
+
+
 __all__ = (
     "BackendSignals",
     "DependencyTreeWorker",
+    "PackageCapabilitiesWorker",
     "PackageChangelogWorker",
     "PackageFilesWorker",
     "PackageQueryWorker",

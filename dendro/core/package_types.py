@@ -174,7 +174,117 @@ class DependencyNode:
     is_cycle: bool = False
     is_reverse: bool = False
     installed_version: str = ""
+    relation_kind: str = "requires"
+    depth: int = 1
     sub_dependencies: list[DependencyNode] = field(default_factory=list)
+
+
+CAPABILITY_KIND_ORDER: tuple[str, ...] = (
+    "provides",
+    "requires",
+    "requires_pre",
+    "recommends",
+    "suggests",
+    "enhances",
+    "supplements",
+    "conflicts",
+    "obsoletes",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PackageCapabilities:
+    """Structured RPM/DNF dependency and capability relations for one package."""
+
+    provides: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    requires_pre: tuple[str, ...] = ()
+    recommends: tuple[str, ...] = ()
+    suggests: tuple[str, ...] = ()
+    enhances: tuple[str, ...] = ()
+    supplements: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    obsoletes: tuple[str, ...] = ()
+
+    @classmethod
+    def from_sequences(
+        cls,
+        *,
+        provides: Any = (),
+        requires: Any = (),
+        requires_pre: Any = (),
+        recommends: Any = (),
+        suggests: Any = (),
+        enhances: Any = (),
+        supplements: Any = (),
+        conflicts: Any = (),
+        obsoletes: Any = (),
+    ) -> PackageCapabilities:
+        def _norm(values: Any) -> tuple[str, ...]:
+            if not values:
+                return ()
+            return tuple(
+                dict.fromkeys(str(item).strip() for item in values if str(item).strip())
+            )
+
+        return cls(
+            provides=_norm(provides),
+            requires=_norm(requires),
+            requires_pre=_norm(requires_pre),
+            recommends=_norm(recommends),
+            suggests=_norm(suggests),
+            enhances=_norm(enhances),
+            supplements=_norm(supplements),
+            conflicts=_norm(conflicts),
+            obsoletes=_norm(obsoletes),
+        )
+
+    def entries_for_kind(self, kind: str) -> tuple[str, ...]:
+        if kind not in CAPABILITY_KIND_ORDER:
+            return ()
+        return getattr(self, kind)
+
+    def sections(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        return tuple((kind, getattr(self, kind)) for kind in CAPABILITY_KIND_ORDER)
+
+    def total_count(self) -> int:
+        return sum(len(getattr(self, kind)) for kind in CAPABILITY_KIND_ORDER)
+
+    @property
+    def is_empty(self) -> bool:
+        return self.total_count() == 0
+
+
+class RpmSignatureState(Enum):
+    """Trust verdict for a standalone local `.rpm` file signature check."""
+
+    TRUSTED = "trusted"
+    UNTRUSTED_OR_MISSING_KEY = "untrusted_or_missing_key"
+    UNSIGNED = "unsigned"
+    INVALID_OR_TAMPERED = "invalid_or_tampered"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class RpmSignatureReport:
+    """Detailed RPM/OpenPGP signature inspection result for a local `.rpm` file."""
+
+    state: RpmSignatureState
+    summary: str
+    details: tuple[str, ...] = ()
+    key_ids: tuple[str, ...] = ()
+
+    @property
+    def is_trusted(self) -> bool:
+        return self.state == RpmSignatureState.TRUSTED
+
+    @property
+    def requires_caution(self) -> bool:
+        return self.state in {
+            RpmSignatureState.UNTRUSTED_OR_MISSING_KEY,
+            RpmSignatureState.UNSIGNED,
+            RpmSignatureState.INVALID_OR_TAMPERED,
+        }
 
 
 @dataclass(slots=True)
@@ -350,6 +460,8 @@ class LocalRpmInspectionResult:
     classification: ClassificationDecision | None = None
     is_already_installed: bool = False
     installed_version: str = ""
+    capabilities: PackageCapabilities | None = None
+    signature_report: RpmSignatureReport | None = None
 
 
 @dataclass(slots=True)
@@ -431,6 +543,27 @@ class PackageInfo:
     files: list[PackageFileInfo] = field(default_factory=list)
     provides: list[str] = field(default_factory=list)
     requires: list[str] = field(default_factory=list)
+    requires_pre: tuple[str, ...] = ()
+    recommends: tuple[str, ...] = ()
+    suggests: tuple[str, ...] = ()
+    enhances: tuple[str, ...] = ()
+    supplements: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    obsoletes: tuple[str, ...] = ()
+
+    def capabilities(self) -> PackageCapabilities:
+        """Return structured capability lists cached on this package record."""
+        return PackageCapabilities.from_sequences(
+            provides=self.provides,
+            requires=self.requires,
+            requires_pre=self.requires_pre,
+            recommends=self.recommends,
+            suggests=self.suggests,
+            enhances=self.enhances,
+            supplements=self.supplements,
+            conflicts=self.conflicts,
+            obsoletes=self.obsoletes,
+        )
 
     @property
     def full_version(self) -> str:
@@ -526,18 +659,22 @@ class PackageInfo:
 
 
 __all__ = (
+    "CAPABILITY_KIND_ORDER",
     "AvailableUpdateInfo",
     "DependencyNode",
     "FileVerificationResult",
     "HistoryEntry",
     "HistoryPackageChange",
     "LocalRpmInspectionResult",
+    "PackageCapabilities",
     "PackageChangelogEntry",
     "PackageFileInfo",
     "PackageInfo",
     "PackageScriptlets",
     "PackageState",
     "RepoInfo",
+    "RpmSignatureReport",
+    "RpmSignatureState",
     "_decode_rpm_str",
     "_normalise_rpm_epoch",
     "compare_rpm_evr",
