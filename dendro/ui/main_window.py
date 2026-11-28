@@ -94,7 +94,11 @@ from dendro.core.dnf5daemon import (
     PackageRepoVersions,
     RepositoryListWorker,
 )
-from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.host_environment import (
+    HostEnvironment,
+    HostEnvironmentKind,
+    detect_host_environment,
+)
 from dendro.core.i18n import (
     active_locale,
     format_number,
@@ -2261,7 +2265,11 @@ class MainWindow(
         worker = RestartImpactWorker(
             changes,
             environment=environment,
-            probe_cli=environment.supports_dnf_cli_queries,
+            probe_cli=(
+                environment.kind is HostEnvironmentKind.TRADITIONAL_FEDORA
+                and not environment.is_flatpak
+                and not environment.usr_read_only
+            ),
         )
         self.current_restart_impact_worker = worker
         worker.signals.completed.connect(

@@ -28,6 +28,7 @@ from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 from dendro.core.dnf5daemon_types import TransactionItem, TransactionPlan
 from dendro.core.host_environment import (
     HostEnvironment,
+    HostEnvironmentKind,
     detect_host_environment,
     sanitize_display_text,
 )
@@ -538,7 +539,11 @@ def probe_dnf5_needs_restarting(
     without elevating privileges or raising.
     """
     env = environment or detect_host_environment()
-    if not env.supports_dnf_cli_queries:
+    if (
+        env.kind is not HostEnvironmentKind.TRADITIONAL_FEDORA
+        or env.is_flatpak
+        or env.usr_read_only
+    ):
         return Dnf5NeedsRestartingCliResult(
             cli_available=False,
             probe_note=tr(

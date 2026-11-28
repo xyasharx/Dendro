@@ -128,7 +128,13 @@ def test_dnf5_needs_restarting_json_parsers_and_cli_probe(monkeypatch) -> None:
         "sshd.service",
     )
 
-    # Refuses CLI execution inside Flatpak / Atomic / container / read-only /usr.
+    monkeypatch.setattr(
+        "dendro.core.restart_awareness.resolve_dnf5_binary",
+        lambda _p=None: "/usr/bin/dnf5",
+    )
+
+    # Refuses CLI execution inside Flatpak / Atomic / read-only /usr / container
+    # even when /usr/bin/dnf5 exists on disk.
     called: list[list[str]] = []
 
     def _forbid_runner(cmd, **_kwargs):
@@ -138,6 +144,7 @@ def test_dnf5_needs_restarting_json_parsers_and_cli_probe(monkeypatch) -> None:
     for restricted in (
         HostEnvironment.flatpak(),
         HostEnvironment(kind=HostEnvironmentKind.ATOMIC_OSTREE, usr_read_only=True),
+        HostEnvironment(kind=HostEnvironmentKind.READ_ONLY_USR, usr_read_only=True),
         HostEnvironment(kind=HostEnvironmentKind.UNBOOTED_CONTAINER),
     ):
         res = probe_dnf5_needs_restarting(environment=restricted, runner=_forbid_runner)
@@ -157,10 +164,6 @@ def test_dnf5_needs_restarting_json_parsers_and_cli_probe(monkeypatch) -> None:
             )
         raise AssertionError(f"unexpected command: {cmd}")
 
-    monkeypatch.setattr(
-        "dendro.core.restart_awareness.resolve_dnf5_binary",
-        lambda _p=None: "/usr/bin/dnf5",
-    )
     cli_res = probe_dnf5_needs_restarting(
         environment=HostEnvironment.traditional(), runner=_mock_runner
     )
