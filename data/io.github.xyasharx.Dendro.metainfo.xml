@@ -50,6 +50,18 @@
   </languages>
   
   <releases>
+    <release version="2.22.0" date="2026-11-28">
+      <description>
+        <p>Guided offline updates, Fedora release upgrades, Flatpak companion tools, scheduled metered update checks, and reproducible system manifests:</p>
+        <ul>
+          <li>Add the complete DNF5 offline update lifecycle with download-only staging, finish-action control, and systemd-logind restart prompts, plus a guided Fedora system release upgrade assistant.</li>
+          <li>Add post-update reboot, desktop-session, and systemd unit awareness after live transactions using TransactionPlan heuristics and read-only dnf5 needs-restarting probes.</li>
+          <li>Add browsable Fedora Comps groups, per-package reinstall/downgrade/distro-sync, security advisory remediation, transaction history diffs with reverse plans, an inspector Capabilities tab, multi-hop dependencies, batch actions, direct local .rpm file opening, and COPR owner/project shorthand.</li>
+          <li>Add Flatpak unused runtime cleanup, a Flatpak remotes browser and installer, and a Flatpak permissions manager alongside scheduled metered-network-aware background update checks and JSON, TOML, and Kickstart system manifest export.</li>
+          <li>Upgrade metadata classification with AppStream 1.0, DEP-11 YAML, zchunk/zstd Comps, and Desktop Entry 1.5 support, and refine tree virtualization, segmented pill tabs, high-contrast palettes, search ergonomics, and accessibility.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.21.1" date="2026-11-26">
       <description>
         <p>Fedora packaging layout and RPM review compliance fixes:</p>

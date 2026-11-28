@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.21.1
+Version:        2.22.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -160,6 +160,12 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/dendro/
 
 %changelog
+* Sat Nov 28 2026 Dendro maintainers <yashar@duck.com> - 2.22.0-1
+- Add full org.rpm.dnf.v0.Offline lifecycle management (download-only staging, scheduling, clean/cancel, finish actions, and confirmation-gated systemd-logind reboot control), guided Fedora release upgrade assistant, and post-update reboot, desktop-session, and systemd service impact awareness.
+- Add browsable Fedora Comps software groups, per-package reinstall/downgrade/distro-sync, security advisory remediation links, rich transaction history diffs with reverse plans, inspector Capabilities tab, multi-hop dependency graph, batch queue actions, direct .rpm opening, and COPR owner/project shorthand.
+- Add Flatpak unused runtime cleanup, remotes browser/installer, and application permissions manager, plus scheduled metered-network-aware background update checks and sanitized JSON/TOML/Kickstart reproducible system manifest export.
+- Deepen taxonomy and startup metadata precision with AppStream 1.0 & DEP-11 YAML catalogs, zchunk/zstd Comps parsing, DNF5 Group D-Bus queries, XDG Desktop Entry 1.5 matching, and indexed capability lookups.
+- Refresh UI ergonomics and accessibility: uniform tree rows, seamless branch gutters, virtual file manifest, segmented pill tabs, tonal surface elevation, high-contrast modes, collapsible inspector metadata, XFCE/portal-less dark theme detection, search scope chip, and Qt 6.10+ focus/a11y fixes.
 * Thu Nov 26 2026 Dendro maintainers <yashar@duck.com> - 2.21.1-1
 - Move Dendro's Python package under the dedicated dendro namespace instead of installing generic top-level modules into global site-packages, and switch dendro.spec to %%pyproject_buildrequires and %%pyproject_save_files -l dendro.
 - Add Requires: hicolor-icon-theme, install the full 128/256/512/scalable icon set, own %%{_datadir}/dendro/, use desktop-file-install and %%py3_shebang_fix, ship dendro(1) manual page, align .copr/Makefile tarball naming with Source0, and install git-core in .copr/Makefile so COPR SRPM builds preserve .gitattributes and git export-subst source provenance.
