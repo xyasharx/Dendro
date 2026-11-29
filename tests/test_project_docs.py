@@ -22,7 +22,10 @@ editing prose a fight with a test suite.
 
 from __future__ import annotations
 
+import html
+import json
 import re
+import struct
 import tomllib
 import xml.etree.ElementTree as ElementTree
 from datetime import date
@@ -554,3 +557,56 @@ def test_the_site_has_accessible_semantics_navigation_theme_parity_and_copy_butt
         assert "<pre " in block
         assert 'class="copy-btn"' in block
         assert 'aria-live="polite"' in block
+
+
+def test_the_site_structured_data_seo_and_assets_stay_consistent() -> None:
+    """Keep docs/index.html structured data, OG/Twitter tags, and images truthful."""
+    page = PAGE.read_text(encoding="utf-8")
+    version = _project_version()
+
+    # 1. Valid JSON-LD graph matching the shipped version and visible FAQ.
+    ld_match = re.search(
+        r'<script type="application/ld\+json">\s*(.*?)\s*</script>',
+        page,
+        re.DOTALL,
+    )
+    assert ld_match is not None, "docs/index.html is missing JSON-LD structured data"
+    payload = json.loads(ld_match.group(1))
+    graph = {node.get("@type"): node for node in payload.get("@graph", [])}
+
+    assert {"WebSite", "WebPage", "SoftwareApplication", "FAQPage"} <= set(graph)
+    software = graph["SoftwareApplication"]
+    assert software["softwareVersion"] == version
+
+    stale_versions = sorted(set(re.findall(r"\b2\.\d+\.\d+\b", page)) - {version})
+    assert not stale_versions, (
+        f"docs/index.html mentions stale version(s) {stale_versions} vs {version}"
+    )
+
+    faq_questions = [item["name"] for item in graph["FAQPage"].get("mainEntity", [])]
+    visible_summaries = [
+        html.unescape(re.sub(r"<[^>]+>", "", match)).strip()
+        for match in re.findall(
+            r"<details\b[^>]*>\s*<summary>(.*?)</summary>", page, re.DOTALL
+        )
+    ]
+    assert faq_questions, "FAQPage JSON-LD must list questions"
+    assert faq_questions == visible_summaries
+
+    # 2. Local image, favicon, and stylesheet references all resolve under docs/.
+    for target in re.findall(r'(?:src|srcset|href)="([^"]+)"', page):
+        if target.startswith(("http://", "https://", "mailto:", "#", "data:", "./")):
+            continue
+        assert (SITE / target).is_file(), f"docs/index.html missing asset {target}"
+
+    # 3. OG image and screenshot PNG dimensions stay aligned with meta & <picture>.
+    og_bytes = (SITE / "assets" / "og.png").read_bytes()
+    og_w, og_h = struct.unpack(">II", og_bytes[16:24])
+    assert (og_w, og_h) == (1200, 630)
+    assert f'property="og:image:width" content="{og_w}"' in page
+    assert f'property="og:image:height" content="{og_h}"' in page
+
+    png_bytes = (SITE / "assets" / "screenshot-dark.png").read_bytes()
+    png_w, png_h = struct.unpack(">II", png_bytes[16:24])
+    assert (png_w, png_h) == (1575, 862)
+    assert f'width="{png_w}"' in page and f'height="{png_h}"' in page

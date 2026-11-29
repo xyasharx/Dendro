@@ -465,6 +465,61 @@ section > .wrap > h2 {
   line-height: 1.6;
 }
 
+/* --- Search & shortcuts highlight strip --------------------------------- */
+
+.query-strip {
+  margin-top: 1.75rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 1.35rem 1.5rem;
+}
+
+.query-strip h3 {
+  font-size: 1rem;
+  margin-bottom: 0.4rem;
+}
+
+.query-strip p {
+  color: var(--text-secondary);
+  font-size: 0.9375rem;
+  margin-bottom: 0.95rem;
+}
+
+.query-list {
+  display: grid;
+  gap: 0.55rem 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16.5rem), 1fr));
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.query-list code,
+.faq-answer code,
+.requirements code,
+figcaption code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0.08rem 0.35rem;
+}
+
+kbd {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.08rem 0.35rem;
+}
+
 /* --- Install ------------------------------------------------------------ */
 
 .install-grid {
@@ -594,6 +649,67 @@ pre .cmd {
 
 .requirements dd {
   margin: 0.15rem 0 0;
+}
+
+/* --- Frequently asked questions --------------------------------------- */
+
+.faq-list {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.faq-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+
+.faq-item summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 3.1rem;
+  padding: 0.85rem 1.25rem;
+  font-weight: 600;
+  font-size: 0.96875rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.faq-item summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-item summary::after {
+  content: "+";
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 1.15rem;
+  line-height: 1;
+  font-weight: 500;
+}
+
+.faq-item[open] summary::after {
+  content: "−";
+}
+
+.faq-item summary:hover {
+  background: var(--bg-hover);
+  border-radius: var(--radius);
+}
+
+.faq-item[open] summary:hover {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.faq-answer {
+  padding: 0 1.25rem 1.1rem;
+  color: var(--text-secondary);
+  font-size: 0.9375rem;
+  line-height: 1.65;
 }
 
 /* --- About the design --------------------------------------------------- */
