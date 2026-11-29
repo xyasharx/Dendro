@@ -130,6 +130,7 @@ change.
 ├── .copr/Makefile                 # COPR SRPM build hook
 ├── .github/                       # dependabot.yml & workflows (ci, release, update-release-pins)
 ├── ci/                            # CI helper scripts (AppStream, AppImage smoke test)
+├── docs/                          # Published GitHub Pages landing site, assets & sitemap
 ├── data/
 │   ├── locales/                   # Shipped JSON message catalogs (8 files)
 │   ├── icons/                     # High-DPI raster application icons
@@ -144,7 +145,7 @@ change.
 │   ├── dendro-taxonomy-audit.py   # Read-only metadata corpus audit CLI
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
-└── tests/                         # 56 test files; unit & headless Qt (fake D-Bus)
+└── tests/                         # 73 test files; unit & headless Qt (fake D-Bus)
 ```
 
 
@@ -163,7 +164,7 @@ change.
    - Route daemon-backed mutations and constrained helper runs through `dendro/core/operation_gate.py` so concurrent host mutations cannot race.
 4. **Keep `tools/dendro-repo-helper.py` strictly constrained and RPM-install-only.**
    - Flatpak, AppImage, and source checkouts do **not** have the installed root helper (`data/org.dendro.policy`) and **must never** attempt to invoke a host helper or spawn a host shell.
-   - `.repo` downloads (`dendro/core/repository_addition.py`) accept **only direct HTTPS URLs** (never COPR project names, `dnf copr` commands, local file paths, or shell commands), run as the unprivileged desktop user, bound response size, require UTF-8 text, and normalize line endings before Polkit authorization.
+   - `.repo` downloads (`dendro/core/repository_addition.py`) accept **only direct HTTPS URLs** or strictly validated COPR shorthands (`copr:owner/project`, `owner/project`, `@group/project` expanded deterministically to Fedora's official `https://copr.fedorainfracloud.org/.../*.repo` URL via `resolve_copr_shorthand` — never `dnf copr` commands, local file paths, HTTP URLs, or shell commands), run as the unprivileged desktop user, bound response size, require UTF-8 text, and normalize line endings before Polkit authorization.
    - The helper itself must independently enforce its small option allowlist, require HTTPS repo URLs and package signature verification, reject duplicate repo IDs, and write root-owned files under `/etc/yum.repos.d/` with atomic no-overwrite semantics.
    - After any terminal helper outcome, refresh the daemon-backed repository list rather than assuming local file state matches daemon state.
 5. **Validate repository origins from parsed `baseurl` hostnames.**
@@ -175,8 +176,10 @@ change.
 7. **Parse all external/catalog XML with `defusedxml`.**
    - Stream Comps and AppStream XML via `defusedxml` in `dendro/core/package_metadata.py` without retaining full DOM trees; index every `pkgname` in multi-package components.
 8. **Never acquire root for Flatpak, and never handle a password.**
-   - System-wide Flatpak installs are authorised by **Flatpak's own Polkit helper**, not Dendro's. The `flatpak` command runs as the logged-in user (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`); Dendro never escalates and never reads or stores a password. `--noninteractive` must stay **absent** from every system-wide invocation — it would stop Polkit from prompting and fail the operation instead. It is legitimate only on `--user` operations, where it suppresses progress output rather than authorization (`dendro/core/flatpak_uninstall.py`). Know which of the two a call is before adding or removing the flag.
+   - System-wide Flatpak installs, runtime removals (`dendro/core/flatpak_maintenance.py`), and `--system` remote operations (`dendro/core/flatpak_remotes.py`) are authorised by **Flatpak's own Polkit helper**, not Dendro's. The `flatpak` command runs as the logged-in user (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`, `dendro/core/flatpak_maintenance.py`, `dendro/core/flatpak_remotes.py`); Dendro never escalates and never reads or stores a password. `--noninteractive` must stay **absent** from every system-wide invocation — it would stop Polkit from prompting and fail the operation instead. It is legitimate only on `--user` operations, where it suppresses progress output rather than authorization (`dendro/core/flatpak_uninstall.py`). Know which of the two a call is before adding or removing the flag.
    - Never reach for `sudo`, `pkexec`, or `flatpak-spawn --host` to make a Flatpak operation succeed. If an operation requires privilege Dendro does not have, it is out of scope, not something to escalate around.
+   - `dendro/core/flatpak_remotes.py` accepts verified `https://` remote URLs only (rejecting embedded credentials, whitespace, and control chars) and routes `--system` changes through `dendro/core/operation_gate.py`.
+   - `dendro/core/flatpak_permissions.py` inspects effective metadata and mutates only per-user overrides (`flatpak override --user`) and XDG portal permission resets (`flatpak permission-reset`/`permission-remove`), validating app IDs, env keys, D-Bus names, and filesystem tokens against option or INI injection, never touching `/etc` or system-wide Flatpak config.
    - A system-wide removal affects **every user on the machine**; `--delete-data` applies only to the calling user's data. Any new destructive Flatpak option belongs behind an explicit confirmation that says so.
    - System-wide mutations route through `dendro/core/operation_gate.py` exactly like daemon mutations, so they cannot race a DNF5 transaction.
 9. **Never trust a repository signing key on the user's behalf.**
@@ -184,9 +187,15 @@ change.
    - Never remember a trust decision the user did not make, and never widen "remember" to cover keys the user has not seen.
    - The prompt answers the DNF5 daemon rather than letting the transaction stall until it times out.
 10. **Preserve Fedora Atomic, composefs `bootc`, read-only `/usr`, and unbooted-container guardrails.**
-   - Classify host mode strictly through kernel/filesystem facts in `dendro/core/host_environment.py` (never environment variables or `os-release` strings), checking `/sysroot/composefs` and `/proc/self/mountinfo` (`composefs:` / `transient:composefs=`) before `statvfs('/usr')`.
-   - Never run `org.rpm.dnf.v0` mutations/overrides, `dnf5 --transient`, `usroverlay`, `bootc usr-overlay` writes, `pkexec rpm-ostree`, or `tools/dendro-repo-helper.py` on Fedora Atomic / OSTree, native composefs `bootc`, or read-only `/usr` hosts, and never forward container calls to a host system bus when PID 1 is not booted `systemd`.
-   - Keep `dendro/core/rpmostree_status.py` strictly unprivileged and read-only (`Properties.Get` on `org.projectatomic.rpmostree1.Sysroot.Deployments` outside Flatpak via `Gio` primary or `QtDBus` fallback; never spawn root-only `bootc status`).
+    - Classify host mode strictly through kernel/filesystem facts in `dendro/core/host_environment.py` (never environment variables or `os-release` strings), checking `/sysroot/composefs` and `/proc/self/mountinfo` (`composefs:` / `transient:composefs=`) before `statvfs('/usr')`.
+    - Never run `org.rpm.dnf.v0` mutations/overrides, `dnf5 --transient`, `usroverlay`, `bootc usr-overlay` writes, `pkexec rpm-ostree`, or `tools/dendro-repo-helper.py` on Fedora Atomic / OSTree, native composefs `bootc`, or read-only `/usr` hosts, and never forward container calls to a host system bus when PID 1 is not booted `systemd`.
+    - Keep `dendro/core/rpmostree_status.py` strictly unprivileged and read-only (`Properties.Get` on `org.projectatomic.rpmostree1.Sysroot.Deployments` outside Flatpak via `Gio` primary or `QtDBus` fallback; never spawn root-only `bootc status`).
+11. **Gate offline reboots and `needs-restarting` probes strictly to booted `TRADITIONAL_FEDORA`.**
+    - `dendro/core/system_reboot.py` (`org.freedesktop.login1.Manager`) and `dendro/core/restart_awareness.py` (bounded read-only `dnf5 needs-restarting --reboothint --json` / `--services --json`) must execute **only** when `env.kind == HostEnvironmentKind.TRADITIONAL_FEDORA` (`not is_flatpak` and writable booted Fedora). Never probe `dnf5 needs-restarting` inside `UNBOOTED_CONTAINER`, `ATOMIC_OSTREE`, `READ_ONLY_USR`, or `FLATPAK_SANDBOX`, and always gate `Reboot(True)` behind explicit user confirmation after querying `CanReboot()`.
+12. **Keep scheduled update checks non-intrusive and manifest exports sanitized & read-only.**
+    - `dendro/core/network_updates.py` inspects Qt `QNetworkInformation` state (preferring `Feature.Metered`) strictly to skip automatic scheduled checks on metered links and never auto-installs packages without a reviewed transaction.
+    - `dendro/core/fedora_releases.py` bounds HTTPS release metadata fetches (`bodhi.fedoraproject.org` / `fedoraproject.org`) with deterministic local fallback, and `dendro/ui/system_upgrade_dialog.py` submits upgrades exclusively through `org.rpm.dnf.v0` (`Rpm.system_upgrade`) + retain-and-confirm plan review.
+    - `dendro/core/system_manifest.py` is strictly read-only, strips control characters and newlines from repository/package strings, validates Kickstart/TOML tokens (`shlex.quote`, regex allowlists) against directive or key injection, and never exports credentials, proxy passwords, GPG keys, or machine IDs.
 
 ---
 
@@ -228,12 +237,12 @@ change.
 - **Quote commands in CLI/log diagnostics:** Whenever log output or user-facing diagnostic messages reference an external command, explicitly delimit it (e.g., `'rpm -qa'`) so commands are visually distinct from prose.
 - **Surface external-launch failures in GUI:** When opening external URLs (homepage, CVE, Bugzilla links) fails—such as missing default `text/html` handlers—display clear, actionable GUI feedback instead of failing silently. In `dendro/ui/advisory_dialog.py`, validate CVE (`^CVE-\d{4}-\d+$`) and Bugzilla (`^\d+$`) tokens, percent-encode via `urllib.parse.quote(..., safe="")`, and render invalid identifiers as literal text with disabled open buttons.
 - **Scale pill badges and dialog titles with desktop fonts, and keep `Space` tree-scoped:** `DialogTitleLabel` in `dendro/ui/fonts.py` scales dialog titles, `dendro/ui/sidebar.py` and `dendro/ui/delegates.py` scale pill/badge heights from `fm_badge.height()` (preserving the 9pt default row heights), and the `Space` shortcut in `dendro/ui/main_window.py` is parented to `self.tree_view` (`WidgetWithChildrenShortcut`) so text inputs keep normal Space typing.
-- **Theme integration:** Preserve `Follow System`, `Light`, and `Dark` theme handling, split between `dendro/ui/styles.py` (palettes and QSS) and `dendro/ui/theme_coordinator.py` (resolution and the XDG Desktop Portal color-scheme subscription). Theme resolution must stay reachable without a live window: `dendro/ui/main_window.py` had been the only entry point to it, which is why those decisions sat at 0% coverage.
+- **Theme integration:** Preserve `Follow System`, `Light`, and `Dark` theme handling plus automatic high-contrast (`dark_hc`, `light_hc`) and reduced-motion resolution, split across `dendro/ui/theme_palettes.py` (palettes), `dendro/ui/stylesheet_builder.py` (QSS templates), `dendro/ui/styles.py` (delegates/helpers), and `dendro/ui/theme_coordinator.py` (resolution, XDG Desktop Portal subscription, and XFCE/portal-less fallback). Theme resolution must stay reachable without a live window.
 - **Window title and empty-state copy are decisions, not markup:** `dendro/ui/window_presentation.py` owns them so they can be tested without a display server. A title must resolve the **same message id** at construction and after a language switch; resolving two different ids made the window announce one name and come back with another, so the switch read as a replacement rather than a translation.
 - **No table may cut its last row.** Rows are a fixed height while the view's height comes from a dialog, splitter, or resize, so the viewport almost never holds a whole number of rows and the next row's sliver is painted at the bottom edge. `dendro/ui/table_rows.py::WholeRowFitter` snaps the visible area to a whole multiple of `rowHeight(0)` — note `sizeHintForRow` is the delegate's *preferred* height (27px here) and not the height rows are laid out at (30px), so it is the wrong divisor. It is a no-op for an empty table, where shrinking only opens a gap under the frame, and it must iterate because shrinking can hide a horizontal scrollbar, which changes the chrome mid-calculation.
 - **Fit the window to `availableGeometry()`, never to the screen.** A maximized window is not the screen: the compositor reserves the panel strips, so on a 1080-row display with GNOME Shell's top bar a maximized window is 1046 rows. Sizing to the screen and letting the window manager clip put the status bar and the last inspector row past the bottom edge, while full screen looked correct — the difference between the two is exactly that reservation. `restoreGeometry()` does not cover it either: it only rescues a window that is entirely off-screen or has lost its title bar, so a geometry saved on a larger display is restored verbatim and then overhangs. `dendro/ui/window_placement.py` clamps both the restored and the initial size, and `MainWindow.showEvent` applies it once before the first paint. Only the size is corrected; moving a window the user placed is a worse bug than the one being fixed.
 - **A table cell widget is sized to its own hint, not to its row.** A 22px checkbox in a 30px row got an 18px container and its bottom was clipped in every row. Pin cell widgets to `rowHeight(row)` with zero margins.
-- **Rounded tab tops and a straight accent `border-top` cannot coexist.** Qt paints the border as an arc above a separately drawn rounded body, so the selected tab reads as two shapes. Tabs are square with `border-top: 2px solid` (transparent when unselected, accent when selected).
+- **Tab bars use segmented pill geometry cleanly.** `QTabBar::tab` renders rounded pill segments (`border-radius: 7px; border: 2px solid transparent`) with explicit background fill on `:selected` and full accent border on `:focus` rather than flat tabs with a standalone `border-top` accent line. Keep `padding`, `margin`, and border dimensions uniform across `#InspectorTabs` (compact 6-tab dock layout) and `#SettingsTabs` so selected and focus frames never shift tab geometry.
 - **Give every styled `QTabWidget` an object name.** An unnamed one matches no `::pane` rule, falls back to Qt's native frame, and leaves a seam between the strip and the content. The pane rule covers `#InspectorTabs` and `#SettingsTabs`.
 - **Adjacent controls on one row are one height.** A styled `QPushButton` is `min-height + 10` (10px of padding plus the border); a `QLineEdit`/`QComboBox` is `min-height + padding + border`. A per-widget `min-height` override is how they drift — the repository fields carried 26px against the standard 30px and stood 4px below their button. Change the shared value rather than adding a local one.
 - **Do not chase a screenshot: measure.** Every defect above was invisible in the source and obvious in a `grab()` plus a widget lookup. Compare heights, sample pixels, and count straddling rows; "looks right" is not evidence, and a stylesheet rule that no widget matches looks exactly like a rule that works.
@@ -275,7 +284,7 @@ ci_files() {
 
 `ruff check .` and `ruff format --check .` automatically enforce the rules in
 `pyproject.toml` (`[tool.ruff]`) across every module and test file without a
-manual file list. Bandit checks the security-sensitive XML/metadata set (9
+manual file list. Bandit checks the security-sensitive XML/metadata set (16
 paths at the time of writing); if the `bandit` call prints nothing, its block
 has moved in `.github/workflows/ci.yml`.
 
@@ -309,7 +318,7 @@ done
 ```
 
 Use that form, not a single-process run, when a failure looks non-deterministic.
-A single Python process shares one Qt state across 52 files, so a fault takes the
+A single Python process shares one Qt state across 73 files, so a fault takes the
 whole interpreter with it and reports only the file that died — losing every
 result after it. CI's `-u` is not cosmetic either: on a segfault the interpreter
 dies before `atexit` flushes buffered pipes, so a crash once arrived with an
@@ -366,6 +375,7 @@ ones whose users see the banners.
 desktop-file-validate data/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net data/io.github.xyasharx.Dendro.metainfo.xml
 flatpak-builder --show-manifest io.github.xyasharx.Dendro.yml >/dev/null
+python3 tools/verify_release_tag.py --tag "v$(rpmspec -q --qf '%{VERSION}' dendro.spec)"
 ```
 
 ---
@@ -415,7 +425,7 @@ Dendro ships its own JSON message catalogs instead of Qt Linguist `.qm` files. `
 
 When your changes touch cross-cutting parts of the project, keep these synchronized:
 
-- **Version bumps — four surfaces, all pinned by one test.** `pyproject.toml` (canonical), `dendro.spec` (`Version:`, and `Release: 1` for a new version), the newest `<release>` in `data/io.github.xyasharx.Dendro.metainfo.xml`, and the `%changelog` entry in `dendro.spec`. `tests/test_entrypoint.py::test_release_version_is_consistent_across_python_rpm_and_appstream_metadata` fails if they disagree, so a partial bump cannot reach a tag.
+- **Version bumps — core metadata and documentation surfaces pinned by tests.** Keep `pyproject.toml` (canonical), `dendro.spec` (`Version:`, `Release: 1`, and top `%changelog`), the newest `<release>` in `data/io.github.xyasharx.Dendro.metainfo.xml`, `AGENTS.md`, `SECURITY.md`, and the version badge in `data/screenshots/architecture.svg` in sync. `tests/test_entrypoint.py` and `tests/test_project_docs.py` enforce version parity across metadata and policy docs before a tag is created.
 - **Releasing.** The tag drives everything: pushing a `v*.*.*` tag runs `.github/workflows/release.yml`, which runs `tools/verify_release_tag.py` (tag must equal `project.version`), builds the AppImage and distributions, publishes the release with all assets, and triggers COPR. Publish a version bump through a PR and let CI pass **before** tagging; a tag that fails validation publishes nothing and the tag must then be deleted, which is a worse position than a red PR. Never re-use or move a pushed tag.
 - **Release notes are curated, not generated.** The workflow creates the release with GitHub's auto-generated notes; the maintainer then replaces the body with hand-written notes. Match the existing shape: an opening paragraph, `### Highlights`, themed sections, `### Upgrade notes`, `## What's Changed` (one line per PR, in the `* title by @author in <url>` form), the `**Full Changelog**` link, and `### Special Thanks`. Never put a contributor's or tool's name in the title, body, or branch.
 - **New Python modules or data files:** Verify inclusion in `pyproject.toml`/`setup.py`, `dendro.spec` (`%files`), `io.github.xyasharx.Dendro.yml` (`cp -a ...`), and `build_appimage.sh`.
