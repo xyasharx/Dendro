@@ -156,70 +156,100 @@ That is what makes the sidebar trustworthy rather than decorative.
   and queries the system through the DNF5 daemon and CLI. Native calls are
   guarded by `RPM_GLOBAL_LOCK`; missing optional bindings lower the feature set
   explicitly instead of failing quietly.
-- **Dependency navigation** follows a dependency, or an entry in **Required By**,
-  to that package, including packages in another part of the system.
+- **Browsable Comps groups & local `.rpm` files** opens Fedora Comps software
+  collections and environments (`Ctrl+G`) via `org.rpm.dnf.v0.comps.Group` and
+  local Comps XML, and lets you inspect or stage local `.rpm` packages directly
+  from the toolbar (`Ctrl+O`) or CLI.
+- **Capabilities & multi-hop dependency navigation** adds a dedicated
+  **Capabilities** inspector tab (`Provides`, `Requires`, `Recommends`,
+  `Suggests`, `Enhances`, `Supplements`, `Conflicts`), expands multi-hop
+  forward dependency trees, and follows dependencies or **Required By** entries
+  across the system.
 - **Reverse dependency resolution** checks provided capabilities and ELF sonames
   such as `libssl.so.3()(64bit)`, not only literal package names.
 - **File ownership lookup** resolves a path like `/usr/bin/git` or
   `/usr/lib64/libc.so.6`, or a `file:` prefix, to the package that owns it.
-- **Maintainer scriptlets** shows `%pre`, `%post`, `%preun`, and `%postun` from
-  the RPM header before you install anything.
-- **File integrity check** (`rpm -V`) runs under a stable C locale, reports
-  digest, size, mode, and timestamp differences, and distinguishes unreadable
-  root-only paths (`[UNREADABLE]`) from genuinely missing or modified files.
-- **Changelog inspection** reads RPM changelogs and links recognised CVE and
-  Bugzilla references.
-- **Desktop launcher validation** uses RPM header directory indexes to tell a
+- **Maintainer scriptlets & changelogs** shows `%pre`, `%post`, `%preun`, and
+  `%postun` from the RPM header alongside RPM changelogs with recognised CVE
+  and Bugzilla links before anything changes.
+- **File integrity check** (`rpm -V`) runs under a stable C locale inside a
+  virtualized file manifest table, reports digest, size, mode, and timestamp
+  differences, and distinguishes unreadable root-only paths (`[UNREADABLE]`)
+  from genuinely missing or modified files.
+- **Desktop launcher validation** uses RPM header directory indexes
+  (`DIRINDEXES`/`OLDFILENAMES`) and Desktop Entry 1.5 metadata to tell a
   desktop launcher under `/usr/share/applications/` apart from an autostart
   entry or a background service.
 
 ### Change packages safely
 
-- **Daemon-backed transactions** resolve install, remove, and upgrade requests
-  through `dnf5daemon-server`, show the daemon's structured plan, and execute
-  only that retained plan after you confirm it.
-- **Plan sizes** shows the download size and the net change in installed size.
-  Removals are subtracted, so the disk figure describes this system rather than
-  the size of the download.
-- **Protected-package warnings** reads `/etc/dnf/protected.d/` independently of
-  classification and highlights protected packages in removal plans.
+- **Daemon-backed transactions** resolve install, remove, upgrade,
+  **Reinstall**, **Downgrade** (with repository version picker), and
+  **Distro-sync** requests—single or multi-selection batch queued—through
+  `dnf5daemon-server`, show the daemon's structured plan, and execute only
+  that retained plan after you confirm it.
+- **Plan sizes & protected-package warnings** shows download and net disk-size
+  impact alongside explicit removal warnings read independently from
+  `/etc/dnf/protected.d/`.
 - **Security advisories** asks the daemon's `Advisory` interface which published
   advisories affect installed packages whose fix is not yet installed, lists
   severity, title, affected NEVRA, and validated clickable CVE or Bugzilla
-  references, and disables navigation when no valid reference exists.
-- **Apply at next boot** can stage the reviewed plan instead of running it now:
-  packages download immediately using interactive Polkit authorization, surface
-  decoded failure diagnostics if staging fails, and apply from
-  `dnf5-offline-transaction.service` before the desktop starts, avoiding
-  changing libraries under a running session.
-- **Queued upgrades** keep staged changes across category filters and searches
-  until the transaction is resolved.
-- **Repository key trust prompt** shows a repository's OpenPGP key fingerprint,
-  signing identities, and download source, and offers to trust that one key,
-  decline it, or stop asking for future repositories. Declining is the default.
+  references, and lets you queue security-only updates or trigger remediation
+  directly.
+- **Full offline update lifecycle & `systemd-logind` reboot** stages
+  download-only plans (`org.rpm.dnf.v0.Offline`) with interactive Polkit
+  authorization, exposes an inline banner to switch `reboot` / `poweroff`
+  finish actions, cancel/clear staged runs, and trigger a confirmation-gated
+  `systemd-logind` reboot to apply from `dnf5-offline-transaction.service`.
+- **Guided Fedora system release upgrade (`Ctrl+Shift+U`)** discovers available
+  target releases, validates host readiness, and resolves an offline
+  `system-upgrade` transaction (`upgrade` or `distrosync`) through DNF5 daemon.
+- **Post-update restart, session & service awareness** evaluates executed plans
+  alongside bounded read-only `dnf5 needs-restarting` probes on booted
+  traditional Fedora hosts to show an inline banner when a reboot, desktop
+  session relogin, or systemd unit restart is needed.
+- **Rich transaction history (`Ctrl+H`)** inspects full package/EVR diffs,
+  recent timeline filters, package linkage back into the inspector, and
+  reversible/undo transaction plan previews.
+- **Queued changes & repository key trust prompt** keep staged changes across
+  category filters and searches, while key prompts display OpenPGP fingerprints
+  and signing identities and decline by default on `Esc` or `Enter`.
 
 ### Find packages
 
-- **On-demand remote search** queries enabled Fedora, RPM Fusion, and COPR
-  repositories without loading every available package into the tree. Results
-  can be reviewed and queued for a daemon-backed transaction.
-- **Filter syntax** narrows the tree by architecture, status, category, evidence
-  source, ecosystem, size, repository, or license. See
-  [Search syntax](#search-syntax).
+- **On-demand remote search & scope toggle** queries enabled Fedora, RPM
+  Fusion, and COPR repositories without loading every available package into the
+  tree, lets you toggle search scope between **All packages** and the current
+  category, and lets you filter by capabilities (`provides:`, `whatprovides:`,
+  `whatrequires:`) or pending security severity (`security:`, `severity:`).
+- **Filter syntax** narrows the tree by architecture, status, security
+  advisory, category, evidence source, ecosystem, capability, size, repository,
+  or license. See [Search syntax](#search-syntax).
 
 ### Manage the system
 
-- **Repositories** enables, disables, lists, and cleans repositories through the
-  DNF5 daemon, and guides you to disable package-owned configurations under
-  `/etc/distro.repos.d` or `/usr/share/dnf5/repos.d` instead of deleting them.
-- **Add a repository file** downloads a direct HTTPS `.repo` configuration as
-  your user, validates it, and adds one new signed third-party configuration
-  through a constrained helper. This needs an RPM installation.
+- **Repositories & COPR shorthand** enables, disables, lists, and cleans
+  repositories through the DNF5 daemon, guides you to disable package-owned
+  configurations under `/etc/distro.repos.d` or `/usr/share/dnf5/repos.d`
+  instead of deleting them, and adds third-party repos from either direct HTTPS
+  `.repo` URLs or COPR shorthands (`copr:owner/project`, `owner/project`,
+  `@group/project`).
 - **Repository origin validation** classifies Fedora, COPR, and RPM Fusion origins
   from parsed `baseurl` hostnames, so a matching string in a path, query,
   user-info field, or lookalike hostname is not treated as official.
-- **Themes** follow the system, or can be set to light or dark, using desktop
-  portal colour-scheme detection where available.
+- **Scheduled metered-aware update checks** runs periodic checks (default every
+  6 hours; configurable to `1h`, `6h`, `12h`, `24h`, or startup/manual only)
+  with optional tray alerts while inspecting Qt `QNetworkInformation` state to
+  pause automatic checks on metered connections.
+- **Reproducible system manifest export (`Ctrl+E`)** exports sanitized
+  explicitly installed RPMs, active third-party and COPR repos, Fedora Atomic
+  `rpm-ostree` layered/overridden state, and Flatpak apps and remotes to
+  **JSON**, **TOML**, or **Kickstart** (`.ks`) without secrets or host IDs.
+- **Themes & high-contrast palettes** follow the desktop (using XDG Desktop
+  Portal colour-scheme & contrast settings, with fallback for XFCE and
+  portal-less desktops) or pin Light/Dark explicitly, including automatic
+  **High-Contrast Light** and **High-Contrast Dark** palettes, collapsible
+  inspector overview headers, and segmented pill tabs.
 - **Languages** follow your desktop, or can be pinned in Preferences. Dendro
   ships Spanish, Brazilian and European Portuguese, French, German, Hindi, and
   Russian alongside English, and switches language without a restart.
@@ -271,7 +301,10 @@ or a generic Polkit action.
 Fedora deprecated the RPM `Group:` tag in 2012, Comps groups are aimed at
 install-time selections, and AppStream covers graphical applications only. What
 remains is libraries, daemons, drivers, and terminal tools with no category
-anywhere in their metadata.
+anywhere in their metadata. Dendro aggregates AppStream 1.0 XML and DEP-11 YAML
+catalogs, zchunk/zstd Comps XML, `org.rpm.dnf.v0.comps.Group`, XDG Desktop
+Entry 1.5 semantics, `RPMTAG_DIRINDEXES`/`OLDFILENAMES` path matching, and O(1)
+indexed capability lookups as inputs into its rule engine.
 
 Dendro answers this in two phases. First it establishes the **physical delivery
 archetype**, what the package actually installs, from its file manifest: a
@@ -363,16 +396,22 @@ sudo dnf install flatpak
 
 - Lists installed apps and runtimes with version, branch, origin, size, and
   whether they are installed for your user or system-wide.
-- Updates and uninstalls apps for either scope, comparing the version before and
-  after so the result says what changed rather than only that Flatpak exited
-  successfully. Uninstalling can also remove the app's data, and a runtime is
-  offered for removal only when no other app needs it.
+- Updates individual apps or runs full user/system Flatpak updates, comparing
+  versions before and after so the result says what changed rather than only
+  that Flatpak exited successfully. Uninstalling can also remove the calling
+  user's app data, and unused runtimes can be pruned cleanly via dry-run
+  **Unused runtime cleanup** (`flatpak uninstall --unused`) or alongside app
+  removal when no other app depends on them.
+- **Remotes browser and app installer** lets you inspect, add (verified HTTPS
+  `.flatpakrepo` sources), enable, disable, and remove user or system remotes,
+  and search or install applications directly from configured remotes.
+- **Per-user sandbox & portal permissions** inspects effective static and XDG
+  portal permissions across network, sockets, devices, filesystems, and D-Bus
+  APIs, letting you toggle or reset per-user overrides (`flatpak override
+  --user`) without elevating or altering system-wide `/etc` config.
 - Shows progress as steps with Flatpak's own percentage, speed, and time left.
   **Cancel** stops a system-wide change, which may leave it partly applied, so
   refresh afterwards.
-- Cannot install new apps, update or remove runtimes on its own, change remotes,
-  or change app permissions. Use `flatpak update` and
-  `flatpak uninstall --unused` for runtimes.
 - Inside a Flatpak sandbox it reports the feature as unavailable and never uses
   `flatpak-spawn --host`, `sudo`, or `pkexec`.
 
@@ -383,9 +422,12 @@ packaging targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImag
 
 ### Adding a repository file
 
-The Repositories dialog accepts a direct HTTPS URL to a `.repo` file. It does not
-accept a COPR project name, a `dnf copr` command, a local path, or an arbitrary
-command. The URL is fetched as your user, with a bounded response, UTF-8
+The Repositories dialog accepts either a direct HTTPS URL to a `.repo` file or
+a validated COPR shorthand (`copr:owner/project`, `owner/project`, or
+`@group/project`), which Dendro deterministically expands to Fedora's official
+COPR HTTPS `.repo` URL for the running release before download. It never
+accepts a `dnf copr` command, a local file path, or an arbitrary shell command.
+The `.repo` URL is fetched as your user, with a bounded response, UTF-8
 requirement, and normalised line endings, before Polkit authorisation. The
 installed helper then permits only a small repository-option allowlist, requires
 HTTPS sources and package-signature verification, rejects duplicate IDs, and
@@ -445,7 +487,7 @@ one installed.
 
 | | What it is good at | Where Dendro differs |
 | :--- | :--- | :--- |
-| **`dnf` (command line)** | Scripting, anything on a server, exact control | Dendro is a GUI over the same DNF5 daemon, not a replacement. The tree, filters and plan review are for when you want to *see* the effect of a command before running it. |
+| **`dnf` (command line)** | Scripting, anything on a server, exact control | Dendro is a GUI over the same DNF5 daemon, not a replacement. The tree, filters, plan review, Comps groups, history diffs, offline staging, and guided release upgrades are for when you want to *see* the effect of a change before running it. |
 | **GNOME Software / KDE Discover** | Finding and installing end-user applications from a curated catalogue | Dendro works with the packages you already have: all of them, including libraries, daemons, development packages and RPM Fusion. Its categories come from evidence in the package manifests, not from an app-store listing. |
 | **`dnfdragora`** | A traditional DNF package browser | Dendro shows dependency relationships as a tree, classifies packages by what they actually install, and reviews the resolved transaction plan with download and disk-size impact before applying it. |
 | **`rpm -q --whatrequires` / `rpm -V`** | Precise answers on the command line | Dendro exposes file ownership, reverse dependencies and `rpm -V --nomtime` verification in the same window as the package, without a terminal. |
@@ -468,19 +510,21 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | `firefox` | Matches package names, summaries, and descriptions |
 | `/usr/bin/git` or `file:/usr/lib64/libc.so.6` | RPM file-ownership lookup; selects the owning package |
 | <kbd>Enter</kbd> on `blender` | Searches enabled repositories for uninstalled packages to review and install |
-| `type:gui`, `type:cli` | Interface form factor: desktop app, CLI tool, or daemon |
-| `pillar:apps`, `pillar:hardware` | Primary system pillar |
-| `sub:desktop_internet` | Granular subcategory key |
+| `type:gui`, `type:cli` (`interface:`) | Interface form factor: desktop app, CLI tool, daemon (`service`), or library |
+| `pillar:apps`, `pillar:hardware` (`parent:`) | Primary system pillar |
+| `sub:desktop_internet` (`subcategory:`) | Granular subcategory key |
 | `status:update`, `status:upgradable` | Installed packages with pending updates |
+| `security:yes`, `severity:critical` | Pending security updates (`security:yes`/`no`) or severity (`critical`, `important`, `moderate`, `low`, `none`) |
 | `status:user`, `status:manual` | Explicitly installed packages, including layered or overridden ones on Fedora Atomic |
 | `status:layered`, `status:override`, `status:base` | OSTree deployment provenance on Fedora Atomic hosts |
 | `status:orphan` | Unneeded leaf dependencies |
-| `status:queued` | Packages staged for installation, removal, or upgrade |
+| `status:queued` | Packages staged for installation, removal, upgrade, reinstall, downgrade, or distro-sync |
 | `arch:x86_64`, `arch:noarch` | Target CPU architecture |
-| `cat:graphics_drivers`, `cat:cli_general`, `cat:unclassified` | The same registered category rule the sidebar uses |
-| `evidence:appstream`, `evidence:insufficient_metadata` | Strongest classification evidence source |
-| `scope:remote_metadata`, `scope:installed_manifest` | Facts available during classification |
+| `cat:graphics_drivers`, `cat:cli_general`, `cat:unclassified` (`category:`) | The same registered category rule the sidebar uses |
+| `evidence:appstream`, `evidence:insufficient_metadata` (`source:`) | Strongest classification evidence source |
+| `scope:remote_metadata`, `scope:installed_manifest` (`metadata:`) | Facts available during classification |
 | `tag:python`, `tag:rust` | Programming language ecosystem |
+| `provides:libssl.so.3`, `whatprovides:/usr/bin/jq`, `whatrequires:openssl-libs` | RPM capability / file / reverse-dependency matching locally and on remote Enter search |
 | `size:>100M`, `size:<50K` | Installed disk size in `B`, `K`, `M`, or `G` |
 | `repo:copr`, `repo:fusion` | Installed from COPR or RPM Fusion |
 | `license:gpl`, `license:mit` | Software license identifier |
@@ -496,10 +540,16 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | <kbd>Ctrl</kbd> + <kbd>B</kbd> | Toggle or restore the category sidebar |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | Reload and re-index the system RPM database |
 | <kbd>Ctrl</kbd> + <kbd>H</kbd> | Open DNF transaction history |
+| <kbd>Ctrl</kbd> + <kbd>G</kbd> | Open browsable Fedora Comps software groups |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>U</kbd> | Open the guided Fedora system release upgrade assistant |
+| <kbd>Ctrl</kbd> + <kbd>O</kbd> | Open a local `.rpm` package file |
+| <kbd>Ctrl</kbd> + <kbd>E</kbd> | Export a reproducible system manifest (JSON, TOML, or Kickstart) |
 | <kbd>Ctrl</kbd> + <kbd>I</kbd> | Toggle the package inspector panel |
+| <kbd>Ctrl</kbd> + <kbd>,</kbd> | Open Preferences & About Dendro |
+| <kbd>F11</kbd> | Toggle fullscreen window mode |
 | <kbd>Enter</kbd> | Search enabled repositories for the query text |
 | <kbd>Space</kbd> | Queue or unqueue install, remove, or upgrade for the selected package (when the package tree has focus) |
-| Double-click | Jump to a package from the dependency tree or **Required By** list |
+| Double-click | Jump to a package from the dependency tree, Capabilities, or **Required By** list |
 
 ---
 
@@ -534,7 +584,9 @@ bash -n data/AppRun data/dendro.bash build_appimage.sh ci/smoke_test_appimage.sh
   dendro/core/i18n.py dendro/core/package_metadata.py dendro/core/package_classifier.py \
   dendro/core/package_taxonomy_policies.py dendro/core/package_subcategories.py \
   dendro/core/ecosystems.py dendro/core/host_environment.py dendro/core/rpmostree_status.py \
-  dendro/core/classification_audit.py dendro/core/build_provenance.py -lll
+  dendro/core/classification_audit.py dendro/core/build_provenance.py \
+  dendro/core/network_updates.py dendro/core/restart_awareness.py \
+  dendro/core/system_manifest.py -lll
 QT_QPA_PLATFORM=offscreen PYTHONPATH=. python3 -m pytest -q tests
 desktop-file-validate data/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net data/io.github.xyasharx.Dendro.metainfo.xml
@@ -650,9 +702,12 @@ The primary modules are `dendro/core/rpm_inspection.py` and `dendro/core/*_worke
 `dendro/core/package_classifier.py` (evidence-aware taxonomy and removal guidance),
 `dendro/core/ecosystems.py` (the declarative ecosystem registry), `dendro/core/dnf5daemon.py`
 with `dendro/core/dnf5daemon_{types,transport,parsers}.py` (typed `org.rpm.dnf.v0`
-client), `dendro/ui/inspector_panel.py` (metadata, integrity, scriptlets, CVEs,
-dependencies), and `dendro/ui/main_window.py` with `dendro/ui/main_window_*.py` and
-`dendro/ui/window_placement.py` (controller, layout, and dialogs).
+client), `dendro/core/fedora_releases.py`, `dendro/core/system_reboot.py`,
+`dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`,
+`dendro/core/system_manifest.py`, `dendro/core/flatpak_{maintenance,remotes,permissions}.py`,
+`dendro/ui/inspector_panel.py` (metadata, capabilities, virtualized manifest & `rpm -V`,
+scriptlets, CVEs, multi-hop dependencies), and `dendro/ui/main_window.py` with
+`dendro/ui/main_window_*.py` and `dendro/ui/window_placement.py` (controller, layout, and dialogs).
 
 ---
 
@@ -688,8 +743,10 @@ missing.
 ### Can Dendro manage Flatpak applications?
 
 Yes, in a separate window, and Flatpak apps are never mixed into the RPM
-dependency tree. System-wide Flatpak operations are authorized by Flatpak's own
-Polkit helper.
+dependency tree. You can list apps and runtimes, update or uninstall them,
+prune unused runtimes (`flatpak uninstall --unused`), manage remotes and
+install apps, and configure per-user sandbox permissions. System-wide Flatpak
+operations are authorized by Flatpak's own Polkit helper.
 
 ### Which languages does the interface support?
 

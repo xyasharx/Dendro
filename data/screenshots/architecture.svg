@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1442" width="100%" height="100%" role="img" aria-labelledby="title description">
-  <title id="title">Dendro evidence-driven RPM architecture</title>
-  <desc id="description">A seven-layer architecture diagram showing Dendro's PyQt6 interface, RPM and OSTree metadata sources, declarative ecosystem registry, classification engine, asynchronous workers and SQLite cache, the separate Flatpak scope, host-environment capability guardrails including composefs bootc, and Fedora host boundaries.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1554" width="100%" height="100%" role="img" aria-labelledby="title description">
+  <title id="title">Dendro evidence-driven RPM and Flatpak architecture</title>
+  <desc id="description">An architecture diagram showing Dendro's PyQt6 presentation layer, RPM/AppStream/Comps/DNF5/OSTree metadata sources, declarative ecosystem registry, classification engine, asynchronous workers and lifecycle automation services, separate Flatpak scope with runtime cleanup, remotes and per-user permissions, host-environment capability guardrails including composefs bootc, and Fedora host boundaries.</desc>
 
   <defs>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -8,9 +8,6 @@
     </marker>
     <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0,1.5 L8,5 L0,8.5 Z" fill="#3fb950"/>
-    </marker>
-    <marker id="arrow-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M0,1.5 L8,5 L0,8.5 Z" fill="#8b949e"/>
     </marker>
 
     <style>
@@ -25,27 +22,25 @@
       .pill { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
       .line-blue { fill: none; stroke: #58a6ff; stroke-width: 1.25; }
       .line-green { fill: none; stroke: #3fb950; stroke-width: 1.25; }
-      .line-gray { fill: none; stroke: #8b949e; stroke-width: 1.15; }
-      .line-dashed { fill: none; stroke: #d29922; stroke-width: 1.15; stroke-dasharray: 4 4; }
       .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 19px; font-weight: 700; fill: #f0f6fc; }
       .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #8b949e; }
       .layer-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; letter-spacing: .8px; fill: #8b949e; }
-      .card-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 650; fill: #f0f6fc; }
-      .card-copy { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; fill: #8b949e; }
-      .code { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.5px; fill: #79c0ff; }
-      .code-green { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.5px; fill: #7ee787; }
-      .code-amber { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.5px; fill: #e3b341; }
+      .card-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 650; fill: #f0f6fc; }
+      .card-copy { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.2px; fill: #8b949e; }
+      .code { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.2px; fill: #79c0ff; }
+      .code-green { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.2px; fill: #7ee787; }
+      .code-amber { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-size: 9.2px; fill: #e3b341; }
       .connector { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 9.5px; font-weight: 600; fill: #8b949e; }
     </style>
   </defs>
 
-  <rect width="1200" height="1442" rx="8" class="canvas"/>
-  <rect x="12" y="12" width="1176" height="1418" rx="7" class="frame"/>
+  <rect width="1200" height="1554" rx="8" class="canvas"/>
+  <rect x="12" y="12" width="1176" height="1530" rx="7" class="frame"/>
 
   <!-- Header -->
   <g transform="translate(30, 26)">
-    <text x="0" y="18" class="title">Dendro — Evidence-Driven RPM Architecture</text>
-    <text x="0" y="38" class="subtitle">Manifest-first classification, host-environment guardrails, typed DNF5 authority, and a separate Flatpak scope</text>
+    <text x="0" y="18" class="title">Dendro — Evidence-Driven RPM &amp; Lifecycle Architecture</text>
+    <text x="0" y="38" class="subtitle">Manifest-first classification, host-environment guardrails, typed DNF5 &amp; Offline authority, and a separate Flatpak scope</text>
 
     <g transform="translate(856, 0)">
       <rect width="76" height="23" rx="4" class="pill"/>
@@ -59,115 +54,115 @@
 
   <!-- Layer 1 -->
   <g transform="translate(30, 82)">
-    <rect width="1140" height="112" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">1. PRESENTATION, NAVIGATION &amp; EXPLANATION — PYQT6</text>
+    <rect width="1140" height="118" rx="5" class="layer"/>
+    <text x="14" y="18" class="layer-title">1. PRESENTATION, NAVIGATION &amp; LIFECYCLE UI — PYQT6</text>
 
     <g transform="translate(14, 29)">
-      <rect width="255" height="68" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">MainWindow, Placement &amp; Locales</text>
+      <rect width="268" height="75" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">MainWindow, Themes &amp; Locales</text>
       <text x="10" y="35" class="card-copy">Workarea-clamped window, live 8-locale UI,</text>
-      <text x="10" y="49" class="card-copy">host-mode banner and local RPM inspector</text>
-      <text x="10" y="63" class="code">main_window.py · window_placement · i18n</text>
+      <text x="10" y="49" class="card-copy">high-contrast modes &amp; local .rpm opening</text>
+      <text x="10" y="65" class="code">main_window.py · theme_palettes · i18n</text>
     </g>
 
-    <g transform="translate(283, 29)">
-      <rect width="265" height="68" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Responsive Header, Search &amp; Sidebar</text>
-      <text x="10" y="35" class="card-copy">Tiling-ready wrapping header, categories,</text>
-      <text x="10" y="49" class="card-copy">status:layered · override · base filters</text>
-      <text x="10" y="63" class="code">sidebar.py · header.py · delegates.py</text>
+    <g transform="translate(295, 29)">
+      <rect width="272" height="75" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Header, Search &amp; Comps Groups</text>
+      <text x="10" y="35" class="card-copy">Wrapping bar, scope chip, F1 filter help,</text>
+      <text x="10" y="49" class="card-copy">segmented pills &amp; Fedora Comps groups</text>
+      <text x="10" y="65" class="code">header.py · sidebar · groups_dialog.py</text>
     </g>
 
-    <g transform="translate(562, 29)">
-      <rect width="270" height="68" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Inspector &amp; Advisory Surface</text>
-      <text x="10" y="35" class="card-copy">Scrollable card, single-scrollbar manifest,</text>
-      <text x="10" y="49" class="card-copy">[UNREADABLE] verify, CVE/Bugzilla links</text>
-      <text x="10" y="63" class="code">inspector_panel.py · advisory_dialog</text>
+    <g transform="translate(580, 29)">
+      <rect width="272" height="75" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Inspector, Diffs &amp; Advisories</text>
+      <text x="10" y="35" class="card-copy">Collapsible card, Capabilities, multi-hop</text>
+      <text x="10" y="49" class="card-copy">deps, virtual files, CVEs &amp; undo history</text>
+      <text x="10" y="65" class="code">inspector_panel · history · advisory</text>
     </g>
 
-    <g transform="translate(846, 29)">
-      <rect width="280" height="68" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Transactions, Keys &amp; Repositories</text>
-      <text x="10" y="35" class="card-copy">Plan review, key trust, offline staging;</text>
-      <text x="10" y="49" class="card-copy">read-only on OSTree, bootc &amp; containers</text>
-      <text x="10" y="63" class="code">dnf5daemon + Polkit (mutable hosts)</text>
+    <g transform="translate(865, 29)">
+      <rect width="261" height="75" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Plans, Banners, Upgrade &amp; Export</text>
+      <text x="10" y="35" class="card-copy">Batch queue, reinstall/downgrade/sync,</text>
+      <text x="10" y="49" class="card-copy">offline/restart banners, upgrade &amp; manifest</text>
+      <text x="10" y="65" class="code">offline_banner · restart · upgrade</text>
     </g>
   </g>
 
-  <path d="M600 194 L600 220" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="512" y="201" width="176" height="17" rx="3" class="pill"/>
-  <text x="600" y="213" text-anchor="middle" class="connector">Package records &amp; user actions</text>
+  <path d="M600 200 L600 226" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="512" y="207" width="176" height="17" rx="3" class="pill"/>
+  <text x="600" y="219" text-anchor="middle" class="connector">Package records &amp; user actions</text>
 
   <!-- Layer 2 -->
-  <g transform="translate(30, 222)">
+  <g transform="translate(30, 228)">
     <rect width="1140" height="118" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">2. PACKAGE FACTS — EXPLICIT INPUT SCOPE</text>
+    <text x="14" y="18" class="layer-title">2. PACKAGE FACTS &amp; METADATA FEEDS — EXPLICIT INPUT SCOPE</text>
 
     <g transform="translate(14, 29)">
-      <rect width="260" height="74" rx="4" class="card-green"/>
+      <rect width="268" height="75" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Installed RPM manifest</text>
-      <text x="10" y="35" class="card-copy">Header dirs, basenames, RPMTAG_LONGSIZE,</text>
-      <text x="10" y="49" class="card-copy">desktop entries and exported sonames</text>
-      <text x="10" y="64" class="code-green">installed_manifest</text>
+      <text x="10" y="35" class="card-copy">DIRINDEXES / OLDFILENAMES, LONGSIZE,</text>
+      <text x="10" y="49" class="card-copy">Desktop Entry 1.5 and exported sonames</text>
+      <text x="10" y="65" class="code-green">installed_manifest</text>
     </g>
 
-    <g transform="translate(288, 29)">
-      <rect width="260" height="74" rx="4" class="card-green"/>
+    <g transform="translate(295, 29)">
+      <rect width="272" height="75" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Local / third-party RPM</text>
-      <text x="10" y="35" class="card-copy">Header inspection and RPM 6 capabilities</text>
-      <text x="10" y="49" class="card-copy">without executing package payloads</text>
-      <text x="10" y="64" class="code-green">local_rpm_manifest</text>
+      <text x="10" y="35" class="card-copy">Ctrl+O / CLI header reads and RPM 6</text>
+      <text x="10" y="49" class="card-copy">capabilities without running scriptlets</text>
+      <text x="10" y="65" class="code-green">local_rpm_manifest</text>
     </g>
 
-    <g transform="translate(562, 29)">
-      <rect width="275" height="74" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Remote &amp; daemon queries</text>
-      <text x="10" y="35" class="card-copy">Rpm.list_fd, History.list, Advisory, and</text>
-      <text x="10" y="49" class="card-copy">newline-framed Provides from DNF5</text>
-      <text x="10" y="64" class="code">remote_metadata</text>
+    <g transform="translate(580, 29)">
+      <rect width="272" height="75" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">DNF5 daemon &amp; probes</text>
+      <text x="10" y="35" class="card-copy">Rpm.list_fd, History, Advisory, Offline,</text>
+      <text x="10" y="49" class="card-copy">comps.Group &amp; read-only needs-restarting</text>
+      <text x="10" y="65" class="code">remote_metadata</text>
     </g>
 
-    <g transform="translate(851, 29)">
-      <rect width="275" height="74" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Supporting &amp; deployment metadata</text>
-      <text x="10" y="35" class="card-copy">AppStream, libdnf5 &amp; rpm-ostree Comps,</text>
-      <text x="10" y="49" class="card-copy">OSTree deployments &amp; Fedora 45 repo dirs</text>
-      <text x="10" y="64" class="code">catalogs are evidence, not guesses</text>
+    <g transform="translate(865, 29)">
+      <rect width="261" height="75" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Catalogs, OSTree &amp; Net status</text>
+      <text x="10" y="35" class="card-copy">AppStream 1.0, DEP-11 YAML, zck/zstd</text>
+      <text x="10" y="49" class="card-copy">Comps, OSTree, Bodhi &amp; QNetworkInfo</text>
+      <text x="10" y="65" class="code">catalogs are evidence, not guesses</text>
     </g>
   </g>
 
-  <path d="M600 340 L600 366" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="521" y="347" width="158" height="17" rx="3" class="pill"/>
-  <text x="600" y="359" text-anchor="middle" class="connector">Normalized manifest facts</text>
+  <path d="M600 346 L600 372" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="521" y="353" width="158" height="17" rx="3" class="pill"/>
+  <text x="600" y="365" text-anchor="middle" class="connector">Normalized manifest facts</text>
 
   <!-- Layer 3 -->
-  <g transform="translate(30, 368)">
+  <g transform="translate(30, 374)">
     <rect width="1140" height="216" rx="5" class="layer"/>
     <text x="14" y="18" class="layer-title">3. EVIDENCE-DRIVEN TAXONOMY — DETERMINISTIC, EXPLAINABLE, CONSERVATIVE</text>
 
     <g transform="translate(14, 30)">
-      <rect width="258" height="102" rx="4" class="card"/>
+      <rect width="262" height="102" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">PackagePhysicalAnatomy</text>
-      <text x="10" y="35" class="card-copy">Normalizes RPM directories, basenames,</text>
-      <text x="10" y="49" class="card-copy">capabilities and payload anatomy</text>
+      <text x="10" y="35" class="card-copy">Parses AppStream 1.0, DEP-11, zstd Comps,</text>
+      <text x="10" y="49" class="card-copy">RPM dirs, capabilities &amp; payload anatomy</text>
       <text x="10" y="65" class="code">package_metadata.py</text>
       <text x="10" y="82" class="code">Provides + FHS + dnf5 reposdir facts</text>
-      <text x="10" y="96" class="code">no semantic guess from absence</text>
+      <text x="10" y="96" class="code">defusedxml streaming; no guesswork</text>
     </g>
 
-    <g transform="translate(286, 30)">
-      <rect width="258" height="102" rx="4" class="card-green"/>
+    <g transform="translate(290, 30)">
+      <rect width="260" height="102" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Declarative ecosystem registry</text>
-      <text x="10" y="35" class="card-copy">Capability, path and conservative-name</text>
-      <text x="10" y="49" class="card-copy">evidence for 17 language/platform groups</text>
+      <text x="10" y="35" class="card-copy">O(1) indexed capability, path &amp; name</text>
+      <text x="10" y="49" class="card-copy">evidence across 17 ecosystem tags</text>
       <text x="10" y="65" class="code-green">dendro/core/ecosystems.py</text>
       <text x="10" y="82" class="code-green">Perl · TeX · Go · GHC · PHP</text>
       <text x="10" y="96" class="code-green">Python · Rust · JVM · Node.js …</text>
     </g>
 
-    <g transform="translate(558, 30)">
-      <rect width="294" height="102" rx="4" class="card-blue"/>
+    <g transform="translate(564, 30)">
+      <rect width="288" height="102" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">ProductionTaxonomyEngine</text>
       <text x="10" y="35" class="card-copy">Resolves physical role before domain;</text>
       <text x="10" y="49" class="card-copy">uses constrained policy only for opaque RPMs</text>
@@ -186,8 +181,8 @@
       <text x="10" y="96" class="code">one vocabulary for UI and classifier</text>
     </g>
 
-    <path d="M272 81 L286 81" class="line-green" marker-end="url(#arrow-green)"/>
-    <path d="M544 81 L558 81" class="line-blue" marker-end="url(#arrow-blue)"/>
+    <path d="M276 81 L290 81" class="line-green" marker-end="url(#arrow-green)"/>
+    <path d="M550 81 L564 81" class="line-blue" marker-end="url(#arrow-blue)"/>
     <path d="M852 81 L866 81" class="line-blue" marker-end="url(#arrow-blue)"/>
 
     <g transform="translate(14, 146)">
@@ -198,248 +193,282 @@
     </g>
   </g>
 
-  <path d="M600 584 L600 610" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="514" y="591" width="172" height="17" rx="3" class="pill"/>
-  <text x="600" y="603" text-anchor="middle" class="connector">Classified PackageInfo records</text>
+  <path d="M600 590 L600 616" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="514" y="597" width="172" height="17" rx="3" class="pill"/>
+  <text x="600" y="609" text-anchor="middle" class="connector">Classified PackageInfo records</text>
 
   <!-- Layer 4 -->
-  <g transform="translate(30, 612)">
-    <rect width="1140" height="114" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">4. MODEL, FILTER, CACHE &amp; ASYNCHRONOUS WORKERS</text>
+  <g transform="translate(30, 618)">
+    <rect width="1140" height="202" rx="5" class="layer"/>
+    <text x="14" y="18" class="layer-title">4. MODEL, FILTER, CACHE, WORKERS &amp; LIFECYCLE SERVICES</text>
 
+    <!-- Row 1: Core model, filter & workers -->
     <g transform="translate(14, 29)">
-      <rect width="218" height="70" rx="4" class="card"/>
+      <rect width="214" height="72" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">DependencyTreeModel</text>
       <text x="10" y="35" class="card-copy">PackageInfo &amp; OSTree origin;</text>
-      <text x="10" y="49" class="card-copy">lazy dependency tree expansion</text>
-      <text x="10" y="64" class="code">QAbstractItemModel</text>
+      <text x="10" y="49" class="card-copy">multi-hop dependency expansion</text>
+      <text x="10" y="64" class="code">models.py (QAbstractItemModel)</text>
     </g>
 
-    <g transform="translate(246, 29)">
-      <rect width="224" height="70" rx="4" class="card-blue"/>
+    <g transform="translate(238, 29)">
+      <rect width="214" height="72" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">PackageFilterProxyModel</text>
-      <text x="10" y="35" class="card-copy">Category, ecosystem &amp; OSTree</text>
-      <text x="10" y="49" class="card-copy">filtering via beginFilterChange</text>
+      <text x="10" y="35" class="card-copy">Category, security:, provides:</text>
+      <text x="10" y="49" class="card-copy">&amp; scope-aware tree filtering</text>
       <text x="10" y="64" class="code">package_filter_model.py</text>
     </g>
 
-    <g transform="translate(484, 29)">
-      <rect width="206" height="70" rx="4" class="card"/>
+    <g transform="translate(462, 29)">
+      <rect width="214" height="72" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">RPM Workers &amp; Cache</text>
-      <text x="10" y="35" class="card-copy">Installed RPM load + L1/SQLite</text>
-      <text x="10" y="49" class="card-copy">WAL provider capability cache</text>
+      <text x="10" y="35" class="card-copy">Concurrent load + L1/SQLite</text>
+      <text x="10" y="49" class="card-copy">WAL O(1) capability cache</text>
       <text x="10" y="64" class="code">rpm_workers · capabilities_v6.db</text>
     </g>
 
-    <g transform="translate(704, 29)">
-      <rect width="205" height="70" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Search</text>
-      <text x="10" y="35" class="card-copy">Rpm.list_fd, History.list,</text>
-      <text x="10" y="49" class="card-copy">Advisory &amp; bounded repoquery</text>
+    <g transform="translate(686, 29)">
+      <rect width="214" height="72" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Queries</text>
+      <text x="10" y="35" class="card-copy">Rpm.list_fd, History, Offline,</text>
+      <text x="10" y="49" class="card-copy">Advisory, comps &amp; repoquery</text>
       <text x="10" y="64" class="code">dnf_workers · dnf5daemon*.py</text>
     </g>
 
-    <g transform="translate(923, 29)">
-      <rect width="203" height="70" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Inspection &amp; OSTree workers</text>
+    <g transform="translate(910, 29)">
+      <rect width="216" height="72" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Verify &amp; OSTree Workers</text>
       <text x="10" y="35" class="card-copy">Deps, files, rpm -V (LC_ALL=C),</text>
       <text x="10" y="49" class="card-copy">scripts, Gio + QtDBus OSTree</text>
       <text x="10" y="64" class="code">ShutdownSafeRunnable / pool</text>
     </g>
+
+    <!-- Row 2: Lifecycle, schedule, restart & export -->
+    <g transform="translate(14, 113)">
+      <rect width="268" height="74" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Metered Check Scheduler</text>
+      <text x="10" y="35" class="card-copy">QNetworkInformation metered gate;</text>
+      <text x="10" y="49" class="card-copy">0/1/6/12/24h checks &amp; tray alerts</text>
+      <text x="10" y="65" class="code">network_updates.py</text>
+    </g>
+
+    <g transform="translate(295, 113)">
+      <rect width="272" height="74" rx="4" class="card-amber"/>
+      <text x="10" y="18" class="card-title">Restart Impact &amp; Logind</text>
+      <text x="10" y="35" class="card-copy">Plan heuristics, dnf5 needs-restarting</text>
+      <text x="10" y="49" class="card-copy">probe &amp; confirmed logind Reboot(True)</text>
+      <text x="10" y="65" class="code-amber">restart_awareness · system_reboot</text>
+    </g>
+
+    <g transform="translate(580, 113)">
+      <rect width="272" height="74" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Release Upgrade Discovery</text>
+      <text x="10" y="35" class="card-copy">Bounded Bodhi &amp; releases.json feeds,</text>
+      <text x="10" y="49" class="card-copy">local fallback &amp; Rpm.system_upgrade</text>
+      <text x="10" y="65" class="code">fedora_releases.py</text>
+    </g>
+
+    <g transform="translate(865, 113)">
+      <rect width="261" height="74" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Reproducible Manifests</text>
+      <text x="10" y="35" class="card-copy">Read-only sanitized JSON, TOML &amp;</text>
+      <text x="10" y="49" class="card-copy">Kickstart export; zero host IDs/secrets</text>
+      <text x="10" y="65" class="code-green">system_manifest.py</text>
+    </g>
   </g>
 
-  <path d="M600 726 L600 752" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="454" y="733" width="292" height="17" rx="3" class="pill"/>
-  <text x="600" y="745" text-anchor="middle" class="connector">Capability-gated work (RPM, OSTree, DNF, Flatpak)</text>
+  <path d="M600 820 L600 846" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="454" y="827" width="292" height="17" rx="3" class="pill"/>
+  <text x="600" y="839" text-anchor="middle" class="connector">Capability-gated work (RPM, OSTree, DNF, Flatpak)</text>
 
   <!-- Layer 4B: Flatpak (separate scope) -->
-  <g transform="translate(30, 754)">
-    <rect width="1140" height="176" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">4B. FLATPAK APPS &amp; RUNTIMES — SEPARATE SCOPE, MUTABLE &amp; IMMUTABLE HOST INSTALLS</text>
+  <g transform="translate(30, 848)">
+    <rect width="1140" height="178" rx="5" class="layer"/>
+    <text x="14" y="18" class="layer-title">4B. FLATPAK APPS, RUNTIMES, REMOTES &amp; PERMISSIONS — SEPARATE SCOPE</text>
 
     <g transform="translate(14, 29)">
-      <rect width="214" height="82" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Flatpak dialog</text>
+      <rect width="214" height="84" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Flatpak workspace</text>
       <text x="10" y="35" class="card-copy">Header &#8220;Flatpak&#8221; button opens a</text>
       <text x="10" y="49" class="card-copy">separate window; never mixed into</text>
-      <text x="10" y="63" class="card-copy">the RPM package tree</text>
-      <text x="10" y="76" class="code">dendro/ui/flatpak_dialog.py</text>
+      <text x="10" y="63" class="card-copy">the RPM package tree or DNF plan</text>
+      <text x="10" y="77" class="code">dendro/ui/flatpak_dialog.py</text>
     </g>
 
     <g transform="translate(238, 29)">
-      <rect width="214" height="82" rx="4" class="card-green"/>
-      <text x="10" y="18" class="card-title">Inventory &amp; versions</text>
-      <text x="10" y="35" class="card-copy">Read-only list of apps and runtimes;</text>
-      <text x="10" y="49" class="card-copy">version compared before and after</text>
-      <text x="10" y="63" class="card-copy">each update, not exit code alone</text>
-      <text x="10" y="76" class="code-green">flatpak_inventory.py</text>
+      <rect width="214" height="84" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Inventory &amp; runtime cleanup</text>
+      <text x="10" y="35" class="card-copy">Read-only app/runtime inventory,</text>
+      <text x="10" y="49" class="card-copy">version diff &amp; dry-run</text>
+      <text x="10" y="63" class="card-copy">flatpak uninstall --unused cleanup</text>
+      <text x="10" y="77" class="code-green">flatpak_inventory · maintenance</text>
     </g>
 
     <g transform="translate(462, 29)">
-      <rect width="214" height="82" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Per-user actions</text>
-      <text x="10" y="35" class="card-copy">Update or uninstall your own apps;</text>
-      <text x="10" y="49" class="card-copy">runtimes go with an app only when</text>
-      <text x="10" y="63" class="card-copy">no other app uses them</text>
-      <text x="10" y="76" class="code">flatpak_runtime_removal.py</text>
+      <rect width="214" height="84" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Remotes browser &amp; install</text>
+      <text x="10" y="35" class="card-copy">Inspect, toggle &amp; add HTTPS</text>
+      <text x="10" y="49" class="card-copy">remotes; search &amp; install apps</text>
+      <text x="10" y="63" class="card-copy">on user or Polkit system scope</text>
+      <text x="10" y="77" class="code">flatpak_remotes.py</text>
     </g>
 
     <g transform="translate(686, 29)">
-      <rect width="214" height="82" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">System-wide actions</text>
-      <text x="10" y="35" class="card-copy">Flatpak&#8217;s system helper; Polkit asks</text>
-      <text x="10" y="49" class="card-copy">for auth; serialized via operation</text>
-      <text x="10" y="63" class="card-copy">gate; requires Flatpak 1.16.4+</text>
-      <text x="10" y="76" class="code">flatpak_system_*.py</text>
+      <rect width="214" height="84" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Per-user permissions</text>
+      <text x="10" y="35" class="card-copy">Effective sandbox &amp; portal audit;</text>
+      <text x="10" y="49" class="card-copy">writes --user overrides &amp; resets</text>
+      <text x="10" y="63" class="card-copy">only (never touches /etc or root)</text>
+      <text x="10" y="77" class="code">flatpak_permissions.py</text>
     </g>
 
     <g transform="translate(910, 29)">
-      <rect width="214" height="82" rx="4" class="card-green"/>
-      <text x="10" y="18" class="card-title">Progress &amp; cancel</text>
-      <text x="10" y="35" class="card-copy">Streams output: steps, percent,</text>
-      <text x="10" y="49" class="card-copy">speed and time left; Cancel stops</text>
-      <text x="10" y="63" class="card-copy">system-wide work (may be partial)</text>
-      <text x="10" y="76" class="code-green">flatpak_progress &#183; flatpak_cancel</text>
+      <rect width="216" height="84" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">System ops, ETA &amp; cancel</text>
+      <text x="10" y="35" class="card-copy">Flatpak system Polkit (1.16.4+),</text>
+      <text x="10" y="49" class="card-copy">operation gate, streaming speed/</text>
+      <text x="10" y="63" class="card-copy">progress &amp; cancellable runs</text>
+      <text x="10" y="77" class="code-green">flatpak_system_* · progress · cancel</text>
     </g>
 
-    <rect x="14" y="121" width="1112" height="44" rx="4" class="host"/>
-    <text x="26" y="138" class="card-copy">Host boundary: /usr/bin/flatpak runs as your user with a fixed argument list, no shell, a clean environment, and no flatpak-spawn --host.</text>
-    <text x="26" y="154" class="card-copy">Active on mutable Fedora, Fedora Atomic, composefs bootc, and read-only /usr hosts; unavailable inside Flatpak. Runtime-only ops disabled.</text>
+    <rect x="14" y="123" width="1112" height="44" rx="4" class="host"/>
+    <text x="26" y="140" class="card-copy">Host boundary: /usr/bin/flatpak runs as your user with validated argv, no shell, clean env, and no flatpak-spawn --host.</text>
+    <text x="26" y="156" class="card-copy">Active on mutable Fedora, Atomic, composefs bootc, and ro /usr hosts; unavailable in Flatpak. Never sets --noninteractive on --system.</text>
   </g>
 
-  <path d="M600 930 L600 956" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="484" y="937" width="232" height="17" rx="3" class="pill"/>
-  <text x="600" y="949" text-anchor="middle" class="connector">Kernel &amp; VFS capability classification</text>
+  <path d="M600 1026 L600 1052" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="484" y="1033" width="232" height="17" rx="3" class="pill"/>
+  <text x="600" y="1045" text-anchor="middle" class="connector">Kernel &amp; VFS capability classification</text>
 
   <!-- Layer 4C: Host Environment & Capability Guardrails -->
-  <g transform="translate(30, 958)">
-    <rect width="1140" height="176" rx="5" class="layer"/>
+  <g transform="translate(30, 1054)">
+    <rect width="1140" height="178" rx="5" class="layer"/>
     <text x="14" y="18" class="layer-title">4C. HOST ENVIRONMENT &amp; CAPABILITY GUARDRAILS — ORDERED KERNEL / VFS PRECEDENCE</text>
 
     <g transform="translate(14, 29)">
-      <rect width="214" height="82" rx="4" class="card"/>
+      <rect width="214" height="84" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">1. Flatpak sandbox</text>
       <text x="10" y="35" class="card-copy">/.flatpak-info present: talks only</text>
       <text x="10" y="49" class="card-copy">to org.rpm.dnf.v0; no host rpmdb,</text>
-      <text x="10" y="63" class="card-copy">Flatpak CLI, or repo helper</text>
-      <text x="10" y="76" class="code">FLATPAK_SANDBOX</text>
+      <text x="10" y="63" class="card-copy">Flatpak CLI, logind, or helper</text>
+      <text x="10" y="77" class="code">FLATPAK_SANDBOX</text>
     </g>
 
     <g transform="translate(238, 29)">
-      <rect width="214" height="82" rx="4" class="card-amber"/>
+      <rect width="214" height="84" rx="4" class="card-amber"/>
       <text x="10" y="18" class="card-title">2. Unbooted container</text>
       <text x="10" y="35" class="card-copy">Toolbx / Distrobox (no systemd</text>
       <text x="10" y="49" class="card-copy">PID 1): read-only RPM &amp; dnf5;</text>
-      <text x="10" y="63" class="card-copy">blocks forwarded host D-Bus</text>
-      <text x="10" y="76" class="code-amber">UNBOOTED_CONTAINER</text>
+      <text x="10" y="63" class="card-copy">blocks forwarded bus &amp; probes</text>
+      <text x="10" y="77" class="code-amber">UNBOOTED_CONTAINER</text>
     </g>
 
     <g transform="translate(462, 29)">
-      <rect width="214" height="82" rx="4" class="card-green"/>
+      <rect width="214" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">3. Fedora Atomic / OSTree</text>
       <text x="10" y="35" class="card-copy">/run/ostree-booted or /ostree:</text>
       <text x="10" y="49" class="card-copy">RPM + rpmostree1 + Flatpak;</text>
       <text x="10" y="63" class="card-copy">blocks DNF5 even on usroverlay</text>
-      <text x="10" y="76" class="code-green">ATOMIC_OSTREE</text>
+      <text x="10" y="77" class="code-green">ATOMIC_OSTREE</text>
     </g>
 
     <g transform="translate(686, 29)">
-      <rect width="214" height="82" rx="4" class="card-amber"/>
+      <rect width="214" height="84" rx="4" class="card-amber"/>
       <text x="10" y="18" class="card-title">4. Read-only /usr &amp; bootc</text>
       <text x="10" y="35" class="card-copy">composefs bootc or ro /usr:</text>
       <text x="10" y="49" class="card-copy">RPM, rpm -V &amp; Flatpak; blocks</text>
-      <text x="10" y="63" class="card-copy">DNF5 &amp; helper (incl. usr-overlay)</text>
-      <text x="10" y="76" class="code-amber">READ_ONLY_USR · bootc_composefs</text>
+      <text x="10" y="63" class="card-copy">DNF5, logind &amp; helper (usr-overlay)</text>
+      <text x="10" y="77" class="code-amber">READ_ONLY_USR · bootc_composefs</text>
     </g>
 
     <g transform="translate(910, 29)">
-      <rect width="214" height="82" rx="4" class="card-blue"/>
+      <rect width="216" height="84" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">5. Traditional Fedora</text>
-      <text x="10" y="35" class="card-copy">Booted mutable host: full RPM</text>
-      <text x="10" y="49" class="card-copy">inspection, DNF5 transactions,</text>
-      <text x="10" y="63" class="card-copy">RPM repo helper, and Flatpak</text>
-      <text x="10" y="76" class="code">TRADITIONAL_FEDORA</text>
+      <text x="10" y="35" class="card-copy">Booted mutable host: full RPM,</text>
+      <text x="10" y="49" class="card-copy">DNF5 Offline/Upgrade, needs-</text>
+      <text x="10" y="63" class="card-copy">restarting, logind, helper &amp; Flatpak</text>
+      <text x="10" y="77" class="code">TRADITIONAL_FEDORA</text>
     </g>
 
-    <rect x="14" y="121" width="1112" height="44" rx="4" class="host"/>
-    <text x="26" y="138" class="card-copy">Defense-in-depth across UI, workers, Dnf5DaemonClient, operation_gate, and standalone dendro-repo-helper.</text>
-    <text x="1114" y="138" text-anchor="end" class="code">host_environment.py · rpmostree_status.py</text>
-    <text x="26" y="154" class="card-copy">mountinfo &amp; /sysroot/composefs run before statvfs('/usr'); env vars and os-release never unlock privileged gates.</text>
+    <rect x="14" y="123" width="1112" height="44" rx="4" class="host"/>
+    <text x="26" y="140" class="card-copy">Defense-in-depth across UI, workers, Dnf5DaemonClient, operation_gate, restart_awareness, system_reboot &amp; dendro-repo-helper.</text>
+    <text x="1114" y="140" text-anchor="end" class="code">host_environment.py · rpmostree_status.py</text>
+    <text x="26" y="156" class="card-copy">mountinfo &amp; /sysroot/composefs run before statvfs('/usr'); env vars and os-release never unlock privileged gates.</text>
   </g>
 
-  <path d="M600 1134 L600 1160" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="496" y="1141" width="208" height="17" rx="3" class="pill"/>
-  <text x="600" y="1153" text-anchor="middle" class="connector">Enforced Fedora host boundaries</text>
+  <path d="M600 1232 L600 1258" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="496" y="1239" width="208" height="17" rx="3" class="pill"/>
+  <text x="600" y="1251" text-anchor="middle" class="connector">Enforced Fedora host boundaries</text>
 
   <!-- Layer 5 -->
-  <g transform="translate(30, 1162)">
-    <rect width="1140" height="228" rx="5" class="layer"/>
+  <g transform="translate(30, 1260)">
+    <rect width="1140" height="232" rx="5" class="layer"/>
     <text x="14" y="18" class="layer-title">5. FEDORA HOST BOUNDARIES — READ-ONLY INSPECTION &amp; TYPED TRANSACTION AUTHORITY</text>
 
     <g transform="translate(14, 29)">
-      <rect width="214" height="82" rx="4" class="card-green"/>
+      <rect width="214" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">librpm / rpm command</text>
       <text x="10" y="35" class="card-copy">Installed &amp; local headers, RPM 6,</text>
       <text x="10" y="49" class="card-copy">file ownership &amp; rpm -V (LC_ALL=C,</text>
       <text x="10" y="63" class="card-copy">--nomtime on Atomic/OSTree hosts)</text>
-      <text x="10" y="76" class="code-green">RPM_GLOBAL_LOCK</text>
+      <text x="10" y="77" class="code-green">RPM_GLOBAL_LOCK</text>
     </g>
 
     <g transform="translate(238, 29)">
-      <rect width="214" height="82" rx="4" class="card-green"/>
+      <rect width="214" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">rpm-ostree status (read-only)</text>
       <text x="10" y="35" class="card-copy">Unprivileged Gio &amp; QtDBus reads</text>
       <text x="10" y="49" class="card-copy">for booted, staged &amp; rollback,</text>
       <text x="10" y="63" class="card-copy">layered &amp; overridden deployments</text>
-      <text x="10" y="76" class="code-green">org.projectatomic.rpmostree1</text>
+      <text x="10" y="77" class="code-green">org.projectatomic.rpmostree1</text>
     </g>
 
     <g transform="translate(462, 29)">
-      <rect width="214" height="82" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">DNF5 / repository metadata</text>
-      <text x="10" y="35" class="card-copy">Rpm.list_fd, History.list (int64),</text>
-      <text x="10" y="49" class="card-copy">Advisory &amp; bounded repoquery on</text>
-      <text x="10" y="63" class="card-copy">mutable hosts &amp; containers</text>
-      <text x="10" y="76" class="code">dnf5daemon · dnf5 repoquery</text>
+      <rect width="214" height="84" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">DNF5 CLI probes &amp; feeds</text>
+      <text x="10" y="35" class="card-copy">Bounded repoquery, read-only</text>
+      <text x="10" y="49" class="card-copy">needs-restarting on mutable host,</text>
+      <text x="10" y="63" class="card-copy">HTTPS Bodhi &amp; releases.json</text>
+      <text x="10" y="77" class="code">dnf5 · network_updates</text>
     </g>
 
     <g transform="translate(686, 29)">
-      <rect width="214" height="82" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">dnf5daemon-server + Polkit</text>
-      <text x="10" y="35" class="card-copy">Typed plans, primary-bus key</text>
-      <text x="10" y="49" class="card-copy">prompts, offline staging &amp; repo</text>
-      <text x="10" y="63" class="card-copy">toggles (+ Flatpak bus client)</text>
-      <text x="10" y="76" class="code">org.rpm.dnf.v0</text>
+      <rect width="214" height="84" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">dnf5daemon, logind &amp; Polkit</text>
+      <text x="10" y="35" class="card-copy">Typed plans, keys, Offline,</text>
+      <text x="10" y="49" class="card-copy">comps.Group, system_upgrade &amp;</text>
+      <text x="10" y="63" class="card-copy">confirmed Reboot(True) on host</text>
+      <text x="10" y="77" class="code">org.rpm.dnf.v0 · login1</text>
     </g>
 
     <g transform="translate(910, 29)">
-      <rect width="214" height="82" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Repository helper boundary</text>
-      <text x="10" y="35" class="card-copy">RPM-only HTTPS .repo add/del;</text>
-      <text x="10" y="49" class="card-copy">rejects OSTree, composefs bootc,</text>
+      <rect width="216" height="84" rx="4" class="card"/>
+      <text x="10" y="18" class="card-title">Repository helper (+ COPR)</text>
+      <text x="10" y="35" class="card-copy">RPM-only HTTPS .repo &amp; COPR slug</text>
+      <text x="10" y="49" class="card-copy">add/del; rejects OSTree, bootc,</text>
       <text x="10" y="63" class="card-copy">usroverlay &amp; read-only /usr</text>
-      <text x="10" y="76" class="code">/usr/libexec/dendro-repo-helper</text>
+      <text x="10" y="77" class="code">/usr/libexec/dendro-repo-helper</text>
     </g>
 
-    <g transform="translate(14, 123)">
-      <rect width="1112" height="91" rx="4" class="host"/>
+    <g transform="translate(14, 125)">
+      <rect width="1112" height="93" rx="4" class="host"/>
       <text x="12" y="19" class="card-title">Fedora host ground truth — intentionally unavailable to Flatpak (--system-talk-name=org.rpm.dnf.v0 only)</text>
       <text x="12" y="42" class="card-copy">RPM database</text>
       <text x="98" y="42" class="code">/var/lib/rpm · /usr/share/rpm</text>
       <text x="324" y="42" class="card-copy">Repo caches</text>
       <text x="412" y="42" class="code">/var/cache/libdnf5 · rpm-ostree/repomd</text>
-      <text x="698" y="42" class="card-copy">Protection</text>
-      <text x="764" y="42" class="code">/etc/dnf/protected.d</text>
-      <text x="936" y="42" class="card-copy">Manifests</text>
-      <text x="998" y="42" class="code">Provides / paths</text>
-      <text x="12" y="67" class="card-copy">Host state</text>
-      <text x="98" y="67" class="code">/run/ostree-booted · bootc · /usr</text>
-      <text x="324" y="67" class="card-copy">Repos &amp; apps</text>
-      <text x="412" y="67" class="code">dnf5/repos.d · AppStream · comps.xml</text>
-      <text x="698" y="67" class="card-copy">Safety rule</text>
-      <text x="764" y="67" class="code">missing or contradictory facts → unresolved</text>
+      <text x="680" y="42" class="card-copy">Protection</text>
+      <text x="742" y="42" class="code">/etc/dnf/protected.d</text>
+      <text x="900" y="42" class="card-copy">Network / Power</text>
+      <text x="994" y="42" class="code">QNetInfo · logind</text>
+      <text x="12" y="68" class="card-copy">Host state</text>
+      <text x="98" y="68" class="code">/run/ostree-booted · bootc · /usr</text>
+      <text x="324" y="68" class="card-copy">Repos &amp; apps</text>
+      <text x="412" y="68" class="code">dnf5/repos.d · AppStream 1.0 · DEP-11 · comps</text>
+      <text x="680" y="68" class="card-copy">Safety rule</text>
+      <text x="742" y="68" class="code">missing or contradictory facts → unresolved</text>
     </g>
   </g>
 
-  <text x="600" y="1415" text-anchor="middle" class="subtitle">Dendro Architecture Blueprint • GPL-3.0-or-later • Evidence-first classification and kernel-verified host boundaries</text>
+  <text x="600" y="1520" text-anchor="middle" class="subtitle">Dendro Architecture Blueprint • GPL-3.0-or-later • Evidence-first classification and kernel-verified host boundaries</text>
 </svg>
