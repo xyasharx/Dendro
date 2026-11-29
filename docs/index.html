@@ -5,34 +5,59 @@
     <meta name="google-site-verification" content="lqWecAh0eMdCrsFsLLzk9wYWWQ4ZC72J62vpqhePBFI" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Dendro — graphical package manager for Fedora Linux</title>
+    <title>Dendro — Graphical DNF5 Package Manager for Fedora Linux</title>
     <meta
       name="description"
-      content="A graphical package manager for Fedora Linux with a dependency tree explorer. Review the DNF5 transaction plan before anything changes. GPLv3."
+      content="Graphical DNF5 package manager for Fedora Linux. Explore dependency trees, trace reverse dependencies, review security advisories, and verify plans first."
+    />
+    <meta
+      name="robots"
+      content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
     />
     <link rel="canonical" href="https://xyasharx.github.io/Dendro/" />
     <meta name="author" content="Dendro contributors" />
     <meta name="theme-color" content="#181825" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)" />
 
-    <!-- Open Graph / Twitter: what the link looks like when it is shared. -->
+    <!-- Open Graph / Twitter: link preview metadata. -->
     <meta property="og:type" content="website" />
+    <meta property="og:locale" content="en_US" />
     <meta property="og:site_name" content="Dendro" />
     <meta
       property="og:title"
-      content="Dendro — graphical package manager for Fedora Linux"
+      content="Dendro — Graphical DNF5 Package Manager for Fedora Linux"
     />
     <meta
       property="og:description"
-      content="Browse installed RPM packages, trace what requires what, and review the full DNF5 transaction plan before anything changes."
+      content="Explore installed RPM packages, multi-hop dependencies, reverse dependencies, CVE security advisories, offline updates, and DNF5 transaction plans on Fedora Linux."
     />
     <meta property="og:url" content="https://xyasharx.github.io/Dendro/" />
     <meta property="og:image" content="https://xyasharx.github.io/Dendro/assets/og.png" />
-    <meta property="og:image:alt" content="Dendro showing the package tree, category sidebar and package inspector." />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Dendro showing the dark mode category sidebar, installed RPM package list, and inspector panel for firefox on Fedora Linux."
+    />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Dendro — Graphical DNF5 Package Manager for Fedora Linux"
+    />
+    <meta
+      name="twitter:description"
+      content="Explore RPM dependencies, review DNF5 transaction plans, track CVE security advisories, and manage Flatpak apps separately on Fedora Linux."
+    />
+    <meta name="twitter:image" content="https://xyasharx.github.io/Dendro/assets/og.png" />
+    <meta
+      name="twitter:image:alt"
+      content="Dendro showing the dark mode category sidebar, installed RPM package list, and inspector panel for firefox on Fedora Linux."
+    />
 
-    <link rel="icon" href="assets/icon.png" type="image/png" />
-    <link rel="apple-touch-icon" href="assets/icon.png" />
+    <link rel="icon" href="assets/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="assets/icon.png" sizes="512x512" type="image/png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png" />
     <link rel="stylesheet" href="assets/style.css" />
 
     <!--
@@ -58,27 +83,145 @@
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        "name": "Dendro",
-        "alternateName": "Dendro Fedora Package Manager",
-        "applicationCategory": "SystemApplication",
-        "applicationSubCategory": "Package Manager",
-        "operatingSystem": "Fedora Linux 43+, Fedora Rawhide",
-        "description": "A graphical package manager for Fedora Linux with a dependency tree explorer. Browse installed RPM packages, trace reverse dependencies, and review the resolved DNF5 transaction plan before applying it.",
-        "url": "https://xyasharx.github.io/Dendro/",
-        "downloadUrl": "https://github.com/xyasharx/Dendro/releases/latest",
-        "softwareHelp": "https://github.com/xyasharx/Dendro#readme",
-        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
-        "isAccessibleForFree": true,
-        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-        "programmingLanguage": "Python",
-        "codeRepository": "https://github.com/xyasharx/Dendro",
-        "screenshot": "https://xyasharx.github.io/Dendro/assets/screenshot-dark.png",
-        "author": {
-          "@type": "Organization",
-          "name": "Dendro contributors",
-          "url": "https://github.com/xyasharx/Dendro"
-        }
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://xyasharx.github.io/Dendro/#website",
+            "url": "https://xyasharx.github.io/Dendro/",
+            "name": "Dendro",
+            "inLanguage": "en"
+          },
+          {
+            "@type": "WebPage",
+            "@id": "https://xyasharx.github.io/Dendro/#webpage",
+            "url": "https://xyasharx.github.io/Dendro/",
+            "name": "Dendro — Graphical DNF5 Package Manager for Fedora Linux",
+            "description": "Graphical DNF5 package manager for Fedora Linux. Explore dependency trees, trace reverse dependencies, review security advisories, and verify plans first.",
+            "isPartOf": { "@id": "https://xyasharx.github.io/Dendro/#website" },
+            "about": { "@id": "https://xyasharx.github.io/Dendro/#software" },
+            "mainEntity": { "@id": "https://xyasharx.github.io/Dendro/#software" },
+            "primaryImageOfPage": {
+              "@type": "ImageObject",
+              "url": "https://xyasharx.github.io/Dendro/assets/screenshot-dark.webp",
+              "width": 1575,
+              "height": 862
+            },
+            "inLanguage": "en",
+            "dateModified": "2026-11-29"
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://xyasharx.github.io/Dendro/#software",
+            "name": "Dendro",
+            "alternateName": ["Dendro Fedora Package Manager", "Dendro DNF5 GUI"],
+            "softwareVersion": "2.22.0",
+            "applicationCategory": "SystemApplication",
+            "applicationSubCategory": "Package Manager",
+            "operatingSystem": "Fedora Linux 43+, Fedora Rawhide, Fedora Silverblue, Fedora Kinoite, Fedora Atomic",
+            "softwareRequirements": "Fedora 43 or newer, dnf5daemon-server >= 5.2.7, dnf5daemon-server-polkit, Python 3.12+, PyQt6, python3-rpm",
+            "description": "A graphical DNF5 package manager and dependency tree explorer for Fedora Linux. Browse installed RPM packages, trace multi-hop and reverse dependencies, review security advisories, stage offline updates and system release upgrades, export reproducible system manifests, and inspect the resolved DNF5 transaction plan before anything changes.",
+            "url": "https://xyasharx.github.io/Dendro/",
+            "downloadUrl": "https://github.com/xyasharx/Dendro/releases/latest",
+            "installUrl": "https://xyasharx.github.io/Dendro/#install",
+            "releaseNotes": "https://github.com/xyasharx/Dendro/releases/latest",
+            "softwareHelp": "https://github.com/xyasharx/Dendro#readme",
+            "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+            "isAccessibleForFree": true,
+            "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+            "programmingLanguage": "Python",
+            "codeRepository": "https://github.com/xyasharx/Dendro",
+            "inLanguage": ["en", "es", "pt-BR", "pt-PT", "fr", "de", "hi", "ru"],
+            "featureList": [
+              "Multi-hop RPM dependency tree and Capabilities explorer",
+              "Reverse dependency tracing and file-ownership lookup",
+              "Pre-execution DNF5 transaction plan review with download and disk impact",
+              "Install, remove, upgrade, reinstall, downgrade, distro-sync, and batch actions",
+              "Security advisory inspection with CVE and Bugzilla links",
+              "Offline update staging and guided Fedora release upgrade assistant",
+              "Post-update reboot, desktop session, and systemd service restart awareness",
+              "Browsable Fedora Comps software groups, local .rpm inspection, and transaction history diffs",
+              "Evidence-based package classification across AppStream 1.0, DEP-11, Comps, and 17 ecosystems",
+              "Read-only RPM mode for Fedora Atomic and composefs bootc hosts",
+              "Reproducible JSON, TOML, and Kickstart system manifest export",
+              "Separate Flatpak manager for apps, runtimes, remotes, unused cleanup, and sandbox permissions"
+            ],
+            "screenshot": [
+              {
+                "@type": "ImageObject",
+                "url": "https://xyasharx.github.io/Dendro/assets/screenshot-dark.webp",
+                "width": 1575,
+                "height": 862,
+                "caption": "Dendro dark mode showing the category sidebar, installed package list, and Firefox inspector"
+              },
+              {
+                "@type": "ImageObject",
+                "url": "https://xyasharx.github.io/Dendro/assets/screenshot-light.webp",
+                "width": 1575,
+                "height": 862,
+                "caption": "Dendro light mode showing systemd reverse dependencies"
+              }
+            ],
+            "author": {
+              "@type": "Organization",
+              "name": "Dendro contributors",
+              "url": "https://github.com/xyasharx/Dendro"
+            }
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://xyasharx.github.io/Dendro/#faq-schema",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Is Dendro a replacement for dnf on Fedora?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Dendro is a graphical front end for Fedora's DNF5 system daemon (org.rpm.dnf.v0), built for times you want to inspect dependencies, security advisories, and the resolved transaction plan visually before applying changes. For scripting and remote servers, keep using dnf."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does Dendro run as root or ask for my password?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Never. Dendro runs as an unprivileged D-Bus client and never constructs a privileged dnf command line or stores passwords. The DNF5 daemon owns RPM locking and asks Polkit for authorisation when applying a confirmed plan, while RPM installs include a constrained Polkit helper only for adding or removing validated HTTPS .repo files."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Does Dendro work on Fedora Silverblue, Kinoite, or bootc Atomic desktops?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes, in Read-Only RPM Mode. When Dendro detects OSTree, composefs bootc, or a read-only /usr from kernel state, it disables package mutations and repository overrides so the immutable deployment cannot drift, while keeping browsing, dependency trees, local .rpm inspection, rpm -V --nomtime, OSTree layered-package views, manifest export, and Flatpak management available."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can Dendro manage Flatpak apps and sandbox permissions?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes, in a separate companion window that never mixes Flatpak packages into the RPM tree. It supports updating and uninstalling apps, pruning unused runtimes, browsing and configuring remotes, installing apps from remotes, and toggling per-user sandbox and portal permissions via flatpak override --user."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How does Dendro categorise packages without Fedora RPM groups?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Dendro uses a two-phase rule engine combining AppStream 1.0 XML, DEP-11 YAML, Comps groups, Desktop Entry 1.5 metadata, installed FHS paths, exported ELF symbols, and 17 language/platform ecosystems. When affirmative evidence is missing, the package stays in Needs Classification instead of being filed under a guess."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can Dendro stage offline updates, upgrade Fedora releases, or export a manifest?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. On writable booted Fedora hosts, Dendro supports DNF5 offline update staging with reboot or poweroff finish actions, a guided Fedora system release upgrade assistant, post-update reboot and service restart awareness, and exporting installed RPMs, COPR or third-party repositories, Atomic state, and Flatpaks to JSON, TOML, or Kickstart manifests."
+                }
+              }
+            ]
+          }
+        ]
       }
     </script>
   </head>
@@ -98,6 +241,7 @@
             <a href="#features">Features</a>
             <a href="#install">Install</a>
             <a href="#requirements">Requirements</a>
+            <a href="#faq">FAQ</a>
             <a href="#about">About</a>
           </div>
           <a
@@ -143,10 +287,10 @@
         <div class="wrap">
           <h1 id="hero-title">See what a package change will actually do</h1>
           <p class="hero-subtitle">
-            A graphical package manager for Fedora Linux, with a dependency tree
-            explorer. Browse what is installed, follow a dependency to the library it
-            needs, and review the resolved transaction plan before anything is
-            applied.
+            A graphical DNF5 package manager and dependency tree explorer for Fedora
+            Linux. Browse installed RPM packages, trace reverse dependencies, review CVE
+            security advisories, and inspect the resolved transaction plan before anything
+            is applied.
           </p>
 
           <div class="hero-actions">
@@ -185,9 +329,9 @@
               <img
                 id="showcase-img"
                 src="assets/screenshot-dark.png"
-                width="1920"
-                height="1006"
-                alt="The Dendro window: a category sidebar on the left, the installed package list in the centre with an inspector panel on the right showing curl's size, architecture, and the five packages that depend on it."
+                width="1575"
+                height="862"
+                alt="Dendro window showing the category sidebar on the left, installed RPM packages in the centre, and the inspector panel on the right displaying firefox size, licence, installation metadata, and classification evidence."
                 fetchpriority="high"
                 decoding="async"
               />
@@ -206,9 +350,10 @@
             </script>
           </figure>
           <figcaption>
-            The package tree, the category sidebar, and the inspector showing what
-            requires <code>curl</code>. The window follows your desktop's dark or light
-            theme.
+            Category sidebar, installed RPM package list, and inspector showing
+            <code>firefox</code> and its evidence trail (dark mode) or
+            <code>systemd</code> reverse dependencies (light mode). Dendro follows your
+            desktop's theme, high-contrast setting, and language.
           </figcaption>
         </div>
       </div>
@@ -220,62 +365,113 @@
           <p class="section-intro">
             Fedora packages no longer carry a category tag, and no single source of
             metadata covers everything on a desktop. Dendro works from what the
-            packages actually contain, and says so when the evidence is missing rather
-            than guessing.
+            packages actually contain, delegates transactions to DNF5, and shows every
+            impact before asking for authorisation.
           </p>
 
           <div class="features">
             <div class="feature">
-              <h3>Dependency tree</h3>
+              <h3>Dependency tree &amp; capabilities</h3>
               <p>
-                Expand a package into its requirement graph, including virtual
-                capabilities such as <code>libc.so.6()(64bit)</code>. Double-click a
-                node to jump to that package.
+                Expand multi-hop dependency graphs and inspect full RPM capabilities
+                (<code>Provides</code>, <code>Requires</code>, <code>Recommends</code>,
+                <code>Suggests</code>, <code>Conflicts</code>), including ELF sonames
+                such as <code>libc.so.6()(64bit)</code>. Double-click any node to jump
+                to it.
               </p>
             </div>
 
             <div class="feature">
-              <h3>Reverse dependencies</h3>
+              <h3>Reverse dependencies &amp; file lookup</h3>
               <p>
-                See which packages depend on a library before removing it. This is the
-                question <code>dnf remove</code> makes you ask afterwards.
+                See every package that depends on a library before removing it, or
+                search a path like <code>/usr/bin/git</code> to jump straight to its
+                owning RPM.
               </p>
             </div>
 
             <div class="feature">
-              <h3>Plan review</h3>
+              <h3>Plan review &amp; batch actions</h3>
               <p>
-                Every transaction is resolved by the DNF5 daemon and shown as a plan —
-                with download and disk impact — before you authorise it. What you
-                confirm is the plan you were shown.
+                Queue single or multi-package install, remove, upgrade, reinstall,
+                downgrade, or distro-sync requests. Review the daemon's download size,
+                disk impact, and <code>protected.d</code> warnings before authorising.
               </p>
             </div>
 
             <div class="feature">
-              <h3>File and metadata inspection</h3>
+              <h3>Security advisories &amp; CVEs</h3>
               <p>
-                Browse every installed file, the package's scripts and changelog, and
-                its <code>rpm -V</code> verification result without leaving the window.
+                Query the DNF5 <code>Advisory</code> interface for unpatched security
+                updates, inspect severity and affected NEVRAs with clickable CVE and
+                Bugzilla links, and queue security remediation directly.
               </p>
             </div>
 
             <div class="feature">
-              <h3>Classification from evidence</h3>
+              <h3>Offline updates &amp; release upgrades</h3>
               <p>
-                Categories come from installed file paths, exported ELF objects and
-                language ecosystems. When the evidence is insufficient, the package is
-                marked unclassified instead of being filed under a guess.
+                Stage download-only offline updates with <code>reboot</code> or
+                <code>poweroff</code> finish actions, run the guided Fedora release
+                upgrade assistant, and see post-update restart or service prompts.
               </p>
             </div>
 
             <div class="feature">
-              <h3>Fedora Atomic aware</h3>
+              <h3>Inspection, Comps &amp; history diffs</h3>
               <p>
-                On Silverblue, Kinoite and other immutable hosts, Dendro reads
-                deployment and layered-package state and deliberately refuses to change
-                a read-only <code>/usr</code>.
+                Browse installed files, <code>rpm -V</code> verification status,
+                maintainer scriptlets, changelogs, Fedora Comps groups, local
+                <code>.rpm</code> files, and transaction history diffs with undo
+                previews.
               </p>
             </div>
+
+            <div class="feature">
+              <h3>Evidence-based classification</h3>
+              <p>
+                Combines AppStream 1.0 XML, DEP-11 YAML, zchunk/zstd Comps, Desktop
+                Entry 1.5, installed paths, ELF symbols, and 17 ecosystems—marking missing
+                evidence as Needs Classification instead of guessing.
+              </p>
+            </div>
+
+            <div class="feature">
+              <h3>Fedora Atomic &amp; manifest export</h3>
+              <p>
+                On Silverblue, Kinoite, and composefs <code>bootc</code> hosts, Dendro
+                reads <code>rpm-ostree</code> state read-only and refuses to mutate
+                <code>/usr</code>. Export installed packages and repos to JSON, TOML, or
+                Kickstart.
+              </p>
+            </div>
+
+            <div class="feature">
+              <h3>Separate Flatpak &amp; COPR tools</h3>
+              <p>
+                Manage Flatpak apps, runtimes, remotes, unused runtime pruning, and
+                per-user sandbox overrides in a companion window, add COPR repos via
+                <code>owner/project</code> shorthand, and pause auto-checks on metered
+                networks.
+              </p>
+            </div>
+          </div>
+
+          <div class="query-strip">
+            <h3>Search filters &amp; keyboard shortcuts</h3>
+            <p>
+              Filter the local tree as you type or press <kbd>Enter</kbd> to query enabled
+              repositories (toggle between all packages and the active category). Press
+              <kbd>F1</kbd> in the search bar for the interactive filter guide.
+            </p>
+            <ul class="query-list">
+              <li><code>provides:libssl.so.3</code> &middot; <code>whatrequires:openssl-libs</code></li>
+              <li><code>security:yes</code> &middot; <code>severity:critical</code></li>
+              <li><code>status:update</code> &middot; <code>status:queued</code> &middot; <code>status:layered</code></li>
+              <li><code>type:gui</code> &middot; <code>tag:python</code> &middot; <code>repo:copr</code></li>
+              <li><code>/usr/bin/git</code> or <code>file:/usr/lib64/libc.so.6</code></li>
+              <li><kbd>Ctrl</kbd>+<kbd>G</kbd> Comps &middot; <kbd>Ctrl</kbd>+<kbd>H</kbd> History &middot; <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>U</kbd> Upgrade &middot; <kbd>Ctrl</kbd>+<kbd>E</kbd> Export</li>
+            </ul>
           </div>
         </div>
       </section>
@@ -311,8 +507,11 @@
             <div class="card">
               <h3>AppImage</h3>
               <p>
-                No installation. Runs against your host's DNF5 daemon; the
-                repository-file helper is not included.
+                Portable x86_64 release from
+                <a href="https://github.com/xyasharx/Dendro/releases/latest" rel="noopener"
+                  >GitHub Releases</a
+                >. Talks to your host DNF5 daemon; the repository-file helper is not
+                included.
               </p>
               <div class="code-block">
                 <pre tabindex="0"><span class="prompt">$ </span><span class="cmd">chmod +x Dendro-x86_64.AppImage</span>
@@ -332,27 +531,123 @@
           <dl class="requirements" id="requirements">
             <dt>Requirements</dt>
             <dd>
-              Fedora 43 or newer, <code>dnf5daemon-server</code> 5.2.7 or newer, and an
-              active Polkit authentication agent. Inspection also needs the RPM Python
-              bindings, which the package depends on.
+              Fedora 43 or newer (including Rawhide), <code>dnf5daemon-server</code>
+              5.2.7 or newer, <code>dnf5daemon-server-polkit</code>,
+              <code>python3-rpm</code>, and an active Polkit authentication agent. On
+              GNOME Wayland, <code>qt6-qtwayland-adwaita-decoration</code> provides
+              native window decorations.
             </dd>
 
             <dt>Privileges</dt>
             <dd>
-              Dendro is an unprivileged D-Bus client. Package changes go through Fedora's
-              own DNF5 daemon on <code>org.rpm.dnf.v0</code>, so the daemon keeps RPM
-              locking and asks Polkit for authorisation. Dendro never builds a privileged
-              <code>dnf</code> command line and never asks for your password itself.
+              Dendro is an unprivileged D-Bus client. Package changes, offline stages,
+              and release upgrades go through Fedora's own DNF5 daemon on
+              <code>org.rpm.dnf.v0</code>, so the daemon keeps RPM locking and asks
+              Polkit for authorisation. Dendro never builds a privileged
+              <code>dnf</code> command line and never asks for your password. Signing
+              key prompts decline by default on <kbd>Esc</kbd> or <kbd>Enter</kbd>.
             </dd>
 
             <dt>Flatpak</dt>
             <dd>
-              Flatpak apps and runtimes are managed in a separate window and are never
-              mixed into the RPM tree. There is no Flathub build: inside a sandbox the
-              host RPM database and system daemon are out of reach, so a Flatpak edition
-              could not do the job this one is for.
+              Flatpak apps, runtimes, remotes, unused cleanup, and per-user sandbox
+              overrides live in a separate companion window (requiring
+              <code>flatpak</code> 1.16.4+, 1.18.4+ recommended) and are never mixed
+              into the RPM tree. There is no Flathub edition of Dendro itself: inside a
+              sandbox the host RPM database and system daemon are out of reach.
+            </dd>
+
+            <dt>Languages &amp; Accessibility</dt>
+            <dd>
+              Ships in English, Spanish, Brazilian Portuguese, European Portuguese,
+              French, German, Hindi, and Russian with instant switching in Preferences.
+              Follows desktop font scaling, reduced-motion preferences, Light/Dark XDG
+              Portal themes, and automatic High-Contrast palettes.
             </dd>
           </dl>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <section id="faq" aria-labelledby="faq-title">
+        <div class="wrap">
+          <h2 id="faq-title">Frequently asked questions</h2>
+          <p class="section-intro">
+            Common questions from Fedora users before installing Dendro or enabling
+            DNF5 daemon integration.
+          </p>
+
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>Is Dendro a replacement for dnf on Fedora?</summary>
+              <div class="faq-answer">
+                No. Dendro is a graphical front end for Fedora's DNF5 system daemon
+                (<code>org.rpm.dnf.v0</code>), built for times you want to inspect
+                dependencies, security advisories, and the resolved transaction plan
+                visually before applying changes. For scripting and remote servers, keep
+                using <code>dnf</code>.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Does Dendro run as root or ask for my password?</summary>
+              <div class="faq-answer">
+                Never. Dendro runs as an unprivileged D-Bus client and never constructs
+                a privileged <code>dnf</code> command line or stores passwords. The DNF5
+                daemon owns RPM locking and asks Polkit for authorisation when applying
+                a confirmed plan, while RPM installs include a constrained Polkit
+                helper only for adding or removing validated HTTPS
+                <code>.repo</code> files.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Does Dendro work on Fedora Silverblue, Kinoite, or bootc Atomic desktops?</summary>
+              <div class="faq-answer">
+                Yes, in Read-Only RPM Mode. When Dendro detects OSTree, composefs
+                <code>bootc</code>, or a read-only <code>/usr</code> from kernel state,
+                it disables package mutations and repository overrides so the immutable
+                deployment cannot drift, while keeping browsing, dependency trees, local
+                <code>.rpm</code> inspection, <code>rpm -V --nomtime</code>, OSTree
+                layered-package views, manifest export, and Flatpak management
+                available.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can Dendro manage Flatpak apps and sandbox permissions?</summary>
+              <div class="faq-answer">
+                Yes, in a separate companion window that never mixes Flatpak packages
+                into the RPM tree. It supports updating and uninstalling apps, pruning
+                unused runtimes, browsing and configuring remotes, installing apps from
+                remotes, and toggling per-user sandbox and portal permissions via
+                <code>flatpak override --user</code>.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>How does Dendro categorise packages without Fedora RPM groups?</summary>
+              <div class="faq-answer">
+                Dendro uses a two-phase rule engine combining AppStream 1.0 XML, DEP-11
+                YAML, Comps groups, Desktop Entry 1.5 metadata, installed FHS paths,
+                exported ELF symbols, and 17 language/platform ecosystems. When
+                affirmative evidence is missing, the package stays in Needs
+                Classification instead of being filed under a guess.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can Dendro stage offline updates, upgrade Fedora releases, or export a manifest?</summary>
+              <div class="faq-answer">
+                Yes. On writable booted Fedora hosts, Dendro supports DNF5 offline
+                update staging with reboot or poweroff finish actions, a guided Fedora
+                system release upgrade assistant, post-update reboot and service restart
+                awareness, and exporting installed RPMs, COPR or third-party
+                repositories, Atomic state, and Flatpaks to JSON, TOML, or Kickstart
+                manifests.
+              </div>
+            </details>
+          </div>
         </div>
       </section>
 
@@ -370,8 +665,8 @@
             <div class="principle">
               <h3>It explains its own decisions</h3>
               <p>
-                When Dendro classifies a package, it can show the evidence it used. When
-                it has none, it says so. A category you cannot interrogate is a category
+                When Dendro classifies a package, it shows the evidence it used. When it
+                has none, it says so. A category you cannot interrogate is a category
                 you cannot trust.
               </p>
             </div>
@@ -380,25 +675,25 @@
               <h3>It does not own the transaction</h3>
               <p>
                 The plan is resolved by the DNF5 daemon and executed by it. Dendro shows
-                it and asks; it does not reimplement package management.
+                the resolved plan and asks; it does not reimplement package management.
               </p>
             </div>
 
             <div class="principle">
               <h3>It stops where the host says stop</h3>
               <p>
-                Read-only <code>/usr</code>, an immutable deployment, or an unbooted
-                container each disable what cannot work, with an explanation, instead of
-                failing halfway through.
+                Read-only <code>/usr</code>, an immutable Atomic or <code>bootc</code>
+                deployment, or an unbooted container each disable what cannot work, with
+                an explanation, instead of failing halfway through.
               </p>
             </div>
 
             <div class="principle">
               <h3>It is not a shop window</h3>
               <p>
-                No account and no telemetry. It contacts the repositories you have
-                enabled, and fetches a <code>.repo</code> file only when you ask it to.
-                The interface follows your system theme and your language.
+                No account and no telemetry. It pauses scheduled checks on metered
+                networks, contacts only the repositories you have enabled, and fetches a
+                <code>.repo</code> file or COPR source only when you ask it to.
               </p>
             </div>
           </div>
@@ -418,6 +713,7 @@
           <a href="https://github.com/xyasharx/Dendro/issues" rel="noopener">Issues</a>
           <a href="https://github.com/xyasharx/Dendro/releases" rel="noopener">Releases</a>
           <a href="https://copr.fedorainfracloud.org/coprs/xyasharx/dendro/" rel="noopener">COPR</a>
+          <a href="https://github.com/xyasharx/Dendro/blob/main/SECURITY.md" rel="noopener">Security</a>
         </nav>
       </div>
     </footer>
