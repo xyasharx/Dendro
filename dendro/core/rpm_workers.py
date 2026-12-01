@@ -1566,9 +1566,15 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
         self.package_name = package_name
         self.package_info = package_info
         self._cve_pattern = CVE_REGEX_PATTERN
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self):
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.error_occurred.emit(
@@ -1695,14 +1701,16 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
                         )
 
         if failures and not entries:
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not read package changelog: {detail}").format(
-                    detail=" | ".join(failures)
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not read package changelog: {detail}").format(
+                        detail=" | ".join(failures)
+                    ),
+                )
             return
-        self.signals.package_changelog_loaded.emit(self.package_name, entries)
+        if not self._is_cancelled.is_set():
+            self.signals.package_changelog_loaded.emit(self.package_name, entries)
 
 
 class PackageScriptletsWorker(ShutdownSafeRunnable):
@@ -1713,9 +1721,15 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
         self.signals = BackendSignals()
         self.package_name = package_name
         self.package_info = package_info
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self):
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.error_occurred.emit(
@@ -1901,14 +1915,16 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
                         )
 
         if failures and not scripts.has_any:
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not read RPM scriptlets: {detail}").format(
-                    detail=" | ".join(failures)
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not read RPM scriptlets: {detail}").format(
+                        detail=" | ".join(failures)
+                    ),
+                )
             return
-        self.signals.package_scriptlets_loaded.emit(self.package_name, scripts)
+        if not self._is_cancelled.is_set():
+            self.signals.package_scriptlets_loaded.emit(self.package_name, scripts)
 
 
 class PackageVerifyWorker(ShutdownSafeRunnable):
@@ -1925,15 +1941,22 @@ class PackageVerifyWorker(ShutdownSafeRunnable):
         self.package_info = package_info
         self._ignore_mtime_override = ignore_mtime
         self.ignored_mtime = False
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self):
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
-            self.signals.error_occurred.emit(
-                self.package_name,
-                flatpak_read_only_unavailable("RPM file verification"),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    flatpak_read_only_unavailable("RPM file verification"),
+                )
             return
 
         host_env_fn = _backend_hook("get_host_environment", _get_host_environment)
@@ -1962,12 +1985,13 @@ class PackageVerifyWorker(ShutdownSafeRunnable):
                 timeout=18,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not verify package files: {detail}").format(
-                    detail=describe_subprocess_failure(exc)
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not verify package files: {detail}").format(
+                        detail=describe_subprocess_failure(exc)
+                    ),
+                )
             return
 
         if res.returncode not in {0, 1} or (
@@ -1977,10 +2001,13 @@ class PackageVerifyWorker(ShutdownSafeRunnable):
                 res.stderr.strip()
                 or f"rpm verification exited with status {res.returncode}."
             )
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not verify package files: {detail}").format(detail=detail),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not verify package files: {detail}").format(
+                        detail=detail
+                    ),
+                )
             return
 
         results: list[FileVerificationResult] = []
@@ -1996,17 +2023,19 @@ class PackageVerifyWorker(ShutdownSafeRunnable):
                 continue
             results.append(parsed)
         if unparsed_lines:
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not verify package files: {detail}").format(
-                    detail=(
-                        "rpm verification output contained an unrecognized line: "
-                        + unparsed_lines[0]
-                    )
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not verify package files: {detail}").format(
+                        detail=(
+                            "rpm verification output contained an unrecognized line: "
+                            + unparsed_lines[0]
+                        )
+                    ),
+                )
             return
-        self.signals.package_verification_finished.emit(self.package_name, results)
+        if not self._is_cancelled.is_set():
+            self.signals.package_verification_finished.emit(self.package_name, results)
 
 
 class PackageCapabilitiesWorker(ShutdownSafeRunnable):

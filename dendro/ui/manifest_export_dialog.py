@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt, QThreadPool
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -35,6 +36,11 @@ from dendro.core.system_manifest import (
     default_manifest_filename,
     render_manifest,
 )
+from dendro.core.worker_lifecycle import (
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 
@@ -56,7 +62,12 @@ class SystemManifestDialog(QDialog):
         self._packages = tuple(packages)
         self._rpmostree_status = rpmostree_status
         self._host_environment = host_environment or detect_host_environment()
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._owns_thread_pool = thread_pool is None
+        self._thread_pool = thread_pool or QThreadPool()
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._manifest: SystemManifest = (
             initial_manifest
             if initial_manifest is not None
@@ -222,10 +233,16 @@ class SystemManifestDialog(QDialog):
             environment=self._host_environment,
         )
         self._active_worker = worker
-        worker.signals.loaded.connect(self._on_manifest_loaded)
-        worker.signals.failed.connect(self._on_manifest_failed)
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.loaded, self._on_manifest_loaded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_manifest_failed
+        )
         try:
-            self._thread_pool.start(worker)
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
         except Exception as error:
             self._loading_live_sources = False
             self._active_worker = None
@@ -236,6 +253,16 @@ class SystemManifestDialog(QDialog):
             )
             self.feedback_label.setVisible(True)
             self._refresh_preview()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        worker = self._active_worker
+        self._active_worker = None
+        if worker is not None:
+            worker.cancel()
+        scope = getattr(self, "_worker_scope", None)
+        if scope is not None:
+            scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+        super().closeEvent(event)
 
     def _on_manifest_loaded(self, manifest: object) -> None:
         if sip.isdeleted(self) or not isinstance(manifest, SystemManifest):

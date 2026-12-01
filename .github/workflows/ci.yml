@@ -116,8 +116,7 @@ jobs:
         run: |
           export XDG_CONFIG_HOME="$(mktemp -d)"
           export XDG_CACHE_HOME="$(mktemp -d)"
-          export DENDRO_I18N_TRACE="$(mktemp)"
-          trap 'rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$DENDRO_I18N_TRACE"' EXIT
+          trap 'rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"' EXIT
           set +e
 
           # One process per test file. A Qt fault takes the whole interpreter
@@ -161,9 +160,8 @@ jobs:
 
           # Rerun a file that faulted, alone and verbose, so the annotation names
           # the exact test instead of the nearest one the log happened to reach.
-          # A file that crashes in the *same* test on every attempt is a real
-          # fault; one that only ever dies at shutdown is covered by the module
-          # teardown in tests/conftest.py and reported as a warning above.
+          # A file that crashes in the *same* test on every attempt or during
+          # shutdown fails the job below.
           for test_file in $crashed; do
             echo "::error title=Qt fault detail::rerunning $test_file for the failing test name"
             python3 -u -X faulthandler -m pytest -v "$test_file" > /tmp/crashed.log 2>&1

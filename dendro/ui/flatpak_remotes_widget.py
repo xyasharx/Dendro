@@ -9,6 +9,7 @@ the parent dialog's busy lock, serial cancellation, and ``HostOperationGate``.
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import Final
 
@@ -48,6 +49,12 @@ from dendro.core.flatpak_remotes import (
     validate_remote_url,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.worker_lifecycle import (
+    WeakBoundSlot,
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
 from dendro.ui.table_rows import WholeRowFitter
 
@@ -177,13 +184,37 @@ class FlatpakRemotesWidget(QWidget):
         on_action_progress: Callable[[int, object], bool] | None = None,
         on_action_done: Callable[[int, str, str], bool] | None = None,
         on_action_failed: Callable[[int, str, str], bool] | None = None,
+        thread_pool: QThreadPool | None = None,
+        worker_scope: WorkerScope | None = None,
     ):
         super().__init__(parent_dialog)
-        self._parent_dialog = parent_dialog
-        self._on_begin_action = on_begin_action
-        self._on_action_progress = on_action_progress
-        self._on_action_done = on_action_done
-        self._on_action_failed = on_action_failed
+        self._parent_dialog_ref: weakref.ref[QWidget] | None = (
+            weakref.ref(parent_dialog) if parent_dialog is not None else None
+        )
+        self._on_begin_action = (
+            WeakBoundSlot(parent_dialog, on_begin_action)
+            if on_begin_action is not None
+            else None
+        )
+        self._on_action_progress = (
+            WeakBoundSlot(parent_dialog, on_action_progress)
+            if on_action_progress is not None
+            else None
+        )
+        self._on_action_done = (
+            WeakBoundSlot(parent_dialog, on_action_done)
+            if on_action_done is not None
+            else None
+        )
+        self._on_action_failed = (
+            WeakBoundSlot(parent_dialog, on_action_failed)
+            if on_action_failed is not None
+            else None
+        )
+        self._thread_pool = thread_pool or QThreadPool()
+        self._worker_scope = worker_scope or WorkerScope(
+            self, thread_pool=self._thread_pool if thread_pool is None else None
+        )
 
         self._remotes_serial = 0
         self._apps_serial = 0
@@ -347,7 +378,12 @@ class FlatpakRemotesWidget(QWidget):
         layout.addWidget(splitter, stretch=1)
 
     def _gate(self):
-        return getattr(self._parent_dialog, "host_operation_gate", None)
+        parent = (
+            self._parent_dialog_ref()
+            if self._parent_dialog_ref is not None
+            else self.parentWidget()
+        )
+        return getattr(parent, "host_operation_gate", None)
 
     def set_parent_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -420,11 +456,13 @@ class FlatpakRemotesWidget(QWidget):
         serial = self._remotes_serial
         self.browser_status.setText(tr("Loading Flatpak remotes…"))
         worker = FlatpakRemotesWorker(serial)
-        worker.signals.loaded.connect(self._on_remotes_loaded)
-        worker.signals.failed.connect(self._on_remotes_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.loaded, self._on_remotes_loaded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_remotes_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
 
     @pyqtSlot(int, object)
     def _on_remotes_loaded(
@@ -510,11 +548,13 @@ class FlatpakRemotesWidget(QWidget):
             tr("Loading app catalog from {remote}…").format(remote=remote_name)
         )
         worker = FlatpakRemoteAppsWorker(serial, remote_name, scope=scope)
-        worker.signals.loaded.connect(self._on_remote_apps_loaded)
-        worker.signals.failed.connect(self._on_remote_apps_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.loaded, self._on_remote_apps_loaded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_remote_apps_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
 
     @pyqtSlot(int, object)
     def _on_remote_apps_loaded(
@@ -602,20 +642,28 @@ class FlatpakRemotesWidget(QWidget):
         cancel: Callable[[], None] | None = None,
         with_progress: bool = False,
         refresh_remotes_after: bool = True,
+        cancellable: CancellableRunner | None = None,
     ) -> None:
         if self._on_begin_action is None:
             return
         serial = self._on_begin_action(operation, status_text, cancel)
+        if not isinstance(serial, int):
+            return
         self._active_mutation_op = operation
         self._refresh_remotes_after_mutation = refresh_remotes_after
         worker = FlatpakRemoteActionWorker(serial, operation, action=action_fn)
+        worker._cancellable = cancellable
         if with_progress and self._on_action_progress is not None:
-            worker.signals.progress.connect(self._on_action_progress)
-        worker.signals.succeeded.connect(self._on_mutation_succeeded)
-        worker.signals.failed.connect(self._on_mutation_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+            connect_scoped_signal(
+                self._worker_scope, worker.signals.progress, self._on_action_progress
+            )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.succeeded, self._on_mutation_succeeded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_mutation_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
 
     @pyqtSlot(int, str)
     def _on_mutation_succeeded(self, res_serial: int, msg: str) -> None:
@@ -704,12 +752,14 @@ class FlatpakRemotesWidget(QWidget):
         gate = self._gate()
         runner = CancellableRunner()
         cancel_fn = runner.cancel if scope == "system" else None
-        worker_holder: list[FlatpakRemoteActionWorker] = []
+        worker_ref_holder: list[weakref.ref[FlatpakRemoteActionWorker]] = []
 
         def _install() -> str:
             def _progress(snapshot) -> None:
-                if worker_holder:
-                    worker_holder[0].report_progress(snapshot)
+                if worker_ref_holder:
+                    active_worker = worker_ref_holder[0]()
+                    if active_worker is not None:
+                        active_worker.report_progress(snapshot)
 
             return run_flatpak_install_app(
                 app.origin,
@@ -728,14 +778,21 @@ class FlatpakRemotesWidget(QWidget):
             tr("Installing {name}…").format(name=app.name),
             cancel_fn,
         )
+        if not isinstance(serial, int):
+            return
         self._active_mutation_op = "install"
         self._refresh_remotes_after_mutation = False
         worker = FlatpakRemoteActionWorker(serial, "install", action=_install)
-        worker_holder.append(worker)
+        worker._cancellable = runner
+        worker_ref_holder.append(weakref.ref(worker))
         if self._on_action_progress is not None:
-            worker.signals.progress.connect(self._on_action_progress)
-        worker.signals.succeeded.connect(self._on_mutation_succeeded)
-        worker.signals.failed.connect(self._on_mutation_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+            connect_scoped_signal(
+                self._worker_scope, worker.signals.progress, self._on_action_progress
+            )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.succeeded, self._on_mutation_succeeded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_mutation_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)

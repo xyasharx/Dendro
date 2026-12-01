@@ -311,7 +311,7 @@ class HostModeBanner(QFrame):
         layout.setContentsMargins(14, 7, 14, 7)
         layout.setSpacing(10)
 
-        self.icon_label = QLabel()
+        self.icon_label = QLabel(self)
         info_icon = theme_icon("dialog-information", "security-high")
         if not info_icon.isNull():
             self.icon_label.setPixmap(info_icon.pixmap(18, 18))

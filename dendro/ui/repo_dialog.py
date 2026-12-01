@@ -87,7 +87,7 @@ class RepoManagerDialog(QDialog):
         layout.setSpacing(12)
 
         header_bar = QHBoxLayout()
-        header_icon = QLabel()
+        header_icon = QLabel(self)
         title_icon = theme_icon("system-software-install", "software-properties")
         if not title_icon.isNull():
             header_icon.setPixmap(title_icon.pixmap(20, 20))
@@ -106,7 +106,7 @@ class RepoManagerDialog(QDialog):
         capability.setObjectName("CoprBox")
         capability_layout = QHBoxLayout(capability)
         capability_layout.setContentsMargins(10, 7, 10, 7)
-        capability_icon = QLabel()
+        capability_icon = QLabel(self)
         info_icon = QIcon.fromTheme("dialog-information")
         if not info_icon.isNull():
             capability_icon.setPixmap(info_icon.pixmap(18, 18))

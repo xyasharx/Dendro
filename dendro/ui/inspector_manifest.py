@@ -581,9 +581,7 @@ class PackageManifestMixin:
         )
         self.files_table.setColumnHidden(1, True)
 
-        self.files_size_view.clicked.connect(
-            lambda index: self.files_table.selectRow(index.row())
-        )
+        self.files_size_view.clicked.connect(self._on_files_size_row_clicked)
         self._files_vbar = QScrollBar(Qt.Orientation.Vertical)
         self._files_vbar.setObjectName("InspectorFilesVScroll")
         # Vertical policy Ignored prevents QScrollBar's ~52 px minimumSizeHint
@@ -655,6 +653,10 @@ class PackageManifestMixin:
         files_stack.addWidget(self.files_empty_label, stretch=1)
 
         layout.addWidget(files_container, stretch=1)
+
+    @pyqtSlot(QModelIndex)
+    def _on_files_size_row_clicked(self, index: QModelIndex) -> None:
+        self.files_table.selectRow(index.row())
 
     @pyqtSlot(str, list)
     def set_package_files(self, pkg_name: str, files: list[PackageFileInfo]):

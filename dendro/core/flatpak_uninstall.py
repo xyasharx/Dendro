@@ -24,7 +24,9 @@ Safety rules:
 from __future__ import annotations
 
 import subprocess
+import threading
 from collections.abc import Callable
+from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -206,6 +208,7 @@ class FlatpakUserActionWorker(ShutdownSafeRunnable):
         operation: str = "uninstall",
         delete_data: bool = False,
         action: Callable[[], None] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
         if operation not in OPERATIONS:
@@ -214,32 +217,45 @@ class FlatpakUserActionWorker(ShutdownSafeRunnable):
         self.entry = entry
         self.operation = operation
         self.signals = FlatpakUserActionSignals()
+        self._cancellable = cancellable
+        self._is_cancelled = threading.Event()
         self._action: Callable[[], str | None] = action or (
             lambda: run_flatpak_user_action(entry, operation, delete_data=delete_data)
         )
 
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
+
     def report_progress(self, snapshot: FlatpakProgress) -> None:
         """Called on the worker's reader thread. The UI receives it as a queued signal."""
-        self.signals.progress.emit(self.request_serial, snapshot)
+        if not self._is_cancelled.is_set():
+            self.signals.progress.emit(self.request_serial, snapshot)
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             message = self._action()
         except FlatpakUninstallError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error while trying to {self.operation}: "
-                f"{type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error while trying to {self.operation}: "
+                    f"{type(error).__name__}.",
+                )
             return
         if not message:
             past = "Uninstalled" if self.operation == "uninstall" else "Updated"
             message = f"{past} {self.entry.name}."
-        self.signals.succeeded.emit(self.request_serial, message)
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit(self.request_serial, message)
 
 
 __all__ = (

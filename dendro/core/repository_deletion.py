@@ -254,6 +254,15 @@ class RepositoryDeletionRunner(QObject):
         self.log_received.emit("Requesting cancellation of repository-file deletion…\n")
         self._process.terminate()
 
+    def shutdown(self, timeout_ms: int = 2000) -> None:
+        """Cooperatively stop an active helper process during window teardown."""
+        if not self.is_running or self._process is None:
+            return
+        self.cancel()
+        process = self._process
+        if process is not None and timeout_ms > 0:
+            process.waitForFinished(timeout_ms)
+
     def _on_process_started(self) -> None:
         # terminate() has no effect while QProcess is still starting. Honor a
         # close/cancel request as soon as the helper has a child process while

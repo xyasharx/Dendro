@@ -207,7 +207,7 @@ class DnfHistoryDialog(QDialog):
         # 1. Header & Capability Notice
         # ---------------------------------------------------------------------
         header_layout = QHBoxLayout()
-        header_icon = QLabel()
+        header_icon = QLabel(self)
         hist_icon = theme_icon("document-open-recent", "view-history")
         if not hist_icon.isNull():
             header_icon.setPixmap(hist_icon.pixmap(20, 20))
@@ -231,7 +231,7 @@ class DnfHistoryDialog(QDialog):
         capability_layout.setContentsMargins(10, 7, 10, 7)
         info_icon = QIcon.fromTheme("dialog-information")
         if not info_icon.isNull():
-            capability_icon = QLabel()
+            capability_icon = QLabel(self)
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
             capability_layout.addWidget(capability_icon)
         self.capability_notice_label = QLabel(
@@ -395,9 +395,7 @@ class DnfHistoryDialog(QDialog):
         self.table.selectionModel().selectionChanged.connect(
             self._update_action_buttons
         )
-        self.table.itemDoubleClicked.connect(
-            lambda _item: self._open_detail_for_selected()
-        )
+        self.table.itemDoubleClicked.connect(self._on_table_item_double_clicked)
         self.history_splitter.addWidget(self.table)
 
         # Inline Detail Panel (starts hidden; toggles on Inspect Details or double-click)
@@ -456,12 +454,8 @@ class DnfHistoryDialog(QDialog):
         self.diff_tree.setMinimumHeight(130)
         self.diff_tree.itemSelectionChanged.connect(self._update_go_to_package_button)
         self.diff_tree.currentItemChanged.connect(self._update_go_to_package_button)
-        self.diff_tree.itemDoubleClicked.connect(
-            lambda item, _col: self._emit_navigate_for_diff_item(item)
-        )
-        self.diff_tree.itemActivated.connect(
-            lambda item, _col: self._emit_navigate_for_diff_item(item)
-        )
+        self.diff_tree.itemDoubleClicked.connect(self._on_diff_tree_item_activated)
+        self.diff_tree.itemActivated.connect(self._on_diff_tree_item_activated)
         detail_layout.addWidget(self.diff_tree, stretch=2)
 
         self.detail_command_view = QTextEdit()
@@ -493,7 +487,7 @@ class DnfHistoryDialog(QDialog):
             self.recent_scope_combo.addItem(tr(label), key)
         self.recent_scope_combo.setCurrentIndex(1)  # Last 7 Days
         self.recent_scope_combo.currentIndexChanged.connect(
-            lambda _idx: self._request_recent_changes()
+            self._on_recent_scope_changed
         )
 
         self.recent_include_advisory_cb = QCheckBox(
@@ -501,13 +495,13 @@ class DnfHistoryDialog(QDialog):
         )
         self.recent_include_advisory_cb.setChecked(True)
         self.recent_include_advisory_cb.toggled.connect(
-            lambda _checked: self._request_recent_changes()
+            self._on_recent_include_advisory_toggled
         )
 
         self.recent_advisory_only_cb = QCheckBox(tr("Advisories only"))
         self.recent_advisory_only_cb.setChecked(False)
         self.recent_advisory_only_cb.toggled.connect(
-            lambda _checked: self._populate_recent_table()
+            self._on_recent_advisory_only_toggled
         )
 
         self.recent_search_input = QLineEdit()
@@ -516,9 +510,7 @@ class DnfHistoryDialog(QDialog):
             tr("Filter by package, advisory ID, or summary…")
         )
         self.recent_search_input.setClearButtonEnabled(True)
-        self.recent_search_input.textChanged.connect(
-            lambda _text: self._populate_recent_table()
-        )
+        self.recent_search_input.textChanged.connect(self._on_recent_search_changed)
 
         self.recent_refresh_btn = QPushButton(tr("Refresh Recent Changes"))
         self.recent_refresh_btn.setIcon(QIcon.fromTheme("view-refresh"))
@@ -1405,3 +1397,27 @@ class DnfHistoryDialog(QDialog):
             tr("Copied terminal command: {command}").format(command=command)
         )
         self.status_label.setStyleSheet("")
+
+    @pyqtSlot(QTableWidgetItem)
+    def _on_table_item_double_clicked(self, _item: QTableWidgetItem) -> None:
+        self._open_detail_for_selected()
+
+    @pyqtSlot(QTreeWidgetItem, int)
+    def _on_diff_tree_item_activated(self, item: QTreeWidgetItem, _col: int) -> None:
+        self._emit_navigate_for_diff_item(item)
+
+    @pyqtSlot(int)
+    def _on_recent_scope_changed(self, _idx: int) -> None:
+        self._request_recent_changes()
+
+    @pyqtSlot(bool)
+    def _on_recent_include_advisory_toggled(self, _checked: bool) -> None:
+        self._request_recent_changes()
+
+    @pyqtSlot(bool)
+    def _on_recent_advisory_only_toggled(self, _checked: bool) -> None:
+        self._populate_recent_table()
+
+    @pyqtSlot(str)
+    def _on_recent_search_changed(self, _text: str) -> None:
+        self._populate_recent_table()

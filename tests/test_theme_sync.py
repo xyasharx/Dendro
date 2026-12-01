@@ -848,3 +848,147 @@ def test_main_window_real_threadpool_gsettings_fallback_applies_dark_theme(
                 app.setPalette(previous_palette)
         theme_coordinator._set_gsettings_dark_mode_cache(None)
         theme_coordinator._set_portal_color_scheme_cache(None)
+
+
+def test_explicit_apply_theme_survives_queued_color_scheme_and_cancels_debounce(
+    qtbot, monkeypatch
+) -> None:
+    """Direct _apply_theme('dark') must not revert on a queued Qt signal."""
+    from PyQt6.QtCore import QObject, pyqtSignal
+    from PyQt6.QtGui import QColor, QPalette
+    from PyQt6.QtWidgets import QApplication
+
+    from dendro.core.host_environment import HostEnvironment
+    from dendro.ui.styles import THEMES_CONFIG
+
+    class _SignalBridge(QObject):
+        scheme_changed = pyqtSignal(object)
+
+    app = QApplication.instance()
+    assert app is not None
+    previous_stylesheet = app.styleSheet()
+    previous_palette = app.palette()
+    monkeypatch.setattr(MainWindow, "_load_packages", lambda self: None)
+
+    window = MainWindow(host_environment=HostEnvironment.traditional())
+    qtbot.addWidget(window)
+    bridge = _SignalBridge(window)
+    try:
+        assert window.current_theme == "auto"
+        bridge.scheme_changed.connect(
+            window._on_system_color_scheme_changed,
+            Qt.ConnectionType.QueuedConnection,
+        )
+
+        # Simulate a stale auto-mode debounce queued before an explicit switch.
+        window._queue_system_theme_update("light")
+        assert window._theme_state.queued is True
+
+        window._apply_theme("dark")
+        # Simulate Qt 6.8-6.10 emitting a queued ThemeChange/colorSchemeChanged
+        # after _sync_native_color_scheme calls setColorScheme(Dark).
+        bridge.scheme_changed.emit(Qt.ColorScheme.Unknown)
+        app.processEvents()
+
+        assert window.current_theme == "dark"
+        assert window._theme_state.choice == "dark"
+        assert window._theme_state.applied_key == "dark"
+        assert window._theme_state.queued is False
+        assert (
+            app.palette().color(QPalette.ColorRole.AlternateBase).name()
+            == QColor(THEMES_CONFIG["dark"]["bg_input"]).name()
+        )
+    finally:
+        window.close()
+        window.thread_pool.waitForDone(2000)
+        app.setStyleSheet(previous_stylesheet)
+        app.setPalette(previous_palette)
+
+
+def test_qt_signal_guards_pinned_mode_native_override_and_reset_echo(
+    monkeypatch,
+) -> None:
+    """Qt colorSchemeChanged does not wipe caches or re-apply during overrides/echoes."""
+    queued: list[str | None] = []
+    cancelled: list[bool] = []
+    monkeypatch.setattr(
+        styles,
+        "_current_session_bus_identity",
+        lambda: (":1.42", "unix:path=/tmp/test-bus"),
+    )
+    styles._set_portal_color_scheme_cache(True)
+    styles._set_gsettings_dark_mode_cache(True)
+    try:
+        # 1. Pinned theme and active native override ignore Qt signals cleanly.
+        for window in (
+            SimpleNamespace(
+                current_theme="dark",
+                _theme_state=ThemeState(choice="dark", applying=False),
+                _cancel_async_gsettings_fallback=lambda: cancelled.append(True),
+                _queue_system_theme_update=lambda key=None: queued.append(key),
+            ),
+            SimpleNamespace(
+                current_theme="auto",
+                _theme_state=ThemeState(
+                    choice="auto",
+                    applying=False,
+                    native_override=Qt.ColorScheme.Dark,
+                ),
+                _cancel_async_gsettings_fallback=lambda: cancelled.append(True),
+                _queue_system_theme_update=lambda key=None: queued.append(key),
+            ),
+        ):
+            MainWindow._on_system_color_scheme_changed(window, Qt.ColorScheme.Unknown)
+            assert queued == []
+            assert cancelled == []
+            assert styles._read_portal_cache(styles._portal_color_scheme_cache) is True
+            assert styles._read_gsettings_dark_mode_cache() is True
+
+        # 2. A single Unknown echo after clearing native override is ignored,
+        # while a real Dark transition afterwards still queues an update.
+        auto_window = SimpleNamespace(
+            current_theme="auto",
+            _theme_state=ThemeState(
+                choice="auto",
+                applying=False,
+                native_override=None,
+                awaiting_native_reset_echo=True,
+            ),
+            _cancel_async_gsettings_fallback=lambda: cancelled.append(True),
+            _queue_system_theme_update=lambda key=None: queued.append(key),
+        )
+        MainWindow._on_system_color_scheme_changed(auto_window, Qt.ColorScheme.Unknown)
+        assert queued == []
+        assert cancelled == []
+        assert auto_window._theme_state.awaiting_native_reset_echo is False
+        assert styles._read_portal_cache(styles._portal_color_scheme_cache) is True
+        assert styles._read_gsettings_dark_mode_cache() is True
+
+        MainWindow._on_system_color_scheme_changed(auto_window, Qt.ColorScheme.Dark)
+        assert queued == [None]
+        assert cancelled == [True]
+    finally:
+        styles._set_portal_color_scheme_cache(None)
+        styles._set_gsettings_dark_mode_cache(None)
+
+
+def test_reentrant_contrast_signal_is_ignored_while_applying(monkeypatch) -> None:
+    """contrastPreferenceChanged during _apply_theme must not wipe portal cache."""
+    queued: list[str | None] = []
+    monkeypatch.setattr(
+        styles,
+        "_current_session_bus_identity",
+        lambda: (":1.42", "unix:path=/tmp/test-bus"),
+    )
+    styles._set_portal_contrast_cache(True)
+    try:
+        window = SimpleNamespace(
+            current_theme="dark",
+            _theme_state=ThemeState(choice="dark", applying=True),
+            _queue_contrast_theme_update=lambda key=None: queued.append(key),
+        )
+        MainWindow._on_system_contrast_changed(window, 1)
+        assert queued == []
+        assert styles._read_portal_cache(styles._portal_contrast_cache) is True
+    finally:
+        styles._set_portal_contrast_cache(None)

@@ -24,11 +24,10 @@ than by an earlier registration, so there is no registration to forget.
 
 from __future__ import annotations
 
-import os
 import sys
 
 from PyQt6 import sip
-from PyQt6.QtCore import QLocale, QTimer
+from PyQt6.QtCore import QLocale, QObject, QTimer
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from dendro.core.i18n import (
@@ -40,8 +39,7 @@ from dendro.core.i18n import (
     qt_locale,
     set_active_locale,
 )
-
-_TRACE_PATH = os.environ.get("DENDRO_I18N_TRACE")
+from dendro.core.worker_lifecycle import is_qobject_alive
 
 
 def _note_failure(widget: QWidget, error: BaseException) -> None:
@@ -49,40 +47,6 @@ def _note_failure(widget: QWidget, error: BaseException) -> None:
 
     line = f"error {type(widget).__module__}.{type(widget).__name__}: {error}"
     sys.stderr.write(f"dendro.i18n: retranslate failed for {line}\n")
-    _trace_line(line)
-
-
-def _trace(widget: QWidget, stage: str) -> None:
-    """Append ``stage widget`` to the trace file, unbuffered, when asked.
-
-    A fault inside a hook takes the process with it, so the only record of
-    which widget did it is something written before the call and flushed. Off
-    unless ``DENDRO_I18N_TRACE`` names a file, so this costs nothing in normal
-    use. Used by CI to turn an otherwise anonymous exit 139 into a class name.
-    """
-
-    if not _TRACE_PATH:
-        return
-    _trace_line(f"{stage} {type(widget).__module__}.{type(widget).__name__}")
-
-
-def _trace_line(line: str) -> None:
-    """Append one line to the trace file and close it immediately.
-
-    Closed on every write so a fault cannot lose the last line to a buffer;
-    that is the whole point of the file.
-    """
-
-    if not _TRACE_PATH:
-        return
-    try:
-        fd = os.open(_TRACE_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, (line + "\n").encode("utf-8", "replace"))
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
 
 
 class LocaleManager:
@@ -100,6 +64,7 @@ class LocaleManager:
     def __init__(self) -> None:
         self._busy = set()
         self._sweep_queued = False
+        self._sweep_timer: QTimer | None = None
         self.last_failure = None
 
     @property
@@ -155,7 +120,22 @@ class LocaleManager:
         if app is None or app.closingDown():
             return
         self._sweep_queued = True
-        QTimer.singleShot(0, self._run_queued_sweep)
+        parent = app if isinstance(app, QObject) else None
+        timer = self._sweep_timer
+        if not isinstance(timer, QTimer) or not is_qobject_alive(timer):
+            timer = QTimer(parent)
+            timer.setSingleShot(True)
+            timer.setInterval(0)
+            timer.timeout.connect(self._run_queued_sweep)
+            self._sweep_timer = timer
+        timer.start()
+
+    def cancel_pending_sweep(self) -> None:
+        """Stop any deferred retranslate sweep before application teardown."""
+        self._sweep_queued = False
+        timer = self._sweep_timer
+        if isinstance(timer, QTimer) and is_qobject_alive(timer):
+            timer.stop()
 
     def _run_queued_sweep(self) -> None:
         self._sweep_queued = False
@@ -184,7 +164,6 @@ class LocaleManager:
             if sip.isdeleted(widget) or id(widget) in self._busy:
                 continue
             self._busy.add(id(widget))
-            _trace(widget, "enter")
             try:
                 # ``getattr`` is inside the guard on purpose: on a wrapper whose
                 # C++ object is gone, even looking the attribute up raises
@@ -213,7 +192,6 @@ class LocaleManager:
                 continue
             finally:
                 self._busy.discard(id(widget))
-                _trace(widget, "leave")
 
     def live_widgets(self) -> list[QWidget]:
         """Return the application's widgets, in Qt's own (creation) order.

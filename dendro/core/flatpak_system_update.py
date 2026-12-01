@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -243,31 +245,44 @@ class FlatpakSystemUpdateWorker(ShutdownSafeRunnable):
         *,
         gate: HostOperationGate | None,
         action: Callable[[], SystemUpdateResult] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
         self.request_serial = request_serial
         self.entry = entry
         self.signals = FlatpakSystemUpdateSignals()
+        self._cancellable = cancellable
+        self._is_cancelled = threading.Event()
         self._action: Callable[[], SystemUpdateResult] = action or (
             lambda: run_flatpak_system_update(entry, gate=gate)
         )
 
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
+
     def report_progress(self, snapshot: FlatpakProgress) -> None:
         """Called on the worker's reader thread. The UI receives it as a queued signal."""
-        self.signals.progress.emit(self.request_serial, snapshot)
+        if not self._is_cancelled.is_set():
+            self.signals.progress.emit(self.request_serial, snapshot)
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             result = self._action()
         except FlatpakUninstallError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error while trying to update: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error while trying to update: {type(error).__name__}.",
+                )
             return
         message = result.summary
         if result.flatpak_version < SYSTEM_RECOMMENDED_VERSION:
@@ -276,7 +291,8 @@ class FlatpakSystemUpdateWorker(ShutdownSafeRunnable):
                 f"recommended {format_version(SYSTEM_RECOMMENDED_VERSION)}. "
                 "Consider updating Flatpak."
             )
-        self.signals.succeeded.emit(self.request_serial, message)
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit(self.request_serial, message)
 
 
 __all__ = (

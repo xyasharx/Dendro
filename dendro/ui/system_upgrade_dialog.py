@@ -521,14 +521,14 @@ class SystemReleaseUpgradeDialog(QDialog):
 
         self.back_button = QPushButton(tr("Back"))
         self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.back_button.clicked.connect(lambda: self._go_to_step(0))
+        self.back_button.clicked.connect(self._on_back_clicked)
         self.back_button.setVisible(False)
         btn_row.addWidget(self.back_button)
 
         self.next_button = QPushButton(tr("Next"))
         self.next_button.setObjectName("ApplyButton")
         self.next_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.next_button.clicked.connect(lambda: self._go_to_step(1))
+        self.next_button.clicked.connect(self._on_next_clicked)
         self.next_button.setDefault(True)
         btn_row.addWidget(self.next_button)
 
@@ -543,6 +543,12 @@ class SystemReleaseUpgradeDialog(QDialog):
         btn_row.addWidget(self.resolve_button)
 
         root.addLayout(btn_row)
+
+    def _on_back_clicked(self) -> None:
+        self._go_to_step(0)
+
+    def _on_next_clicked(self) -> None:
+        self._go_to_step(1)
 
 
 __all__ = ("SystemReleaseUpgradeDialog",)

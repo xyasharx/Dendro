@@ -154,26 +154,35 @@ class SecurityAdvisoryWorker(ShutdownSafeRunnable):
         super().__init__()
         self.signals = BackendSignals()
         self._client_factory = client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         client: Any = None
         try:
             client = self._client_factory()
             advisories = client.list_security_advisories()
         except Dnf5DaemonError as error:
-            self.signals.error_occurred.emit(error.title, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(error.title, error.detail)
             return
         except Exception as error:
-            self.signals.error_occurred.emit(
-                tr("Could not read security advisories"),
-                f"{type(error).__name__}: {error}",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    tr("Could not read security advisories"),
+                    f"{type(error).__name__}: {error}",
+                )
             return
         finally:
             if client is not None:
                 _close_client_quietly(client)
-        self.signals.security_advisories_loaded.emit(list(advisories))
+        if not self._is_cancelled.is_set():
+            self.signals.security_advisories_loaded.emit(list(advisories))
 
 
 class UserInstalledQueryWorker(ShutdownSafeRunnable):
@@ -1791,9 +1800,15 @@ class SystemRebootWorker(ShutdownSafeRunnable):
         super().__init__()
         self.signals = SystemRebootSignals()
         self._reboot_client_factory = reboot_client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = bool(
             _backend_hook("is_running_in_flatpak", is_running_in_flatpak)()
         )
@@ -1811,15 +1826,18 @@ class SystemRebootWorker(ShutdownSafeRunnable):
             )
             client.trigger_reboot(interactive=True)
         except SystemRebootError as error:
-            self.signals.failed.emit(error.title, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(error.title, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                tr("System restart failed"),
-                f"{type(error).__name__}: {error}",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    tr("System restart failed"),
+                    f"{type(error).__name__}: {error}",
+                )
             return
-        self.signals.succeeded.emit()
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit()
 
 
 __all__ = (

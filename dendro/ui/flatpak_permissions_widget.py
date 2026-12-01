@@ -54,6 +54,11 @@ from dendro.core.flatpak_permissions import (
     strip_filesystem_mode,
 )
 from dendro.core.i18n import tr
+from dendro.core.worker_lifecycle import (
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
 from dendro.ui.table_rows import WholeRowFitter
 
@@ -112,7 +117,13 @@ def _translated_permission_labels() -> dict[str, str]:
 class FlatpakPermissionsWidget(QWidget):
     """Inspect and manage per-user Flatpak static overrides and portal grants."""
 
-    def __init__(self, parent_dialog: QWidget | None = None):
+    def __init__(
+        self,
+        parent_dialog: QWidget | None = None,
+        *,
+        thread_pool: QThreadPool | None = None,
+        worker_scope: WorkerScope | None = None,
+    ):
         super().__init__(parent_dialog)
         self._load_serial = 0
         self._action_serial = 0
@@ -123,6 +134,10 @@ class FlatpakPermissionsWidget(QWidget):
         self._current_perms: FlatpakAppPermissions | None = None
         self._well_known_fs_keys = frozenset(k for k, _ in FILESYSTEM_WELL_KNOWN)
         self._checkboxes: dict[tuple[str, str], QCheckBox] = {}
+        self._thread_pool = thread_pool or QThreadPool()
+        self._worker_scope = worker_scope or WorkerScope(
+            self, thread_pool=self._thread_pool if thread_pool is None else None
+        )
 
         self._init_ui()
         apply_labelled_fonts(self)
@@ -452,11 +467,13 @@ class FlatpakPermissionsWidget(QWidget):
         worker = FlatpakPermissionsWorker(
             serial, app_id, installation=self.selected_app_scope()
         )
-        worker.signals.loaded.connect(self._on_permissions_loaded)
-        worker.signals.failed.connect(self._on_permissions_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.loaded, self._on_permissions_loaded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_permissions_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
 
     @pyqtSlot(int, object)
     def _on_permissions_loaded(self, serial: int, perms: FlatpakAppPermissions) -> None:
@@ -656,11 +673,13 @@ class FlatpakPermissionsWidget(QWidget):
                 success_message=success_message,
             ),
         )
-        worker.signals.succeeded.connect(self._on_change_succeeded)
-        worker.signals.failed.connect(self._on_change_failed)
-        pool = QThreadPool.globalInstance()
-        if pool is not None:
-            pool.start(worker)
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.succeeded, self._on_change_succeeded
+        )
+        connect_scoped_signal(
+            self._worker_scope, worker.signals.failed, self._on_change_failed
+        )
+        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
 
     @pyqtSlot(int, str)
     def _on_change_succeeded(self, serial: int, message: str) -> None:

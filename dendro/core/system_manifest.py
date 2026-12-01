@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import shlex
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -903,10 +904,16 @@ class SystemManifestWorker(ShutdownSafeRunnable):
         self._flatpak_remotes_loader = flatpak_remotes_loader
         self._flatpak_inventory_loader = flatpak_inventory_loader
         self.signals = SystemManifestSignals()
+        self._is_cancelled = threading.Event()
         self.setAutoDelete(True)
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             manifest = collect_system_manifest(
                 packages=self._packages,
@@ -917,11 +924,15 @@ class SystemManifestWorker(ShutdownSafeRunnable):
                 flatpak_inventory_loader=self._flatpak_inventory_loader,
             )
         except Exception as exc:
-            self.signals.failed.emit(
-                sanitize_display_text(f"{type(exc).__name__}: {exc}", max_length=240)
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    sanitize_display_text(
+                        f"{type(exc).__name__}: {exc}", max_length=240
+                    )
+                )
         else:
-            self.signals.loaded.emit(manifest)
+            if not self._is_cancelled.is_set():
+                self.signals.loaded.emit(manifest)
 
 
 def default_manifest_filename(export_format: str) -> str:

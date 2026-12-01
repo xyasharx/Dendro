@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from dendro.core import dbus_transport
 from dendro.core.dbus_transport import (
     DbusTransportError,
     call_system_bus_once,
@@ -217,8 +218,9 @@ def test_wire_roundtrip_handles_int64_nested_problems_and_unix_fd(
 
 
 def test_wire_signals_validate_sender_and_support_concurrent_calls(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(dbus_transport, "_create_qt_main_thread_relay", lambda: None)
     sock_path = tmp_path / "system.sock"
     with FakeDBusDaemon(sock_path) as daemon:
         resolve_gate = threading.Event()

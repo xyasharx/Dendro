@@ -18,7 +18,9 @@ Confirm this on a real machine before relying on it.
 from __future__ import annotations
 
 import subprocess
+import threading
 from collections.abc import Callable
+from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -165,33 +167,46 @@ class FlatpakSystemUninstallWorker(ShutdownSafeRunnable):
         delete_data: bool,
         gate: HostOperationGate | None,
         action: Callable[[], str] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
         self.request_serial = request_serial
         self.entry = entry
         self.signals = FlatpakSystemUninstallSignals()
+        self._cancellable = cancellable
+        self._is_cancelled = threading.Event()
         self._action: Callable[[], str] = action or (
             lambda: run_flatpak_system_uninstall(
                 entry, delete_data=delete_data, gate=gate
             )
         )
 
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
+
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             message = self._action()
         except FlatpakUninstallError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error while trying to uninstall: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error while trying to uninstall: {type(error).__name__}.",
+                )
             return
-        self.signals.succeeded.emit(
-            self.request_serial, message or f"Uninstalled {self.entry.name}."
-        )
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit(
+                self.request_serial, message or f"Uninstalled {self.entry.name}."
+            )
 
 
 __all__ = (
