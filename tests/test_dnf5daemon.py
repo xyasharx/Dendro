@@ -31,13 +31,20 @@ from dendro.core.dnf5daemon import (
     Dnf5DaemonCallError,
     Dnf5DaemonClient,
     Dnf5DaemonPlanError,
+    Dnf5DaemonResolutionError,
     Dnf5DaemonUnavailable,
     Dnf5DaemonUnsupportedError,
     Dnf5DaemonValidationError,
     DnfCompsGroup,
     DnfCompsPackage,
+    DNFGoalAction,
+    DNFGoalProblem,
     DnfHistoryTransaction,
     DnfPackageRecord,
+    DNFProblemRule,
+    DnfSolverProblemRule,
+    DnfTransactionProblem,
+    JeepneyDbusTransport,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
     RepositoryKeyPrompt,
@@ -475,6 +482,7 @@ def test_warning_resolution_closes_session_and_retains_notices() -> None:
         "open_session",
         "install",
         "resolve",
+        "get_transaction_problems",
         "get_transaction_problems_string",
     ]
     client.discard(plan)
@@ -747,7 +755,7 @@ def test_client_construction_is_read_only_until_daemon_capability_is_used(
         def __init__(self) -> None:
             raise Dnf5DaemonUnavailable("DNF5 daemon is unavailable", "No system bus")
 
-    monkeypatch.setattr("dendro.core.dnf5daemon.QtDbusTransport", MissingTransport)
+    monkeypatch.setattr("dendro.core.dnf5daemon.JeepneyDbusTransport", MissingTransport)
     client = Dnf5DaemonClient(environment_detector=HostEnvironment.traditional)
     with pytest.raises(Dnf5DaemonUnavailable, match="No system bus"):
         client.ensure_available()
@@ -1139,79 +1147,55 @@ def test_key_confirmation_uses_primary_connection_to_preserve_session_sender() -
     client.discard(plan)
 
 
-def test_qt_dbus_transport_does_not_open_secondary_bus_connections(
-    monkeypatch: pytest.MonkeyPatch,
+def test_jeepney_dbus_transport_uses_single_system_bus_and_avoids_secondary_connections(
+    tmp_path: Path,
 ) -> None:
-    QtDBus = pytest.importorskip("PyQt6.QtDBus")
-    from dendro.core.dnf5daemon import QtDbusTransport
+    from tests._dbus_wire_harness import FakeDBusDaemon
 
-    assert not hasattr(QtDbusTransport, "_connection_for_nested")
-    assert not hasattr(QtDbusTransport, "call_nested")
+    assert not hasattr(JeepneyDbusTransport, "_connection_for_nested")
+    assert not hasattr(JeepneyDbusTransport, "call_nested")
 
-    class _FakeReply:
-        def type(self):
-            return QtDBus.QDBusMessage.MessageType.ReplyMessage
+    with FakeDBusDaemon(tmp_path / "system.sock") as daemon:
+        seen_calls: list[tuple[str, tuple[Any, ...]]] = []
 
-        def arguments(self) -> list[Any]:
-            return []
+        def _handle_confirm(msg, _bus):
+            seen_calls.append((msg.header.fields.get(1, ""), msg.body))
+            return
 
-    class _FakeConnection:
-        def __init__(self) -> None:
-            self.sent: list[Any] = []
-
-        def isConnected(self) -> bool:
-            return True
-
-        def call(self, message, timeout: int = -1):
-            self.sent.append(
-                (message.path(), message.interface(), message.member(), timeout)
+        daemon.register(
+            REPOSITORY_INTERFACE, "confirm_key_with_options", _handle_confirm
+        )
+        transport = JeepneyDbusTransport(address=daemon.address)
+        try:
+            result = transport.call(
+                "/org/rpm/dnf/v0/session/1",
+                REPOSITORY_INTERFACE,
+                "confirm_key_with_options",
+                ("s", "b", "a{sv}"),
+                ("ABCDEF12", True, {"interactive": True}),
             )
-            return _FakeReply()
-
-    def forbid_connect_to_bus(*_args, **_kwargs):
-        raise AssertionError("QtDbusTransport must never open a second bus connection")
-
-    monkeypatch.setattr(QtDBus.QDBusConnection, "connectToBus", forbid_connect_to_bus)
-    # Ensure QtDBus registers built-in meta-types (e.g. QDBusVariant) even when
-    # the test injects a fake connection instead of calling systemBus() first.
-    QtDBus.QDBusConnection.systemBus()
-    connection = _FakeConnection()
-    transport = QtDbusTransport(connection=connection)  # type: ignore[arg-type]
-
-    result = transport.call(
-        "/org/rpm/dnf/v0/session/1",
-        REPOSITORY_INTERFACE,
-        "confirm_key_with_options",
-        ("s", "b", "a{sv}"),
-        ("ABCDEF12", True, {"interactive": True}),
-    )
-
-    assert result == ()
-    assert len(connection.sent) == 1
-    assert connection.sent[0][:3] == (
-        "/org/rpm/dnf/v0/session/1",
-        REPOSITORY_INTERFACE,
-        "confirm_key_with_options",
-    )
+            assert result == ()
+            assert len(seen_calls) == 1
+            assert seen_calls[0][0] == "/org/rpm/dnf/v0/session/1"
+            assert seen_calls[0][1] == (
+                "ABCDEF12",
+                True,
+                {"interactive": ("b", True)},
+            )
+        finally:
+            transport.close()
 
 
-def test_qt_dbus_transport_marshals_unix_fd_and_maps_unsupported_errors(
-    monkeypatch: pytest.MonkeyPatch,
+def test_jeepney_dbus_transport_marshals_unix_fd_and_maps_unsupported_errors(
+    tmp_path: Path,
 ) -> None:
     import os
 
-    from PyQt6 import QtDBus
+    from jeepney.low_level import Endianness
+    from jeepney.low_level import FileDescriptor as WireFileDescriptor
 
-    from dendro.core.dnf5daemon import QtDbusTransport
-
-    monkeypatch.setattr(
-        QtDBus.QDBusConnection,
-        "connectToBus",
-        lambda *_args, **_kwargs: pytest.fail(
-            "QtDbusTransport must never open a second bus connection"
-        ),
-    )
-    QtDBus.QDBusConnection.systemBus()
+    from dendro.core.dbus_transport import DbusTransportError, SystemDbusTransport
+    from tests._dbus_wire_harness import FakeDBusDaemon
 
     r_fd, w_fd = os.pipe()
     try:
@@ -1219,48 +1203,45 @@ def test_qt_dbus_transport_marshals_unix_fd_and_maps_unsupported_errors(
     finally:
         os.close(r_fd)
         os.close(w_fd)
-    assert isinstance(marshalled, QtDBus.QDBusUnixFileDescriptor)
-    assert marshalled.isValid()
+    assert marshalled == w_fd
+    assert isinstance(
+        WireFileDescriptor().serialise(w_fd, 0, Endianness.little, fds=[]), bytes
+    )
 
-    class _FakeErrorReply:
-        def __init__(self, error_name: str) -> None:
-            self._error_name = error_name
-
-        def type(self):
-            return QtDBus.QDBusMessage.MessageType.ErrorMessage
-
-        def errorName(self) -> str:
-            return self._error_name
-
-        def errorMessage(self) -> str:
-            return "interface or method unsupported"
-
-    class _FakeConnection:
-        def __init__(self, error_name: str) -> None:
-            self._error_name = error_name
-
-        def isConnected(self) -> bool:
-            return True
-
-        def call(self, _message, timeout: int = -1):
-            return _FakeErrorReply(self._error_name)
-
-    for dbus_error in (
-        "org.freedesktop.DBus.Error.UnknownInterface",
-        "org.freedesktop.DBus.Error.UnknownMethod",
-        "org.freedesktop.DBus.Error.UnknownObject",
-    ):
-        transport = QtDbusTransport(connection=_FakeConnection(dbus_error))  # type: ignore[arg-type]
-        with pytest.raises(Dnf5DaemonUnsupportedError) as exc_info:
-            transport.call(
-                "/org/rpm/dnf/v0/session/1",
+    with FakeDBusDaemon(tmp_path / "system.sock") as daemon:
+        for dbus_error in (
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ):
+            daemon.register_error(
                 HISTORY_INTERFACE,
                 "list",
-                (),
-                (),
+                dbus_error,
+                "interface or method unsupported",
             )
-        assert isinstance(exc_info.value, Dnf5DaemonCallError)
-        assert exc_info.value.dbus_name == dbus_error
+            bus = SystemDbusTransport(address=daemon.address)
+            transport = JeepneyDbusTransport(bus=bus)
+            try:
+                with pytest.raises(Dnf5DaemonUnsupportedError) as exc_info:
+                    transport.call(
+                        "/org/rpm/dnf/v0/session/1",
+                        HISTORY_INTERFACE,
+                        "list",
+                        (),
+                        (),
+                    )
+                assert isinstance(exc_info.value, Dnf5DaemonCallError)
+                assert exc_info.value.dbus_name == dbus_error
+            finally:
+                transport.close()
+                bus.close()
+
+    with pytest.raises(Dnf5DaemonUnsupportedError):
+        raise_err = DbusTransportError("unsupported", "Unsupported", "missing")
+        from dendro.core.dnf5daemon_transport import _map_transport_error
+
+        raise _map_transport_error(raise_err)
 
 
 class _FdAndHistoryTransport(RecordingTransport):
@@ -1523,39 +1504,28 @@ def test_list_history_parses_transactions_and_actions() -> None:
     assert history_calls[0][4][0]["limit"] == DbusInt64(25)
 
 
-def test_unwrap_dbus_value_handles_qt_containers_bounds_depth_and_rejects_qdbusargument() -> (
-    None
-):
-    from PyQt6.QtCore import QByteArray
-    from PyQt6.QtDBus import (
-        QDBusArgument,
-        QDBusObjectPath,
-        QDBusSignature,
-        QDBusVariant,
-    )
-
+def test_unwrap_dbus_value_handles_jeepney_containers_and_bounds_depth() -> None:
+    from dendro.core.dbus_transport import unwrap_jeepney_value
     from dendro.core.dnf5daemon import _unwrap_dbus_value
     from dendro.core.dnf5daemon_transport import _MAX_UNWRAP_DEPTH
 
-    unwrapped = _unwrap_dbus_value(
+    decoded = unwrap_jeepney_value(
+        "a{sv}",
         {
-            QDBusObjectPath("/org/rpm/dnf/v0/session/1"): QDBusVariant(
-                (
-                    QDBusSignature("a(uas)"),
-                    [QByteArray(b"\x00dnf\xff"), QByteArray(b"")],
-                )
-            )
-        }
+            "/org/rpm/dnf/v0/session/1": (
+                "aa(uas)",
+                [
+                    [(26, ["systemd"])],
+                ],
+            ),
+            "raw": ("ay", bytearray(b"\x00dnf\xff")),
+        },
     )
+    unwrapped = _unwrap_dbus_value(decoded)
     assert unwrapped == {
-        "/org/rpm/dnf/v0/session/1": (
-            "a(uas)",
-            [b"\x00dnf\xff", b""],
-        )
+        "/org/rpm/dnf/v0/session/1": [[(26, ["systemd"])]],
+        "raw": b"\x00dnf\xff",
     }
-
-    with pytest.raises(TypeError):
-        _unwrap_dbus_value(QDBusArgument())
 
     nested: Any = "leaf"
     for _ in range(_MAX_UNWRAP_DEPTH + 2):
@@ -1564,75 +1534,66 @@ def test_unwrap_dbus_value_handles_qt_containers_bounds_depth_and_rejects_qdbusa
         _unwrap_dbus_value(nested)
 
 
-def test_qt_dbus_transport_maps_unreadable_replies_and_ignores_bad_signal_payloads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
+def test_jeepney_dbus_transport_maps_unreadable_replies_and_ignores_bad_signal_payloads() -> (
+    None
+):
+    from jeepney import Header, HeaderFields, Message, MessageType
 
-    from PyQt6 import QtDBus
-
-    from dendro.core.dnf5daemon import QtDbusTransport
-    from dendro.core.dnf5daemon_transport import _QtDbusSignalSink
-
-    monkeypatch.setattr(
-        QtDBus.QDBusConnection,
-        "connectToBus",
-        lambda *_args, **_kwargs: pytest.fail(
-            "QtDbusTransport must never open a second bus connection"
-        ),
+    from dendro.core.dbus_transport import (
+        DbusTransportError,
+        unwrap_message_body,
     )
-    QtDBus.QDBusConnection.systemBus()
+    from dendro.core.dnf5daemon_transport import JeepneyDbusTransport
 
-    class _BadReply:
-        def __init__(self, args_fn: Any) -> None:
-            self._args_fn = args_fn
+    class _FakeBus:
+        def call(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            raise DbusTransportError(
+                "call",
+                "D-Bus reply could not be decoded",
+                "malformed variant signature",
+            )
 
-        def type(self):
-            return QtDBus.QDBusMessage.MessageType.ReplyMessage
+        def subscribe(self, *_args: Any, **_kwargs: Any) -> object:
+            return object()
 
-        def arguments(self) -> list[Any]:
-            return self._args_fn()
+        def subscribe_background(self, *_args: Any, **_kwargs: Any) -> object:
+            return object()
 
-    class _FakeConnection:
-        def __init__(self, args_fn: Any) -> None:
-            self._args_fn = args_fn
+        def unsubscribe(self, _token: object) -> None:
+            return None
 
-        def isConnected(self) -> bool:
-            return True
+        def close(self) -> None:
+            return None
 
-        def call(self, _message: Any, timeout: int = -1):
-            del timeout
-            return _BadReply(self._args_fn)
-
-    def _raise_unsupported() -> list[Any]:
-        raise TypeError("unsupported DBus argument type -1")
-
-    transport = QtDbusTransport(connection=_FakeConnection(_raise_unsupported))  # type: ignore[arg-type]
+    transport = JeepneyDbusTransport(bus=_FakeBus())  # type: ignore[arg-type]
     with pytest.raises(Dnf5DaemonCallError) as exc_info:
         transport.call("/org/rpm/dnf/v0/session/1", GOAL_INTERFACE, "resolve", (), ())
-    assert "unsupported DBus argument type -1" in exc_info.value.detail
+    assert "malformed variant signature" in exc_info.value.detail
 
-    opaque_transport = QtDbusTransport(
-        connection=_FakeConnection(lambda: [QtDBus.QDBusArgument()])  # type: ignore[arg-type]
+    # Excessively deep signal bodies raise ValueError in unwrap_message_body so
+    # the dispatcher safely discards them without invoking callbacks.
+    deep: Any = "leaf"
+    for _ in range(10):
+        deep = [deep]
+    msg = Message(
+        Header(
+            endianness=1,
+            message_type=MessageType.signal,
+            flags=0,
+            protocol_version=1,
+            body_length=0,
+            serial=1,
+            fields={
+                HeaderFields.path: "/org/rpm/dnf/v0/session/1",
+                HeaderFields.interface: BASE_INTERFACE,
+                HeaderFields.member: "download_end",
+                HeaderFields.signature: "av",
+            },
+        ),
+        (deep,),
     )
-    with pytest.raises(Dnf5DaemonCallError):
-        opaque_transport.call(
-            "/org/rpm/dnf/v0/session/1", GOAL_INTERFACE, "resolve", (), ()
-        )
-
-    sink = _QtDbusSignalSink()
-    received: list[tuple[Any, ...]] = []
-    sink.callbacks[("/org/rpm/dnf/v0/session/1", BASE_INTERFACE, "download_end")] = {
-        1: received.append
-    }
-    bad_signal = SimpleNamespace(
-        path=lambda: "/org/rpm/dnf/v0/session/1",
-        interface=lambda: BASE_INTERFACE,
-        member=lambda: "download_end",
-        arguments=lambda: [QtDBus.QDBusArgument()],
-    )
-    sink.receive(bad_signal)  # type: ignore[arg-type]
-    assert received == []
+    with pytest.raises(TypeError):
+        unwrap_message_body(msg, max_depth=4)
 
 
 def test_list_available_updates_uses_list_fd_and_falls_back_on_unsupported() -> None:
@@ -1752,9 +1713,7 @@ def test_list_history_defaults_and_resolve_allow_erasing() -> None:
     assert resolve_calls[1][4][0]["allow_erasing"] is True
 
 
-def test_dbus_int64_validation_and_qt_marshalling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dbus_int64_validation_and_jeepney_marshalling() -> None:
     assert DbusInt64(200).value == 200
     assert DbusInt64(2**63 - 1).value == 2**63 - 1
     assert DbusInt64(-(2**63)).value == -(2**63)
@@ -1765,30 +1724,9 @@ def test_dbus_int64_validation_and_qt_marshalling(
     with pytest.raises(ValueError, match="signed 64-bit"):
         DbusInt64(-(2**63) - 1)
 
-    QtCore = pytest.importorskip("PyQt6.QtCore")
-    QtDBus = pytest.importorskip("PyQt6.QtDBus")
-
-    QtDBus.QDBusConnection.systemBus()
-
-    captured: list[tuple[Any, int]] = []
-    real_qdbus_argument = QtDBus.QDBusArgument
-
-    def _recording_qdbus_argument(*args: Any, **kwargs: Any) -> Any:
-        if len(args) == 2 and not kwargs:
-            captured.append((args[0], args[1]))
-        return real_qdbus_argument(*args, **kwargs)
-
-    monkeypatch.setattr(
-        "dendro.core.dnf5daemon_transport.QDBusArgument", _recording_qdbus_argument
-    )
-
-    int64_variant = _marshal_variant_value(DbusInt64(200))
-    assert isinstance(int64_variant, real_qdbus_argument)
-    assert captured == [(200, QtCore.QMetaType.Type.LongLong.value)]
-
-    assert _marshal_variant_value(1) == 1
-    assert type(_marshal_variant_value(1)) is int
-    assert _marshal_variant_value(True) is True
+    assert _marshal_variant_value(DbusInt64(200)) == ("x", 200)
+    assert _marshal_variant_value(1) == ("i", 1)
+    assert _marshal_variant_value(True) == ("b", True)
     with pytest.raises(ValueError, match="signed 32-bit"):
         _marshal_variant_value(2**31)
 
@@ -1800,67 +1738,40 @@ def test_dbus_int64_validation_and_qt_marshalling(
             "reverse": False,
         },
     )
-    assert isinstance(marshalled_map, real_qdbus_argument)
-    assert captured == [
-        (200, QtCore.QMetaType.Type.LongLong.value),
-        (200, QtCore.QMetaType.Type.LongLong.value),
-    ]
+    assert marshalled_map == {
+        "limit": ("x", 200),
+        "latest-limit": ("i", 1),
+        "reverse": ("b", False),
+    }
 
 
-def test_qt_dbus_transport_opens_named_connections_and_closes_cleanly(
+def test_jeepney_dbus_transport_opens_distinct_buses_and_closes_cleanly(
     qapp,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    from PyQt6 import QtDBus
+    from tests._dbus_wire_harness import FakeDBusDaemon
 
-    from dendro.core.dnf5daemon import QtDbusTransport
+    with FakeDBusDaemon(tmp_path / "system.sock") as daemon:
+        t1 = JeepneyDbusTransport(address=daemon.address)
+        t2 = JeepneyDbusTransport(address=daemon.address)
+        assert t1.unique_name != t2.unique_name
 
-    opened: list[str] = []
-    disconnected: list[str] = []
+        token = t1.subscribe_background(
+            "/org/rpm/dnf/v0/session/1",
+            RPM_INTERFACE,
+            WRITE_TO_FD_FINISHED_SIGNAL,
+            lambda _args: None,
+        )
+        t1.unsubscribe(token)
 
-    class _OwnedConnection:
-        def __init__(self, name: str) -> None:
-            self.name = name
+        client = Dnf5DaemonClient(transport=t1)
+        client.close()
+        t2.close()
 
-        def isConnected(self) -> bool:
-            return True
-
-        def connect(self, *_args) -> bool:
-            return True
-
-        def disconnect(self, *_args) -> bool:
-            return True
-
-    def fake_connect(_bus_type, name: str):
-        opened.append(name)
-        return _OwnedConnection(name)
-
-    monkeypatch.setattr(QtDBus.QDBusConnection, "connectToBus", fake_connect)
-    monkeypatch.setattr(
-        QtDBus.QDBusConnection, "disconnectFromBus", disconnected.append
-    )
-
-    t1 = QtDbusTransport()
-    t2 = QtDbusTransport()
-    assert len(opened) == 2
-    assert opened[0] != opened[1]
-
-    token = t1.subscribe_background(
-        "/org/rpm/dnf/v0/session/1",
-        RPM_INTERFACE,
-        WRITE_TO_FD_FINISHED_SIGNAL,
-        lambda _args: None,
-    )
-    assert t1._resources.bg_thread is not None
-    assert t1._resources.bg_thread.isRunning()
-    t1.unsubscribe(token)
-
-    client = Dnf5DaemonClient(transport=t1)
-    client.close()
-    t2.close()
-
-    assert t1._resources.bg_thread is None
-    assert set(disconnected) == set(opened)
+        assert t1._bus._closed is True
+        assert t2._bus._closed is True
+        with pytest.raises(Dnf5DaemonUnavailable):
+            t1.call("/org/rpm/dnf/v0/session/1", GOAL_INTERFACE, "resolve", (), ())
 
 
 def test_list_groups_queries_comps_interface_and_parses_members() -> None:
@@ -3323,3 +3234,227 @@ def test_repo_base_and_key_with_options_fall_back_to_legacy_methods() -> None:
     assert auth_error_transport.legacy_confirmations == []
     assert any("was not trusted" in warning for warning in plan_auth.warnings)
     auth_error_client.discard(plan_auth)
+
+
+def test_structured_get_transaction_problems_classifies_protected_not_found_and_conflicts() -> (
+    None
+):
+    """Structured Goal.get_transaction_problems drives allow_erasing & protected guards."""
+
+    class _StructuredProblemsTransport(RecordingTransport):
+        def __init__(self, payloads: list[dict[str, Any]]) -> None:
+            super().__init__(resolve_items=[], resolve_result=2)
+            self._payloads = payloads
+
+        def call(self, path, interface, method, signatures, arguments):
+            self.calls.append((path, interface, method, signatures, arguments))
+            if interface == GOAL_INTERFACE and method == "get_transaction_problems":
+                return (self._payloads,)
+            return super().call(path, interface, method, signatures, arguments)
+
+    # 1. Removal of protected system package -> requires_protected_removal=True, non-erasable
+    protected_transport = _StructuredProblemsTransport(
+        [
+            {
+                "action": int(DNFGoalAction.REMOVE),
+                "problem": int(DNFGoalProblem.SOLVER_ERROR),
+                "spec": "systemd",
+                "solver_problems": [
+                    [
+                        (
+                            int(DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED),
+                            ["systemd-258-1.fc45.x86_64"],
+                        )
+                    ]
+                ],
+            }
+        ]
+    )
+    client = Dnf5DaemonClient(transport=protected_transport)
+    with pytest.raises(Dnf5DaemonResolutionError) as prot_exc:
+        client.resolve(TransactionRequest.from_values(removals=["systemd"]), set())
+    assert prot_exc.value.requires_protected_removal is True
+    assert prot_exc.value.is_allow_erasing_actionable is False
+    assert len(prot_exc.value.structured_problems) == 1
+    assert "protected packages" in " ".join(prot_exc.value.problems).lower()
+    # get_transaction_problems_string was NOT called because structured problems succeeded.
+    assert "get_transaction_problems_string" not in _methods(protected_transport)
+
+    # 2. Missing package spec (GoalProblem.NOT_FOUND) -> allow_erasing cannot fix it.
+    not_found_transport = _StructuredProblemsTransport(
+        [
+            {
+                "action": int(DNFGoalAction.INSTALL),
+                "problem": int(DNFGoalProblem.NOT_FOUND),
+                "spec": "nonexistent-pkg-xyz",
+                "solver_problems": [],
+            }
+        ]
+    )
+    client_nf = Dnf5DaemonClient(transport=not_found_transport)
+    with pytest.raises(Dnf5DaemonResolutionError) as nf_exc:
+        client_nf.resolve(
+            TransactionRequest.from_values(installs=["nonexistent-pkg-xyz"]), set()
+        )
+    assert nf_exc.value.requires_protected_removal is False
+    assert nf_exc.value.is_allow_erasing_actionable is False
+    assert any("nonexistent-pkg-xyz" in line for line in nf_exc.value.problems)
+
+    # 3. Conflict / obsoletes solver error -> allow_erasing IS actionable.
+    conflict_transport = _StructuredProblemsTransport(
+        [
+            {
+                "action": int(DNFGoalAction.INSTALL),
+                "problem": int(DNFGoalProblem.SOLVER_ERROR),
+                "spec": "alt-pkg",
+                "solver_problems": [
+                    [
+                        (
+                            int(DNFProblemRule.RULE_PKG_CONFLICTS),
+                            ["alt-pkg-1.0-1.fc45.x86_64", "old-pkg-1.0-1.fc45.x86_64"],
+                        )
+                    ]
+                ],
+            }
+        ]
+    )
+    client_cf = Dnf5DaemonClient(transport=conflict_transport)
+    with pytest.raises(Dnf5DaemonResolutionError) as cf_exc:
+        client_cf.resolve(TransactionRequest.from_values(installs=["alt-pkg"]), set())
+    assert cf_exc.value.requires_protected_removal is False
+    assert cf_exc.value.is_allow_erasing_actionable is True
+
+
+def test_get_transaction_problems_falls_back_to_string_when_unsupported() -> None:
+    class _LegacyStringOnlyTransport(RecordingTransport):
+        def __init__(self) -> None:
+            super().__init__(resolve_items=[], resolve_result=2)
+
+        def call(self, path, interface, method, signatures, arguments):
+            self.calls.append((path, interface, method, signatures, arguments))
+            if interface == GOAL_INTERFACE and method == "get_transaction_problems":
+                raise Dnf5DaemonUnsupportedError(
+                    "Unsupported",
+                    "UnknownMethod: get_transaction_problems",
+                    dbus_name="org.freedesktop.DBus.Error.UnknownMethod",
+                )
+            if (
+                interface == GOAL_INTERFACE
+                and method == "get_transaction_problems_string"
+            ):
+                return (["conflicting requests"],)
+            return super().call(path, interface, method, signatures, arguments)
+
+    transport = _LegacyStringOnlyTransport()
+    client = Dnf5DaemonClient(transport=transport)
+    with pytest.raises(Dnf5DaemonResolutionError) as exc_info:
+        client.resolve(TransactionRequest.from_values(installs=["foo"]), set())
+    assert exc_info.value.problems == ("conflicting requests",)
+    assert exc_info.value.structured_problems == ()
+    assert exc_info.value.is_allow_erasing_actionable is True
+
+
+def test_main_window_resolution_failed_skips_allow_erasing_when_not_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dendro.core.dnf5daemon import TransactionRequest
+    from dendro.ui import main_window_transactions as tx_ui
+
+    shown_errors: list[tuple[str, str]] = []
+    question_calls: list[tuple[str, str]] = []
+    restarted_with_erasing: list[tuple[str, bool]] = []
+
+    monkeypatch.setattr(
+        tx_ui.QMessageBox,
+        "question",
+        staticmethod(
+            lambda _parent, title, text, *_a, **_k: (
+                question_calls.append((title, text))
+                or tx_ui.QMessageBox.StandardButton.Yes
+            )
+        ),
+    )
+
+    def _make_window() -> Any:
+        status_messages: list[str] = []
+        win = SimpleNamespace(
+            _pending_transaction_kind="install",
+            _close_after_transaction=False,
+            _repo_inline_error_handled=False,
+            _last_transaction_upgrades=[],
+            _last_transaction_removals=[],
+            transaction_drawer=SimpleNamespace(finish_execution_mode=lambda _ok: None),
+            transaction_controller=SimpleNamespace(is_busy=False, has_ready_plan=False),
+            status_bar=SimpleNamespace(showMessage=status_messages.append),
+            _show_transaction_error=lambda title, detail: shown_errors.append(
+                (title, detail)
+            ),
+            _continue_close_if_requested=lambda: None,
+            _begin_transaction_resolution=lambda _req, kind, *, allow_erasing=False: (
+                restarted_with_erasing.append((kind, allow_erasing))
+            ),
+        )
+        win._on_dnf_operation_failed = lambda title, detail: (
+            tx_ui.MainWindowTransactionsMixin._on_dnf_operation_failed(
+                win, title, detail
+            )
+        )
+        return win
+
+    protected_err = Dnf5DaemonResolutionError(
+        "Problem: protected package",
+        ("Problem: protected package",),
+        structured_problems=(
+            DnfTransactionProblem(
+                action=int(DNFGoalAction.REMOVE),
+                problem=int(DNFGoalProblem.SOLVER_ERROR),
+                spec="systemd",
+                solver_problems=(
+                    (
+                        DnfSolverProblemRule(
+                            rule=int(DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED),
+                            elements=("systemd",),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    tx_ui.MainWindowTransactionsMixin._on_dnf_resolution_failed(
+        _make_window(),
+        TransactionRequest.from_values(removals=["systemd"]),
+        protected_err,
+    )
+    assert shown_errors == [
+        ("Protected System Package Cannot Be Removed", "Problem: protected package")
+    ]
+    assert question_calls == []
+    assert restarted_with_erasing == []
+
+    # Actionable solver conflict DOES offer allow_erasing confirmation.
+    conflict_err = Dnf5DaemonResolutionError(
+        "Problem: conflicting requests",
+        ("Problem: conflicting requests",),
+        structured_problems=(
+            DnfTransactionProblem(
+                action=int(DNFGoalAction.INSTALL),
+                problem=int(DNFGoalProblem.SOLVER_ERROR),
+                spec="alt-pkg",
+                solver_problems=(
+                    (
+                        DnfSolverProblemRule(
+                            rule=int(DNFProblemRule.RULE_PKG_CONFLICTS),
+                            elements=("alt-pkg", "old-pkg"),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    tx_ui.MainWindowTransactionsMixin._on_dnf_resolution_failed(
+        _make_window(),
+        TransactionRequest.from_values(installs=["alt-pkg"]),
+        conflict_err,
+    )
+    assert len(question_calls) == 1
+    assert restarted_with_erasing == [("install", True)]

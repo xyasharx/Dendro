@@ -3,15 +3,18 @@
 # development environments and CI jobs that install from PyPI.
 PyQt6>=6.6.0
 defusedxml>=0.7.1
+jeepney>=0.9.0
 pytest>=8.0
 pytest-qt>=4.4
 ruff>=0.8
 bandit>=1.7
 
 # Fedora system dependencies (install with DNF, not pip):
-#   python3-rpm dnf5daemon-server python3-gobject
+#   python3-rpm dnf5daemon-server python3-gobject python3-jeepney
 #   dnf5daemon-server-polkit polkit
 #
-# Dendro's transaction client uses PyQt6.QtDBus to call org.rpm.dnf.v0.
-# Fedora RPM builds also use GIO through PyGObject to report an unavailable
-# default web handler instead of relying on an asynchronous desktop helper.
+# Dendro's system D-Bus clients (org.rpm.dnf.v0, org.projectatomic.rpmostree1,
+# org.freedesktop.login1) use pure-Python jeepney over the system bus, while UI
+# desktop portal theme monitoring uses PyQt6.QtDBus on the session bus.
+# Fedora RPM builds also optionally use PyGObject (AppStream / Gio.AppInfo)
+# for system catalog indexing and desktop web-handler launch reporting.

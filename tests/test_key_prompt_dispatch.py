@@ -1,20 +1,30 @@
 """The key prompt must be asked on the GUI thread, or the dialog cannot exist.
 
-``repo_key_import_request`` arrives through Qt's generic D-Bus message slot, and
-only a widget-thread caller may open a modal dialog.  This pins that contract at
-the level the real client uses, not just where the callback happens to be called.
+``repo_key_import_request`` arrives over the ``jeepney`` socket receiver thread
+and is relayed onto Qt's main application thread via ``_QtMainThreadRelay``
+before opening any modal confirmation dialog.
 """
 
 from __future__ import annotations
 
 import os
 import threading
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
 
 from dendro.core import dnf5daemon
+from dendro.core.dbus_transport import (
+    SystemDbusTransport,
+    _create_qt_main_thread_relay,
+)
+from dendro.core.dnf5daemon import (
+    REPOSITORY_INTERFACE,
+    JeepneyDbusTransport,
+)
+from tests._dbus_wire_harness import FakeDBusDaemon
 
 
 class _Recorder(QObject):
@@ -46,72 +56,122 @@ def test_sink_delivers_to_the_thread_that_owns_it(qtbot) -> None:
     worker.join(timeout=5)
 
     assert worker_threads == ["dbus-worker"]
-    # Delivered on the main/Qt thread even though it was emitted from another.
     assert recorder.threads[0] is threading.main_thread()
 
 
-def test_signal_sink_runs_presentation_callbacks_on_the_gui_thread(qtbot) -> None:
-    from PyQt6.QtDBus import QDBusMessage
+def test_main_thread_relay_runs_gui_callbacks_on_application_thread(qtbot) -> None:
+    relay = _create_qt_main_thread_relay()
+    assert relay is not None
+    try:
+        seen: list[tuple[threading.Thread, object]] = []
+        done = threading.Event()
 
-    sink = dnf5daemon._QtDbusSignalSink()
-    seen: list[str] = []
-    sink.callbacks[("/s/1", dnf5daemon.BASE_INTERFACE, "repo_key_import_request")] = {
-        1: lambda arguments: seen.append(threading.current_thread().name)
-    }
+        def callback(args: tuple[object, ...]) -> None:
+            seen.append((threading.current_thread(), args))
+            done.set()
 
-    message = QDBusMessage.createSignal(
-        "/s/1", dnf5daemon.BASE_INTERFACE, "repo_key_import_request"
-    )
-    sink.receive(message)
+        def emit_from_worker() -> None:
+            assert relay.dispatch(callback, ("payload", 123))
 
-    assert seen == [threading.main_thread().name]
+        worker = threading.Thread(target=emit_from_worker, name="dbus-dispatcher")
+        worker.start()
+        worker.join(timeout=5)
+        qtbot.waitUntil(done.is_set, timeout=5000)
+
+        assert seen == [(threading.main_thread(), ("payload", 123))]
+    finally:
+        relay.deleteLater()
 
 
-def test_signal_sink_created_on_worker_thread_moves_to_application_thread(
-    qtbot,
-) -> None:
+def test_relay_created_on_worker_thread_moves_to_application_thread(qtbot) -> None:
     """Workers that build a transport off-thread still get GUI-thread signal delivery."""
-    from PyQt6.QtDBus import QDBusMessage
-
-    class _QueuedSink(dnf5daemon._QtDbusSignalSink):
-        @pyqtSlot(object)
-        def deliver(self, msg: object) -> None:
-            self.receive(msg)
-
     app = QCoreApplication.instance()
     assert app is not None
-    holder: list[_QueuedSink] = []
+    holder: list[object] = []
 
-    def build_sink() -> None:
-        holder.append(_QueuedSink())
+    def build_relay() -> None:
+        holder.append(_create_qt_main_thread_relay())
 
-    worker = threading.Thread(target=build_sink, name="query-worker")
+    worker = threading.Thread(target=build_relay, name="query-worker")
     worker.start()
     worker.join(timeout=5)
     assert len(holder) == 1
-    sink = holder[0]
-    assert sink.thread() == app.thread()
+    relay = holder[0]
+    assert relay is not None
+    try:
+        assert relay.thread() == app.thread()  # type: ignore[attr-defined]
 
-    seen: list[threading.Thread] = []
-    sink.callbacks[("/s/1", dnf5daemon.BASE_INTERFACE, "repo_key_import_request")] = {
-        1: lambda _arguments: seen.append(threading.current_thread())
-    }
-    message = QDBusMessage.createSignal(
-        "/s/1", dnf5daemon.BASE_INTERFACE, "repo_key_import_request"
-    )
+        seen: list[threading.Thread] = []
+        done = threading.Event()
 
-    class _Bridge(QObject):
-        delivered = pyqtSignal(object)
+        def emit_from_dbus_thread() -> None:
+            assert relay.dispatch(  # type: ignore[attr-defined]
+                lambda _args: (seen.append(threading.current_thread()), done.set()),
+                ("/s/1", "KEY1"),
+            )
 
-    bridge = _Bridge()
-    bridge.delivered.connect(sink.deliver)
+        dbus_thread = threading.Thread(target=emit_from_dbus_thread, name="dbus-thread")
+        dbus_thread.start()
+        dbus_thread.join(timeout=5)
+        qtbot.waitUntil(done.is_set, timeout=5000)
 
-    def dispatch_from_dbus_thread() -> None:
-        bridge.delivered.emit(message)
+        assert seen == [threading.main_thread()]
+    finally:
+        relay.deleteLater()  # type: ignore[attr-defined]
 
-    dbus_thread = threading.Thread(target=dispatch_from_dbus_thread, name="dbus-thread")
-    dbus_thread.start()
-    dbus_thread.join(timeout=5)
-    qtbot.waitUntil(lambda: len(seen) == 1, timeout=5000)
 
-    assert seen == [threading.main_thread()]
+def test_wire_repo_key_import_signal_dispatches_to_gui_thread_on_worker_transport(
+    qtbot, tmp_path: Path
+) -> None:
+    """End-to-end wire signal emitted from socket reaches GUI thread even when transport is created off-thread."""
+    sock_path = tmp_path / "system.sock"
+    with FakeDBusDaemon(sock_path) as daemon:
+        seen_threads: list[threading.Thread] = []
+        seen_args: list[tuple[object, ...]] = []
+        done = threading.Event()
+
+        def create_transport_in_worker() -> SystemDbusTransport:
+            return SystemDbusTransport(address=daemon.address)
+
+        transport_holder: list[SystemDbusTransport] = []
+        worker = threading.Thread(
+            target=lambda: transport_holder.append(create_transport_in_worker()),
+            name="worker-creator",
+        )
+        worker.start()
+        worker.join(timeout=5)
+        bus = transport_holder[0]
+        transport = JeepneyDbusTransport(bus=bus)
+        try:
+            token = transport.subscribe(
+                f"{dnf5daemon.ROOT_PATH}/session/1",
+                REPOSITORY_INTERFACE,
+                "repo_key_import_request",
+                lambda args: (
+                    seen_threads.append(threading.current_thread()),
+                    seen_args.append(args),
+                    done.set(),
+                ),
+            )
+            daemon.send_signal(
+                sender=daemon.service_owners[dnf5daemon.SERVICE_NAME],
+                path=f"{dnf5daemon.ROOT_PATH}/session/1",
+                interface=REPOSITORY_INTERFACE,
+                signal="repo_key_import_request",
+                signature="ssasssx",
+                body=(
+                    f"{dnf5daemon.ROOT_PATH}/session/1",
+                    "KEY42",
+                    ["Fedora"],
+                    "FINGERPRINT42",
+                    "https://example.invalid/key.asc",
+                    42,
+                ),
+            )
+            qtbot.waitUntil(done.is_set, timeout=5000)
+            assert seen_threads == [threading.main_thread()]
+            assert seen_args[0][1] == "KEY42"
+            transport.unsubscribe(token)
+        finally:
+            transport.close()
+            bus.close()

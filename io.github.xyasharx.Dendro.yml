@@ -38,6 +38,17 @@ modules:
         url: https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl
         sha256: a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
 
+  # Pure-Python system D-Bus transport for org.rpm.dnf.v0 (including nested
+  # diagnostics and Unix FD streams) without QtDBus QDBusArgument or PyGObject limits.
+  - name: python3-jeepney
+    buildsystem: simple
+    build-commands:
+      - python3 -m pip install --no-index --no-deps --prefix=/app jeepney-0.9.0-py3-none-any.whl
+    sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/b2/a3/e137168c9c44d18eff0376253da9f1e9234d0239e0ee230d2fee6cea8e55/jeepney-0.9.0-py3-none-any.whl
+        sha256: 97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683
+
   - name: dendro
     buildsystem: simple
     build-commands:

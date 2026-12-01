@@ -47,6 +47,7 @@ jobs:
             python3 \
             python3-defusedxml \
             python3-gobject \
+            python3-jeepney \
             python3-devel \
             python3-pip \
             python3-pyqt6-base \
@@ -87,6 +88,9 @@ jobs:
           # XML readers are a security boundary; regressions are blocked before
           # they reach a release build.
           python3 -m bandit -q -r \
+            dendro/core/dbus_transport.py \
+            dendro/core/dnf5daemon_parsers.py \
+            dendro/core/dnf5daemon_transport.py \
             dendro/core/taxonomy.py \
             dendro/core/taxonomy_schema.py \
             dendro/core/taxonomy_registry.py \
@@ -98,6 +102,7 @@ jobs:
             dendro/core/ecosystems.py \
             dendro/core/host_environment.py \
             dendro/core/rpmostree_status.py \
+            dendro/core/system_reboot.py \
             dendro/core/classification_audit.py \
             dendro/core/build_provenance.py \
             dendro/core/network_updates.py \

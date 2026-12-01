@@ -16,13 +16,13 @@ Security and sandbox invariants:
 
 from __future__ import annotations
 
-import os
-import threading
 from collections.abc import Callable
 from enum import StrEnum
-from itertools import count
 from typing import Any, Final, Protocol
 
+from jeepney.io.threading import DBusConnection
+
+from dendro.core.dbus_transport import DbusTransportError, call_system_bus_once
 from dendro.core.host_environment import (
     HostEnvironment,
     detect_host_environment,
@@ -37,8 +37,6 @@ LOGIND_MANAGER_INTERFACE: Final[str] = "org.freedesktop.login1.Manager"
 
 LOGIND_CAN_REBOOT_TIMEOUT_MS: Final[int] = 10_000
 LOGIND_REBOOT_TIMEOUT_MS: Final[int] = 120_000
-
-_CONNECTION_SEQ = count(1)
 
 
 class RebootCapability(StrEnum):
@@ -104,8 +102,17 @@ class SystemRebootTransport(Protocol):
         """Invoke one method on ``org.freedesktop.login1.Manager``."""
 
 
-class QtLogindTransport:
-    """One-shot private system-bus transport for ``org.freedesktop.login1.Manager``."""
+class JeepneyLogindTransport:
+    """One-shot pure-Python system-bus transport for ``org.freedesktop.login1.Manager``."""
+
+    def __init__(
+        self,
+        *,
+        address: str | None = None,
+        connection: DBusConnection | None = None,
+    ) -> None:
+        self._address = address
+        self._connection = connection
 
     def call_method(
         self,
@@ -115,62 +122,40 @@ class QtLogindTransport:
         *,
         timeout_ms: int,
     ) -> tuple[Any, ...]:
-        from PyQt6.QtDBus import QDBusConnection, QDBusMessage
-
         if len(signatures) != len(arguments):
             raise SystemRebootError(
                 tr("System restart failed"),
                 tr("Internal logind D-Bus argument mismatch."),
             )
-
-        connection_name = f"dendro-logind-{os.getpid()}-{threading.get_ident()}-{next(_CONNECTION_SEQ)}"
-        conn = QDBusConnection.connectToBus(
-            QDBusConnection.BusType.SystemBus, connection_name
-        )
         try:
-            if not conn.isConnected():
-                err = conn.lastError()
-                raise SystemRebootError(
-                    tr("System restart unavailable"),
-                    sanitize_display_text(err.message(), max_length=256)
-                    or tr("The system D-Bus connection is unavailable."),
-                    dbus_name=err.name(),
-                )
-            msg = QDBusMessage.createMethodCall(
+            return call_system_bus_once(
                 LOGIND_SERVICE_NAME,
                 LOGIND_MANAGER_PATH,
                 LOGIND_MANAGER_INTERFACE,
                 method,
+                signatures,
+                arguments,
+                timeout_ms=timeout_ms,
+                enable_fds=False,
+                address=self._address,
+                connection=self._connection,
             )
-            if arguments:
-                marshalled: list[Any] = []
-                for signature, value in zip(signatures, arguments, strict=True):
-                    if signature == "b":
-                        marshalled.append(bool(value))
-                    else:
-                        marshalled.append(value)
-                msg.setArguments(marshalled)
-            reply = conn.call(msg, timeout=timeout_ms)
-            if reply.type() == QDBusMessage.MessageType.ErrorMessage:
-                detail = sanitize_display_text(reply.errorMessage(), max_length=512)
+        except DbusTransportError as exc:
+            if exc.kind == "unavailable":
                 raise SystemRebootError(
-                    tr("System restart failed"),
-                    detail
-                    or tr("systemd-logind rejected the {method} request.").format(
-                        method=method
-                    ),
-                    dbus_name=reply.errorName(),
-                )
-            if reply.type() != QDBusMessage.MessageType.ReplyMessage:
-                raise SystemRebootError(
-                    tr("System restart failed"),
-                    tr(
-                        "systemd-logind returned an unexpected D-Bus reply type for {method}."
-                    ).format(method=method),
-                )
-            return tuple(reply.arguments())
-        finally:
-            QDBusConnection.disconnectFromBus(connection_name)
+                    tr("System restart unavailable"),
+                    sanitize_display_text(exc.detail, max_length=256)
+                    or tr("The system D-Bus connection is unavailable."),
+                    dbus_name=exc.dbus_name,
+                ) from exc
+            raise SystemRebootError(
+                tr("System restart failed"),
+                sanitize_display_text(exc.detail, max_length=512)
+                or tr("systemd-logind rejected the {method} request.").format(
+                    method=method
+                ),
+                dbus_name=exc.dbus_name,
+            ) from exc
 
 
 class SystemRebootClient:
@@ -197,7 +182,7 @@ class SystemRebootClient:
 
     def _get_transport(self) -> SystemRebootTransport:
         if self._transport is None:
-            self._transport = QtLogindTransport()
+            self._transport = JeepneyLogindTransport()
         return self._transport
 
     def _require_reboot_support(self) -> None:
@@ -270,7 +255,7 @@ __all__ = (
     "LOGIND_MANAGER_PATH",
     "LOGIND_REBOOT_TIMEOUT_MS",
     "LOGIND_SERVICE_NAME",
-    "QtLogindTransport",
+    "JeepneyLogindTransport",
     "RebootCapability",
     "SystemRebootClient",
     "SystemRebootError",

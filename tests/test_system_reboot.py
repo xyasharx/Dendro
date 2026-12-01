@@ -1,9 +1,6 @@
-"""Pure-Python and QtCore tests for systemd-logind reboot control & offline status types."""
+"""Pure-Python tests for systemd-logind reboot control & offline status types."""
 
 from __future__ import annotations
-
-import sys
-import types
 
 import pytest
 
@@ -18,7 +15,7 @@ from dendro.core.system_reboot import (
     LOGIND_MANAGER_INTERFACE,
     LOGIND_MANAGER_PATH,
     LOGIND_SERVICE_NAME,
-    QtLogindTransport,
+    JeepneyLogindTransport,
     RebootCapability,
     SystemRebootClient,
     SystemRebootError,
@@ -239,93 +236,62 @@ def test_trigger_reboot_reports_disallowed_session_without_sending_reboot(
     assert transport.calls == [("CanReboot", (), (), 10_000)]
 
 
-def test_qt_logind_transport_uses_private_bus_and_disconnects(
+def test_jeepney_logind_transport_uses_one_shot_bus_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _FakeMsgType:
-        ReplyMessage = 1
-        ErrorMessage = 2
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    class _FakeMessage:
-        MessageType = _FakeMsgType
+    def fake_call_system_bus_once(*args: object, **kwargs: object):
+        calls.append((args, kwargs))
+        return ("yes",)
 
-        def __init__(
-            self, args: list[object], *, msg_type: int = 1, err: str = ""
-        ) -> None:
-            self._args = args
-            self._msg_type = msg_type
-            self._err = err
-            self.target: tuple[str, str, str] | None = None
-            self.set_args: list[object] = []
+    monkeypatch.setattr(
+        "dendro.core.system_reboot.call_system_bus_once",
+        fake_call_system_bus_once,
+    )
 
-        @classmethod
-        def createMethodCall(cls, service: str, path: str, iface: str, member: str):
-            msg = cls([])
-            msg.target = (service, path, f"{iface}.{member}")
-            return msg
-
-        def setArguments(self, args: list[object]) -> None:
-            self.set_args = list(args)
-
-        def type(self) -> int:
-            return self._msg_type
-
-        def arguments(self) -> list[object]:
-            return self._args
-
-        def errorMessage(self) -> str:
-            return self._err
-
-        def errorName(self) -> str:
-            return "org.freedesktop.DBus.Error.AccessDenied"
-
-    class _FakeBusType:
-        SystemBus = 1
-
-    class _FakeBus:
-        def __init__(self) -> None:
-            self.calls: list[tuple[object, int]] = []
-            self.disconnected: list[str] = []
-
-        def isConnected(self) -> bool:
-            return True
-
-        def call(self, message, timeout: int = -1):
-            self.calls.append((message, timeout))
-            return _FakeMessage(["yes"], msg_type=_FakeMsgType.ReplyMessage)
-
-    bus = _FakeBus()
-
-    fake_qtdbus = types.ModuleType("PyQt6.QtDBus")
-
-    class _Conn:
-        BusType = _FakeBusType
-
-        @staticmethod
-        def connectToBus(_bus_type, _name: str):
-            return bus
-
-        @staticmethod
-        def disconnectFromBus(name: str) -> None:
-            bus.disconnected.append(name)
-
-    fake_qtdbus.QDBusConnection = _Conn  # type: ignore[attr-defined]
-    fake_qtdbus.QDBusMessage = _FakeMessage  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "PyQt6.QtDBus", fake_qtdbus)
-
-    transport = QtLogindTransport()
+    transport = JeepneyLogindTransport()
     result = transport.call_method("CanReboot", (), (), timeout_ms=10_000)
 
     assert result == ("yes",)
-    assert len(bus.calls) == 1
-    sent_msg, timeout = bus.calls[0]
-    assert sent_msg.target == (
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == (
         LOGIND_SERVICE_NAME,
         LOGIND_MANAGER_PATH,
-        f"{LOGIND_MANAGER_INTERFACE}.CanReboot",
+        LOGIND_MANAGER_INTERFACE,
+        "CanReboot",
+        (),
+        (),
     )
-    assert timeout == 10_000
-    assert len(bus.disconnected) == 1
+    assert kwargs["timeout_ms"] == 10_000
+    assert kwargs["enable_fds"] is False
+
+
+def test_jeepney_logind_transport_wire_roundtrip_and_error_mapping(tmp_path) -> None:
+    from tests._dbus_wire_harness import FakeDBusDaemon
+
+    sock_path = tmp_path / "system.sock"
+    with FakeDBusDaemon(sock_path) as daemon:
+        daemon.register(
+            LOGIND_MANAGER_INTERFACE,
+            "CanReboot",
+            lambda _msg, _bus: ("s", ("yes",)),
+        )
+        daemon.register_error(
+            LOGIND_MANAGER_INTERFACE,
+            "Reboot",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Interactive authentication required",
+        )
+
+        transport = JeepneyLogindTransport(address=daemon.address)
+        assert transport.call_method("CanReboot", (), (), timeout_ms=5_000) == ("yes",)
+
+        with pytest.raises(SystemRebootError) as exc_info:
+            transport.call_method("Reboot", ("b",), (False,), timeout_ms=5_000)
+        assert exc_info.value.dbus_name == "org.freedesktop.DBus.Error.AccessDenied"
+        assert "authentication" in exc_info.value.detail.lower()
 
 
 def test_offline_status_properties_and_finish_action_normalization() -> None:

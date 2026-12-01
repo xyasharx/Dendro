@@ -90,7 +90,7 @@ here. It is not a portable package manager for non-RPM distributions.
 ### From source
 
 ```bash
-sudo dnf install -y git python3 python3-defusedxml python3-pyqt6-base \
+sudo dnf install -y git python3 python3-defusedxml python3-jeepney python3-pyqt6-base \
   python3-rpm dnf5daemon-server dnf5daemon-server-polkit polkit \
   qt6-qtwayland-adwaita-decoration
 git clone https://github.com/xyasharx/Dendro.git
@@ -289,7 +289,7 @@ even if a volatile `usroverlay` or `bootc usr-overlay` is active, so `/usr` and
 `/etc` cannot drift from the immutable deployment. Browsing, dependency trees,
 local `.rpm` inspection, `rpm -V --nomtime`, Comps data from
 `/var/cache/rpm-ostree`, deployment and layered-package inspection through
-`org.projectatomic.rpmostree1` (via PyGObject `Gio` with `QtDBus` fallback when
+`org.projectatomic.rpmostree1` (via read-only `jeepney` D-Bus `Properties.Get` when
 `rpm-ostreed` is active), and full Flatpak management stay available.
 
 The Flatpak manifest grants only `--system-talk-name=org.rpm.dnf.v0`. It does not

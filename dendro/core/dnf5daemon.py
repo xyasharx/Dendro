@@ -7,8 +7,9 @@ module owns session-backed plan ownership, progress tracking, key prompt
 coordination, and daemon queries (including ``Rpm.list_fd`` and ``History.list``).
 
 Typed constants, exceptions, and DTOs live in :mod:`dendro.core.dnf5daemon_types`;
-QtDBus marshalling lives in :mod:`dendro.core.dnf5daemon_transport`; response parsers live
-in :mod:`dendro.core.dnf5daemon_parsers`.  Public and test-visible symbols remain
+pure-Python ``jeepney`` D-Bus transport lives in
+:mod:`dendro.core.dnf5daemon_transport`; response parsers live in
+:mod:`dendro.core.dnf5daemon_parsers`.  Public and test-visible symbols remain
 re-exported here.
 """
 
@@ -32,6 +33,7 @@ from dendro.core.dnf5daemon_parsers import (
     _advisory_references,
     _extract_repository_urls,
     _format_offline_transaction_error,
+    _format_problem_summaries,
     _key_import_arguments,
     _key_import_prompt,
     _parse_advisories,
@@ -43,17 +45,13 @@ from dendro.core.dnf5daemon_parsers import (
     _parse_package_records,
     _parse_recent_changes,
     _parse_transaction_item,
+    _parse_transaction_problems,
 )
 from dendro.core.dnf5daemon_transport import (
     DbusTransport,
-    QtDbusTransport,
+    JeepneyDbusTransport,
     _marshal_argument,
-    _marshal_string_array,
-    _marshal_string_map,
-    _marshal_variant_map,
     _marshal_variant_value,
-    _QtDbusSignalSink,
-    _Subscription,
     _unwrap_dbus_value,
 )
 from dendro.core.dnf5daemon_types import (
@@ -93,9 +91,14 @@ from dendro.core.dnf5daemon_types import (
     Dnf5DaemonValidationError,
     DnfCompsGroup,
     DnfCompsPackage,
+    DNFGoalAction,
+    DNFGoalProblem,
     DnfHistoryTransaction,
     DnfPackageRecord,
+    DNFProblemRule,
     DnfRepository,
+    DnfSolverProblemRule,
+    DnfTransactionProblem,
     HistoryPackageChange,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
@@ -732,12 +735,13 @@ class Dnf5DaemonClient:
                     "Goal.resolve returned a non-numeric result code.",
                 ) from exc
             if result_code == 2:
-                problems = self._problem_strings(session_path)
+                problems, structured = self._transaction_problems(session_path)
                 raise Dnf5DaemonResolutionError(
                     "DNF could not find a safe dependency solution. "
                     + " ".join(problems),
                     problems,
                     allow_erasing_attempted=effective_allow_erasing,
+                    structured_problems=structured,
                 )
             if result_code not in {0, 1}:
                 raise Dnf5DaemonCallError(
@@ -750,7 +754,7 @@ class Dnf5DaemonClient:
                 for value in _require_sequence(raw_items, "transaction items")
             )
             warnings = (
-                tuple(self._problem_strings(session_path)) if result_code == 1 else ()
+                self._transaction_problems(session_path)[0] if result_code == 1 else ()
             )
             protected = {name.casefold() for name in protected_packages}
             inbound_names = _inbound_package_names(items)
@@ -1085,15 +1089,15 @@ class Dnf5DaemonClient:
             ("transaction_after_complete", tracker.transaction_after_complete),
         )
         subscriptions: list[object] = []
+        transport = self._get_transport()
+        subscribe_fn = getattr(transport, "subscribe_background", transport.subscribe)
         try:
             for signal, callback in handlers:
                 interface = (
                     BASE_INTERFACE if signal.startswith("download_") else RPM_INTERFACE
                 )
                 subscriptions.append(
-                    self._get_transport().subscribe(
-                        plan.session_path, interface, signal, callback
-                    )
+                    subscribe_fn(plan.session_path, interface, signal, callback)
                 )
         except Exception as subscribe_error:
             with self._lock:
@@ -2289,6 +2293,34 @@ class Dnf5DaemonClient:
             self._declined_keys.clear()
         return notices
 
+    def _transaction_problems(
+        self, session_path: str
+    ) -> tuple[tuple[str, ...], tuple[DnfTransactionProblem, ...]]:
+        try:
+            response = self._call(
+                session_path, GOAL_INTERFACE, "get_transaction_problems", (), ()
+            )
+        except Dnf5DaemonUnsupportedError:
+            return self._problem_strings(session_path), ()
+
+        if not response:
+            return self._problem_strings(session_path), ()
+        if len(response) != 1:
+            raise Dnf5DaemonCallError(
+                "DNF5 daemon returned invalid transaction problems",
+                "Goal.get_transaction_problems did not return one problem array.",
+            )
+        structured = _parse_transaction_problems(response[0])
+        if not structured:
+            fallback = self._problem_strings(session_path)
+            if fallback:
+                return fallback, ()
+            return (), ()
+        summaries = _format_problem_summaries(structured)
+        if not summaries:
+            return self._problem_strings(session_path), structured
+        return summaries, structured
+
     def _problem_strings(self, session_path: str) -> tuple[str, ...]:
         response = self._call(
             session_path, GOAL_INTERFACE, "get_transaction_problems_string", (), ()
@@ -2344,7 +2376,7 @@ class Dnf5DaemonClient:
         with self._lock:
             if self._transport is None:
                 try:
-                    self._transport = QtDbusTransport()
+                    self._transport = JeepneyDbusTransport()
                 except Dnf5DaemonError:
                     raise
                 except Exception as exc:
@@ -2432,6 +2464,9 @@ __all__ = (
     "TRANSACTION_ERROR",
     "VALID_OFFLINE_FINISH_ACTIONS",
     "WRITE_TO_FD_FINISHED_SIGNAL",
+    "DNFGoalAction",
+    "DNFGoalProblem",
+    "DNFProblemRule",
     "DbusInt64",
     "DbusTransport",
     "Dnf5DaemonCallError",
@@ -2447,11 +2482,13 @@ __all__ = (
     "DnfHistoryTransaction",
     "DnfPackageRecord",
     "DnfRepository",
+    "DnfSolverProblemRule",
+    "DnfTransactionProblem",
     "HistoryPackageChange",
+    "JeepneyDbusTransport",
     "OfflineTransactionPhase",
     "OfflineTransactionStatus",
     "PackageRepoVersions",
-    "QtDbusTransport",
     "RecentChangesSummary",
     "RecentPackageChange",
     "RepositoryKeyPrompt",
@@ -2465,23 +2502,19 @@ __all__ = (
     "TransactionPlanBreakdown",
     "TransactionRequest",
     "_PlanProgress",
-    "_QtDbusSignalSink",
     "_RepositoryKeyResponder",
-    "_Subscription",
     "_advisory_affected_packages",
     "_advisory_references",
     "_as_text",
     "_extract_repository_urls",
     "_format_offline_transaction_error",
+    "_format_problem_summaries",
     "_inbound_package_names",
     "_is_effective_removal",
     "_key_import_arguments",
     "_key_import_prompt",
     "_looks_like_local_rpm",
     "_marshal_argument",
-    "_marshal_string_array",
-    "_marshal_string_map",
-    "_marshal_variant_map",
     "_marshal_variant_value",
     "_normalise_offline_finish_action",
     "_normalise_repository_id",
@@ -2495,6 +2528,7 @@ __all__ = (
     "_parse_package_records",
     "_parse_recent_changes",
     "_parse_transaction_item",
+    "_parse_transaction_problems",
     "_require_sequence",
     "_signed_size",
     "_single_line",

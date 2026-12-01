@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import IntEnum, IntFlag, StrEnum
 from functools import cmp_to_key
 from typing import Any, Final
 
@@ -45,13 +45,240 @@ KEY_IMPORT_REQUEST_SIGNAL = "repo_key_import_request"
 KEY_IMPORTED_SIGNAL = "repo_key_imported"
 AUTOMATIC_KEY_IMPORT_PREFERENCE = "security/import_repository_keys_automatically"
 
-# Qt's default D-Bus call timeout is generally 25 seconds.  A package
-# transaction can legitimately download or process packages for much longer.
-# Qt requires a finite signed integer, so this is the largest accepted value
-# and is intentionally a practical "no client-side timeout", not a retry or
-# polling policy.  Server errors, Polkit cancellation, and DNF transaction
-# completion still provide the operation's terminal state.
+# D-Bus defaults to a short (~25 second) client-side reply timeout, whereas a
+# package transaction can legitimately download or process packages for much
+# longer. This finite 32-bit millisecond ceiling represents "no practical
+# client-side timeout" while keeping server errors, Polkit cancellation, and
+# DNF transaction completion as the authoritative terminal signals.
 NO_CLIENT_SIDE_TIMEOUT_MS = 2_147_483_647
+
+
+class DNFProblemRule(IntEnum):
+    """Broken solver rule codes from ``libdnf5::ProblemRules``."""
+
+    RULE_DISTUPGRADE = 1
+    RULE_INFARCH = 2
+    RULE_UPDATE = 3
+    RULE_JOB = 4
+    RULE_JOB_UNSUPPORTED = 5
+    RULE_JOB_NOTHING_PROVIDES_DEP = 6
+    RULE_JOB_UNKNOWN_PACKAGE = 7
+    RULE_JOB_PROVIDED_BY_SYSTEM = 8
+    RULE_PKG = 9
+    RULE_BEST_1 = 10
+    RULE_BEST_2 = 11
+    RULE_PKG_NOT_INSTALLABLE_1 = 12
+    RULE_PKG_NOT_INSTALLABLE_2 = 13
+    RULE_PKG_NOT_INSTALLABLE_3 = 14
+    RULE_PKG_NOT_INSTALLABLE_4 = 15
+    RULE_PKG_NOTHING_PROVIDES_DEP = 16
+    RULE_PKG_SAME_NAME = 17
+    RULE_PKG_CONFLICTS = 18
+    RULE_PKG_OBSOLETES = 19
+    RULE_PKG_INSTALLED_OBSOLETES = 20
+    RULE_PKG_IMPLICIT_OBSOLETES = 21
+    RULE_PKG_REQUIRES = 22
+    RULE_PKG_SELF_CONFLICT = 23
+    RULE_YUMOBS = 24
+    RULE_UNKNOWN = 25
+    RULE_PKG_REMOVAL_OF_PROTECTED = 26
+    RULE_PKG_REMOVAL_OF_RUNNING_KERNEL = 27
+    RULE_MODULE_DISTUPGRADE = 28
+    RULE_MODULE_INFARCH = 29
+    RULE_MODULE_UPDATE = 30
+    RULE_MODULE_JOB = 31
+    RULE_MODULE_JOB_UNSUPPORTED = 32
+    RULE_MODULE_JOB_NOTHING_PROVIDES_DEP = 33
+    RULE_MODULE_JOB_UNKNOWN_PACKAGE = 34
+    RULE_MODULE_JOB_PROVIDED_BY_SYSTEM = 35
+    RULE_MODULE_PKG = 36
+    RULE_MODULE_BEST_1 = 37
+    RULE_MODULE_BEST_2 = 38
+    RULE_MODULE_PKG_NOT_INSTALLABLE_1 = 39
+    RULE_MODULE_PKG_NOT_INSTALLABLE_2 = 40
+    RULE_MODULE_PKG_NOT_INSTALLABLE_3 = 41
+    RULE_MODULE_PKG_NOT_INSTALLABLE_4 = 42
+    RULE_MODULE_PKG_NOTHING_PROVIDES_DEP = 43
+    RULE_MODULE_PKG_SAME_NAME = 44
+    RULE_MODULE_PKG_CONFLICTS = 45
+    RULE_MODULE_PKG_OBSOLETES = 46
+    RULE_MODULE_PKG_INSTALLED_OBSOLETES = 47
+    RULE_MODULE_PKG_IMPLICIT_OBSOLETES = 48
+    RULE_MODULE_PKG_REQUIRES = 49
+    RULE_MODULE_PKG_SELF_CONFLICT = 50
+    RULE_MODULE_YUMOBS = 51
+    RULE_MODULE_UNKNOWN = 52
+    RULE_PKG_INSTALLED_CONFLICTS = 53
+    RULE_PKG_INSTALLED_REQUIRES = 54
+    RULE_PKG_BROKEN_DEPS_OF_PROTECTED = 55
+
+
+class DNFGoalProblem(IntFlag):
+    """Bitmask flags from ``libdnf5::GoalProblem``."""
+
+    NO_PROBLEM = 0
+    SOLVER_ERROR = 1 << 0
+    NOT_FOUND = 1 << 1
+    EXCLUDED = 1 << 2
+    ONLY_SRC = 1 << 3
+    NOT_FOUND_IN_REPOSITORIES = 1 << 4
+    NOT_INSTALLED = 1 << 5
+    NOT_INSTALLED_FOR_ARCHITECTURE = 1 << 6
+    HINT_ICASE = 1 << 7
+    HINT_ALTERNATIVES = 1 << 8
+    INSTALLED_LOWEST_VERSION = 1 << 9
+    INSTALLED_IN_DIFFERENT_VERSION = 1 << 10
+    NOT_AVAILABLE = 1 << 11
+    ALREADY_INSTALLED = 1 << 12
+    SOLVER_PROBLEM_STRICT_RESOLVEMENT = 1 << 13
+    WRITE_DEBUG = 1 << 14
+    UNSUPPORTED_ACTION = 1 << 15
+    MULTIPLE_STREAMS = 1 << 16
+    EXCLUDED_VERSIONLOCK = 1 << 17
+    MODULE_SOLVER_ERROR_DEFAULTS = 1 << 18
+    MODULE_SOLVER_ERROR_LATEST = 1 << 19
+    MODULE_SOLVER_ERROR = 1 << 20
+    MODULE_CANNOT_SWITH_STREAMS = 1 << 21
+    EXTRA = 1 << 22
+    MALFORMED = 1 << 23
+    NOT_FOUND_DEBUGINFO = 1 << 24
+    NOT_FOUND_DEBUGSOURCE = 1 << 25
+    MERGE_ERROR = 1 << 26
+    NOT_FOUND_IN_ADVISORIES = 1 << 27
+    OVERLIMIT_INSTALLONLY = 1 << 28
+
+
+class DNFGoalAction(IntEnum):
+    """Action identifiers from ``libdnf5::GoalAction``."""
+
+    INSTALL = 0
+    INSTALL_OR_REINSTALL = 1
+    INSTALL_VIA_PROVIDE = 2
+    INSTALL_BY_COMPS = 3
+    REINSTALL = 4
+    UPGRADE = 5
+    UPGRADE_MINIMAL = 6
+    UPGRADE_ALL = 7
+    UPGRADE_ALL_MINIMAL = 8
+    DISTRO_SYNC = 9
+    DISTRO_SYNC_ALL = 10
+    DOWNGRADE = 11
+    REMOVE = 12
+    RESOLVE = 13
+    REASON_CHANGE = 14
+    ENABLE = 15
+    DISABLE = 16
+    RESET = 17
+    REPLAY_PARSE = 18
+    REPLAY_INSTALL = 19
+    REPLAY_REMOVE = 20
+    REPLAY_UPGRADE = 21
+    REPLAY_REINSTALL = 22
+    REPLAY_REASON_CHANGE = 23
+    REPLAY_REASON_OVERRIDE = 24
+    REVERT_COMPS_UPGRADE = 25
+    INSTALL_DEBUG = 26
+    MERGE = 27
+
+
+_PROTECTED_REMOVAL_RULES: Final[frozenset[int]] = frozenset(
+    {
+        DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED,
+        DNFProblemRule.RULE_PKG_REMOVAL_OF_RUNNING_KERNEL,
+        DNFProblemRule.RULE_PKG_BROKEN_DEPS_OF_PROTECTED,
+    }
+)
+_SOLVER_PROBLEM_MASK: Final[int] = int(
+    DNFGoalProblem.SOLVER_ERROR
+    | DNFGoalProblem.SOLVER_PROBLEM_STRICT_RESOLVEMENT
+    | DNFGoalProblem.MODULE_SOLVER_ERROR_DEFAULTS
+    | DNFGoalProblem.MODULE_SOLVER_ERROR_LATEST
+    | DNFGoalProblem.MODULE_SOLVER_ERROR
+)
+_NON_SOLVER_STATE_MASK: Final[int] = int(
+    DNFGoalProblem.NOT_FOUND
+    | DNFGoalProblem.EXCLUDED
+    | DNFGoalProblem.ONLY_SRC
+    | DNFGoalProblem.NOT_FOUND_IN_REPOSITORIES
+    | DNFGoalProblem.NOT_INSTALLED
+    | DNFGoalProblem.NOT_INSTALLED_FOR_ARCHITECTURE
+    | DNFGoalProblem.HINT_ICASE
+    | DNFGoalProblem.HINT_ALTERNATIVES
+    | DNFGoalProblem.INSTALLED_LOWEST_VERSION
+    | DNFGoalProblem.INSTALLED_IN_DIFFERENT_VERSION
+    | DNFGoalProblem.NOT_AVAILABLE
+    | DNFGoalProblem.ALREADY_INSTALLED
+    | DNFGoalProblem.UNSUPPORTED_ACTION
+    | DNFGoalProblem.EXCLUDED_VERSIONLOCK
+    | DNFGoalProblem.MALFORMED
+    | DNFGoalProblem.NOT_FOUND_DEBUGINFO
+    | DNFGoalProblem.NOT_FOUND_DEBUGSOURCE
+    | DNFGoalProblem.NOT_FOUND_IN_ADVISORIES
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DnfSolverProblemRule:
+    """One broken solver rule emitted inside ``solver_problems``."""
+
+    rule: int
+    elements: tuple[str, ...] = ()
+    message: str = ""
+
+    @property
+    def rule_enum(self) -> DNFProblemRule | None:
+        """Return matching :class:`DNFProblemRule` or ``None`` for newer daemon codes."""
+        try:
+            return DNFProblemRule(self.rule)
+        except ValueError:
+            return None
+
+    @property
+    def involves_protected_package(self) -> bool:
+        """Whether this rule blocks removal or breakage of a protected system package."""
+        return self.rule in _PROTECTED_REMOVAL_RULES
+
+
+@dataclass(frozen=True, slots=True)
+class DnfTransactionProblem:
+    """Structured diagnostic from ``org.rpm.dnf.v0.Goal.get_transaction_problems()``."""
+
+    action: int
+    problem: int
+    spec: str = ""
+    additional_data: tuple[str, ...] = ()
+    to_repo_ids: tuple[str, ...] = ()
+    solver_problems: tuple[tuple[DnfSolverProblemRule, ...], ...] = ()
+    message: str = ""
+
+    @property
+    def action_enum(self) -> DNFGoalAction | None:
+        """Return matching :class:`DNFGoalAction` or ``None`` for unknown codes."""
+        try:
+            return DNFGoalAction(self.action)
+        except ValueError:
+            return None
+
+    @property
+    def involves_protected_package(self) -> bool:
+        """Whether any nested solver rule cites a protected package or running kernel."""
+        return any(
+            rule.involves_protected_package
+            for group in self.solver_problems
+            for rule in group
+        )
+
+    @property
+    def is_solver_conflict(self) -> bool:
+        """Whether this problem stems from dependency/module conflict resolution."""
+        return bool(self.problem & _SOLVER_PROBLEM_MASK)
+
+    @property
+    def is_lookup_missing_or_noop(self) -> bool:
+        """Whether this entry is solely a package lookup/exclusion/noop diagnostic."""
+        return bool(self.problem & _NON_SOLVER_STATE_MASK) and not (
+            self.problem & _SOLVER_PROBLEM_MASK
+        )
 
 
 class Dnf5DaemonError(RuntimeError):
@@ -93,21 +320,48 @@ class Dnf5DaemonResolutionError(Dnf5DaemonError):
         problems: Sequence[str],
         *,
         allow_erasing_attempted: bool = False,
+        structured_problems: Sequence[DnfTransactionProblem] = (),
     ) -> None:
         super().__init__(tr("Unable to resolve transaction"), detail)
         self.problems = tuple(problems)
         self.allow_erasing_attempted = bool(allow_erasing_attempted)
+        self.structured_problems = tuple(structured_problems)
+
+    @property
+    def requires_protected_removal(self) -> bool:
+        """Whether resolution failed because a protected package or kernel is affected."""
+        return any(item.involves_protected_package for item in self.structured_problems)
+
+    @property
+    def is_allow_erasing_actionable(self) -> bool:
+        """Whether retrying with ``allow_erasing=True`` can reasonably help.
+
+        Returns ``True`` when no structured diagnostics exist (string fallback)
+        or when at least one diagnostic represents a solver conflict rather than
+        solely missing/excluded/protected-only problems.
+        """
+        if not self.structured_problems:
+            return True
+        if any(item.is_solver_conflict for item in self.structured_problems):
+            return not all(
+                item.involves_protected_package
+                for item in self.structured_problems
+                if item.is_solver_conflict
+            )
+        return not all(
+            item.is_lookup_missing_or_noop for item in self.structured_problems
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class DbusInt64:
     """Explicit signed 64-bit integer (``x``) for D-Bus ``a{sv}`` variants.
 
-    PyQt6 converts bare Python ``int`` values inside ``QDBusVariant`` as
-    32-bit ``INT32`` (``i``).  Options declared as ``int64`` in
-    ``dnf5daemon-server`` (such as ``History.list``'s ``limit`` and ``since``)
-    strictly require ``INT64`` (``x``) and fail otherwise with
-    ``Map item "<key>" has incorrect type.``.
+    Options declared as ``int64`` in ``dnf5daemon-server`` (such as
+    ``History.list``'s ``limit`` and ``since``) strictly require ``INT64``
+    (``x``) inside ``a{sv}`` maps, whereas bare Python ``int`` option values
+    marshal as signed 32-bit ``INT32`` (``i``) unless wrapped in
+    ``DbusInt64``.
     """
 
     value: int
