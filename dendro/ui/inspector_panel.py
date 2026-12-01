@@ -86,6 +86,7 @@ from dendro.ui.inspector_widgets import (
     build_stats_card,
     install_event_filter,
 )
+from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
 
 
@@ -109,6 +110,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
 
     _QUERY_DEBOUNCE_MS = 140
     _COPY_FEEDBACK_MS = 1800
+    tabs: SegmentedTabWidget
+    _stat_name_labels: tuple[str, ...]
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(cast(Any, parent))

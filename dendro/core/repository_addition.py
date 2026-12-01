@@ -907,7 +907,7 @@ class RepositoryAdditionRunner(QObject):
         process = self._process
         if process is None:
             return
-        data = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        data = process.readAllStandardOutput().data().decode("utf-8", errors="replace")
         if data:
             self.log_received.emit(data)
 

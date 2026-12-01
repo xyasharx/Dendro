@@ -144,9 +144,12 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
 
     def _end_row_filter_change(self, scoped: bool) -> None:
         if scoped:
-            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
-        else:
-            self.invalidateFilter()
+            direction_cls = getattr(QSortFilterProxyModel, "Direction", None)
+            end_filter = getattr(self, "endFilterChange", None)
+            if direction_cls is not None and callable(end_filter):
+                end_filter(direction_cls.Rows)
+                return
+        self.invalidateFilter()
 
     def refresh_filter(self) -> None:
         """Re-evaluate row filtering after source-model metadata changes."""

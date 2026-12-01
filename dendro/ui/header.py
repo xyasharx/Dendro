@@ -521,8 +521,12 @@ class _HeaderFlowLayout(QLayout):
             return QSize(1, 24)
         return hint
 
+    def _resolved_margins(self) -> tuple[int, int, int, int]:
+        m0, m1, m2, m3 = self.getContentsMargins()
+        return m0 or 0, m1 or 0, m2 or 0, m3 or 0
+
     def sizeHint(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         visible = self._visible_items()
         width = 0
         height = 0
@@ -535,7 +539,7 @@ class _HeaderFlowLayout(QLayout):
         return QSize(width + left + right, height + top + bottom)
 
     def minimumSize(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         max_width = 0
         max_height = 0
         for item in self._visible_items():
@@ -552,7 +556,7 @@ class _HeaderFlowLayout(QLayout):
         return QSize(max_width + left + right, max_height + top + bottom)
 
     def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         effective = rect.adjusted(left, top, -right, -bottom)
         avail_w = max(1, effective.width())
 

@@ -144,6 +144,7 @@ class DnfHistoryDialog(QDialog):
     recent_changes_requested = pyqtSignal(object, bool)
     package_navigate_requested = pyqtSignal(str)
     reverse_preview_requested = pyqtSignal(object)
+    diff_tree: QTreeWidget
 
     def __init__(
         self,
