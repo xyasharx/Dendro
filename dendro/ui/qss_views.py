@@ -895,16 +895,15 @@ QLabel#SystemUpgradeSupportBadge[supportTone="error"] {{
 
 QLabel#SystemUpgradeSupportDetail {{
     color: {c["text_secondary"]};
+    font-weight: 600;
 }}
 
 QLabel#SystemUpgradeSupportDetail[supportTone="warn"] {{
     color: {c["badge_fg_queued_in"]};
-    font-weight: 600;
 }}
 
 QLabel#SystemUpgradeSupportDetail[supportTone="error"] {{
     color: {c["badge_fg_missing"]};
-    font-weight: 600;
 }}
 
 QFrame#SystemUpgradeNoticeCard {{

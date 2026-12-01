@@ -201,6 +201,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_detail_label.setText(detail_text)
         _set_dynamic_tone(self.current_support_badge, "supportTone", tone)
         _set_dynamic_tone(self.current_support_detail_label, "supportTone", tone)
+        self.current_support_label.updateGeometry()
+        self.current_support_detail_label.updateGeometry()
+        self.current_card.updateGeometry()
 
     def _populate_targets(
         self,

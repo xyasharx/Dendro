@@ -215,7 +215,7 @@ _LABEL_STYLES: Final[dict[str, tuple[int, QFont.Weight, float | None]]] = {
     "SystemUpgradeCurrentTitle": (BODY_PT_DELTA, QFont.Weight.Bold, None),
     "SystemUpgradeSupportLabel": (BODY_PT_DELTA, QFont.Weight.DemiBold, None),
     "SystemUpgradeSupportBadge": (DETAIL_PT_DELTA, QFont.Weight.Bold, None),
-    "SystemUpgradeSupportDetail": (DETAIL_PT_DELTA, QFont.Weight.Normal, None),
+    "SystemUpgradeSupportDetail": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
     "SystemUpgradeNoticeText": (BODY_PT_DELTA, QFont.Weight.DemiBold, None),
     "CompsGroupTitle": (TITLE_PT_DELTA, QFont.Weight.ExtraBold, None),
     "CompsGroupIdBadge": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
