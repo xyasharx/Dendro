@@ -119,6 +119,7 @@ class ThemeState:
     reduced_motion: bool = False
     applied_key: str | None = None
     native_override: object = field(default=None)
+    awaiting_native_reset_echo: bool = False
 
     def begin_apply(self) -> bool:
         """Claim the re-entrancy guard, or report that an apply is in flight."""
@@ -665,6 +666,12 @@ class ThemeCoordinator:
         timer = getattr(self, "_theme_debounce_timer", None)
         if isinstance(timer, QTimer) and is_qobject_alive(timer):
             timer.stop()
+        state = getattr(self, "_theme_state", None)
+        if state is not None:
+            state.queued = False
+            state.pending_key = None
+            state.force_contrast = False
+            state.awaiting_native_reset_echo = False
         self._cancel_async_gsettings_fallback()
         watchers = getattr(self, "_portal_watchers", None)
         if isinstance(watchers, set):
@@ -776,9 +783,9 @@ class ThemeCoordinator:
 
         try:
             set_color_scheme(target_scheme)
-            self._theme_state.native_override = (
-                None if target_scheme == Qt.ColorScheme.Unknown else target_scheme
-            )
+            is_reset = target_scheme == Qt.ColorScheme.Unknown
+            self._theme_state.native_override = None if is_reset else target_scheme
+            self._theme_state.awaiting_native_reset_echo = is_reset
         except (RuntimeError, TypeError):
             LOGGER.debug(
                 "Could not synchronize the native window color scheme.", exc_info=True
@@ -790,6 +797,26 @@ class ThemeCoordinator:
 
         self._theme_state.applying = True
         try:
+            if theme_choice in THEME_CHOICES:
+                self.current_theme = theme_choice
+                self._theme_state.choice = theme_choice
+            if theme_choice != "auto":
+                self._theme_state.awaiting_native_reset_echo = False
+                cancel_fallback = getattr(
+                    self, "_cancel_async_gsettings_fallback", None
+                )
+                if callable(cancel_fallback):
+                    cancel_fallback()
+            # Discard any stale queued auto-theme refresh before applying an
+            # explicit theme or fresh resolution so a pending debounce tick
+            # cannot overwrite this call during the next processEvents().
+            self._theme_state.queued = False
+            self._theme_state.pending_key = None
+            self._theme_state.force_contrast = False
+            debounce_timer = getattr(self, "_theme_debounce_timer", None)
+            if isinstance(debounce_timer, QTimer) and is_qobject_alive(debounce_timer):
+                debounce_timer.stop()
+
             if resolved_key not in RESOLVED_THEME_KEYS:
                 resolved_key = get_resolved_theme_key(
                     theme_choice, allow_blocking=False
@@ -923,6 +950,9 @@ class ThemeCoordinator:
         """Queue a theme refresh when the system high-contrast preference flips."""
         from dendro.ui.styles import _debug_log
 
+        state = getattr(self, "_theme_state", None)
+        if state is not None and state.applying:
+            return
         _set_portal_contrast_cache(None)
         pref = args[0] if args else None
         _debug_log(f"Qt contrastPreferenceChanged signal received: {pref}")
@@ -932,12 +962,25 @@ class ThemeCoordinator:
         """Queue an automatic-theme refresh after Qt applies its new palette."""
         from dendro.ui.styles import _debug_log
 
+        scheme = args[0] if args else Qt.ColorScheme.Unknown
+        state = getattr(self, "_theme_state", None)
+        if getattr(self, "current_theme", "auto") != "auto":
+            return
+        if state is not None and (state.applying or state.native_override is not None):
+            return
+        if state is not None and getattr(state, "awaiting_native_reset_echo", False):
+            state.awaiting_native_reset_echo = False
+            if scheme == Qt.ColorScheme.Unknown:
+                _debug_log(
+                    "Ignoring Qt colorSchemeChanged(Unknown) echo after clearing native override."
+                )
+                return
+
         _set_portal_color_scheme_cache(None)
         _set_gsettings_dark_mode_cache(None)
         cancel_fallback = getattr(self, "_cancel_async_gsettings_fallback", None)
         if callable(cancel_fallback):
             cancel_fallback()
-        scheme = args[0] if args else Qt.ColorScheme.Unknown
         _debug_log(f"Qt colorSchemeChanged signal received: {scheme}")
         # The portal's SettingChanged value is authoritative when it arrives.
         # This fallback deliberately re-resolves after the event loop rather
