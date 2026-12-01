@@ -15,6 +15,7 @@ widget update runs on the UI thread, and results from superseded requests are dr
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
@@ -74,6 +75,11 @@ from dendro.core.flatpak_uninstall import (
     run_flatpak_user_action,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.worker_lifecycle import (
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
@@ -411,6 +417,8 @@ class FlatpakInventoryDialog(QDialog):
         self._cancel_requested = False
         self._close_after_action = False
         self._warned_non_cancellable_close = False
+        self._thread_pool = QThreadPool()
+        self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
         # The main window owns the shared gate that serializes host operations.
         self.host_operation_gate = getattr(parent, "host_operation_gate", None)
         self._init_ui()
@@ -423,7 +431,7 @@ class FlatpakInventoryDialog(QDialog):
         layout.setSpacing(10)
 
         header_layout = QHBoxLayout()
-        icon = QLabel()
+        icon = QLabel(self)
         flatpak_icon = theme_icon("application-x-flatpak", "system-software-install")
         if not flatpak_icon.isNull():
             icon.setPixmap(flatpak_icon.pixmap(20, 20))
@@ -580,10 +588,16 @@ class FlatpakInventoryDialog(QDialog):
             on_action_progress=self.show_update_progress_if_current,
             on_action_done=self.finish_external_done_if_current,
             on_action_failed=self.finish_external_failed_if_current,
+            thread_pool=self._thread_pool,
+            worker_scope=self._worker_scope,
         )
 
         # Tab 2: Permissions
-        self.permissions_widget = FlatpakPermissionsWidget(self)
+        self.permissions_widget = FlatpakPermissionsWidget(
+            self,
+            thread_pool=self._thread_pool,
+            worker_scope=self._worker_scope,
+        )
 
         self.tab_widget.addTab(installed_tab, tr("Installed"))
         self.tab_widget.addTab(self.remotes_widget, tr("Remotes and Apps"))
@@ -644,6 +658,9 @@ class FlatpakInventoryDialog(QDialog):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._can_close_now():
+            scope = getattr(self, "_worker_scope", None)
+            if scope is not None:
+                scope.shutdown(wait=True, timeout_ms=2000)
             event.accept()
             return
         event.ignore()
@@ -752,7 +769,7 @@ class FlatpakInventoryDialog(QDialog):
 
     def _on_refresh_clicked(self) -> None:
         self._last_result = ""
-        start_flatpak_refresh(self, QThreadPool.globalInstance())
+        start_flatpak_refresh(self, self._thread_pool)
 
     def _apply_tab_font(self) -> None:
         if not hasattr(self, "tab_widget"):
@@ -915,7 +932,7 @@ class FlatpakInventoryDialog(QDialog):
         entry = self.selected_entry()
         if entry is None or not (is_user_app(entry) or is_system_app(entry)):
             return
-        start_flatpak_update(self, QThreadPool.globalInstance(), entry)
+        start_flatpak_update(self, self._thread_pool, entry)
 
     def _on_uninstall_clicked(self) -> None:
         entry = self.selected_entry()
@@ -927,7 +944,7 @@ class FlatpakInventoryDialog(QDialog):
             return
         start_flatpak_uninstall(
             self,
-            QThreadPool.globalInstance(),
+            self._thread_pool,
             entry,
             delete_data=choice.delete_data,
             runtime=runtime if choice.remove_runtime else None,
@@ -944,10 +961,10 @@ class FlatpakInventoryDialog(QDialog):
         scopes = dlg.selected_scopes()
         if not scopes:
             return
-        start_flatpak_update_all(self, QThreadPool.globalInstance(), scopes)
+        start_flatpak_update_all(self, self._thread_pool, scopes)
 
     def _on_clean_unused_clicked(self) -> None:
-        start_flatpak_unused_preview(self, QThreadPool.globalInstance())
+        start_flatpak_unused_preview(self, self._thread_pool)
 
     @pyqtSlot(int, object)
     def show_unused_preview_if_current(
@@ -967,7 +984,7 @@ class FlatpakInventoryDialog(QDialog):
             self.status_label.setText(tr("Unused runtime cleanup cancelled."))
             self.status_label.setToolTip("")
             return True
-        start_flatpak_unused_cleanup(self, QThreadPool.globalInstance(), preview.scopes)
+        start_flatpak_unused_cleanup(self, self._thread_pool, preview.scopes)
         return True
 
     @pyqtSlot(int, str)
@@ -1010,7 +1027,7 @@ class FlatpakInventoryDialog(QDialog):
         if close_now:
             self.close()
             return True
-        start_flatpak_refresh(self, QThreadPool.globalInstance())
+        start_flatpak_refresh(self, self._thread_pool)
         return True
 
     def _finish_failed(self, serial: int, operation: str, detail: str) -> bool:
@@ -1028,7 +1045,7 @@ class FlatpakInventoryDialog(QDialog):
         if close_now:
             self.close()
             return True
-        start_flatpak_refresh(self, QThreadPool.globalInstance())
+        start_flatpak_refresh(self, self._thread_pool)
         return True
 
     @pyqtSlot(int, str, str)
@@ -1164,6 +1181,24 @@ class FlatpakInventoryDialog(QDialog):
         self._update_controls()
 
 
+def _connect_dialog_worker(dialog: object, signal: object, slot: object) -> None:
+    scope = getattr(dialog, "_worker_scope", None)
+    if scope is not None:
+        connect_scoped_signal(scope, signal, slot)
+    else:
+        signal.connect(slot)
+
+
+def _start_dialog_worker(
+    dialog: object, thread_pool: QThreadPool, worker: QRunnable
+) -> None:
+    scope = getattr(dialog, "_worker_scope", None)
+    if scope is not None:
+        start_scoped_worker(scope, thread_pool, worker, raise_on_error=True)
+    else:
+        thread_pool.start(worker)
+
+
 def start_flatpak_refresh(
     dialog: FlatpakInventoryDialog,
     thread_pool: QThreadPool,
@@ -1171,10 +1206,12 @@ def start_flatpak_refresh(
     """Begin one identified refresh and route its single result to the dialog."""
     serial = dialog.begin_loading()
     worker = FlatpakInventoryWorker(serial)
-    worker.signals.loaded.connect(dialog.show_inventory_if_current)
-    worker.signals.failed.connect(dialog.show_error_if_current)
+    _connect_dialog_worker(
+        dialog, worker.signals.loaded, dialog.show_inventory_if_current
+    )
+    _connect_dialog_worker(dialog, worker.signals.failed, dialog.show_error_if_current)
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_error_if_current(
             serial,
@@ -1202,8 +1239,11 @@ def start_flatpak_action(
             operation=operation,
             action=lambda: run_flatpak_user_action(entry, operation, runner=runner),
         )
+        worker._cancellable = runner
         runner.set_on_line(progress_line_handler(worker.report_progress))
-        worker.signals.progress.connect(dialog.show_update_progress_if_current)
+        _connect_dialog_worker(
+            dialog, worker.signals.progress, dialog.show_update_progress_if_current
+        )
     else:
         worker = FlatpakUserActionWorker(
             serial, entry, operation=operation, delete_data=delete_data
@@ -1214,10 +1254,10 @@ def start_flatpak_action(
     else:
         done_slot = dialog.show_update_done_if_current
         failed_slot = dialog.show_update_failed_if_current
-    worker.signals.succeeded.connect(done_slot)
-    worker.signals.failed.connect(failed_slot)
+    _connect_dialog_worker(dialog, worker.signals.succeeded, done_slot)
+    _connect_dialog_worker(dialog, worker.signals.failed, failed_slot)
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         failed_slot(
             serial,
@@ -1249,10 +1289,15 @@ def start_flatpak_system_uninstall(
             entry, delete_data=delete_data, gate=gate, runner=runner
         ),
     )
-    worker.signals.succeeded.connect(dialog.show_uninstall_done_if_current)
-    worker.signals.failed.connect(dialog.show_uninstall_failed_if_current)
+    worker._cancellable = runner
+    _connect_dialog_worker(
+        dialog, worker.signals.succeeded, dialog.show_uninstall_done_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_uninstall_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_uninstall_failed_if_current(
             serial,
@@ -1292,6 +1337,7 @@ def start_flatpak_uninstall_with_runtime(
                 remove_app, runtime, gate=gate, runner=runner
             ),
         )
+        worker._cancellable = runner
     else:
 
         def remove_user_app() -> str:
@@ -1305,10 +1351,14 @@ def start_flatpak_uninstall_with_runtime(
                 remove_user_app, runtime, gate=gate
             ),
         )
-    worker.signals.succeeded.connect(dialog.show_uninstall_done_if_current)
-    worker.signals.failed.connect(dialog.show_uninstall_failed_if_current)
+    _connect_dialog_worker(
+        dialog, worker.signals.succeeded, dialog.show_uninstall_done_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_uninstall_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_uninstall_failed_if_current(
             serial,
@@ -1356,12 +1406,19 @@ def start_flatpak_system_update(
         gate=gate,
         action=lambda: run_flatpak_system_update(entry, gate=gate, runner=runner),
     )
+    worker._cancellable = runner
     runner.set_on_line(progress_line_handler(worker.report_progress))
-    worker.signals.progress.connect(dialog.show_update_progress_if_current)
-    worker.signals.succeeded.connect(dialog.show_system_update_done_if_current)
-    worker.signals.failed.connect(dialog.show_update_failed_if_current)
+    _connect_dialog_worker(
+        dialog, worker.signals.progress, dialog.show_update_progress_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.succeeded, dialog.show_system_update_done_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_update_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_update_failed_if_current(
             serial,
@@ -1392,10 +1449,14 @@ def start_flatpak_unused_preview(
         show_progress=False,
     )
     worker = FlatpakUnusedPreviewWorker(serial)
-    worker.signals.loaded.connect(dialog.show_unused_preview_if_current)
-    worker.signals.failed.connect(dialog.show_unused_preview_failed_if_current)
+    _connect_dialog_worker(
+        dialog, worker.signals.loaded, dialog.show_unused_preview_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_unused_preview_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_unused_preview_failed_if_current(
             serial,
@@ -1426,10 +1487,15 @@ def start_flatpak_unused_cleanup(
             scopes, gate=gate, cancellable=runner
         ),
     )
-    worker.signals.succeeded.connect(dialog.show_cleanup_done_if_current)
-    worker.signals.failed.connect(dialog.show_cleanup_failed_if_current)
+    worker._cancellable = runner
+    _connect_dialog_worker(
+        dialog, worker.signals.succeeded, dialog.show_cleanup_done_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_cleanup_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_cleanup_failed_if_current(
             serial,
@@ -1453,12 +1519,14 @@ def start_flatpak_update_all(
         show_progress=True,
     )
     gate = dialog.host_operation_gate
-    worker_holder: list[FlatpakMaintenanceWorker] = []
+    worker_ref_holder: list[weakref.ref[FlatpakMaintenanceWorker]] = []
 
     def _run_update() -> str:
         def _progress(snapshot: FlatpakProgress) -> None:
-            if worker_holder:
-                worker_holder[0].report_progress(snapshot)
+            if worker_ref_holder:
+                active_worker = worker_ref_holder[0]()
+                if active_worker is not None:
+                    active_worker.report_progress(snapshot)
 
         return run_flatpak_update_all(
             scopes,
@@ -1468,12 +1536,19 @@ def start_flatpak_update_all(
         )
 
     worker = FlatpakMaintenanceWorker(serial, "update_all", action=_run_update)
-    worker_holder.append(worker)
-    worker.signals.progress.connect(dialog.show_update_progress_if_current)
-    worker.signals.succeeded.connect(dialog.show_update_all_done_if_current)
-    worker.signals.failed.connect(dialog.show_update_all_failed_if_current)
+    worker._cancellable = runner
+    worker_ref_holder.append(weakref.ref(worker))
+    _connect_dialog_worker(
+        dialog, worker.signals.progress, dialog.show_update_progress_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.succeeded, dialog.show_update_all_done_if_current
+    )
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_update_all_failed_if_current
+    )
     try:
-        thread_pool.start(worker)
+        _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
         dialog.show_update_all_failed_if_current(
             serial,

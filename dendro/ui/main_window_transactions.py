@@ -52,6 +52,10 @@ from dendro.core.dnf5daemon import (
 )
 from dendro.core.i18n import active_locale, format_number, tr, tr_plural
 from dendro.core.restart_awareness import snapshot_plan_items
+from dendro.core.worker_lifecycle import (
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.groups_dialog import CompsGroupsDialog
@@ -135,17 +139,27 @@ class MainWindowTransactionsMixin:
         worker_cls = _mw_hook("LocalRpmInspectionWorker", LocalRpmInspectionWorker)
         worker = worker_cls(file_path)
         self.current_local_rpm_inspection_worker = worker
-        worker.signals.inspected.connect(
-            lambda inspected_path, info, source=worker, serial=request_serial: (
-                self._on_local_rpm_inspected(source, serial, inspected_path, info)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.inspected,
+            getattr(self, "_on_local_rpm_inspected", None)
+            or MainWindowTransactionsMixin._on_local_rpm_inspected.__get__(
+                self, type(self)
+            ),
+            worker,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda inspected_path, detail, source=worker, serial=request_serial: (
-                self._on_local_rpm_inspection_failed(
-                    source, serial, inspected_path, detail
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            getattr(self, "_on_local_rpm_inspection_failed", None)
+            or MainWindowTransactionsMixin._on_local_rpm_inspection_failed.__get__(
+                self, type(self)
+            ),
+            worker,
+            request_serial,
+            worker=worker,
         )
         self.status_bar.showMessage(
             tr("Inspecting local package: {name}...").format(
@@ -153,7 +167,7 @@ class MainWindowTransactionsMixin:
             )
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is self.current_local_rpm_inspection_worker:
                 self.current_local_rpm_inspection_worker = None
@@ -198,7 +212,12 @@ class MainWindowTransactionsMixin:
         host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
         dlg = dlg_cls(info, self, host_environment=host_env_fn(self))
         dlg.install_requested.connect(self._on_install_local_rpm_requested)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            delete_fn = getattr(dlg, "deleteLater", None)
+            if callable(delete_fn):
+                delete_fn()
 
     def _on_local_rpm_inspection_failed(
         self,
@@ -313,46 +332,16 @@ class MainWindowTransactionsMixin:
         dialog = dialog_cls(current_release, parent=self)
 
         worker_cls = _mw_hook("FedoraReleasesQueryWorker", FedoraReleasesQueryWorker)
+        self._start_fedora_releases_discovery(dialog, worker_cls, current_release)
 
-        def _start_discovery() -> None:
-            prior_worker = getattr(self, "current_fedora_releases_worker", None)
-            if prior_worker is not None:
-                prior_worker.cancel()
-            serial = getattr(self, "_fedora_releases_request_serial", 0) + 1
-            self._fedora_releases_request_serial = serial
-            dialog.set_discovery_loading()
-            worker = worker_cls(current_release)
-            self.current_fedora_releases_worker = worker
-
-            def _on_loaded(result: object) -> None:
-                if serial != getattr(
-                    self, "_fedora_releases_request_serial", 0
-                ) or not isinstance(result, FedoraReleaseDiscoveryResult):
-                    return
-                if getattr(self, "current_fedora_releases_worker", None) is worker:
-                    self.current_fedora_releases_worker = None
-                dialog.set_discovery_result(result)
-
-            worker.signals.loaded.connect(_on_loaded)
-            try:
-                self.thread_pool.start(worker)
-            except Exception:
-                if serial == getattr(self, "_fedora_releases_request_serial", 0):
-                    self._fedora_releases_request_serial = serial + 1
-                if getattr(self, "current_fedora_releases_worker", None) is worker:
-                    self.current_fedora_releases_worker = None
-                dialog.set_discovery_result(
-                    FedoraReleaseDiscoveryResult(
-                        targets=build_local_fallback_targets(current_release),
-                        source="local",
-                        notice=tr(
-                            "Could not start online release lookup; showing local release suggestions."
-                        ),
-                    )
-                )
-
-        dialog.refresh_releases_requested.connect(_start_discovery)
-        _start_discovery()
+        connect_scoped_signal(
+            self,
+            dialog.refresh_releases_requested,
+            self._start_fedora_releases_discovery,
+            dialog,
+            worker_cls,
+            current_release,
+        )
 
         selected_request: TransactionRequest | None = None
         try:
@@ -372,6 +361,61 @@ class MainWindowTransactionsMixin:
             self._begin_transaction_resolution(
                 selected_request, "fedora_release_upgrade"
             )
+
+    def _start_fedora_releases_discovery(
+        self,
+        dialog: SystemReleaseUpgradeDialog,
+        worker_cls: Any,
+        current_release: Any,
+    ) -> None:
+        prior_worker = getattr(self, "current_fedora_releases_worker", None)
+        if prior_worker is not None:
+            prior_worker.cancel()
+        serial = getattr(self, "_fedora_releases_request_serial", 0) + 1
+        self._fedora_releases_request_serial = serial
+        dialog.set_discovery_loading()
+        worker = worker_cls(current_release)
+        self.current_fedora_releases_worker = worker
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_fedora_releases_loaded,
+            dialog,
+            worker,
+            serial,
+            worker=worker,
+        )
+        try:
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+        except Exception:
+            if serial == getattr(self, "_fedora_releases_request_serial", 0):
+                self._fedora_releases_request_serial = serial + 1
+            if getattr(self, "current_fedora_releases_worker", None) is worker:
+                self.current_fedora_releases_worker = None
+            dialog.set_discovery_result(
+                FedoraReleaseDiscoveryResult(
+                    targets=build_local_fallback_targets(current_release),
+                    source="local",
+                    notice=tr(
+                        "Could not start online release lookup; showing local release suggestions."
+                    ),
+                )
+            )
+
+    def _on_fedora_releases_loaded(
+        self,
+        dialog: SystemReleaseUpgradeDialog,
+        worker: object,
+        serial: int,
+        result: object,
+    ) -> None:
+        if serial != getattr(
+            self, "_fedora_releases_request_serial", 0
+        ) or not isinstance(result, FedoraReleaseDiscoveryResult):
+            return
+        if getattr(self, "current_fedora_releases_worker", None) is worker:
+            self.current_fedora_releases_worker = None
+        dialog.set_discovery_result(result)
 
     def _on_clean_all_orphans_clicked(self):
         """Resolve explicit currently-unneeded packages; never invoke a command runner."""
@@ -441,10 +485,17 @@ class MainWindowTransactionsMixin:
             )
             dialog.set_read_only_mode(True, note=detail)
             dialog.set_load_error(title, detail)
-            dialog.finished.connect(
-                lambda _result: self._clear_active_repo_dialog(dialog)
+            connect_scoped_signal(
+                self,
+                dialog.finished,
+                self._on_repo_dialog_finished,
+                dialog,
             )
-            dialog.exec()
+            try:
+                dialog.exec()
+            finally:
+                self._clear_active_repo_dialog(dialog)
+                dialog.deleteLater()
             return
         if self.repository_addition_runner.is_running:
             self._repo_dialog_op_kind = "add"
@@ -472,9 +523,23 @@ class MainWindowTransactionsMixin:
         dialog.clean_cache_requested.connect(self._on_clean_cache_requested)
         dialog.refresh_requested.connect(self._load_repositories_from_daemon)
         dialog.cancel_operation_requested.connect(self._on_repo_dialog_cancel_requested)
-        dialog.finished.connect(lambda _result: self._clear_active_repo_dialog(dialog))
+        connect_scoped_signal(
+            self,
+            dialog.finished,
+            self._on_repo_dialog_finished,
+            dialog,
+        )
         self._load_repositories_from_daemon()
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            self._clear_active_repo_dialog(dialog)
+            dialog.deleteLater()
+
+    def _on_repo_dialog_finished(
+        self, dialog: RepoManagerDialog, _result: int = 0
+    ) -> None:
+        self._clear_active_repo_dialog(dialog)
 
     def _clear_active_repo_dialog(self, dialog: RepoManagerDialog):
         if self._active_repo_dialog is not dialog:
@@ -515,18 +580,24 @@ class MainWindowTransactionsMixin:
         worker_cls = _mw_hook("RepositoryListWorker", RepositoryListWorker)
         worker = worker_cls(self.dnf_client)
         self.current_repository_worker = worker
-        worker.signals.loaded.connect(
-            lambda repositories, source=worker, target=dialog: (
-                self._on_daemon_repositories_loaded(source, target, repositories)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_daemon_repositories_loaded,
+            worker,
+            dialog,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda title, detail, source=worker, target=dialog: (
-                self._on_daemon_repositories_failed(source, target, title, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_daemon_repositories_failed,
+            worker,
+            dialog,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is self.current_repository_worker:
                 self.current_repository_worker = None
@@ -684,38 +755,52 @@ class MainWindowTransactionsMixin:
             if callable(set_scope_fn):
                 set_scope_fn(cleaned_package)
 
-        dialog.refresh_requested.connect(
-            lambda: self._load_dnf_history(
-                dialog,
-                dialog.package_scope()
-                if callable(getattr(dialog, "package_scope", None))
-                else cleaned_package,
-            )
+        connect_scoped_signal(
+            self,
+            dialog.refresh_requested,
+            self._on_history_refresh_requested,
+            dialog,
+            cleaned_package,
         )
         pkg_filter_signal = getattr(dialog, "package_filter_requested", None)
         if pkg_filter_signal is not None:
-            pkg_filter_signal.connect(lambda pkg: self._load_dnf_history(dialog, pkg))
+            connect_scoped_signal(
+                self,
+                pkg_filter_signal,
+                self._load_dnf_history,
+                dialog,
+            )
         tx_info_signal = getattr(dialog, "transaction_info_requested", None)
         if tx_info_signal is not None:
-            tx_info_signal.connect(
-                lambda tx_id: self._load_history_entry_info(dialog, tx_id)
+            connect_scoped_signal(
+                self,
+                tx_info_signal,
+                self._load_history_entry_info,
+                dialog,
             )
         recent_signal = getattr(dialog, "recent_changes_requested", None)
         if recent_signal is not None:
-            recent_signal.connect(
-                lambda since, include_adv: self._load_recent_changes(
-                    dialog, since=since, include_advisory=include_adv
-                )
+            connect_scoped_signal(
+                self,
+                recent_signal,
+                self._on_history_recent_changes_requested,
+                dialog,
             )
         nav_signal = getattr(dialog, "package_navigate_requested", None)
         if nav_signal is not None:
-            nav_signal.connect(
-                lambda pkg_target: self._on_history_package_navigate(dialog, pkg_target)
+            connect_scoped_signal(
+                self,
+                nav_signal,
+                self._on_history_package_navigate,
+                dialog,
             )
         reverse_signal = getattr(dialog, "reverse_preview_requested", None)
         if reverse_signal is not None:
-            reverse_signal.connect(
-                lambda entry: self._on_history_reverse_preview_requested(dialog, entry)
+            connect_scoped_signal(
+                self,
+                reverse_signal,
+                self._on_history_reverse_preview_requested,
+                dialog,
             )
 
         self._load_dnf_history(dialog, cleaned_package)
@@ -725,6 +810,26 @@ class MainWindowTransactionsMixin:
             delete_fn = getattr(dialog, "deleteLater", None)
             if callable(delete_fn):
                 delete_fn()
+
+    def _on_history_refresh_requested(
+        self, dialog: DnfHistoryDialog, fallback_package: str
+    ) -> None:
+        pkg_scope = (
+            dialog.package_scope()
+            if callable(getattr(dialog, "package_scope", None))
+            else fallback_package
+        )
+        self._load_dnf_history(dialog, pkg_scope)
+
+    def _on_history_recent_changes_requested(
+        self,
+        dialog: DnfHistoryDialog,
+        since: int | None,
+        include_advisory: bool,
+    ) -> None:
+        self._load_recent_changes(
+            dialog, since=since, include_advisory=include_advisory
+        )
 
     def _open_advisories_dialog(self):
         """Fetch pending security advisories, then show them."""
@@ -739,10 +844,20 @@ class MainWindowTransactionsMixin:
         self.status_bar.showMessage(tr("Reading security advisories..."))
         worker_cls = _mw_hook("SecurityAdvisoryWorker", SecurityAdvisoryWorker)
         worker = worker_cls()
-        worker.signals.security_advisories_loaded.connect(self._on_advisories_loaded)
-        worker.signals.error_occurred.connect(self._on_advisories_failed)
+        connect_scoped_signal(
+            self,
+            worker.signals.security_advisories_loaded,
+            self._on_advisories_loaded,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_advisories_failed,
+            worker=worker,
+        )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_advisories_failed(
                 tr("Could not start the advisory query"),
@@ -796,15 +911,26 @@ class MainWindowTransactionsMixin:
             )
             dialog.set_mutations_supported(False, reason)
 
-        dialog.refresh_requested.connect(lambda: self._load_comps_groups(dialog))
-        dialog.group_selected.connect(
-            lambda group: self._load_comps_group_package_metadata(dialog, group)
+        connect_scoped_signal(
+            self, dialog.refresh_requested, self._load_comps_groups, dialog
         )
-        dialog.stage_install_requested.connect(
-            lambda group, pkgs: self._stage_comps_group_install(group, pkgs, dialog)
+        connect_scoped_signal(
+            self,
+            dialog.group_selected,
+            self._load_comps_group_package_metadata,
+            dialog,
         )
-        dialog.stage_remove_requested.connect(
-            lambda group, pkgs: self._stage_comps_group_remove(group, pkgs, dialog)
+        connect_scoped_signal(
+            self,
+            dialog.stage_install_requested,
+            self._on_comps_stage_install_requested,
+            dialog,
+        )
+        connect_scoped_signal(
+            self,
+            dialog.stage_remove_requested,
+            self._on_comps_stage_remove_requested,
+            dialog,
         )
 
         self._load_comps_groups(dialog)
@@ -820,6 +946,16 @@ class MainWindowTransactionsMixin:
             delete_fn = getattr(dialog, "deleteLater", None)
             if callable(delete_fn):
                 delete_fn()
+
+    def _on_comps_stage_install_requested(
+        self, dialog: object, group: object, pkgs: tuple[str, ...]
+    ) -> None:
+        self._stage_comps_group_install(group, pkgs, dialog)
+
+    def _on_comps_stage_remove_requested(
+        self, dialog: object, group: object, pkgs: tuple[str, ...]
+    ) -> None:
+        self._stage_comps_group_remove(group, pkgs, dialog)
 
     def _load_comps_groups(self, dialog: object) -> None:
         self._groups_request_serial = getattr(self, "_groups_request_serial", 0) + 1
@@ -837,19 +973,27 @@ class MainWindowTransactionsMixin:
         worker_cls = _mw_hook("CompsGroupsQueryWorker", CompsGroupsQueryWorker)
         worker = worker_cls(scope="all", with_hidden=True, lang=query_lang)
         self.current_groups_worker = worker
-        worker.signals.groups_loaded.connect(
-            lambda groups, notice, source=worker, serial=request_serial: (
-                self._on_comps_groups_loaded(source, serial, dialog, groups, notice)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.groups_loaded,
+            self._on_comps_groups_loaded,
+            worker,
+            request_serial,
+            dialog,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda title, detail, source=worker, serial=request_serial: (
-                self._on_comps_groups_failed(source, serial, dialog, title, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_comps_groups_failed,
+            worker,
+            request_serial,
+            dialog,
+            worker=worker,
         )
         self.status_bar.showMessage(tr("Loading Fedora Comps groups…"))
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_comps_groups_failed(
                 worker,
@@ -937,15 +1081,17 @@ class MainWindowTransactionsMixin:
         )
         worker = worker_cls(group.groupid, missing_names)
         self.current_group_metadata_worker = worker
-        worker.signals.loaded.connect(
-            lambda gid, metadata, source=worker, serial=request_serial: (
-                self._on_comps_group_metadata_loaded(
-                    source, serial, dialog, gid, metadata
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_comps_group_metadata_loaded,
+            worker,
+            request_serial,
+            dialog,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception:
             if worker is getattr(self, "current_group_metadata_worker", None):
                 self.current_group_metadata_worker = None
@@ -1323,36 +1469,49 @@ class MainWindowTransactionsMixin:
             copied_signal.connect(self._show_clipboard_status)
         queue_one_signal = getattr(dialog, "queue_affected_requested", None)
         if queue_one_signal is not None:
-            queue_one_signal.connect(
-                lambda adv, target=dialog: (
-                    self._queue_advisories_for_remediation((adv,), target)
-                    if isinstance(adv, SecurityAdvisory)
-                    else None
-                )
+            connect_scoped_signal(
+                self,
+                queue_one_signal,
+                self._on_advisory_queue_one_requested,
+                dialog,
             )
         queue_all_signal = getattr(dialog, "queue_all_security_requested", None)
         if queue_all_signal is not None:
-            queue_all_signal.connect(
-                lambda advs, target=dialog: self._queue_advisories_for_remediation(
-                    tuple(item for item in advs if isinstance(item, SecurityAdvisory)),
-                    target,
-                )
+            connect_scoped_signal(
+                self,
+                queue_all_signal,
+                self._on_advisory_queue_all_requested,
+                dialog,
             )
-        dialog.exec()
-        dialog.deleteLater()
+        try:
+            dialog.exec()
+        finally:
+            delete_fn = getattr(dialog, "deleteLater", None)
+            if callable(delete_fn):
+                delete_fn()
+
+    def _on_advisory_queue_one_requested(self, dialog: object, adv: object) -> None:
+        if isinstance(adv, SecurityAdvisory):
+            self._queue_advisories_for_remediation((adv,), dialog)
+
+    def _on_advisory_queue_all_requested(self, dialog: object, advs: object) -> None:
+        self._queue_advisories_for_remediation(
+            tuple(item for item in advs if isinstance(item, SecurityAdvisory)),
+            dialog,
+        )
 
     def _open_flatpak_dialog(self):
         dialog_cls = _mw_hook("FlatpakInventoryDialog", FlatpakInventoryDialog)
         refresh_fn = _mw_hook("start_flatpak_refresh", start_flatpak_refresh)
         dialog = dialog_cls(self)
         try:
-            refresh_fn(dialog, self.thread_pool)
+            refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))
             dialog.exec()
         finally:
             dialog.deleteLater()
 
     def _load_dnf_history(self, dialog: DnfHistoryDialog, package_name: str = ""):
-        cleaned_package = package_name.strip()
+        cleaned_package = package_name.strip() if isinstance(package_name, str) else ""
         if cleaned_package:
             self.status_bar.showMessage(
                 tr("Loading DNF history for {package}...").format(
@@ -1368,18 +1527,24 @@ class MainWindowTransactionsMixin:
             if cleaned_package
             else worker_cls()
         )
-        worker.signals.history_loaded.connect(
-            lambda entries, serial=request_serial: self._on_dnf_history_loaded(
-                dialog, serial, entries
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.history_loaded,
+            self._on_dnf_history_loaded,
+            dialog,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, serial=request_serial: self._on_dnf_history_failed(
-                dialog, serial, package, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_dnf_history_failed,
+            dialog,
+            request_serial,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_dnf_history_failed(
                 dialog,
@@ -1421,25 +1586,44 @@ class MainWindowTransactionsMixin:
             return
         worker_cls = _mw_hook("DnfHistoryInfoWorker", DnfHistoryInfoWorker)
         worker = worker_cls(tx_id)
-        worker.signals.history_info_loaded.connect(
-            lambda loaded_tx_id, packages: dialog.set_transaction_packages_if_current(
-                loaded_tx_id,
-                tuple(
-                    pkg
-                    for pkg in (packages or ())
-                    if isinstance(pkg, HistoryPackageChange)
-                ),
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.history_info_loaded,
+            self._on_history_info_loaded,
+            dialog,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda _tx_str, detail, target_id=tx_id: dialog.set_transaction_info_error(
-                target_id, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_history_info_failed,
+            dialog,
+            tx_id,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             dialog.set_transaction_info_error(tx_id, f"{type(error).__name__}: {error}")
+
+    def _on_history_info_loaded(
+        self, dialog: DnfHistoryDialog, loaded_tx_id: int, packages: object
+    ) -> None:
+        dialog.set_transaction_packages_if_current(
+            loaded_tx_id,
+            tuple(
+                pkg for pkg in (packages or ()) if isinstance(pkg, HistoryPackageChange)
+            ),
+        )
+
+    def _on_history_info_failed(
+        self,
+        dialog: DnfHistoryDialog,
+        target_id: int,
+        _tx_str: str,
+        detail: str,
+    ) -> None:
+        dialog.set_transaction_info_error(target_id, detail)
 
     def _load_recent_changes(
         self,
@@ -1454,18 +1638,24 @@ class MainWindowTransactionsMixin:
         request_serial = dialog.set_recent_changes_loading()
         worker_cls = _mw_hook("RecentChangesWorker", RecentChangesWorker)
         worker = worker_cls(since=since, include_advisory=include_advisory)
-        worker.signals.recent_changes_loaded.connect(
-            lambda summary, serial=request_serial: self._on_recent_changes_loaded(
-                dialog, serial, summary
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.recent_changes_loaded,
+            self._on_recent_changes_loaded,
+            dialog,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, serial=request_serial: (
-                self._on_recent_changes_failed(dialog, serial, package, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_recent_changes_failed,
+            dialog,
+            request_serial,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_recent_changes_failed(
                 dialog,
@@ -2085,16 +2275,22 @@ class MainWindowTransactionsMixin:
         worker_cls = _mw_hook("SystemRebootWorker", SystemRebootWorker)
         worker = worker_cls()
         self.current_reboot_worker = worker
-        worker.signals.succeeded.connect(
-            lambda source=worker: self._on_system_reboot_succeeded(source)
+        connect_scoped_signal(
+            self,
+            worker.signals.succeeded,
+            self._on_system_reboot_succeeded,
+            worker,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda title, detail, source=worker: self._on_system_reboot_failed(
-                source, title, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_system_reboot_failed,
+            worker,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is getattr(self, "current_reboot_worker", None):
                 self.current_reboot_worker = None

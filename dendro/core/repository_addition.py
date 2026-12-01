@@ -40,7 +40,12 @@ from dendro.core.repository_deletion import (
     DEFAULT_PKEXEC_PATH,
     describe_helper_exit,
 )
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import (
+    ShutdownSafeRunnable,
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 
 MAX_REPOSITORY_URL_LENGTH = 4096
 MAX_REPOSITORY_CONFIGURATION_BYTES = 256 * 1024
@@ -577,22 +582,30 @@ class RepositoryConfigFetchWorker(ShutdownSafeRunnable):
         self.signals = RepositoryConfigFetchSignals()
         self.setAutoDelete(True)
 
+    def cancel(self) -> None:
+        self._cancellation.set()
+
     @pyqtSlot()
     def run(self) -> None:
+        if self._cancellation.is_set():
+            return
         try:
             configuration = _download_repository_configuration(
                 self._url, self._cancellation
             )
         except RepositoryConfigDownloadError as exc:
-            self.signals.failed.emit(exc.title, exc.detail)
+            if not self._cancellation.is_set():
+                self.signals.failed.emit(exc.title, exc.detail)
         except (
             Exception
         ) as exc:  # Every QRunnable path must report one terminal result.
-            self.signals.failed.emit(
-                "Repository download failed", f"{type(exc).__name__}: {exc}"
-            )
+            if not self._cancellation.is_set():
+                self.signals.failed.emit(
+                    "Repository download failed", f"{type(exc).__name__}: {exc}"
+                )
         else:
-            self.signals.downloaded.emit(configuration)
+            if not self._cancellation.is_set():
+                self.signals.downloaded.emit(configuration)
 
 
 class RepositoryAdditionRunner(QObject):
@@ -625,7 +638,12 @@ class RepositoryAdditionRunner(QObject):
         )
         self._environment_detector = environment_detector
         self._host_operation_gate = host_operation_gate
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._thread_pool = thread_pool or QThreadPool()
+        self._owns_thread_pool = thread_pool is None
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._host_operation_owner = "repository-file-addition"
         self._process: QProcess | None = None
         self._configuration: DownloadedRepositoryConfiguration | None = None
@@ -693,14 +711,48 @@ class RepositoryAdditionRunner(QObject):
         )
         try:
             worker = RepositoryConfigFetchWorker(source_url, self._cancellation)
-            worker.signals.downloaded.connect(self._on_configuration_downloaded)
-            worker.signals.failed.connect(self._on_configuration_download_failed)
-            self._thread_pool.start(worker)
+            connect_scoped_signal(
+                self._worker_scope,
+                worker.signals.downloaded,
+                self._on_configuration_downloaded,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self._worker_scope,
+                worker.signals.failed,
+                self._on_configuration_download_failed,
+                worker=worker,
+            )
+            start_scoped_worker(
+                self._worker_scope,
+                self._thread_pool,
+                worker,
+                raise_on_error=True,
+            )
         except Exception as exc:
             self._finish(
                 False,
                 f"Could not start repository download worker: {type(exc).__name__}: {exc}",
             )
+
+    def shutdown(self, *, timeout_ms: int = 2000) -> bool:
+        """Cancel any active download/helper and drain an owned thread pool."""
+        self.cancel()
+        scope = getattr(self, "_worker_scope", None)
+        if isinstance(scope, WorkerScope):
+            return scope.shutdown(
+                wait=bool(getattr(self, "_owns_thread_pool", False)),
+                timeout_ms=timeout_ms,
+            )
+        if not getattr(self, "_owns_thread_pool", False):
+            return True
+        clear_fn = getattr(self._thread_pool, "clear", None)
+        if callable(clear_fn):
+            clear_fn()
+        wait_fn = getattr(self._thread_pool, "waitForDone", None)
+        if callable(wait_fn):
+            return bool(wait_fn(timeout_ms))
+        return True
 
     def cancel(self) -> None:
         """Cancel downloading or request graceful termination of the fixed helper."""

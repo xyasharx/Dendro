@@ -768,13 +768,12 @@ class SearchFilterHelpDialog(QDialog):
         for token in self.QUICK_FILTER_CHIPS:
             chip = QPushButton(token, chips_container)
             chip.setObjectName("FilterExampleChip")
+            chip.setProperty("filterToken", token)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.setToolTip(
                 tr("Insert filter '{token}' into search bar").format(token=token)
             )
-            chip.clicked.connect(
-                lambda _checked=False, value=token: self.filter_selected.emit(value)
-            )
+            chip.clicked.connect(self._on_filter_chip_clicked)
             chips_layout.addWidget(chip)
             self.example_chips.append(chip)
         content_layout.addWidget(chips_container)
@@ -803,6 +802,13 @@ class SearchFilterHelpDialog(QDialog):
         self.close_btn.clicked.connect(self.close)
         button_row.addWidget(self.close_btn)
         layout.addLayout(button_row)
+
+    def _on_filter_chip_clicked(self) -> None:
+        chip = self.sender()
+        if isinstance(chip, QPushButton):
+            value = chip.property("filterToken")
+            if isinstance(value, str) and value:
+                self.filter_selected.emit(value)
 
     def retranslate(self) -> None:
         self.setWindowTitle(tr("Search filter reference"))
@@ -1043,9 +1049,7 @@ class HeaderBar(QWidget):
                 "Search remote Fedora repositories to install new packages (Press Enter)"
             )
         )
-        self.remote_search_action.triggered.connect(
-            lambda: self.remote_search_requested.emit(self.search_input.text())
-        )
+        self.remote_search_action.triggered.connect(self._on_remote_search_triggered)
         self.search_input.addAction(
             self.remote_search_action, QLineEdit.ActionPosition.TrailingPosition
         )
@@ -1399,6 +1403,9 @@ class HeaderBar(QWidget):
         self.debounce_timer.stop()
         self._emit_search()
         self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_remote_search_triggered(self) -> None:
+        self.remote_search_requested.emit(self.search_input.text())
 
     def _show_search_filter_help(self) -> None:
         """Display the scrollable filter reference dialog with clickable chips."""

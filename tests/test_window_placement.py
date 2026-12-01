@@ -27,6 +27,7 @@ from __future__ import annotations
 from PyQt6.QtCore import QRect
 from PyQt6.QtWidgets import QWidget
 
+from dendro.ui import window_placement
 from dendro.ui.window_placement import (
     fit_size_to_available_geometry,
     fit_to_available_geometry,
@@ -256,8 +257,11 @@ def test_a_full_screen_window_is_left_alone() -> None:
     assert window.resizes == 0
 
 
-def test_a_window_with_no_screen_is_left_alone() -> None:
+def test_a_window_with_no_screen_is_left_alone(monkeypatch) -> None:
     """A widget with no screen yet must not raise during early construction."""
+    monkeypatch.setattr(
+        window_placement.QApplication, "primaryScreen", staticmethod(lambda: None)
+    )
     window = _FakeWidget(1200, 800, None)
 
     assert fit_to_available_geometry(window) is False

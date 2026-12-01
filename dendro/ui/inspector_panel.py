@@ -80,6 +80,7 @@ from dendro.core.taxonomy import (
     pillar_label,
     taxonomy_input_scope_label,
 )
+from dendro.core.worker_lifecycle import WeakBoundSlot
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
@@ -854,13 +855,13 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         stats_outer.setContentsMargins(12, 6, 12, 6)
         stats_outer.setSpacing(0)
 
-        self.lbl_size = QLabel(tr("Size: -"))
-        self.lbl_arch = QLabel(tr("Arch: -"))
-        self.lbl_license = QLabel(tr("License: -"))
-        self.lbl_repo = QLabel(tr("Repo: -"))
-        self.lbl_install_type = QLabel(tr("Type: -"))
-        self.lbl_upgrade_status = QLabel(tr("Update: None"))
-        self.lbl_installed_on = QLabel(tr("Installed: -"))
+        self.lbl_size = QLabel(tr("Size: -"), self)
+        self.lbl_arch = QLabel(tr("Arch: -"), self)
+        self.lbl_license = QLabel(tr("License: -"), self)
+        self.lbl_repo = QLabel(tr("Repo: -"), self)
+        self.lbl_install_type = QLabel(tr("Type: -"), self)
+        self.lbl_upgrade_status = QLabel(tr("Update: None"), self)
+        self.lbl_installed_on = QLabel(tr("Installed: -"), self)
 
         for stat_label in (
             self.lbl_size,
@@ -1902,26 +1903,49 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             return
         menu = QMenu(self)
         act_provides = QAction(
-            tr("Find Packages Providing '{target}'").format(target=target), self
+            tr("Find Packages Providing '{target}'").format(target=target), menu
         )
         act_provides.triggered.connect(
-            lambda: self.filter_query_requested.emit(f"whatprovides:{target}")
+            WeakBoundSlot(
+                self,
+                lambda owner, _checked=False, query=f"whatprovides:{target}": (
+                    owner.filter_query_requested.emit(query)
+                ),
+                pass_owner=True,
+            )
         )
         menu.addAction(act_provides)
 
         act_requires = QAction(
-            tr("Find Packages Requiring '{target}'").format(target=target), self
+            tr("Find Packages Requiring '{target}'").format(target=target), menu
         )
         act_requires.triggered.connect(
-            lambda: self.filter_query_requested.emit(f"whatrequires:{target}")
+            WeakBoundSlot(
+                self,
+                lambda owner, _checked=False, query=f"whatrequires:{target}": (
+                    owner.filter_query_requested.emit(query)
+                ),
+                pass_owner=True,
+            )
         )
         menu.addAction(act_requires)
 
         menu.addSeparator()
-        act_copy = QAction(tr("Copy Capability"), self)
-        act_copy.triggered.connect(lambda: self._copy_capability_text(entry))
+        act_copy = QAction(tr("Copy Capability"), menu)
+        act_copy.triggered.connect(
+            WeakBoundSlot(
+                self,
+                lambda owner, _checked=False, value=entry: owner._copy_capability_text(
+                    value
+                ),
+                pass_owner=True,
+            )
+        )
         menu.addAction(act_copy)
-        menu.exec(self.capabilities_tree.viewport().mapToGlobal(position))
+        try:
+            menu.exec(self.capabilities_tree.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
 
     def _copy_capability_text(self, text: str) -> None:
         clipboard = QGuiApplication.clipboard()

@@ -18,6 +18,7 @@ Scope & Safety Rules:
 from __future__ import annotations
 
 import subprocess
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -395,21 +396,30 @@ class FlatpakUnusedPreviewWorker(ShutdownSafeRunnable):
         self.request_serial = request_serial
         self.signals = FlatpakUnusedPreviewSignals()
         self._loader = loader or (lambda: load_unused_flatpak_runtimes(scopes))
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             preview = self._loader()
         except FlatpakInventoryError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error checking unused Flatpak runtimes: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error checking unused Flatpak runtimes: {type(error).__name__}.",
+                )
             return
-        self.signals.loaded.emit(self.request_serial, preview)
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(self.request_serial, preview)
 
 
 class FlatpakMaintenanceSignals(QObject):
@@ -427,30 +437,44 @@ class FlatpakMaintenanceWorker(ShutdownSafeRunnable):
         operation: str,
         *,
         action: Callable[[], str],
+        cancellable: CancellableRunner | None = None,
     ):
         super().__init__()
         self.request_serial = request_serial
         self.operation = operation
         self.signals = FlatpakMaintenanceSignals()
         self._action = action
+        self._cancellable = cancellable
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     def report_progress(self, snapshot: FlatpakProgress) -> None:
-        self.signals.progress.emit(self.request_serial, snapshot)
+        if not self._is_cancelled.is_set():
+            self.signals.progress.emit(self.request_serial, snapshot)
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             message = self._action()
         except FlatpakUninstallError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error during Flatpak {self.operation}: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error during Flatpak {self.operation}: {type(error).__name__}.",
+                )
             return
-        self.signals.succeeded.emit(self.request_serial, message)
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit(self.request_serial, message)
 
 
 __all__ = (

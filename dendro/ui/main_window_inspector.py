@@ -21,6 +21,7 @@ from dendro.core.backend import (
 )
 from dendro.core.i18n import tr
 from dendro.core.models import TreeItem
+from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.window_presentation import (
     window_host_environment as _window_host_environment,
 )
@@ -139,6 +140,44 @@ class MainWindowInspectorMixin:
         ):
             renderer(package_name, result)
 
+    def _on_inspector_worker_result(
+        self,
+        kind: str,
+        inspector_generation: int,
+        request_serial: int,
+        renderer_name: str,
+        package_name: str,
+        result: object,
+    ) -> None:
+        renderer = getattr(self.inspector_panel, renderer_name)
+        self._on_inspector_query_result(
+            kind,
+            inspector_generation,
+            request_serial,
+            package_name,
+            result,
+            renderer,
+        )
+
+    def _on_inspector_worker_error(
+        self,
+        kind: str,
+        inspector_generation: int,
+        request_serial: int,
+        renderer_name: str,
+        package_name: str,
+        detail: str,
+    ) -> None:
+        renderer = getattr(self.inspector_panel, renderer_name)
+        self._on_inspector_query_error(
+            kind,
+            inspector_generation,
+            request_serial,
+            package_name,
+            detail,
+            renderer,
+        )
+
     def _start_inspector_worker(
         self,
         worker: object,
@@ -150,7 +189,7 @@ class MainWindowInspectorMixin:
     ) -> None:
         """Surface an executor rejection rather than leaving an inspector loading."""
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_inspector_query_error(
                 kind,
@@ -218,20 +257,23 @@ class MainWindowInspectorMixin:
             ancestor_names=ancestor_names,
             base_depth=base_depth,
         )
-        worker.signals.dependencies_resolved.connect(
-            lambda root, dependencies, index, generation=tree_generation: (
-                self._on_dependencies_resolved_for_current_tree(
-                    generation, root, dependencies, index
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.dependencies_resolved,
+            self._on_dependencies_resolved_for_current_tree,
+            tree_generation,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=tree_generation, index=target_index: (
-                self._on_dependency_query_error(generation, package, detail, index)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_scoped_dependency_query_error,
+            tree_generation,
+            target_index,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_dependency_query_error(
                 tree_generation,
@@ -241,6 +283,17 @@ class MainWindowInspectorMixin:
                 ).format(error_type=type(error).__name__, error=error),
                 target_index,
             )
+
+    def _on_scoped_dependency_query_error(
+        self,
+        tree_generation: int,
+        target_index: QPersistentModelIndex | None,
+        pkg_name: str,
+        message: str,
+    ) -> None:
+        self._on_dependency_query_error(
+            tree_generation, pkg_name, message, target_index
+        )
 
     def _on_dependencies_resolved_for_current_tree(
         self,
@@ -277,31 +330,33 @@ class MainWindowInspectorMixin:
         )
         worker_cls = _mw_hook("ReverseDependencyWorker", ReverseDependencyWorker)
         worker = worker_cls(target_package=pkg_name, package_info=package_info)
-        worker.signals.reverse_dependencies_resolved.connect(
-            lambda package, dependencies, generation=inspector_generation, serial=request_serial: (
-                self._on_reverse_dependencies_resolved(
-                    generation, serial, package, dependencies
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.reverse_dependencies_resolved,
+            self._on_reverse_dependencies_resolved,
+            inspector_generation,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.status_update.connect(
-            lambda message, generation=inspector_generation, serial=request_serial, package=pkg_name: (
-                self._on_inspector_status(
-                    "reverse_dependencies", generation, serial, package, message
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.status_update,
+            self._on_inspector_status,
+            "reverse_dependencies",
+            inspector_generation,
+            request_serial,
+            pkg_name,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "reverse_dependencies",
-                    generation,
-                    serial,
-                    package,
-                    detail,
-                    self.inspector_panel.set_reverse_dependencies_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "reverse_dependencies",
+            inspector_generation,
+            request_serial,
+            "set_reverse_dependencies_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -347,29 +402,25 @@ class MainWindowInspectorMixin:
         )
         worker_cls = _mw_hook("PackageCapabilitiesWorker", PackageCapabilitiesWorker)
         worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        worker.signals.package_capabilities_loaded.connect(
-            lambda package_id, caps, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_result(
-                    "capabilities",
-                    generation,
-                    serial,
-                    package_id,
-                    caps,
-                    self.inspector_panel.set_package_capabilities,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.package_capabilities_loaded,
+            self._on_inspector_worker_result,
+            "capabilities",
+            inspector_generation,
+            request_serial,
+            "set_package_capabilities",
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package_id, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "capabilities",
-                    generation,
-                    serial,
-                    package_id,
-                    detail,
-                    self.inspector_panel.set_package_capabilities_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "capabilities",
+            inspector_generation,
+            request_serial,
+            "set_package_capabilities_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -385,29 +436,25 @@ class MainWindowInspectorMixin:
         inspector_generation, request_serial = self._begin_inspector_request("files")
         worker_cls = _mw_hook("PackageFilesWorker", PackageFilesWorker)
         worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        worker.signals.package_files_loaded.connect(
-            lambda package, files, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_result(
-                    "files",
-                    generation,
-                    serial,
-                    package,
-                    files,
-                    self.inspector_panel.set_package_files,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.package_files_loaded,
+            self._on_inspector_worker_result,
+            "files",
+            inspector_generation,
+            request_serial,
+            "set_package_files",
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "files",
-                    generation,
-                    serial,
-                    package,
-                    detail,
-                    self.inspector_panel.set_package_files_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "files",
+            inspector_generation,
+            request_serial,
+            "set_package_files_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -425,29 +472,25 @@ class MainWindowInspectorMixin:
         )
         worker_cls = _mw_hook("PackageChangelogWorker", PackageChangelogWorker)
         worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        worker.signals.package_changelog_loaded.connect(
-            lambda package, entries, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_result(
-                    "changelog",
-                    generation,
-                    serial,
-                    package,
-                    entries,
-                    self.inspector_panel.set_package_changelog,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.package_changelog_loaded,
+            self._on_inspector_worker_result,
+            "changelog",
+            inspector_generation,
+            request_serial,
+            "set_package_changelog",
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "changelog",
-                    generation,
-                    serial,
-                    package,
-                    detail,
-                    self.inspector_panel.set_package_changelog_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "changelog",
+            inspector_generation,
+            request_serial,
+            "set_package_changelog_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -465,29 +508,25 @@ class MainWindowInspectorMixin:
         )
         worker_cls = _mw_hook("PackageScriptletsWorker", PackageScriptletsWorker)
         worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        worker.signals.package_scriptlets_loaded.connect(
-            lambda package, scripts, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_result(
-                    "scriptlets",
-                    generation,
-                    serial,
-                    package,
-                    scripts,
-                    self.inspector_panel.set_package_scriptlets,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.package_scriptlets_loaded,
+            self._on_inspector_worker_result,
+            "scriptlets",
+            inspector_generation,
+            request_serial,
+            "set_package_scriptlets",
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "scriptlets",
-                    generation,
-                    serial,
-                    package,
-                    detail,
-                    self.inspector_panel.set_package_scriptlets_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "scriptlets",
+            inspector_generation,
+            request_serial,
+            "set_package_scriptlets_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -510,35 +549,24 @@ class MainWindowInspectorMixin:
             package_info=package_info,
             ignore_mtime=host_env_fn(self).normalizes_rpm_mtimes,
         )
-        worker.signals.package_verification_finished.connect(
-            lambda package, results, source=worker, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_result(
-                    "verification",
-                    generation,
-                    serial,
-                    package,
-                    results,
-                    lambda verified_pkg, verified_results: (
-                        self.inspector_panel.set_package_verification(
-                            verified_pkg,
-                            verified_results,
-                            ignored_mtime=source.ignored_mtime,
-                        )
-                    ),
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.package_verification_finished,
+            self._on_package_verification_worker_finished,
+            inspector_generation,
+            request_serial,
+            worker,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, generation=inspector_generation, serial=request_serial: (
-                self._on_inspector_query_error(
-                    "verification",
-                    generation,
-                    serial,
-                    package,
-                    detail,
-                    self.inspector_panel.set_package_verification_error,
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_inspector_worker_error,
+            "verification",
+            inspector_generation,
+            request_serial,
+            "set_package_verification_error",
+            worker=worker,
         )
         self._start_inspector_worker(
             worker,
@@ -548,6 +576,23 @@ class MainWindowInspectorMixin:
             pkg_name,
             self.inspector_panel.set_package_verification_error,
         )
+
+    def _on_package_verification_worker_finished(
+        self,
+        inspector_generation: int,
+        request_serial: int,
+        source_worker: object,
+        package: str,
+        results: object,
+    ) -> None:
+        if self._is_current_inspector_request(
+            "verification", inspector_generation, request_serial, package
+        ):
+            self.inspector_panel.set_package_verification(
+                package,
+                results,
+                ignored_mtime=bool(getattr(source_worker, "ignored_mtime", False)),
+            )
 
     def _on_tree_selection_changed(
         self, selected: QItemSelection, _deselected: QItemSelection

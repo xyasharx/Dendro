@@ -228,3 +228,264 @@ def test_subclass_without_run_is_left_alone() -> None:
         pass
 
     assert "run" not in _NoRun.__dict__
+
+
+def test_weak_bound_slot_avoids_cycles_and_drops_dead_or_closing_receivers(
+    qapp,
+) -> None:
+    import weakref
+    from types import SimpleNamespace
+
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    from dendro.core.worker_lifecycle import WeakBoundSlot
+
+    class _Sender(QObject):
+        fired = pyqtSignal(str)
+
+    class _Receiver(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[int, str]] = []
+            self._is_closing = False
+
+        def handle(self, fixed: object, payload: str) -> None:
+            self.calls.append((id(fixed), payload))
+
+    sender = _Sender()
+    receiver = _Receiver()
+    dialog = QObject()
+    dialog_id = id(dialog)
+    recv_ref = weakref.ref(receiver)
+    dlg_ref = weakref.ref(dialog)
+
+    slot = WeakBoundSlot(receiver, receiver.handle, dialog)
+    sender.fired.connect(slot)
+
+    sender.fired.emit("one")
+    assert receiver.calls == [(dialog_id, "one")]
+
+    # Closing flag suppresses late deliveries.
+    receiver._is_closing = True
+    sender.fired.emit("ignored-while-closing")
+    assert len(receiver.calls) == 1
+    receiver._is_closing = False
+
+    # Fixed QObject arguments are held weakly and suppress invocation if deleted.
+    del dialog
+    assert dlg_ref() is None
+    sender.fired.emit("after-dialog-gone")
+    assert len(receiver.calls) == 1
+
+    # Receiver is held weakly and collects without gc.collect().
+    del receiver
+    assert recv_ref() is None
+    sender.fired.emit("after-receiver-gone")
+
+    # Non-weakrefable test doubles work cleanly with pass_owner=True.
+    stub_calls: list[str] = []
+    stub = SimpleNamespace(flag="ok")
+    stub_slot = WeakBoundSlot(
+        stub,
+        lambda owner, val: stub_calls.append(f"{owner.flag}:{val}"),
+        pass_owner=True,
+    )
+    stub_slot("two")
+    assert stub_calls == ["ok:two"]
+
+
+def test_worker_scope_cancels_disconnects_and_drains_unparented_pool_on_drop(
+    qapp,
+) -> None:
+    import threading
+    import weakref
+
+    from PyQt6.QtCore import QObject, QThreadPool, pyqtSignal
+
+    from dendro.core.worker_lifecycle import (
+        WorkerScope,
+        connect_scoped_signal,
+        start_scoped_worker,
+    )
+
+    class _Signals(QObject):
+        done = pyqtSignal(str)
+
+    class _CancellableWorker(ShutdownSafeRunnable):
+        def __init__(self, started: threading.Event, gate: threading.Event) -> None:
+            super().__init__()
+            self.signals = _Signals()
+            self._is_cancelled = threading.Event()
+            self._started = started
+            self._gate = gate
+            self.cancelled_observed = False
+            self.setAutoDelete(False)
+
+        def cancel(self) -> None:
+            self._is_cancelled.set()
+            self._gate.set()
+
+        def run(self) -> None:
+            self._started.set()
+            self._gate.wait(2.0)
+            if self._is_cancelled.is_set():
+                self.cancelled_observed = True
+                return
+            self.signals.done.emit("finished")
+
+    class _Owner(QObject):
+        def __init__(self) -> None:
+            super().__init__()
+            self.thread_pool = QThreadPool()
+            self._worker_scope = WorkerScope(self, thread_pool=self.thread_pool)
+            self.received: list[str] = []
+
+        def on_done(self, value: str) -> None:
+            self.received.append(value)
+
+    started = threading.Event()
+    gate = threading.Event()
+    worker = _CancellableWorker(started, gate)
+    owner = _Owner()
+    owner_ref = weakref.ref(owner)
+    connect_scoped_signal(owner, worker.signals.done, owner.on_done, worker=worker)
+    start_scoped_worker(owner, owner.thread_pool, worker)
+    assert started.wait(2.0)
+
+    # Dropping the owner triggers WorkerScope's finalizer before Qt destruction,
+    # cancelling active work and draining the unparented pool without deadlocking.
+    received_ref = owner.received
+    del owner
+    qapp.processEvents()
+    assert owner_ref() is None
+    assert worker.cancelled_observed is True
+    assert received_ref == []
+
+
+def test_worker_scope_survives_cyclic_gc_and_standalone_controllers_drain(
+    qapp,
+) -> None:
+    import gc
+    import threading
+    import weakref
+
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    from dendro.core.host_environment import HostEnvironment
+    from dendro.core.repository_addition import RepositoryAdditionRunner
+    from dendro.core.transaction_controller import (
+        DnfTransactionController,
+        TransactionRequest,
+    )
+    from dendro.core.worker_lifecycle import WorkerScope
+
+    class _CyclicOwner(QObject):
+        ping = pyqtSignal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._worker_scope = WorkerScope(self)
+
+    cyclic = _CyclicOwner()
+    cycle_holder = [cyclic]
+    cycle_holder.append(cycle_holder)
+    cyclic.ping.connect(lambda _c=cycle_holder: None)
+    cyclic_ref = weakref.ref(cyclic)
+    del cyclic, cycle_holder
+    gc.collect()
+    assert cyclic_ref() is None
+
+    # Standalone DnfTransactionController & RepositoryAdditionRunner drain
+    # cleanly without explicit shutdown or parented-pool deadlocks.
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowClient:
+        def ensure_available(self) -> None:
+            pass
+
+        def resolve(self, _req, _prot):
+            started.set()
+            release.wait(1.0)
+            raise RuntimeError("boom")
+
+    ctrl = DnfTransactionController(_SlowClient(), lambda: set())
+    ctrl_ref = weakref.ref(ctrl)
+    ctrl.resolve(TransactionRequest.from_values(installs=["htop"]))
+    assert started.wait(2.0)
+    assert ctrl.shutdown(timeout_ms=2000) is True
+    release.set()
+    del ctrl
+    assert ctrl_ref() is None
+
+    repo_runner = RepositoryAdditionRunner(
+        environment_detector=HostEnvironment.traditional
+    )
+    repo_ref = weakref.ref(repo_runner)
+    assert repo_runner.shutdown(timeout_ms=2000) is True
+    del repo_runner
+    assert repo_ref() is None
+
+
+def test_ui_windows_and_dialogs_collect_without_gc_and_leave_zero_top_levels(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """Core standalone widgets/dialogs and MainWindow must have no ref cycles."""
+    import weakref
+
+    from dendro.core.fedora_releases import CurrentFedoraRelease
+    from dendro.core.host_environment import HostEnvironment
+    from dendro.ui.delegates import DendroTreeView
+    from dendro.ui.flatpak_dialog import FlatpakInventoryDialog
+    from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
+    from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
+    from dendro.ui.header import HeaderBar, SearchFilterHelpDialog
+    from dendro.ui.history_dialog import DnfHistoryDialog
+    from dendro.ui.host_dialogs import HostModeBanner
+    from dendro.ui.inspector_panel import PackageInspectorPanel
+    from dendro.ui.main_window import MainWindow
+    from dendro.ui.manifest_export_dialog import SystemManifestDialog
+    from dendro.ui.repo_dialog import RepoManagerDialog
+    from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(MainWindow, "_load_packages", lambda self: None)
+
+    previous_stylesheet = qapp.styleSheet()
+    previous_palette = qapp.palette()
+    baseline_top_levels = {id(w) for w in qapp.topLevelWidgets()}
+
+    factories = (
+        lambda: HostModeBanner(),
+        lambda: HeaderBar(),
+        lambda: DendroTreeView(),
+        lambda: SearchFilterHelpDialog(),
+        lambda: DnfHistoryDialog(),
+        lambda: RepoManagerDialog(),
+        lambda: SystemReleaseUpgradeDialog(CurrentFedoraRelease(version_id="44")),
+        lambda: FlatpakRemotesWidget(),
+        lambda: FlatpakPermissionsWidget(),
+        lambda: FlatpakInventoryDialog(),
+        lambda: PackageInspectorPanel(),
+        lambda: SystemManifestDialog(host_environment=HostEnvironment.traditional()),
+        lambda: MainWindow(host_environment=HostEnvironment.traditional()),
+    )
+
+    try:
+        for make_widget in factories:
+            widget = make_widget()
+            ref = weakref.ref(widget)
+            widget.show()
+            qapp.processEvents()
+            widget.close()
+            qapp.processEvents()
+            del widget
+            qapp.processEvents()
+            assert ref() is None, (
+                f"{make_widget} left a reference cycle without gc.collect()"
+            )
+            assert {id(w) for w in qapp.topLevelWidgets()} <= baseline_top_levels
+    finally:
+        qapp.setStyleSheet(previous_stylesheet)
+        qapp.setPalette(previous_palette)
+        qapp.processEvents()

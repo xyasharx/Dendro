@@ -2421,20 +2421,29 @@ class RepositoryListWorker(ShutdownSafeRunnable):
         super().__init__()
         self.client = client
         self.signals = RepositoryListSignals()
+        self._is_cancelled = threading.Event()
         self.setAutoDelete(True)
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             repositories = self.client.list_repositories()
         except Dnf5DaemonError as exc:
-            self.signals.failed.emit(exc.title, exc.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(exc.title, exc.detail)
         except Exception as exc:
-            self.signals.failed.emit(
-                "Unable to load repositories", f"{type(exc).__name__}: {exc}"
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    "Unable to load repositories", f"{type(exc).__name__}: {exc}"
+                )
         else:
-            self.signals.loaded.emit(repositories)
+            if not self._is_cancelled.is_set():
+                self.signals.loaded.emit(repositories)
 
 
 __all__ = (

@@ -22,6 +22,7 @@ from __future__ import annotations
 import configparser
 import re
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
@@ -671,21 +672,30 @@ class FlatpakPermissionsWorker(ShutdownSafeRunnable):
         self._loader = loader or (
             lambda: load_flatpak_app_permissions(app_id, installation=installation)
         )
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             perms = self._loader()
         except FlatpakInventoryError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error reading Flatpak permissions: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error reading Flatpak permissions: {type(error).__name__}.",
+                )
             return
-        self.signals.loaded.emit(self.request_serial, perms)
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(self.request_serial, perms)
 
 
 class FlatpakPermissionActionSignals(QObject):
@@ -704,21 +714,30 @@ class FlatpakPermissionActionWorker(ShutdownSafeRunnable):
         self.request_serial = request_serial
         self.signals = FlatpakPermissionActionSignals()
         self._action = action
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             message = self._action()
         except FlatpakUninstallError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error changing Flatpak permissions: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error changing Flatpak permissions: {type(error).__name__}.",
+                )
             return
-        self.signals.succeeded.emit(self.request_serial, message)
+        if not self._is_cancelled.is_set():
+            self.signals.succeeded.emit(self.request_serial, message)
 
 
 __all__ = (

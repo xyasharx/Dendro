@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -305,21 +306,30 @@ class FlatpakInventoryWorker(ShutdownSafeRunnable):
         self.request_serial = request_serial
         self.signals = FlatpakInventorySignals()
         self._loader: Callable[[], FlatpakInventory] = loader or load_flatpak_inventory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             inventory = self._loader()
         except FlatpakInventoryError as error:
-            self.signals.failed.emit(self.request_serial, error.detail)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.request_serial, error.detail)
             return
         except Exception as error:  # Never leave the dialog loading forever
-            self.signals.failed.emit(
-                self.request_serial,
-                f"Unexpected error while reading Flatpak: {type(error).__name__}.",
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.request_serial,
+                    f"Unexpected error while reading Flatpak: {type(error).__name__}.",
+                )
             return
-        self.signals.loaded.emit(self.request_serial, inventory)
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(self.request_serial, inventory)
 
 
 __all__: Sequence[str] = (

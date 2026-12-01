@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
@@ -697,11 +698,19 @@ class RestartImpactWorker(ShutdownSafeRunnable):
         self.binary_path = binary_path
         self.runner = runner
         self.signals = RestartImpactSignals()
+        self._is_cancelled = threading.Event()
         self.setAutoDelete(True)
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         plan_report = analyze_changes_restart_impact(self.changes)
+        if self._is_cancelled.is_set():
+            return
         if self.probe_cli:
             cli_result = probe_dnf5_needs_restarting(
                 environment=self.environment,
@@ -711,4 +720,5 @@ class RestartImpactWorker(ShutdownSafeRunnable):
             merged = merge_restart_impact_reports(plan_report, cli_result)
         else:
             merged = plan_report
-        self.signals.completed.emit(merged)
+        if not self._is_cancelled.is_set():
+            self.signals.completed.emit(merged)

@@ -8,6 +8,7 @@ mutating operation while one plan is active.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -25,7 +26,12 @@ from dendro.core.dnf5daemon import (
     _normalise_offline_finish_action,
 )
 from dendro.core.operation_gate import HostOperationGate
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import (
+    ShutdownSafeRunnable,
+    WorkerScope,
+    connect_scoped_signal,
+    start_scoped_worker,
+)
 
 
 class TransactionState(Enum):
@@ -50,25 +56,34 @@ class _DaemonTask(ShutdownSafeRunnable):
         self.operation_id = operation_id
         self.operation = operation
         self.signals = _TaskSignals()
+        self._is_cancelled = threading.Event()
         self.setAutoDelete(True)
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         try:
             result = self.operation()
         except Dnf5DaemonError as exc:
-            self.signals.failed.emit(self.operation_id, exc)
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(self.operation_id, exc)
         except (
             Exception
         ) as exc:  # Defensive boundary: no worker exception may disappear.
-            self.signals.failed.emit(
-                self.operation_id,
-                Dnf5DaemonError(
-                    "Unexpected transaction error", f"{type(exc).__name__}: {exc}"
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    self.operation_id,
+                    Dnf5DaemonError(
+                        "Unexpected transaction error", f"{type(exc).__name__}: {exc}"
+                    ),
+                )
         else:
-            self.signals.succeeded.emit(self.operation_id, result)
+            if not self._is_cancelled.is_set():
+                self.signals.succeeded.emit(self.operation_id, result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +127,12 @@ class DnfTransactionController(QObject):
         super().__init__(parent)
         self._client = client
         self._protected_packages_provider = protected_packages_provider
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._thread_pool = thread_pool or QThreadPool()
+        self._owns_thread_pool = thread_pool is None
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._host_operation_gate = host_operation_gate
         self._host_operation_owner = "dnf5-daemon"
         self._state = TransactionState.IDLE
@@ -551,10 +571,25 @@ class DnfTransactionController(QObject):
         task = _DaemonTask(operation_id, callable_operation)
         self._operations[operation_id] = operation
         self._tasks[operation_id] = task
-        task.signals.succeeded.connect(self._on_task_succeeded)
-        task.signals.failed.connect(self._on_task_failed)
+        connect_scoped_signal(
+            self._worker_scope,
+            task.signals.succeeded,
+            self._on_task_succeeded,
+            worker=task,
+        )
+        connect_scoped_signal(
+            self._worker_scope,
+            task.signals.failed,
+            self._on_task_failed,
+            worker=task,
+        )
         try:
-            self._thread_pool.start(task)
+            start_scoped_worker(
+                self._worker_scope,
+                self._thread_pool,
+                task,
+                raise_on_error=True,
+            )
         except Exception as exc:
             self._operations.pop(operation_id, None)
             self._tasks.pop(operation_id, None)
@@ -742,6 +777,28 @@ class DnfTransactionController(QObject):
         self._plan = None
         self._set_state(TransactionState.IDLE)
         self.operation_failed.emit("Internal transaction lifecycle error", detail)
+
+    def shutdown(self, *, timeout_ms: int = 2000) -> bool:
+        """Drain any controller-owned thread pool before closing the DNF client."""
+        for task in tuple(self._tasks.values()):
+            task.cancel()
+        self._operations.clear()
+        self._tasks.clear()
+        scope = getattr(self, "_worker_scope", None)
+        if isinstance(scope, WorkerScope):
+            return scope.shutdown(
+                wait=bool(getattr(self, "_owns_thread_pool", False)),
+                timeout_ms=timeout_ms,
+            )
+        if not getattr(self, "_owns_thread_pool", False):
+            return True
+        clear_fn = getattr(self._thread_pool, "clear", None)
+        if callable(clear_fn):
+            clear_fn()
+        wait_fn = getattr(self._thread_pool, "waitForDone", None)
+        if callable(wait_fn):
+            return bool(wait_fn(timeout_ms))
+        return True
 
     def _set_state(self, state: TransactionState) -> None:
         if state == self._state:

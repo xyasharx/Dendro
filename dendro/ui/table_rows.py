@@ -17,8 +17,12 @@ height is only written when it differs from the snapped value, and a snapped
 view reports a zero remainder, so the next pass does nothing.
 """
 
+import weakref
+
 from PyQt6.QtCore import QEvent, QObject
 from PyQt6.QtWidgets import QAbstractItemView
+
+from dendro.core.worker_lifecycle import is_qobject_alive
 
 
 class WholeRowFitter(QObject):
@@ -32,7 +36,7 @@ class WholeRowFitter(QObject):
 
     def __init__(self, view: QAbstractItemView) -> None:
         super().__init__(view)
-        self._view = view
+        self._view_ref = weakref.ref(view)
         self._fitting = False
         self._pending_refit = False
         self._floor = 0
@@ -40,34 +44,69 @@ class WholeRowFitter(QObject):
         self._default_max_height = view.maximumHeight()
         self._capped = False
         self._floor_applied = False
-        self._parent = view.parentWidget()
-        if self._parent is not None:
-            self._parent.installEventFilter(self)
-        self._viewport = view.viewport()
-        if self._viewport is not None:
-            self._viewport.installEventFilter(self)
+        parent = view.parentWidget()
+        self._parent_ref: weakref.ref[object] | None = (
+            weakref.ref(parent) if parent is not None else None
+        )
+        if parent is not None:
+            parent.installEventFilter(self)
+        viewport = view.viewport()
+        self._viewport_ref: weakref.ref[object] | None = (
+            weakref.ref(viewport) if viewport is not None else None
+        )
+        if viewport is not None:
+            viewport.installEventFilter(self)
+
+    def _view(self) -> QAbstractItemView | None:
+        view = self._view_ref()
+        return view if is_qobject_alive(view) else None
+
+    def _parent(self) -> object | None:
+        ref = self._parent_ref
+        if ref is None:
+            return None
+        parent = ref()
+        return parent if is_qobject_alive(parent) else None
+
+    def _viewport(self) -> object | None:
+        ref = self._viewport_ref
+        if ref is None:
+            return None
+        viewport = ref()
+        return viewport if is_qobject_alive(viewport) else None
 
     def _release_height_cap(self) -> None:
+        view = self._view()
+        if view is None:
+            return
         if self._capped:
             self._capped = False
-            self._view.setMaximumHeight(self._default_max_height)
+            view.setMaximumHeight(self._default_max_height)
 
     def release_cap(self) -> None:
         """Allow the view to reclaim vertical space when sibling widgets hide."""
         self._release_height_cap()
 
     def _release_height_floor(self) -> None:
+        view = self._view()
+        if view is None:
+            return
         if self._floor_applied:
             self._floor_applied = False
             self._floor = self._default_min_height
-            self._view.setMinimumHeight(self._default_min_height)
+            view.setMinimumHeight(self._default_min_height)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         event_type = event.type()
-        if watched is self._parent and event_type == QEvent.Type.Resize:
+        view = self._view()
+        if view is None:
+            return False
+        parent = self._parent()
+        if watched is parent and event_type == QEvent.Type.Resize:
             self._release_height_cap()
             return False
-        if watched is self._viewport and event_type == QEvent.Type.Resize:
+        viewport = self._viewport()
+        if watched is viewport and event_type == QEvent.Type.Resize:
             # Run after QAbstractScrollArea::resizeEvent lays out the viewport,
             # otherwise view.height() reflects the new size while viewport().height()
             # still holds the previous one and chrome absorbs the delta.
@@ -76,34 +115,40 @@ class WholeRowFitter(QObject):
             else:
                 self.fit()
             return False
-        if watched is self._view:
+        if watched is view:
             if event_type == QEvent.Type.ParentAboutToChange:
-                if self._parent is not None:
-                    self._parent.removeEventFilter(self)
-                    self._parent = None
+                if parent is not None:
+                    parent.removeEventFilter(self)
+                self._parent_ref = None
             elif event_type == QEvent.Type.ParentChange:
-                new_parent = self._view.parentWidget()
-                if new_parent is not self._parent:
-                    if self._parent is not None:
-                        self._parent.removeEventFilter(self)
-                    self._parent = new_parent
-                    if self._parent is not None:
-                        self._parent.installEventFilter(self)
+                new_parent = view.parentWidget()
+                if new_parent is not parent:
+                    if parent is not None:
+                        parent.removeEventFilter(self)
+                    self._parent_ref = (
+                        weakref.ref(new_parent) if new_parent is not None else None
+                    )
+                    if new_parent is not None:
+                        new_parent.installEventFilter(self)
             elif event_type == QEvent.Type.Show:
-                current_viewport = self._view.viewport()
-                if current_viewport is not self._viewport:
-                    if self._viewport is not None:
-                        self._viewport.removeEventFilter(self)
-                    self._viewport = current_viewport
-                    if self._viewport is not None:
-                        self._viewport.installEventFilter(self)
+                current_viewport = view.viewport()
+                if current_viewport is not viewport:
+                    if viewport is not None:
+                        viewport.removeEventFilter(self)
+                    self._viewport_ref = (
+                        weakref.ref(current_viewport)
+                        if current_viewport is not None
+                        else None
+                    )
+                    if current_viewport is not None:
+                        current_viewport.installEventFilter(self)
                 self.fit()
         return False
 
     def fit(self) -> None:
         """Shrink the view to a whole number of rows without locking min height."""
-        view = self._view
-        if self._fitting:
+        view = self._view()
+        if view is None or self._fitting:
             return
         # An empty table has no partial row to fix, and shrinking it would only
         # open a gap below its frame.

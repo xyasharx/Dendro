@@ -313,6 +313,7 @@ def main() -> int:
         return 1
 
     try:
+        from dendro.core.worker_lifecycle import WeakBoundSlot
         from dendro.ui.main_window import MainWindow
     except ImportError as exc:
         print(_application_dependency_error_message(exc), file=sys.stderr)
@@ -399,7 +400,14 @@ def main() -> int:
 
     # Post local RPM opener to the event queue immediately after initial window map (0ms)
     if rpm_file and rpm_file.endswith(".rpm") and os.path.isfile(rpm_file):
-        QTimer.singleShot(0, lambda path=rpm_file: window.open_local_rpm(path))
+        rpm_timer = QTimer(window)
+        rpm_timer.setSingleShot(True)
+        rpm_timer.setInterval(0)
+        rpm_timer.timeout.connect(
+            WeakBoundSlot(window, window.open_local_rpm, rpm_file)
+        )
+        window._startup_rpm_timer = rpm_timer
+        rpm_timer.start()
 
     return app.exec()
 

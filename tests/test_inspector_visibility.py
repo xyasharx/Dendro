@@ -965,6 +965,8 @@ def test_inspector_sections_share_exact_width_and_full_tab_bar(qtbot) -> None:
     app = QApplication.instance()
     previous_font = QFont(app.font())
     previous_stylesheet = app.styleSheet()
+    if previous_stylesheet:
+        app.setStyleSheet("")
     previous_style = app.style().objectName()
     app.setFont(QFont("DejaVu Sans", 9))
     app.setStyleSheet(get_theme_stylesheet("dark"))

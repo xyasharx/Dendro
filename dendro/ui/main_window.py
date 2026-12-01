@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import weakref
 
 from PyQt6.QtCore import (
     QEvent,
@@ -20,6 +21,7 @@ from PyQt6.QtCore import (
     Qt,
     QThreadPool,
     QTimer,
+    pyqtSlot,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -151,6 +153,13 @@ from dendro.core.taxonomy import (
     sidebar_category_ids,
 )
 from dendro.core.transaction_controller import DnfTransactionController
+from dendro.core.worker_lifecycle import (
+    WeakBoundSlot,
+    WorkerScope,
+    connect_scoped_signal,
+    is_qobject_alive,
+    start_scoped_worker,
+)
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
 from dendro.ui.downgrade_dialog import DowngradePackageDialog
@@ -240,8 +249,10 @@ class MainWindow(
         else:
             fit_size_to_available_geometry(self, 1280, 800)
 
-        self.thread_pool = QThreadPool.globalInstance()
+        self.thread_pool = QThreadPool()
         self.thread_pool.setMaxThreadCount(16)
+        self._worker_scope = WorkerScope(self, thread_pool=self.thread_pool)
+        self._is_closing = False
 
         # Background worker tracking
         self.current_query_worker: PackageQueryWorker | None = None
@@ -304,6 +315,18 @@ class MainWindow(
         self._background_update_timer.setSingleShot(False)
         self._background_update_timer.timeout.connect(
             self._on_scheduled_update_timer_tick
+        )
+        self._fit_screen_timer = QTimer(self)
+        self._fit_screen_timer.setSingleShot(True)
+        self._fit_screen_timer.setInterval(0)
+        self._fit_screen_timer.timeout.connect(
+            WeakBoundSlot(self, lambda owner: owner._fit_to_screen(), pass_owner=True)
+        )
+        self._close_defer_timer = QTimer(self)
+        self._close_defer_timer.setSingleShot(True)
+        self._close_defer_timer.setInterval(0)
+        self._close_defer_timer.timeout.connect(
+            WeakBoundSlot(self, lambda owner: owner.close(), pass_owner=True)
         )
         self._network_monitor: MeteredNetworkMonitor | None = None
 
@@ -448,10 +471,25 @@ class MainWindow(
 
         # One serialized DNF5-daemon lifecycle.  It is intentionally not a
         # command queue: a resolved session capability is the only thing that
-        # can proceed to execution.
+        # can proceed to execution.  Hold weak callbacks back to MainWindow so
+        # background runners and D-Bus proxies never anchor closed windows.
+        self_ref = weakref.ref(self)
+
+        def _detect_host_env() -> HostEnvironment:
+            owner = self_ref()
+            if owner is None or not is_qobject_alive(owner):
+                return _window_host_environment(None)
+            return _window_host_environment(owner)
+
+        def _prompt_repo_key(prompt) -> bool:
+            owner = self_ref()
+            if owner is None or not is_qobject_alive(owner):
+                return False
+            return bool(owner._ask_about_repository_key(prompt))
+
         self.dnf_client = Dnf5DaemonClient(
-            environment_detector=lambda: _window_host_environment(self),
-            key_import_prompt=self._ask_about_repository_key,
+            environment_detector=_detect_host_env,
+            key_import_prompt=_prompt_repo_key,
         )
         self.host_operation_gate = HostOperationGate()
         self.transaction_controller = DnfTransactionController(
@@ -483,7 +521,7 @@ class MainWindow(
         )
 
         self.repository_deletion_runner = RepositoryDeletionRunner(
-            environment_detector=lambda: _window_host_environment(self),
+            environment_detector=_detect_host_env,
             host_operation_gate=self.host_operation_gate,
             parent=self,
         )
@@ -494,7 +532,7 @@ class MainWindow(
             self._on_repository_deletion_finished
         )
         self.repository_addition_runner = RepositoryAdditionRunner(
-            environment_detector=lambda: _window_host_environment(self),
+            environment_detector=_detect_host_env,
             host_operation_gate=self.host_operation_gate,
             thread_pool=self.thread_pool,
             parent=self,
@@ -519,25 +557,19 @@ class MainWindow(
         self.batch_install_btn = QPushButton(tr("Queue Install"))
         self.batch_install_btn.setObjectName("ApplyButton")
         self.batch_install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.batch_install_btn.clicked.connect(
-            lambda: self._batch_queue_packages(PackageState.QUEUED_INSTALL)
-        )
+        self.batch_install_btn.clicked.connect(self._on_batch_install_clicked)
         batch_layout.addWidget(self.batch_install_btn)
 
         self.batch_upgrade_btn = QPushButton(tr("Queue Upgrade"))
         self.batch_upgrade_btn.setObjectName("UpdatesIndicatorBtn")
         self.batch_upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.batch_upgrade_btn.clicked.connect(
-            lambda: self._batch_queue_packages(PackageState.QUEUED_UPGRADE)
-        )
+        self.batch_upgrade_btn.clicked.connect(self._on_batch_upgrade_clicked)
         batch_layout.addWidget(self.batch_upgrade_btn)
 
         self.batch_remove_btn = QPushButton(tr("Queue Remove"))
         self.batch_remove_btn.setObjectName("HeaderDangerBtn")
         self.batch_remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.batch_remove_btn.clicked.connect(
-            lambda: self._batch_queue_packages(PackageState.QUEUED_REMOVE)
-        )
+        self.batch_remove_btn.clicked.connect(self._on_batch_remove_clicked)
         batch_layout.addWidget(self.batch_remove_btn)
 
         self.batch_unqueue_btn = QPushButton(tr("Clear Queue"))
@@ -679,17 +711,41 @@ class MainWindow(
             if col_idx == 0:
                 act.setEnabled(False)
             act.toggled.connect(
-                lambda checked, idx=col_idx: header.setSectionHidden(idx, not checked)
+                WeakBoundSlot(
+                    header,
+                    lambda hdr, idx, checked: hdr.setSectionHidden(idx, not checked),
+                    col_idx,
+                    pass_owner=True,
+                )
             )
             menu.addAction(act)
 
-        menu.exec(header.mapToGlobal(pos))
+        try:
+            menu.exec(header.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
+
+    @pyqtSlot()
+    def _on_batch_install_clicked(self) -> None:
+        self._batch_queue_packages(PackageState.QUEUED_INSTALL)
+
+    @pyqtSlot()
+    def _on_batch_upgrade_clicked(self) -> None:
+        self._batch_queue_packages(PackageState.QUEUED_UPGRADE)
+
+    @pyqtSlot()
+    def _on_batch_remove_clicked(self) -> None:
+        self._batch_queue_packages(PackageState.QUEUED_REMOVE)
+
+    @pyqtSlot(str)
+    def _on_restart_command_copied(self, message: str) -> None:
+        self.status_bar.showMessage(message, 6000)
 
     def _setup_shortcuts(self):
         QShortcut(
             QKeySequence("Ctrl+F"),
             self,
-            activated=lambda: self.header.search_input.setFocus(),
+            activated=self.header.search_input.setFocus,
         )
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self._load_packages)
@@ -826,9 +882,7 @@ class MainWindow(
         self.restart_banner.reboot_requested.connect(
             self._on_post_update_reboot_requested
         )
-        self.restart_banner.command_copied.connect(
-            lambda message: self.status_bar.showMessage(message, 6000)
-        )
+        self.restart_banner.command_copied.connect(self._on_restart_command_copied)
         self.restart_banner.dismissed.connect(self._on_restart_banner_dismissed)
 
     def _on_inspector_metadata_expanded_changed(self, expanded: bool) -> None:
@@ -1104,21 +1158,33 @@ class MainWindow(
         # a newer reload with a stale result.
         worker = PackageQueryWorker(category="all", search_query="")
         self.current_query_worker = worker
-        worker.signals.packages_loaded.connect(
-            lambda packages, source=worker: self._on_packages_loaded(source, packages)
+        connect_scoped_signal(
+            self,
+            worker.signals.packages_loaded,
+            getattr(self, "_on_packages_loaded", None)
+            or MainWindow._on_packages_loaded.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
-        worker.signals.status_update.connect(
-            lambda message, source=worker: self._show_status_for_current_worker(
-                "current_query_worker", source, message
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.status_update,
+            getattr(self, "_show_status_for_current_worker", None)
+            or MainWindow._show_status_for_current_worker.__get__(self, type(self)),
+            "current_query_worker",
+            worker,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, source=worker: self._on_package_query_error(
-                source, package, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            getattr(self, "_on_package_query_error", None)
+            or MainWindow._on_package_query_error.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is self.current_query_worker:
                 self.current_query_worker = None
@@ -1141,25 +1207,35 @@ class MainWindow(
         if environment.supports_dnf_cli_queries:
             userinstalled_worker = UserInstalledQueryWorker()
             self.current_userinstalled_worker = userinstalled_worker
-            userinstalled_worker.signals.userinstalled_loaded.connect(
-                lambda user_pkgs, source=userinstalled_worker: (
-                    self._on_userinstalled_loaded(source, user_pkgs)
-                )
+            connect_scoped_signal(
+                self,
+                userinstalled_worker.signals.userinstalled_loaded,
+                getattr(self, "_on_userinstalled_loaded", None)
+                or MainWindow._on_userinstalled_loaded.__get__(self, type(self)),
+                userinstalled_worker,
+                worker=userinstalled_worker,
             )
-            userinstalled_worker.signals.status_update.connect(
-                lambda message, source=userinstalled_worker: (
-                    self._show_status_for_current_worker(
-                        "current_userinstalled_worker", source, message
-                    )
-                )
+            connect_scoped_signal(
+                self,
+                userinstalled_worker.signals.status_update,
+                getattr(self, "_show_status_for_current_worker", None)
+                or MainWindow._show_status_for_current_worker.__get__(self, type(self)),
+                "current_userinstalled_worker",
+                userinstalled_worker,
+                worker=userinstalled_worker,
             )
-            userinstalled_worker.signals.error_occurred.connect(
-                lambda package, detail, source=userinstalled_worker: (
-                    self._on_userinstalled_query_error(source, package, detail)
-                )
+            connect_scoped_signal(
+                self,
+                userinstalled_worker.signals.error_occurred,
+                getattr(self, "_on_userinstalled_query_error", None)
+                or MainWindow._on_userinstalled_query_error.__get__(self, type(self)),
+                userinstalled_worker,
+                worker=userinstalled_worker,
             )
             try:
-                self.thread_pool.start(userinstalled_worker)
+                start_scoped_worker(
+                    self, self.thread_pool, userinstalled_worker, raise_on_error=True
+                )
             except Exception as error:
                 if userinstalled_worker is self.current_userinstalled_worker:
                     self.current_userinstalled_worker = None
@@ -1173,25 +1249,35 @@ class MainWindow(
         if environment.supports_orphan_detection:
             orphan_worker = OrphanQueryWorker()
             self.current_orphan_worker = orphan_worker
-            orphan_worker.signals.orphans_loaded.connect(
-                lambda orphans, source=orphan_worker: self._on_orphans_loaded(
-                    source, orphans
-                )
+            connect_scoped_signal(
+                self,
+                orphan_worker.signals.orphans_loaded,
+                getattr(self, "_on_orphans_loaded", None)
+                or MainWindow._on_orphans_loaded.__get__(self, type(self)),
+                orphan_worker,
+                worker=orphan_worker,
             )
-            orphan_worker.signals.status_update.connect(
-                lambda message, source=orphan_worker: (
-                    self._show_status_for_current_worker(
-                        "current_orphan_worker", source, message
-                    )
-                )
+            connect_scoped_signal(
+                self,
+                orphan_worker.signals.status_update,
+                getattr(self, "_show_status_for_current_worker", None)
+                or MainWindow._show_status_for_current_worker.__get__(self, type(self)),
+                "current_orphan_worker",
+                orphan_worker,
+                worker=orphan_worker,
             )
-            orphan_worker.signals.error_occurred.connect(
-                lambda package, detail, source=orphan_worker: (
-                    self._on_orphan_query_error(source, package, detail)
-                )
+            connect_scoped_signal(
+                self,
+                orphan_worker.signals.error_occurred,
+                getattr(self, "_on_orphan_query_error", None)
+                or MainWindow._on_orphan_query_error.__get__(self, type(self)),
+                orphan_worker,
+                worker=orphan_worker,
             )
             try:
-                self.thread_pool.start(orphan_worker)
+                start_scoped_worker(
+                    self, self.thread_pool, orphan_worker, raise_on_error=True
+                )
             except Exception as error:
                 if orphan_worker is self.current_orphan_worker:
                     self.current_orphan_worker = None
@@ -1212,23 +1298,33 @@ class MainWindow(
             self.current_rpmostree_worker.cancel()
         worker = RpmOstreeStatusWorker()
         self.current_rpmostree_worker = worker
-        worker.signals.status_update.connect(
-            lambda message, source=worker: self._show_status_for_current_worker(
-                "current_rpmostree_worker", source, message
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.status_update,
+            getattr(self, "_show_status_for_current_worker", None)
+            or MainWindow._show_status_for_current_worker.__get__(self, type(self)),
+            "current_rpmostree_worker",
+            worker,
+            worker=worker,
         )
-        worker.signals.loaded.connect(
-            lambda status, source=worker: self._on_rpmostree_status_loaded(
-                source, status
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            getattr(self, "_on_rpmostree_status_loaded", None)
+            or MainWindow._on_rpmostree_status_loaded.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda detail, source=worker: self._on_rpmostree_status_failed(
-                source, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            getattr(self, "_on_rpmostree_status_failed", None)
+            or MainWindow._on_rpmostree_status_failed.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is self.current_rpmostree_worker:
                 self.current_rpmostree_worker = None
@@ -1461,25 +1557,35 @@ class MainWindow(
         request_serial = self._update_request_serial
         worker = SystemUpdatesCheckWorker(force_refresh=force_refresh)
         self.current_updates_worker = worker
-        worker.signals.status_update.connect(
-            lambda message, source=worker, serial=request_serial: (
-                self._on_update_check_status(source, serial, message)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.status_update,
+            getattr(self, "_on_update_check_status", None)
+            or MainWindow._on_update_check_status.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda _package, detail, source=worker, serial=request_serial: (
-                self._on_update_check_failed(source, serial, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            MainWindow._on_update_check_worker_error.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.system_updates_loaded.connect(
-            lambda updates, source=worker, serial=request_serial, show_notification=notify, explicit=user_initiated: (
-                self._on_updates_loaded(
-                    source, serial, updates, show_notification, explicit
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.system_updates_loaded,
+            MainWindow._on_updates_worker_loaded.__get__(self, type(self)),
+            worker,
+            request_serial,
+            notify,
+            user_initiated,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if (
                 request_serial == self._update_request_serial
@@ -1492,6 +1598,27 @@ class MainWindow(
                     ),
                     8000,
                 )
+
+    def _on_update_check_worker_error(
+        self,
+        worker: SystemUpdatesCheckWorker,
+        request_serial: int,
+        _package: str,
+        detail: str,
+    ) -> None:
+        self._on_update_check_failed(worker, request_serial, detail)
+
+    def _on_updates_worker_loaded(
+        self,
+        worker: SystemUpdatesCheckWorker,
+        request_serial: int,
+        show_notification: bool,
+        explicit: bool,
+        updates: list[AvailableUpdateInfo],
+    ) -> None:
+        self._on_updates_loaded(
+            worker, request_serial, updates, show_notification, explicit
+        )
 
     def _on_update_check_status(
         self, worker: SystemUpdatesCheckWorker, request_serial: int, message: str
@@ -1629,18 +1756,26 @@ class MainWindow(
 
         worker = OfflineStatusQueryWorker()
         self.current_offline_status_worker = worker
-        worker.signals.loaded.connect(
-            lambda status, reboot_cap, source=worker, serial=request_serial: (
-                self._on_offline_status_loaded(source, serial, status, reboot_cap)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            getattr(self, "_on_offline_status_loaded", None)
+            or MainWindow._on_offline_status_loaded.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda title, detail, source=worker, serial=request_serial: (
-                self._on_offline_status_failed(source, serial, title, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            getattr(self, "_on_offline_status_failed", None)
+            or MainWindow._on_offline_status_failed.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if (
                 request_serial == self._offline_status_request_serial
@@ -1945,23 +2080,30 @@ class MainWindow(
 
         worker = FileOwnerLookupWorker(clean_path)
         self.current_file_owner_worker = worker
-        worker.signals.resolved.connect(
-            lambda path, owner, source=worker, serial=request_serial, source_query=query: (
-                self._on_file_owner_lookup_resolved(
-                    source, serial, source_query, path, owner
-                )
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.resolved,
+            getattr(self, "_on_file_owner_lookup_resolved", None)
+            or MainWindow._on_file_owner_lookup_resolved.__get__(self, type(self)),
+            worker,
+            request_serial,
+            query,
+            worker=worker,
         )
-        worker.signals.failed.connect(
-            lambda path, detail, source=worker, serial=request_serial: (
-                self._on_file_owner_lookup_failed(source, serial, path, detail)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            getattr(self, "_on_file_owner_lookup_failed", None)
+            or MainWindow._on_file_owner_lookup_failed.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
         self.status_bar.showMessage(
             tr("Looking up the RPM owner of '{path}'…").format(path=clean_path)
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if worker is self.current_file_owner_worker:
                 self.current_file_owner_worker = None
@@ -2091,18 +2233,24 @@ class MainWindow(
 
         worker = RemotePackageSearchWorker(query=clean)
         self.current_remote_search_worker = worker
-        worker.signals.remote_search_finished.connect(
-            lambda query, packages, source=worker: self._on_remote_search_finished(
-                source, query, packages
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.remote_search_finished,
+            getattr(self, "_on_remote_search_finished", None)
+            or MainWindow._on_remote_search_finished.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
-        worker.signals.error_occurred.connect(
-            lambda package, detail, source=worker: self._on_remote_search_failed(
-                source, package, detail
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            getattr(self, "_on_remote_search_failed", None)
+            or MainWindow._on_remote_search_failed.__get__(self, type(self)),
+            worker,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_remote_search_failed(
                 worker,
@@ -2272,13 +2420,17 @@ class MainWindow(
             ),
         )
         self.current_restart_impact_worker = worker
-        worker.signals.completed.connect(
-            lambda report, source=worker, serial=request_serial: (
-                self._on_restart_impact_ready(source, serial, report)
-            )
+        connect_scoped_signal(
+            self,
+            worker.signals.completed,
+            getattr(self, "_on_restart_impact_ready", None)
+            or MainWindow._on_restart_impact_ready.__get__(self, type(self)),
+            worker,
+            request_serial,
+            worker=worker,
         )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if (
                 request_serial == self._restart_impact_request_serial
@@ -2332,7 +2484,10 @@ class MainWindow(
         dlg.metered_network_policy_changed.connect(self._on_metered_policy_changed)
         dlg.tray_notifications_toggled.connect(self._on_tray_notifications_toggled)
         dlg.export_manifest_requested.connect(self._open_manifest_export_dialog)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_manifest_export_dialog(self) -> None:
         """Open the reproducible JSON / TOML / Kickstart manifest export dialog."""
@@ -2343,7 +2498,10 @@ class MainWindow(
             thread_pool=self.thread_pool,
             parent=self,
         )
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _apply_language_choice(self, preference: str) -> None:
         """Switch languages live and repaint the window in the new locale.
@@ -2788,7 +2946,13 @@ class MainWindow(
                     )
                     act_install.setIcon(QIcon.fromTheme("list-add"))
                     act_install.triggered.connect(
-                        lambda: self._batch_queue_packages(PackageState.QUEUED_INSTALL)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, _checked=False: owner._batch_queue_packages(
+                                PackageState.QUEUED_INSTALL
+                            ),
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(act_install)
                 if upgradable > 0:
@@ -2800,7 +2964,13 @@ class MainWindow(
                     )
                     act_upgrade.setIcon(QIcon.fromTheme("system-software-update"))
                     act_upgrade.triggered.connect(
-                        lambda: self._batch_queue_packages(PackageState.QUEUED_UPGRADE)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, _checked=False: owner._batch_queue_packages(
+                                PackageState.QUEUED_UPGRADE
+                            ),
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(act_upgrade)
                 if removable > 0:
@@ -2812,7 +2982,13 @@ class MainWindow(
                     )
                     act_remove.setIcon(QIcon.fromTheme("list-remove"))
                     act_remove.triggered.connect(
-                        lambda: self._batch_queue_packages(PackageState.QUEUED_REMOVE)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, _checked=False: owner._batch_queue_packages(
+                                PackageState.QUEUED_REMOVE
+                            ),
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(act_remove)
                 if queued > 0:
@@ -2836,7 +3012,10 @@ class MainWindow(
             act_copy_many.setIcon(QIcon.fromTheme("edit-copy"))
             act_copy_many.triggered.connect(self._batch_copy_names)
             menu.addAction(act_copy_many)
-            menu.exec(self.tree_view.viewport().mapToGlobal(position))
+            try:
+                menu.exec(self.tree_view.viewport().mapToGlobal(position))
+            finally:
+                menu.deleteLater()
             return
 
         if not item.is_dependency:
@@ -2857,42 +3036,84 @@ class MainWindow(
                         up_act = QAction(up_text, self)
                         up_act.setIcon(QIcon.fromTheme("system-software-update"))
                         up_act.triggered.connect(
-                            lambda: self.tree_model.toggle_queue_state(source_index)
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, idx, _checked=False: (
+                                    owner.tree_model.toggle_queue_state(idx)
+                                ),
+                                source_index,
+                                pass_owner=True,
+                            )
                         )
                         menu.addAction(up_act)
 
                     reinstall_act = QAction(tr("Queue Reinstall"), self)
                     reinstall_act.setIcon(theme_icon("view-refresh", "system-run"))
                     reinstall_act.triggered.connect(
-                        lambda: self._queue_package_reinstall(source_index)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner._queue_package_reinstall(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(reinstall_act)
 
                     downgrade_act = QAction(tr("Downgrade…"), self)
                     downgrade_act.setIcon(theme_icon("go-down", "view-refresh"))
                     downgrade_act.triggered.connect(
-                        lambda: self._open_downgrade_dialog(source_index)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner._open_downgrade_dialog(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(downgrade_act)
 
                     sync_act = QAction(tr("Sync to Repo Version"), self)
                     sync_act.setIcon(theme_icon("emblem-synchronizing", "view-refresh"))
                     sync_act.triggered.connect(
-                        lambda: self._sync_package_to_repo_version(source_index)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner._sync_package_to_repo_version(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(sync_act)
 
                     rm_act = QAction(tr("Queue Removal"), self)
                     rm_act.setIcon(QIcon.fromTheme("list-remove"))
                     rm_act.triggered.connect(
-                        lambda: self._force_queue_removal(source_index)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner._force_queue_removal(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(rm_act)
                 else:
                     in_act = QAction(tr("Queue Installation"), self)
                     in_act.setIcon(QIcon.fromTheme("list-add"))
                     in_act.triggered.connect(
-                        lambda: self.tree_model.toggle_queue_state(source_index)
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner.tree_model.toggle_queue_state(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
                     )
                     menu.addAction(in_act)
                 menu.addSeparator()
@@ -2902,7 +3123,14 @@ class MainWindow(
                 cancel_act = QAction(tr("Remove from Queue"), self)
                 cancel_act.setIcon(QIcon.fromTheme("edit-undo"))
                 cancel_act.triggered.connect(
-                    lambda: self.tree_model.toggle_queue_state(source_index)
+                    WeakBoundSlot(
+                        self,
+                        lambda owner, idx, _checked=False: (
+                            owner.tree_model.toggle_queue_state(idx)
+                        ),
+                        source_index,
+                        pass_owner=True,
+                    )
                 )
                 menu.addAction(cancel_act)
                 menu.addSeparator()
@@ -2913,8 +3141,13 @@ class MainWindow(
                 )
                 rev_deps_act.setIcon(theme_icon("system-search", "edit-find"))
                 rev_deps_act.triggered.connect(
-                    lambda package=item.payload: self._on_fetch_reverse_deps_requested(
-                        package
+                    WeakBoundSlot(
+                        self,
+                        lambda owner, pkg, _checked=False: (
+                            owner._on_fetch_reverse_deps_requested(pkg)
+                        ),
+                        item.payload,
+                        pass_owner=True,
                     )
                 )
                 menu.addAction(rev_deps_act)
@@ -2927,8 +3160,13 @@ class MainWindow(
                 verify_act = QAction(verify_label, self)
                 verify_act.setIcon(theme_icon("security-high", "system-run"))
                 verify_act.triggered.connect(
-                    lambda package=item.payload: (
-                        self._on_verify_package_files_requested(package)
+                    WeakBoundSlot(
+                        self,
+                        lambda owner, pkg, _checked=False: (
+                            owner._on_verify_package_files_requested(pkg)
+                        ),
+                        item.payload,
+                        pass_owner=True,
                     )
                 )
                 menu.addAction(verify_act)
@@ -2936,14 +3174,28 @@ class MainWindow(
             copy_chain_act = QAction(tr("Copy Dependency Chain"), self)
             copy_chain_act.setIcon(theme_icon("view-list-tree", "edit-copy"))
             copy_chain_act.triggered.connect(
-                lambda: self._copy_dependency_chain(source_index)
+                WeakBoundSlot(
+                    self,
+                    lambda owner, idx, _checked=False: owner._copy_dependency_chain(
+                        idx
+                    ),
+                    source_index,
+                    pass_owner=True,
+                )
             )
             menu.addAction(copy_chain_act)
 
             expand_subtree_act = QAction(tr("Expand Full Dependency Tree"), self)
             expand_subtree_act.setIcon(theme_icon("view-list-tree", "go-down"))
             expand_subtree_act.triggered.connect(
-                lambda: self._expand_dependency_subtree(source_index, max_depth=4)
+                WeakBoundSlot(
+                    self,
+                    lambda owner, idx, _checked=False: owner._expand_dependency_subtree(
+                        idx, max_depth=4
+                    ),
+                    source_index,
+                    pass_owner=True,
+                )
             )
             menu.addAction(expand_subtree_act)
 
@@ -2951,10 +3203,20 @@ class MainWindow(
 
         copy_name_act = QAction(tr("Copy Package Name"), self)
         copy_name_act.setIcon(QIcon.fromTheme("edit-copy"))
-        copy_name_act.triggered.connect(lambda: self._copy_to_clipboard(item.name))
+        copy_name_act.triggered.connect(
+            WeakBoundSlot(
+                self,
+                lambda owner, name, _checked=False: owner._copy_to_clipboard(name),
+                item.name,
+                pass_owner=True,
+            )
+        )
         menu.addAction(copy_name_act)
 
-        menu.exec(self.tree_view.viewport().mapToGlobal(position))
+        try:
+            menu.exec(self.tree_view.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
 
     def _queue_package_reinstall(self, source_index: QModelIndex) -> None:
         environment = _window_host_environment(self)
@@ -3013,27 +3275,26 @@ class MainWindow(
         )
         self.current_package_versions_worker = worker
 
-        def _on_loaded(pkg_name: str, versions: object) -> None:
-            if (
-                request_serial != self._package_versions_request_serial
-                or pkg_name != package.name
-                or not isinstance(versions, PackageRepoVersions)
-            ):
-                return
-            dialog.set_versions(versions)
-
-        def _on_failed(pkg_name: str, detail: str) -> None:
-            if (
-                request_serial != self._package_versions_request_serial
-                or pkg_name != package.name
-            ):
-                return
-            dialog.set_error(detail)
-
-        worker.signals.loaded.connect(_on_loaded)
-        worker.signals.failed.connect(_on_failed)
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            MainWindow._on_downgrade_versions_loaded.__get__(self, type(self)),
+            dialog,
+            request_serial,
+            package.name,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            MainWindow._on_downgrade_versions_failed.__get__(self, type(self)),
+            dialog,
+            request_serial,
+            package.name,
+            worker=worker,
+        )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if request_serial == self._package_versions_request_serial:
                 self._package_versions_request_serial += 1
@@ -3041,16 +3302,21 @@ class MainWindow(
                 self.current_package_versions_worker = None
             dialog.set_error(f"{type(error).__name__}: {error}")
 
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if request_serial == self._package_versions_request_serial:
-            self._package_versions_request_serial += 1
-        worker.cancel()
-        if self.current_package_versions_worker is worker:
-            self.current_package_versions_worker = None
+        chosen = None
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if accepted:
+                chosen = dialog.selected_record()
+        finally:
+            if request_serial == self._package_versions_request_serial:
+                self._package_versions_request_serial += 1
+            worker.cancel()
+            if self.current_package_versions_worker is worker:
+                self.current_package_versions_worker = None
+            delete_fn = getattr(dialog, "deleteLater", None)
+            if callable(delete_fn):
+                delete_fn()
 
-        if not accepted:
-            return
-        chosen = dialog.selected_record()
         if chosen is None:
             return
         fresh_item = self.tree_model.item_for_package(package)
@@ -3069,6 +3335,37 @@ class MainWindow(
                 ),
                 4000,
             )
+
+    def _on_downgrade_versions_loaded(
+        self,
+        dialog: DowngradePackageDialog,
+        request_serial: int,
+        expected_name: str,
+        pkg_name: str,
+        versions: object,
+    ) -> None:
+        if (
+            request_serial != self._package_versions_request_serial
+            or pkg_name != expected_name
+            or not isinstance(versions, PackageRepoVersions)
+        ):
+            return
+        dialog.set_versions(versions)
+
+    def _on_downgrade_versions_failed(
+        self,
+        dialog: DowngradePackageDialog,
+        request_serial: int,
+        expected_name: str,
+        pkg_name: str,
+        detail: str,
+    ) -> None:
+        if (
+            request_serial != self._package_versions_request_serial
+            or pkg_name != expected_name
+        ):
+            return
+        dialog.set_error(detail)
 
     def _sync_package_to_repo_version(self, source_index: QModelIndex) -> None:
         environment = _window_host_environment(self)
@@ -3108,68 +3405,98 @@ class MainWindow(
             tr("Checking repository versions for {name}…").format(name=package.name)
         )
 
-        def _on_loaded(pkg_name: str, versions: object) -> None:
-            if (
-                request_serial != self._package_versions_request_serial
-                or pkg_name != package.name
-                or not isinstance(versions, PackageRepoVersions)
-            ):
-                return
-            if self.current_package_versions_worker is worker:
-                self.current_package_versions_worker = None
-            if versions.sync_target is None:
-                self.status_bar.showMessage(
-                    tr("No build of {name} was found in enabled repositories.").format(
-                        name=package.name
-                    ),
-                    5000,
-                )
-                return
-            if not versions.sync_needed:
-                self.status_bar.showMessage(
-                    tr(
-                        "{name} ({version}) already matches the repository version."
-                    ).format(name=package.name, version=package.full_version),
-                    5000,
-                )
-                return
-            fresh_item = self.tree_model.item_for_package(package)
-            if fresh_item is None:
-                return
-            target_index = self.tree_model.createIndex(fresh_item.row(), 0, fresh_item)
-            if self.tree_model.set_package_queue_state(
-                target_index,
-                PackageState.QUEUED_DISTRO_SYNC,
-                target_spec=package.name_arch,
-                target_version=versions.sync_target.evr,
-            ):
-                self.status_bar.showMessage(
-                    tr("Queued {name} to sync to {version}.").format(
-                        name=package.name, version=versions.sync_target.evr
-                    ),
-                    4000,
-                )
-
-        def _on_failed(pkg_name: str, detail: str) -> None:
-            if (
-                request_serial != self._package_versions_request_serial
-                or pkg_name != package.name
-            ):
-                return
-            if self.current_package_versions_worker is worker:
-                self.current_package_versions_worker = None
-            self.status_bar.showMessage(detail, 6000)
-
-        worker.signals.loaded.connect(_on_loaded)
-        worker.signals.failed.connect(_on_failed)
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            MainWindow._on_sync_versions_loaded.__get__(self, type(self)),
+            worker,
+            request_serial,
+            package,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            MainWindow._on_sync_versions_failed.__get__(self, type(self)),
+            worker,
+            request_serial,
+            package.name,
+            worker=worker,
+        )
         try:
-            self.thread_pool.start(worker)
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if request_serial == self._package_versions_request_serial:
                 self._package_versions_request_serial += 1
             if self.current_package_versions_worker is worker:
                 self.current_package_versions_worker = None
             self.status_bar.showMessage(f"{type(error).__name__}: {error}", 6000)
+
+    def _on_sync_versions_loaded(
+        self,
+        worker: object,
+        request_serial: int,
+        package: PackageInfo,
+        pkg_name: str,
+        versions: object,
+    ) -> None:
+        if (
+            request_serial != self._package_versions_request_serial
+            or pkg_name != package.name
+            or not isinstance(versions, PackageRepoVersions)
+        ):
+            return
+        if self.current_package_versions_worker is worker:
+            self.current_package_versions_worker = None
+        if versions.sync_target is None:
+            self.status_bar.showMessage(
+                tr("No build of {name} was found in enabled repositories.").format(
+                    name=package.name
+                ),
+                5000,
+            )
+            return
+        if not versions.sync_needed:
+            self.status_bar.showMessage(
+                tr("{name} ({version}) already matches the repository version.").format(
+                    name=package.name, version=package.full_version
+                ),
+                5000,
+            )
+            return
+        fresh_item = self.tree_model.item_for_package(package)
+        if fresh_item is None:
+            return
+        target_index = self.tree_model.createIndex(fresh_item.row(), 0, fresh_item)
+        if self.tree_model.set_package_queue_state(
+            target_index,
+            PackageState.QUEUED_DISTRO_SYNC,
+            target_spec=package.name_arch,
+            target_version=versions.sync_target.evr,
+        ):
+            self.status_bar.showMessage(
+                tr("Queued {name} to sync to {version}.").format(
+                    name=package.name, version=versions.sync_target.evr
+                ),
+                4000,
+            )
+
+    def _on_sync_versions_failed(
+        self,
+        worker: object,
+        request_serial: int,
+        expected_name: str,
+        pkg_name: str,
+        detail: str,
+    ) -> None:
+        if (
+            request_serial != self._package_versions_request_serial
+            or pkg_name != expected_name
+        ):
+            return
+        if self.current_package_versions_worker is worker:
+            self.current_package_versions_worker = None
+        self.status_bar.showMessage(detail, 6000)
 
     @staticmethod
     def _resolve_window_hook(name: str, default):
@@ -3258,7 +3585,11 @@ class MainWindow(
             and not self.repository_deletion_runner.is_running
         ):
             self._close_after_transaction = False
-            QTimer.singleShot(0, self.close)
+            timer = getattr(self, "_close_defer_timer", None)
+            if isinstance(timer, QTimer) and is_qobject_alive(timer):
+                timer.start()
+            else:
+                QTimer.singleShot(0, WeakBoundSlot(self, self.close))
 
     def _update_responsive_panes(self) -> None:
         """Auto-collapse the sidebar on narrow tiled widths when inspector is open."""
@@ -3398,7 +3729,11 @@ class MainWindow(
         # ``showEvent`` arrives before the frame exists, so the correction is
         # deferred one turn of the event loop, when the compositor has told Qt
         # how much chrome it is drawing around the client area.
-        QTimer.singleShot(0, self._fit_to_screen)
+        timer = getattr(self, "_fit_screen_timer", None)
+        if isinstance(timer, QTimer) and is_qobject_alive(timer):
+            timer.start()
+        else:
+            QTimer.singleShot(0, WeakBoundSlot(self, self._fit_to_screen))
 
     def _fit_to_screen(self) -> None:
         """Apply :func:`fit_to_available_geometry` to this window."""
@@ -3435,9 +3770,24 @@ class MainWindow(
             event.ignore()
             return
 
-        # Pending inspector workers have plain Python callback closures. Invalidate
-        # their callbacks before Qt tears down the widgets they would otherwise use.
+        # Suppress late async deliveries immediately and stop window-owned timers
+        # and coordinator subscriptions before draining worker pools.
+        self._is_closing = True
         self._inspector_generation += 1
+        for timer_attr in (
+            "_background_update_timer",
+            "_fit_screen_timer",
+            "_close_defer_timer",
+            "_startup_rpm_timer",
+        ):
+            timer = getattr(self, timer_attr, None)
+            if isinstance(timer, QTimer) and is_qobject_alive(timer):
+                timer.stop()
+
+        shutdown_theme = getattr(self, "_shutdown_theme_coordinator", None)
+        if callable(shutdown_theme):
+            shutdown_theme()
+
         if getattr(self, "_sidebar_auto_collapsed", False):
             self._sidebar_auto_collapsed = False
             saved_state = getattr(self, "_pre_collapse_splitter_state", None)
@@ -3459,49 +3809,66 @@ class MainWindow(
                 "inspector/metadata_expanded",
                 inspector.is_metadata_expanded(),
             )
-        if self.current_query_worker:
-            self.current_query_worker.cancel()
-        if self.current_orphan_worker:
-            self.current_orphan_worker.cancel()
-        if self.current_userinstalled_worker:
-            self.current_userinstalled_worker.cancel()
-        if self.current_updates_worker:
-            self.current_updates_worker.cancel()
-        if getattr(self, "_background_update_timer", None) is not None:
-            self._background_update_timer.stop()
-        offline_worker = getattr(self, "current_offline_status_worker", None)
-        if offline_worker:
-            offline_worker.cancel()
-        rpmostree_worker = getattr(self, "current_rpmostree_worker", None)
-        if rpmostree_worker:
-            rpmostree_worker.cancel()
-        if self.current_remote_search_worker:
-            self.current_remote_search_worker.cancel()
-        if self.current_file_owner_worker:
-            self.current_file_owner_worker.cancel()
-        if self.current_local_rpm_inspection_worker:
-            self.current_local_rpm_inspection_worker.cancel()
-        versions_worker = getattr(self, "current_package_versions_worker", None)
-        if versions_worker:
-            versions_worker.cancel()
-        releases_worker = getattr(self, "current_fedora_releases_worker", None)
-        if releases_worker:
-            releases_worker.cancel()
-        groups_worker = getattr(self, "current_groups_worker", None)
-        if groups_worker:
-            groups_worker.cancel()
-        group_meta_worker = getattr(self, "current_group_metadata_worker", None)
-        if group_meta_worker:
-            group_meta_worker.cancel()
+
+        for runner_attr in (
+            "transaction_controller",
+            "repository_addition_runner",
+            "repository_deletion_runner",
+        ):
+            runner = getattr(self, runner_attr, None)
+            shutdown_fn = getattr(runner, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+
+        for worker_attr in (
+            "current_query_worker",
+            "current_orphan_worker",
+            "current_userinstalled_worker",
+            "current_updates_worker",
+            "current_offline_status_worker",
+            "current_reboot_worker",
+            "current_rpmostree_worker",
+            "current_remote_search_worker",
+            "current_file_owner_worker",
+            "current_local_rpm_inspection_worker",
+            "current_package_versions_worker",
+            "current_fedora_releases_worker",
+            "current_groups_worker",
+            "current_group_metadata_worker",
+            "current_restart_impact_worker",
+        ):
+            worker = getattr(self, worker_attr, None)
+            if worker is not None:
+                cancel_fn = getattr(worker, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                setattr(self, worker_attr, None)
+
         cancel_gsettings_fallback = getattr(
             self, "_cancel_async_gsettings_fallback", None
         )
         if callable(cancel_gsettings_fallback):
             cancel_gsettings_fallback()
-        # Do not block the GUI thread with a guessed shutdown timeout.  Running
-        # read-only workers own their resources and Qt disconnects their signals
-        # as this window is destroyed.
-        self.thread_pool.clear()
+
+        worker_scope = getattr(self, "_worker_scope", None)
+        if worker_scope is not None:
+            worker_scope.shutdown(wait=True, timeout_ms=2000)
+        else:
+            pool = getattr(self, "thread_pool", None)
+            if pool is not None:
+                clear_fn = getattr(pool, "clear", None)
+                if callable(clear_fn):
+                    clear_fn()
+                wait_fn = getattr(pool, "waitForDone", None)
+                if callable(wait_fn):
+                    wait_fn(2000)
+
+        tray_icon = getattr(self, "tray_icon", None)
+        if tray_icon is not None and is_qobject_alive(tray_icon):
+            hide_fn = getattr(tray_icon, "hide", None)
+            if callable(hide_fn):
+                hide_fn()
+
         dnf_client = getattr(self, "dnf_client", None)
         if dnf_client is not None:
             close_fn = getattr(dnf_client, "close", None)
