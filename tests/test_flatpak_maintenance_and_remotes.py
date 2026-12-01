@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 
 import pytest
@@ -383,3 +384,138 @@ def test_remotes_widget_filters_apps_and_flathub_preset(qtbot) -> None:
     qtbot.addWidget(add_dlg)
     add_dlg._fill_flathub()
     assert add_dlg.values() == ("flathub", fr.FLATHUB_REPO_URL, "user")
+
+
+def test_remote_ls_cached_option_and_cancellable_progress_paths(
+    qtbot, monkeypatch
+) -> None:
+    from dendro.core.flatpak_cancel import CancellableRunner
+    from dendro.core.flatpak_progress import FlatpakProgress
+
+    assert "--cached" not in fr.build_remote_ls_command("flathub", scope="user")
+    assert "--cached" in fr.build_remote_ls_command(
+        "flathub", scope="user", cached=True
+    )
+
+    # Verify UI Cached-only checkbox forwards cached=True to FlatpakRemoteAppsWorker
+    captured_workers: list[object] = []
+
+    class _RecordingWorker(fr.FlatpakRemoteAppsWorker):
+        def __init__(
+            self, request_serial, remote_name, *, scope="system", cached=False
+        ):
+            super().__init__(
+                request_serial,
+                remote_name,
+                scope=scope,
+                cached=cached,
+                loader=lambda: (),
+            )
+            captured_workers.append((request_serial, remote_name, scope, cached))
+
+    dialog = FlatpakInventoryDialog()
+    qtbot.addWidget(dialog)
+    rw = dialog.remotes_widget
+    rw._remotes_serial = 1
+    rw._on_remotes_loaded(1, fr.parse_flatpak_remotes_output(REMOTES_USER, "user"))
+    rw.cached_checkbox.setChecked(True)
+    monkeypatch.setattr(
+        "dendro.ui.flatpak_remotes_widget.FlatpakRemoteAppsWorker", _RecordingWorker
+    )
+    monkeypatch.setattr(
+        rw._worker_scope, "start_worker", lambda *_a, **_k: None, raising=False
+    )
+    monkeypatch.setattr(rw._thread_pool, "start", lambda _w: None)
+    rw._on_load_apps_clicked()
+    assert captured_workers == [(1, "flathub", "user", True)]
+
+    # Verify real CancellableRunner + on_progress wiring in run_flatpak_update_all,
+    # run_flatpak_unused_cleanup, and run_flatpak_install_app (no AttributeError/TypeError).
+    class _FakePipe:
+        def __init__(self, data: bytes) -> None:
+            import os
+
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, data)
+            os.close(w_fd)
+            self._fd = r_fd
+
+        def fileno(self) -> int:
+            return self._fd
+
+    class _FakePopen:
+        def __init__(self, cmd, **_kwargs) -> None:
+            self.cmd = cmd
+            self.returncode = 0
+            if "install" in cmd:
+                out = b"Looking for matches...\nInstalling... 50% 2.0 MB/s\nInstallation complete.\n"
+            elif "update" in cmd:
+                out = b"Looking for updates...\nUpdating... 100% 3.0 MB/s\nUpdates complete.\n"
+            else:
+                out = b""
+            self.stdout = _FakePipe(out)
+            self.stderr = _FakePipe(b"")
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    import os
+
+    real_close = os.close
+    opened_fds: list[int] = []
+
+    class _TrackedPopen(_FakePopen):
+        def __init__(self, cmd, **kwargs) -> None:
+            super().__init__(cmd, **kwargs)
+            opened_fds.extend([self.stdout._fd, self.stderr._fd])
+
+    monkeypatch.setattr(subprocess, "Popen", _TrackedPopen)
+    try:
+        update_snaps: list[FlatpakProgress] = []
+        msg_upd = fm.run_flatpak_update_all(
+            ("user",),
+            gate=None,
+            cancellable=CancellableRunner(),
+            on_progress=update_snaps.append,
+            in_sandbox=lambda: False,
+            binary_present=lambda: True,
+        )
+        assert "user" in msg_upd
+        assert update_snaps and update_snaps[-1].finished_ok is True
+
+        msg_clean = fm.run_flatpak_unused_cleanup(
+            ("user",),
+            gate=None,
+            cancellable=CancellableRunner(),
+            in_sandbox=lambda: False,
+            binary_present=lambda: True,
+        )
+        assert "user" in msg_clean
+
+        install_snaps: list[FlatpakProgress] = []
+        msg_inst = fr.run_flatpak_install_app(
+            "flathub",
+            "org.gnome.Calculator",
+            app_display_name="Calculator",
+            scope="user",
+            gate=None,
+            cancellable=CancellableRunner(),
+            on_progress=install_snaps.append,
+            in_sandbox=lambda: False,
+            binary_present=lambda: True,
+        )
+        assert "Calculator" in msg_inst
+        assert install_snaps and install_snaps[-1].message == "Installation finished."
+    finally:
+        for fd in opened_fds:
+            with contextlib.suppress(OSError):
+                real_close(fd)

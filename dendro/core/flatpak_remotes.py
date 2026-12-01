@@ -43,7 +43,6 @@ from dendro.core.flatpak_inventory import (
 from dendro.core.flatpak_maintenance import VALID_SCOPES, normalize_scope
 from dendro.core.flatpak_progress import (
     FlatpakProgress,
-    ProgressTracker,
     progress_line_handler,
 )
 from dendro.core.flatpak_system_update import (
@@ -333,6 +332,7 @@ def build_remote_ls_command(
     remote_name: str = "",
     *,
     scope: str = "system",
+    cached: bool = False,
 ) -> list[str]:
     norm = normalize_scope(scope)
     cmd = [
@@ -340,8 +340,10 @@ def build_remote_ls_command(
         f"--{norm}",
         "remote-ls",
         "--app",
-        f"--columns={','.join(_REMOTE_LS_COLUMNS)}",
     ]
+    if cached:
+        cmd.append("--cached")
+    cmd.append(f"--columns={','.join(_REMOTE_LS_COLUMNS)}")
     if remote_name.strip():
         cmd.append(validate_remote_name(remote_name))
     return cmd
@@ -498,6 +500,7 @@ def load_flatpak_remote_apps(
     remote_name: str,
     *,
     scope: str = "system",
+    cached: bool = False,
     runner: Runner = subprocess.run,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
@@ -513,7 +516,7 @@ def load_flatpak_remote_apps(
 
     try:
         valid_remote = validate_remote_name(remote_name) if remote_name.strip() else ""
-        cmd = build_remote_ls_command(valid_remote, scope=scope)
+        cmd = build_remote_ls_command(valid_remote, scope=scope, cached=cached)
     except ValueError as error:
         raise FlatpakInventoryError(str(error)) from error
 
@@ -770,9 +773,7 @@ def run_flatpak_install_app(
                     "actions. Update Flatpak first. Nothing was changed."
                 )
         line_handler = (
-            progress_line_handler(ProgressTracker(on_progress))
-            if on_progress is not None
-            else None
+            progress_line_handler(on_progress) if on_progress is not None else None
         )
         if cancellable is not None and runner is subprocess.run:
             cancellable.run_action(
@@ -853,13 +854,14 @@ class FlatpakRemoteAppsWorker(ShutdownSafeRunnable):
         remote_name: str,
         *,
         scope: str = "system",
+        cached: bool = False,
         loader: Callable[[], tuple[FlatpakRemoteApp, ...]] | None = None,
     ):
         super().__init__()
         self.request_serial = request_serial
         self.signals = FlatpakRemoteAppsSignals()
         self._loader = loader or (
-            lambda: load_flatpak_remote_apps(remote_name, scope=scope)
+            lambda: load_flatpak_remote_apps(remote_name, scope=scope, cached=cached)
         )
         self._is_cancelled = threading.Event()
 

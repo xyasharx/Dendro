@@ -101,6 +101,7 @@ def _translated_permission_labels() -> dict[str, str]:
         # Well-known filesystems
         "home": tr("All user files"),
         "host": tr("All system files"),
+        "host-root": tr("All system files (read-only at /run/host/root)"),
         "host-os": tr("All system libraries, executables and static data"),
         "host-etc": tr("All system configurations"),
         "xdg-desktop": tr("Desktop folder"),
@@ -343,6 +344,18 @@ class FlatpakPermissionsWidget(QWidget):
         bus_layout.addLayout(bus_bar)
         self._content_layout.addWidget(self.bus_group)
 
+        # Conditional, USB filter, and generic [Policy ...] entries (Flatpak 1.17+)
+        self.extra_policies_group = QGroupBox(tr("Conditional and Subsystem Policies"))
+        extra_layout = QVBoxLayout(self.extra_policies_group)
+        extra_layout.setSpacing(4)
+        self.extra_policies_display = QLabel("")
+        self.extra_policies_display.setTextFormat(Qt.TextFormat.PlainText)
+        self.extra_policies_display.setWordWrap(True)
+        self.extra_policies_display.setFont(scaled_font(DETAIL_PT_DELTA))
+        extra_layout.addWidget(self.extra_policies_display)
+        self.extra_policies_group.setVisible(False)
+        self._content_layout.addWidget(self.extra_policies_group)
+
         # Dynamic portal permissions
         self.portal_group = QGroupBox(
             tr("Dynamic Portal Permissions (PermissionStore)")
@@ -577,7 +590,9 @@ class FlatpakPermissionsWidget(QWidget):
 
             # D-Bus table
             bus_rows = (
-                (perms.session_bus + perms.system_bus) if perms is not None else ()
+                (perms.session_bus + perms.system_bus + perms.a11y_bus)
+                if perms is not None
+                else ()
             )
             self.bus_table.setRowCount(len(bus_rows))
             for row, rule in enumerate(bus_rows):
@@ -594,6 +609,20 @@ class FlatpakPermissionsWidget(QWidget):
                     if col == 0:
                         it.setData(Qt.ItemDataRole.UserRole, rule)
                     self.bus_table.setItem(row, col, it)
+
+            extra_lines: list[str] = []
+            if perms is not None:
+                extra_lines.extend(perms.conditional_permissions)
+                if perms.usb_enumerable:
+                    extra_lines.append(
+                        f"USB enumerable: {'; '.join(perms.usb_enumerable)}"
+                    )
+                if perms.usb_hidden:
+                    extra_lines.append(f"USB hidden: {'; '.join(perms.usb_hidden)}")
+                for subsys, key, val in perms.generic_policies:
+                    extra_lines.append(f"[Policy {subsys}] {key}={val}")
+            self.extra_policies_display.setText("\n".join(extra_lines))
+            self.extra_policies_group.setVisible(bool(extra_lines))
 
             # Portal table
             portal_rows = perms.portal_permissions if perms is not None else ()
@@ -636,8 +665,14 @@ class FlatpakPermissionsWidget(QWidget):
         self.unset_env_btn.setEnabled(
             interactive and bool(self.env_table.selectedItems())
         )
+        bus_items = self.bus_table.selectedItems()
+        selected_bus_rule = (
+            bus_items[0].data(Qt.ItemDataRole.UserRole) if bus_items else None
+        )
         self.revoke_bus_btn.setEnabled(
-            interactive and bool(self.bus_table.selectedItems())
+            interactive
+            and selected_bus_rule is not None
+            and getattr(selected_bus_rule, "bus", "") in {"session", "system"}
         )
         self.portal_remove_btn.setEnabled(
             interactive and bool(self.portal_table.selectedItems())
@@ -958,6 +993,7 @@ class FlatpakPermissionsWidget(QWidget):
         self.fs_group.setTitle(tr("Filesystem Access"))
         self.env_group.setTitle(tr("Environment Variables"))
         self.bus_group.setTitle(tr("D-Bus Policy (Session & System)"))
+        self.extra_policies_group.setTitle(tr("Conditional and Subsystem Policies"))
         self.portal_group.setTitle(tr("Dynamic Portal Permissions (PermissionStore)"))
         self.env_table.setHorizontalHeaderLabels([tr(h) for h in ENV_HEADERS])
         self.bus_table.setHorizontalHeaderLabels([tr(h) for h in BUS_HEADERS])

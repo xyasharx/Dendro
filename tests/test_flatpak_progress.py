@@ -321,3 +321,64 @@ def test_streamed_run_reports_the_real_update_sequence_in_order():
     assert received[-1].stage == STAGE_COMPLETE
     assert [s.percent for s in received if s.percent is not None][-1] == 100
     assert received[0].stage == STAGE_LOOKING
+
+
+def test_install_uninstall_changes_and_iec_tb_units_are_parsed():
+    install_lines = [
+        "Looking for matches…",
+        " 1.\t   \torg.test.App\tstable\ti\tflathub\t< 1.2\xa0GiB",
+        "Installing…",
+        "Installing… ██████████ 50%  1.2\xa0GiB/s  00:05",
+        "Installation complete.",
+    ]
+    snaps = _feed_all(install_lines)
+    assert snaps[0].stage == STAGE_LOOKING
+    assert snaps[0].message == "Looking for matches…"
+    mid = next(s for s in snaps if s.percent == 50)
+    assert mid.message == "Installing org.test.App (step 1 of 1)"
+    assert mid.speed == "1.2 GiB/s"
+    assert mid.eta == "00:05"
+    assert snaps[-1].stage == STAGE_COMPLETE
+    assert snaps[-1].finished_ok is True
+    assert snaps[-1].message == "Installation finished."
+
+    uninstall_snaps = _feed_all(
+        [
+            "Uninstalling app/org.test.App/x86_64/stable",
+            "Uninstall complete.",
+        ]
+    )
+    assert uninstall_snaps[0].stage == STAGE_UPDATING
+    assert uninstall_snaps[0].message == "Uninstalling org.test.App"
+    assert uninstall_snaps[1].stage == STAGE_COMPLETE
+    assert uninstall_snaps[1].message == "Uninstall finished."
+
+    changes_snaps = _feed_all(["Updating… 20% 2.5 TB/s", "Changes complete."])
+    assert changes_snaps[0].speed == "2.5 TB/s"
+    assert changes_snaps[1].stage == STAGE_COMPLETE
+    assert changes_snaps[1].message == "Changes finished."
+
+
+def test_ignores_authenticator_prose_starting_with_installing():
+    tracker = ProgressTracker()
+    assert tracker.feed("Installing required authenticator for remote") is None
+
+
+def test_runner_run_action_executes_streams_lines_and_resets_handler():
+    from dendro.core.flatpak_progress import progress_line_handler
+
+    runner = CancellableRunner()
+    snaps: list[FlatpakProgress] = []
+    res = runner.run_action(
+        _python("print('Looking for matches…')\nprint('Installation complete.')"),
+        timeout=10,
+        env=None,  # type: ignore[arg-type]
+        action_noun="installing",
+        target_name="Demo",
+        on_line=progress_line_handler(snaps.append),
+    )
+    assert res.returncode == 0
+    assert snaps[0].stage == STAGE_LOOKING
+    assert snaps[-1].stage == STAGE_COMPLETE
+    assert snaps[-1].message == "Installation finished."
+    assert runner._on_line is None
