@@ -44,7 +44,7 @@
 
     <g transform="translate(856, 0)">
       <rect width="76" height="23" rx="4" class="pill"/>
-      <text x="38" y="15" text-anchor="middle" class="code">v2.22.0</text>
+      <text x="38" y="15" text-anchor="middle" class="code">v2.23.0</text>
       <rect x="85" width="103" height="23" rx="4" class="pill"/>
       <text x="136" y="15" text-anchor="middle" class="code">Fedora 43+</text>
       <rect x="197" width="87" height="23" rx="4" class="pill"/>
@@ -239,7 +239,7 @@
       <rect width="216" height="72" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">Verify &amp; OSTree Workers</text>
       <text x="10" y="35" class="card-copy">Deps, files, rpm -V (LC_ALL=C),</text>
-      <text x="10" y="49" class="card-copy">scripts, Gio + QtDBus OSTree</text>
+      <text x="10" y="49" class="card-copy">scripts, jeepney OSTree</text>
       <text x="10" y="64" class="code">ShutdownSafeRunnable / pool</text>
     </g>
 
@@ -417,7 +417,7 @@
     <g transform="translate(238, 29)">
       <rect width="214" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">rpm-ostree status (read-only)</text>
-      <text x="10" y="35" class="card-copy">Unprivileged Gio &amp; QtDBus reads</text>
+      <text x="10" y="35" class="card-copy">Unprivileged jeepney D-Bus reads</text>
       <text x="10" y="49" class="card-copy">for booted, staged &amp; rollback,</text>
       <text x="10" y="63" class="card-copy">layered &amp; overridden deployments</text>
       <text x="10" y="77" class="code-green">org.projectatomic.rpmostree1</text>
