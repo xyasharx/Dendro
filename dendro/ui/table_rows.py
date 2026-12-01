@@ -118,7 +118,7 @@ class WholeRowFitter(QObject):
             else:
                 self.fit()
             return False
-        if watched is view:
+        if watched is view and view is not None:
             if event_type == QEvent.Type.ParentAboutToChange:
                 if parent is not None:
                     parent.removeEventFilter(cast(Any, self))

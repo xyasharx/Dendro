@@ -35,6 +35,16 @@ from dendro.core.process_utils import is_running_in_flatpak
 
 LOGGER = logging.getLogger(__name__)
 
+_COMPS_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    EOFError,
+    ET.ParseError,
+    DefusedXmlException,
+    UnicodeError,
+    ValueError,
+    *_ZSTD_ERROR_TYPES,
+)
+
 
 class FedoraCompsCatalog:
     """Thread-safe, auxiliary index of Fedora Comps group membership."""
@@ -410,15 +420,7 @@ class FedoraCompsCatalog:
                         "Skipping Fedora Comps metadata %s: %s", file_path, reason
                     )
                     reported_unsupported_codecs.add(reason)
-            except (
-                OSError,
-                EOFError,
-                ET.ParseError,
-                DefusedXmlException,
-                UnicodeError,
-                ValueError,
-                *_ZSTD_ERROR_TYPES,
-            ):
+            except _COMPS_XML_PARSE_ERRORS:
                 LOGGER.warning(
                     "Could not parse Fedora Comps metadata %s; skipping that file.",
                     file_path,
@@ -833,15 +835,7 @@ class FedoraCompsCatalog:
                         reason,
                     )
                     reported_unsupported_codecs.add(reason)
-            except (
-                OSError,
-                EOFError,
-                ET.ParseError,
-                DefusedXmlException,
-                UnicodeError,
-                ValueError,
-                *_ZSTD_ERROR_TYPES,
-            ):
+            except _COMPS_XML_PARSE_ERRORS:
                 LOGGER.warning(
                     "Could not parse local Fedora Comps metadata %s; skipping.",
                     file_path,

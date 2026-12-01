@@ -27,8 +27,9 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, QRunnable, QThreadPool, pyqtSlot
+from PyQt6.sip import isdeleted as _sip_isdeleted
+from PyQt6.sip import simplewrapper as _sip_simplewrapper
 
 DELETED_QOBJECT_MARKERS = (
     "wrapped C/C++ object",
@@ -48,9 +49,9 @@ def is_qobject_alive(obj: object | None) -> bool:
     """Return True when ``obj`` is non-None and its underlying C++ QObject exists."""
     if obj is None:
         return False
-    if isinstance(obj, sip.simplewrapper):
+    if isinstance(obj, _sip_simplewrapper):
         try:
-            return not sip.isdeleted(obj)
+            return not _sip_isdeleted(obj)
         except TypeError:
             return False
     return True

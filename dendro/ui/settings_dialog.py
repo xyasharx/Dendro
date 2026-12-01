@@ -10,7 +10,6 @@ from __future__ import annotations
 import html
 import sys
 
-from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (
@@ -27,6 +26,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PyQt6.sip import isdeleted as _sip_isdeleted
 
 from dendro.core.dnf5daemon import AUTOMATIC_KEY_IMPORT_PREFERENCE
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
@@ -682,7 +682,7 @@ class DendroSettingsDialog(QDialog):
     def _resize_if_alive(self) -> None:
         """Re-fit the dialog, unless it has been closed in the meantime."""
 
-        if sip.isdeleted(self):
+        if _sip_isdeleted(self):
             return
         self._size_to_content()
 

@@ -27,9 +27,9 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from PyQt6 import sip
 from PyQt6.QtCore import QLocale, QObject, QTimer
 from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.sip import isdeleted as _sip_isdeleted
 
 from dendro.core.i18n import (
     active_locale as _source_locale,
@@ -162,7 +162,7 @@ class LocaleManager:
         """
 
         for widget in self.live_widgets():
-            if sip.isdeleted(widget) or id(widget) in self._busy:
+            if _sip_isdeleted(widget) or id(widget) in self._busy:
                 continue
             self._busy.add(id(widget))
             try:

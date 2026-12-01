@@ -35,6 +35,16 @@ from dendro.core.metadata_codecs import (
 
 LOGGER = logging.getLogger(__name__)
 
+_APPSTREAM_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    EOFError,
+    ET.ParseError,
+    DefusedXmlException,
+    StopIteration,
+    UnicodeError,
+    *_ZSTD_ERROR_TYPES,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class AppStreamComponent:
@@ -736,15 +746,7 @@ class AppStreamCatalog:
                     element.clear()
                     if not is_single_metainfo:
                         root.clear()
-        except (
-            OSError,
-            EOFError,
-            ET.ParseError,
-            DefusedXmlException,
-            StopIteration,
-            UnicodeError,
-            *_ZSTD_ERROR_TYPES,
-        ):
+        except _APPSTREAM_XML_PARSE_ERRORS:
             LOGGER.warning(
                 "Could not parse AppStream metadata %s; skipping that file.",
                 file_path,

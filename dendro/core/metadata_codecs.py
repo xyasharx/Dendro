@@ -11,6 +11,7 @@ from __future__ import annotations
 import bz2
 import gzip
 import hashlib
+import importlib
 import io
 import json
 import logging
@@ -27,29 +28,33 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Final
 
+_pyyaml: Any = None
 try:
-    import yaml as _pyyaml
-except ImportError:
-    _pyyaml = None
+    import yaml as _yaml_mod
 
-try:
+    _pyyaml = _yaml_mod
+except ImportError:
+    pass
+
+_stdlib_zstd: Any = None
+with suppress(ImportError):
     # Python 3.14+ supplies a streaming Zstandard reader in the standard library.
-    from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
-except ImportError:
-    _stdlib_zstd = None
+    _stdlib_zstd = importlib.import_module("compression.zstd")
 
-try:
+_backports_zstd: Any = None
+with suppress(ImportError):
     # Optional PEP 784 backport for Python 3.12/3.13 environments.
-    import backports.zstd as _backports_zstd
-except ImportError:
-    _backports_zstd = None
+    _backports_zstd = importlib.import_module("backports.zstd")
 
+_third_party_zstd: Any = None
 try:
     # Keep Python 3.12/3.13 installations capable when the optional package is
     # available, without making a native extension mandatory for every install.
-    import zstandard as _third_party_zstd
+    import zstandard as _zstd_mod
+
+    _third_party_zstd = _zstd_mod
 except ImportError:
-    _third_party_zstd = None
+    pass
 
 LOGGER = logging.getLogger(__name__)
 
