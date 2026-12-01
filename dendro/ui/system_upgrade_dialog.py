@@ -34,6 +34,7 @@ from dendro.core.fedora_releases import (
     FedoraTargetRelease,
     build_local_fallback_targets,
     evaluate_current_release_support,
+    merge_canonical_upgrade_targets,
     validate_target_releasever,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
@@ -73,11 +74,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._today_provider = today_provider or date.today
         self._discovery_pending = initial_discovery is None
         self._targets: tuple[FedoraTargetRelease, ...] = ()
-        self._discovery_notice = ""
         self._validated_releasever = ""
-        self._validation_error = ""
         self._validation_warning = ""
-        self._user_edited_target = False
+        self._user_selected_target = False
 
         self._init_ui()
         apply_labelled_fonts(self)
@@ -115,32 +114,33 @@ class SystemReleaseUpgradeDialog(QDialog):
         )
 
     def set_discovery_loading(self) -> None:
-        """Show deterministic local candidates while querying Fedora metadata."""
+        """Show local candidates on initial open; preserve live list across refreshes."""
         self._discovery_pending = True
         self.refresh_btn.setEnabled(False)
         self.discovery_status_label.setText(
             tr("Checking available Fedora releases online…")
         )
         self._refresh_current_support_ui()
-        fallback = build_local_fallback_targets(self._current_release)
-        self._populate_targets(fallback, preserve_user_input=self._user_edited_target)
+        if not self._targets:
+            fallback = build_local_fallback_targets(self._current_release)
+            self._populate_targets(
+                fallback, preserve_user_input=self._user_selected_target
+            )
 
     def set_discovery_result(self, result: FedoraReleaseDiscoveryResult) -> None:
-        """Apply discovered target releases and status without clobbering manual input."""
+        """Apply discovered target releases and status without clobbering user choice."""
         self._discovery_pending = False
         self.refresh_btn.setEnabled(True)
         self._current_release = self._current_release.with_upstream_support_info(
             support_end=result.current_support_end,
             is_archived=result.current_release_archived,
         )
-        self._discovery_notice = result.notice
         self.discovery_status_label.setText(
             result.notice or tr("Select the target Fedora release below.")
         )
         self._refresh_current_support_ui()
-        self._populate_targets(
-            result.targets, preserve_user_input=self._user_edited_target
-        )
+        targets = merge_canonical_upgrade_targets(result.targets, self._current_release)
+        self._populate_targets(targets, preserve_user_input=self._user_selected_target)
 
     def _refresh_current_support_ui(self) -> None:
         """Render the current OS end-of-support date and lifecycle status."""
@@ -259,13 +259,13 @@ class SystemReleaseUpgradeDialog(QDialog):
     def _on_target_row_changed(self, row: int) -> None:
         if 0 <= row < len(self._targets):
             target = self._targets[row]
-            self._user_edited_target = False
+            self._user_selected_target = True
             with QSignalBlocker(self.target_input):
                 self.target_input.setText(target.releasever)
         self._validate_and_refresh()
 
     def _on_target_input_edited(self, text: str) -> None:
-        self._user_edited_target = bool(text.strip())
+        self._user_selected_target = bool(text.strip())
         normalized = text.strip().casefold()
         with QSignalBlocker(self.target_list):
             matched = -1
@@ -287,7 +287,6 @@ class SystemReleaseUpgradeDialog(QDialog):
             raw_target, self._current_release
         )
         self._validated_releasever = "" if error else normalized
-        self._validation_error = error
         self._validation_warning = warning
 
         meta = self._selected_target_metadata(normalized or raw_target)

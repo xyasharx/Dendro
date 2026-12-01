@@ -87,6 +87,7 @@ from dendro.core.fedora_releases import (
     build_local_fallback_targets,
     detect_current_fedora_release,
     discover_fedora_releases,
+    merge_canonical_upgrade_targets,
     validate_target_releasever,
 )
 from dendro.core.package_classifier import (
@@ -313,6 +314,7 @@ __all__ = (
     "get_system_protected_packages",
     "inspect_local_rpm_file",
     "is_running_in_flatpak",
+    "merge_canonical_upgrade_targets",
     "os",
     "parse_remote_search_query",
     "parse_rpm_verify_line",

@@ -44,13 +44,15 @@ FLATPAK_HOST_OS_RELEASE_PATHS: Final[tuple[str, ...]] = (
     "/run/host/usr/lib/os-release",
 )
 BODHI_RELEASES_URL: Final[str] = (
-    "https://bodhi.fedoraproject.org/releases/?rows_per_page=100"
+    "https://bodhi.fedoraproject.org/releases/"
+    "?state=current&state=frozen&state=pending&rows_per_page=100"
 )
 BODHI_SINGLE_RELEASE_URL_TEMPLATE: Final[str] = (
     "https://bodhi.fedoraproject.org/releases/F{version}"
 )
 FEDORA_RELEASES_JSON_URL: Final[str] = "https://fedoraproject.org/releases.json"
 
+MAX_BODHI_PAGES: Final[int] = 5
 MAX_RELEASE_METADATA_BYTES: Final[int] = 2 * 1024 * 1024
 MAX_REDIRECT_BODY_BYTES: Final[int] = 64 * 1024
 MAX_REDIRECTS: Final[int] = 3
@@ -381,7 +383,7 @@ def build_local_fallback_targets(
     )
 
 
-def _target_sort_key(target: FedoraTargetRelease) -> tuple[int, int, str]:
+def _target_sort_key(target: FedoraTargetRelease) -> tuple[int, int, int, str]:
     tier_order = {
         "stable": 0,
         "suggested": 1,
@@ -389,14 +391,58 @@ def _target_sort_key(target: FedoraTargetRelease) -> tuple[int, int, str]:
         "branched": 3,
         "rawhide": 4,
     }.get(target.status, 5)
+    is_numeric = 0 if target.releasever.isdigit() else 1
     numeric = int(target.releasever) if target.releasever.isdigit() else 999_999
-    return (tier_order, numeric, target.releasever.casefold())
+    return (is_numeric, numeric, tier_order, target.releasever.casefold())
+
+
+def merge_canonical_upgrade_targets(
+    targets: Sequence[FedoraTargetRelease],
+    current: CurrentFedoraRelease,
+) -> tuple[FedoraTargetRelease, ...]:
+    """Ensure ``N+1``, ``N+2``, and ``rawhide`` stay available alongside online results.
+
+    Bodhi omits ``rawhide`` (it does not manage Rawhide updates) and may omit
+    ``N+2`` before branching, while ``releases.json`` omits both ``rawhide`` and
+    un-composed ``N+2`` branches. Online metadata stays authoritative for every
+    releasever it provides; missing canonical candidates are merged in without
+    re-introducing archived versions older than the lowest active stable target.
+    """
+    candidates: dict[str, FedoraTargetRelease] = {}
+    for target in targets:
+        key = target.releasever.casefold()
+        if key and key not in candidates:
+            candidates[key] = target
+
+    if not current.is_rawhide and current.numeric_version is not None:
+        stable_versions = [
+            int(target.releasever)
+            for target in candidates.values()
+            if target.releasever.isdigit() and target.status == "stable"
+        ]
+        min_stable = min(stable_versions) if stable_versions else None
+        for fallback in build_local_fallback_targets(current):
+            key = fallback.releasever.casefold()
+            if key in candidates:
+                continue
+            if (
+                fallback.releasever.isdigit()
+                and min_stable is not None
+                and int(fallback.releasever) < min_stable
+            ):
+                continue
+            candidates[key] = fallback
+
+    return tuple(sorted(candidates.values(), key=_target_sort_key))
 
 
 def _is_valid_candidate_version(version: str, current: CurrentFedoraRelease) -> bool:
     if not version or not _SAFE_RELEASEVER_RE.fullmatch(version):
         return False
     if ".." in version:
+        return False
+    is_rawhide = version.casefold() == "rawhide"
+    if not version.isdigit() and not is_rawhide:
         return False
     if current.version_id and version.casefold() == current.version_id.casefold():
         return False
@@ -719,6 +765,48 @@ def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) 
     return json.loads(b"".join(chunks).decode("utf-8"))
 
 
+def _fetch_bodhi_releases_payload(
+    fetcher: Callable[[str], Any],
+    *,
+    cancellation: threading.Event,
+) -> Any:
+    """Fetch Bodhi releases, following bounded pagination if ``pages > 1``."""
+    payload = fetcher(BODHI_RELEASES_URL)
+    if not isinstance(payload, Mapping):
+        return payload
+
+    raw_releases = payload.get("releases")
+    total_pages = payload.get("pages")
+    if (
+        isinstance(raw_releases, (str, bytes))
+        or not isinstance(raw_releases, Sequence)
+        or not isinstance(total_pages, int)
+        or isinstance(total_pages, bool)
+        or total_pages <= 1
+    ):
+        return payload
+
+    combined = list(raw_releases)
+    page_limit = min(total_pages, MAX_BODHI_PAGES)
+    separator = "&" if "?" in BODHI_RELEASES_URL else "?"
+    for page in range(2, page_limit + 1):
+        if cancellation.is_set():
+            break
+        try:
+            next_payload = fetcher(f"{BODHI_RELEASES_URL}{separator}page={page}")
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError):
+            break
+        if not isinstance(next_payload, Mapping):
+            break
+        more_releases = next_payload.get("releases")
+        if isinstance(more_releases, (str, bytes)) or not isinstance(
+            more_releases, Sequence
+        ):
+            break
+        combined.extend(more_releases)
+    return {**payload, "releases": combined}
+
+
 def discover_fedora_releases(
     current: CurrentFedoraRelease,
     *,
@@ -737,7 +825,9 @@ def discover_fedora_releases(
 
     if not cancel_ev.is_set():
         try:
-            bodhi_payload = fetcher(BODHI_RELEASES_URL)
+            bodhi_payload = _fetch_bodhi_releases_payload(
+                fetcher, cancellation=cancel_ev
+            )
             targets = parse_bodhi_releases(bodhi_payload, current)
             current_support_end, current_release_archived, matched = (
                 parse_bodhi_current_release_support(bodhi_payload, current)
@@ -769,7 +859,7 @@ def discover_fedora_releases(
                     pass
             if targets:
                 return FedoraReleaseDiscoveryResult(
-                    targets=targets,
+                    targets=merge_canonical_upgrade_targets(targets, current),
                     source="online",
                     notice=tr("Loaded available Fedora releases from Bodhi metadata."),
                     current_support_end=current_support_end,
@@ -784,7 +874,7 @@ def discover_fedora_releases(
             targets = parse_fedora_releases_json(releases_payload, current)
             if targets:
                 return FedoraReleaseDiscoveryResult(
-                    targets=targets,
+                    targets=merge_canonical_upgrade_targets(targets, current),
                     source="online",
                     notice=tr(
                         "Loaded available Fedora releases from Fedora release metadata."
@@ -868,6 +958,7 @@ __all__ = (
     "detect_current_fedora_release",
     "discover_fedora_releases",
     "evaluate_current_release_support",
+    "merge_canonical_upgrade_targets",
     "parse_bodhi_current_release_support",
     "parse_bodhi_releases",
     "parse_fedora_releases_json",

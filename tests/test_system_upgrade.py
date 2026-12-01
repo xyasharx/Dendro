@@ -12,6 +12,7 @@ from urllib.error import URLError
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog
 
 import dendro.core.fedora_releases as fedora_releases_mod
@@ -33,6 +34,7 @@ from dendro.core.dnf5daemon import (
 )
 from dendro.core.dnf5daemon_parsers import _offline_rpm_diagnostic_guidance
 from dendro.core.fedora_releases import (
+    BODHI_RELEASES_URL,
     CurrentFedoraRelease,
     FedoraReleaseDiscoveryResult,
     FedoraReleasesQueryWorker,
@@ -43,6 +45,7 @@ from dendro.core.fedora_releases import (
     detect_current_fedora_release,
     discover_fedora_releases,
     evaluate_current_release_support,
+    merge_canonical_upgrade_targets,
     parse_bodhi_current_release_support,
     parse_bodhi_releases,
     parse_fedora_releases_json,
@@ -574,7 +577,7 @@ def test_fedora_release_detection_discovery_validation_and_security() -> None:
 
     res_secondary = discover_fedora_releases(current, json_fetcher=_only_releases_json)
     assert res_secondary.source == "online"
-    assert [t.releasever for t in res_secondary.targets] == ["44", "rawhide"]
+    assert [t.releasever for t in res_secondary.targets] == ["44", "45", "rawhide"]
 
     res_offline = discover_fedora_releases(
         current, json_fetcher=lambda _u: (_ for _ in ()).throw(URLError("offline"))
@@ -1229,3 +1232,192 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
             )
         )
         dlg.close()
+
+
+def test_bodhi_state_filtering_pagination_and_canonical_target_merging() -> None:
+    assert "state=current" in BODHI_RELEASES_URL
+    assert "state=frozen" in BODHI_RELEASES_URL
+    assert "state=pending" in BODHI_RELEASES_URL
+    assert "rows_per_page=100" in BODHI_RELEASES_URL
+
+    current_44 = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="44",
+        pretty_name="Fedora Linux 44",
+    )
+
+    # Multi-page Bodhi pagination combines releases across pages and still keeps Rawhide.
+    seen_urls: list[str] = []
+
+    def _paginated_bodhi(url: str) -> Any:
+        seen_urls.append(url)
+        if "page=2" in url:
+            return {
+                "page": 2,
+                "pages": 2,
+                "releases": [
+                    {
+                        "id_prefix": "FEDORA",
+                        "name": "F46",
+                        "version": "46",
+                        "state": "pending",
+                    }
+                ],
+            }
+        return {
+            "page": 1,
+            "pages": 2,
+            "releases": [
+                {
+                    "id_prefix": "FEDORA",
+                    "name": "ELN",
+                    "version": "eln",
+                    "state": "pending",
+                    "long_name": "Fedora ELN",
+                },
+                {
+                    "id_prefix": "FEDORA",
+                    "name": "F44",
+                    "version": "44",
+                    "state": "current",
+                    "eol": "2027-05-19",
+                },
+                {
+                    "id_prefix": "FEDORA",
+                    "name": "F45",
+                    "version": "45",
+                    "state": "current",
+                    "eol": "2027-12-08",
+                },
+            ],
+        }
+
+    res_paged = discover_fedora_releases(current_44, json_fetcher=_paginated_bodhi)
+    assert len(seen_urls) == 2
+    assert any("page=2" in url for url in seen_urls)
+    assert [t.releasever for t in res_paged.targets] == ["45", "46", "rawhide"]
+    assert res_paged.targets[0].eol == "2027-12-08"
+    assert res_paged.targets[1].status == "branched"
+    assert res_paged.targets[2].status == "rawhide"
+
+    # When Bodhi returns only N+1 (e.g., before F46 branches) and omits Rawhide,
+    # both N+2 and Rawhide remain available while preserving N+1's online EOL metadata.
+    res_single_online = discover_fedora_releases(
+        current_44,
+        json_fetcher=lambda _u: {
+            "releases": [
+                {
+                    "id_prefix": "FEDORA",
+                    "name": "F45",
+                    "version": "45",
+                    "state": "current",
+                    "eol": "2027-12-08",
+                }
+            ]
+        },
+    )
+    assert [t.releasever for t in res_single_online.targets] == ["45", "46", "rawhide"]
+    assert res_single_online.targets[0].eol == "2027-12-08"
+
+    # When Bodhi fails (e.g., Anubis 403) and releases.json only lists N+1,
+    # N+2 and Rawhide are still retained alongside N+1.
+    def _releases_json_only_n_plus_1(url: str) -> Any:
+        if "bodhi" in url:
+            raise URLError("HTTP 403")
+        return [{"version": "45"}, {"version": "44"}]
+
+    res_fallback_json = discover_fedora_releases(
+        current_44, json_fetcher=_releases_json_only_n_plus_1
+    )
+    assert res_fallback_json.source == "online"
+    assert [t.releasever for t in res_fallback_json.targets] == ["45", "46", "rawhide"]
+
+    # On an older EOL host (Fedora 41), archived N+1 (42) is never injected ahead of
+    # the oldest active stable online release (43), while Rawhide stays available.
+    current_41 = CurrentFedoraRelease(distro_id="fedora", version_id="41")
+    res_eol = discover_fedora_releases(
+        current_41,
+        json_fetcher=lambda _u: {
+            "releases": [
+                {"id_prefix": "FEDORA", "version": "43", "state": "current"},
+                {"id_prefix": "FEDORA", "version": "44", "state": "current"},
+                {"id_prefix": "FEDORA", "version": "45", "state": "current"},
+                {"id_prefix": "FEDORA", "version": "46", "state": "pending"},
+            ]
+        },
+    )
+    assert [t.releasever for t in res_eol.targets] == [
+        "43",
+        "44",
+        "45",
+        "46",
+        "rawhide",
+    ]
+
+    # On a Rawhide host, no synthetic targets are injected.
+    current_rawhide = CurrentFedoraRelease(distro_id="fedora", version_id="rawhide")
+    assert merge_canonical_upgrade_targets((), current_rawhide) == ()
+
+
+def test_system_upgrade_dialog_refresh_keeps_targets_steady_and_preserves_selection(
+    qtbot,
+) -> None:
+    current = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="44",
+        pretty_name="Fedora Linux 44",
+    )
+    dlg = SystemReleaseUpgradeDialog(current)
+    qtbot.addWidget(dlg)
+
+    def _listed_releasevers() -> list[str]:
+        return [
+            dlg.target_list.item(i).data(Qt.ItemDataRole.UserRole).releasever
+            for i in range(dlg.target_list.count())
+        ]
+
+    # Initial loading view already presents N+1, N+2, and Rawhide.
+    assert _listed_releasevers() == ["45", "46", "rawhide"]
+
+    # Selecting N+2 during loading stays selected when partial online data arrives.
+    dlg.target_list.setCurrentRow(1)
+    assert dlg.target_input.text() == "46"
+
+    partial_online = FedoraReleaseDiscoveryResult(
+        targets=(
+            FedoraTargetRelease(
+                releasever="45",
+                label="Fedora Linux 45",
+                status="stable",
+                status_badge="Stable",
+                detail="Supported stable release.",
+                eol="2027-12-08",
+            ),
+        ),
+        source="online",
+        notice="Loaded available Fedora releases from Bodhi metadata.",
+    )
+    dlg.set_discovery_result(partial_online)
+    assert _listed_releasevers() == ["45", "46", "rawhide"]
+    assert dlg.target_input.text() == "46"
+    assert dlg.target_list.currentRow() == 1
+
+    # Selecting Rawhide and clicking Refresh neither flashes the list nor snaps back to row 0.
+    dlg.target_list.setCurrentRow(2)
+    assert dlg.target_input.text() == "rawhide"
+    online_item_snapshots = [
+        dlg.target_list.item(i).text() for i in range(dlg.target_list.count())
+    ]
+
+    dlg.set_discovery_loading()
+    assert _listed_releasevers() == ["45", "46", "rawhide"]
+    assert [
+        dlg.target_list.item(i).text() for i in range(dlg.target_list.count())
+    ] == online_item_snapshots
+    assert dlg.target_input.text() == "rawhide"
+    assert dlg.target_list.currentRow() == 2
+
+    dlg.set_discovery_result(partial_online)
+    assert _listed_releasevers() == ["45", "46", "rawhide"]
+    assert dlg.target_input.text() == "rawhide"
+    assert dlg.target_list.currentRow() == 2
