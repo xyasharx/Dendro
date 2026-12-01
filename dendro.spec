@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.22.0
+Version:        2.23.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -159,6 +159,12 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
 
 %changelog
+* Tue Dec 01 2026 Dendro maintainers <yashar@duck.com> - 2.23.0-1
+- Migrate system D-Bus transports (dnf5daemon, rpm-ostree, and systemd-logind) to unified pure-Python jeepney wire communication and consume structured Goal.get_transaction_problems() solver diagnostics to prevent non-erasable or protected-package recovery prompts.
+- Display the currently installed Fedora OS end-of-support date and lifecycle status (os-release SUPPORT_END with Bodhi eol/archived fallback) inside the OS Upgrade wizard, filter and paginate Bodhi releases cleanly, keep N+2 and Rawhide upgrade targets steady across discovery and Refresh, and preserve user selection.
+- Modularize oversized core and UI subsystems into focused modules, ship message catalogs inside dendro/locales/ via setuptools package-data, replace Qt signal-closure cycles and parented worker pools with cooperative WorkerScope lifecycle management, and enforce repo-wide mypy and bandit checks in CI.
+- Repair Flatpak CancellableRunner progress hooks, expand Flatpak 1.19.x progress/byte/cached remote-ls and permissions support (host-root, conditional rules, USB/accessibility/subsystem policies), align Requires: dnf5daemon-server >= 5.2.17 with unified *_with_options fallbacks, support RPM 6 LONGFILESIZES and OpenPGP v6 fingerprint verification, and polish inspector alignment, vertical accordion chevron, and full-width segmented pill tabs.
+
 * Sat Nov 28 2026 Dendro maintainers <yashar@duck.com> - 2.22.0-1
 - Add full org.rpm.dnf.v0.Offline lifecycle management (download-only staging, scheduling, clean/cancel, finish actions, and confirmation-gated systemd-logind reboot control), guided Fedora release upgrade assistant, and post-update reboot, desktop-session, and systemd service impact awareness.
 - Add browsable Fedora Comps software groups, per-package reinstall/downgrade/distro-sync, security advisory remediation links, rich transaction history diffs with reverse plans, inspector Capabilities tab, multi-hop dependency graph, batch queue actions, direct .rpm opening, and COPR owner/project shorthand.

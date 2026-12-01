@@ -50,6 +50,17 @@
   </languages>
   
   <releases>
+    <release version="2.23.0" date="2026-12-01">
+      <description>
+        <p>Unified pure-Python system D-Bus transport, structured Goal diagnostics, OS end-of-support lifecycle awareness, and modular architecture:</p>
+        <ul>
+          <li>Migrate system D-Bus transports for dnf5daemon, rpm-ostree, and systemd-logind from QtDBus and PyGObject to pure-Python jeepney, and parse structured Goal.get_transaction_problems() rules so recovery prompts respect protected and non-erasable packages.</li>
+          <li>Surface the installed Fedora version's end-of-support date and EOL status in the OS Upgrade wizard from os-release and Bodhi metadata, and keep N+2 and Rawhide targets steady and selected across filtered/paginated Bodhi discovery and Refresh.</li>
+          <li>Modularize core and UI subsystems into focused modules, package translations inside dendro/locales/, replace Qt signal-closure cycles and parented worker pools with cooperative WorkerScope lifecycle tracking, and align PyQt6 6.9-6.11 compatibility with repo-wide static checks.</li>
+          <li>Repair Flatpak cancellable progress runners and add Flatpak 1.19.x cached remote listings, IEC speeds, and USB/accessibility policy sections alongside RPM 6 64-bit file sizes, OpenPGP v6 fingerprint verification, dnf5daemon-server 5.2.17 alignment, and full-width segmented pill tabs.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.22.0" date="2026-11-28">
       <description>
         <p>Guided offline updates, Fedora release upgrades, Flatpak companion tools, scheduled metered update checks, and reproducible system manifests:</p>
