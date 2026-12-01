@@ -473,6 +473,18 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.pages = QStackedWidget()
         root.addWidget(self.pages, stretch=1)
 
+        def _wrap_page_scroll(page: QWidget) -> QScrollArea:
+            scroll = QScrollArea()
+            scroll.setObjectName("SystemUpgradePageScroll")
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            if (viewport := scroll.viewport()) is not None:
+                viewport.setAutoFillBackground(False)
+            page.setAutoFillBackground(False)
+            scroll.setWidget(page)
+            return scroll
+
         # Page 0: Target release selection
         page1 = QWidget()
         page1_layout = QVBoxLayout(page1)
@@ -518,7 +530,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         s1_notice_layout.addWidget(self.step1_notice_label)
         page1_layout.addWidget(self.step1_notice_card)
 
-        self.pages.addWidget(page1)
+        self.pages.addWidget(_wrap_page_scroll(page1))
 
         # Page 1: Upgrade options & offline boot safety
         page2 = QWidget()
@@ -633,16 +645,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         page2_layout.addWidget(safety_card)
         page2_layout.addStretch(1)
 
-        page2_scroll = QScrollArea()
-        page2_scroll.setObjectName("SystemUpgradePageScroll")
-        page2_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        page2_scroll.setWidgetResizable(True)
-        page2_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        if (viewport := page2_scroll.viewport()) is not None:
-            viewport.setAutoFillBackground(False)
-        page2.setAutoFillBackground(False)
-        page2_scroll.setWidget(page2)
-        self.pages.addWidget(page2_scroll)
+        self.pages.addWidget(_wrap_page_scroll(page2))
 
         # Footer wizard buttons
         btn_row = QHBoxLayout()
