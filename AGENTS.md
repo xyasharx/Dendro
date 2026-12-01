@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for AI coding agents working in **Dendro** (`io.github.xyasharx.Dendro`), a native PyQt6 graphical package manager and dependency tree explorer for Fedora Linux (Python 3.12+, Fedora 43+, targeting `dnf5daemon-server >= 5.2.7`).
+Instructions for AI coding agents working in **Dendro** (`io.github.xyasharx.Dendro`), a native PyQt6 graphical package manager and dependency tree explorer for Fedora Linux (Python 3.12+, Fedora 43+, targeting `dnf5daemon-server >= 5.2.17`).
 
 This file describes the project as of **2.22.0**. It is not a changelog: it states the
 invariants an agent must not break and the commands that prove they hold. When the code

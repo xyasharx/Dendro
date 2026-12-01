@@ -58,7 +58,7 @@ the RPM tree. See [Flatpak](#flatpak-apps-and-runtimes).
 
 ## Installation
 
-Dendro needs Fedora 43 or newer with `dnf5daemon-server` 5.2.7 or newer.
+Dendro needs Fedora 43 or newer with `dnf5daemon-server` 5.2.17 or newer.
 
 ### COPR repository (recommended)
 

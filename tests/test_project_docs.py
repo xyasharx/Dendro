@@ -610,3 +610,45 @@ def test_the_site_structured_data_seo_and_assets_stay_consistent() -> None:
     png_w, png_h = struct.unpack(">II", png_bytes[16:24])
     assert (png_w, png_h) == (1575, 862)
     assert f'width="{png_w}"' in page and f'height="{png_h}"' in page
+
+
+def test_spec_and_docs_agree_on_dnf5daemon_minimum_version() -> None:
+    """Packaging Requires and user/agent docs must declare the same dnf5daemon-server floor."""
+    spec_text = (PROJECT_ROOT / "dendro.spec").read_text(encoding="utf-8")
+    spec_match = re.search(
+        r"^Requires:\s+dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)\s*$",
+        spec_text,
+        re.MULTILINE,
+    )
+    assert spec_match is not None, (
+        "dendro.spec must declare Requires: dnf5daemon-server >= X.Y.Z"
+    )
+    declared = spec_match.group(1)
+    assert tuple(int(part) for part in declared.split(".")) >= (5, 2, 17), (
+        f"dendro.spec dnf5daemon-server floor {declared} predates Fedora 43 GA (5.2.17) "
+        "and fixed confirm_key_with_options / *_with_options support"
+    )
+
+    readme_match = re.search(
+        r"`dnf5daemon-server`\s+(\d+\.\d+\.\d+)\s+or newer", _readme()
+    )
+    assert readme_match is not None and readme_match.group(1) == declared
+
+    security_match = re.search(
+        r"dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)",
+        SECURITY.read_text(encoding="utf-8"),
+    )
+    assert security_match is not None and security_match.group(1) == declared
+
+    agents_match = re.search(
+        r"dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)",
+        AGENTS.read_text(encoding="utf-8"),
+    )
+    assert agents_match is not None and agents_match.group(1) == declared
+
+    site_text = PAGE.read_text(encoding="utf-8")
+    assert f"dnf5daemon-server >= {declared}" in site_text
+    assert re.search(
+        rf"<code>dnf5daemon-server</code>\s+{re.escape(declared)}\s+or newer",
+        site_text,
+    )

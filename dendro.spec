@@ -26,9 +26,11 @@ BuildRequires:  python3-wheel
 
 # The application is an unprivileged D-Bus client.  dnf5daemon-server owns
 # package-manager authority and invokes Polkit for privileged operations.
-# PyQt6 and defusedxml requirements are generated automatically from
-# pyproject.toml metadata during %%pyproject_install.
-Requires:       dnf5daemon-server >= 5.2.7
+# Fedora 43 GA shipped dnf5daemon-server 5.2.17 (with *_with_options, the
+# fixed confirm_key_with_options D-Bus signature, History.recent_changes, and
+# unprivileged expire-cache).  PyQt6 and defusedxml requirements are generated
+# automatically from pyproject.toml metadata during %%pyproject_install.
+Requires:       dnf5daemon-server >= 5.2.17
 Requires:       dnf5daemon-server-polkit
 Requires:       polkit
 Requires:       ca-certificates
