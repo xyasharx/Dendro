@@ -28,7 +28,10 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 
-from dendro.core.flatpak_common import FlatpakUninstallError
+from dendro.core.flatpak_common import (
+    FlatpakUninstallError,
+    run_flatpak_action_subprocess,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -78,6 +81,30 @@ class CancellableRunner:
     def set_on_line(self, handler: Callable[[str], None] | None) -> None:
         """Set the line callback. Call it before the command starts, not while it runs."""
         self._on_line = handler
+
+    def run_action(
+        self,
+        command: list[str],
+        *,
+        timeout: float,
+        env: dict[str, str],
+        action_noun: str,
+        target_name: str,
+        on_line: Callable[[str], None] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Run one cancellable Flatpak command with optional live stdout line handler."""
+        self.set_on_line(on_line)
+        try:
+            return run_flatpak_action_subprocess(
+                command,
+                timeout=timeout,
+                env=env,
+                action_noun=action_noun,
+                target_name=target_name,
+                runner=self,
+            )
+        finally:
+            self.set_on_line(None)
 
     def cancel(self) -> None:
         """Ask the running command to stop. Safe to call at any time, any number of times."""

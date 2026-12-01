@@ -13,8 +13,8 @@ readonly PYTHON_ARCHIVE='python-standalone.tar.gz'
 readonly APPIMAGETOOL='appimagetool-x86_64.AppImage'
 readonly APPIMAGE_RUNTIME='runtime-x86_64'
 
-readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261123/cpython-3.15.2%2B20261123-x86_64-unknown-linux-gnu-install_only.tar.gz'
-readonly PYTHON_SHA256='c13943cea39c918690c07067d30a44d7525fc630525e618548f2262b712511bf'
+readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.15.2%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz'
+readonly PYTHON_SHA256='9fbcb18c390909c3f30542d097a14443bee7a5c678d4b06b5b63cc7a9af624d3'
 # Pin an immutable appimagetool release rather than its moving `continuous`
 # asset so a release build remains reproducible and the recorded hash remains
 # meaningful.
@@ -27,8 +27,8 @@ readonly APPIMAGE_RUNTIME_SHA256='2fca8b443c92510f1483a883f60061ad09b46b978b2631
 
 readonly PYQT6_URL='https://files.pythonhosted.org/packages/68/2a/869f7452ba0368b4e1ddbe9679f6fbf1ade5251861a87e1f58acd4215e1b/pyqt6-6.12.1-cp310-abi3-manylinux_2_34_x86_64.whl'
 readonly PYQT6_SHA256='b432aa5ffbdaf90a0b909fd47cb1aa908808ae20928561beed0db9fe2ac6347e'
-readonly PYQT6_QT6_URL='https://files.pythonhosted.org/packages/d1/e5/c296a9bcde5ef9bbbc5249079422266ccd9c583d117c27d0e832861e9767/pyqt6_qt6-6.12.0-py3-none-manylinux_2_34_x86_64.whl'
-readonly PYQT6_QT6_SHA256='b76e9962e83cf7daff9bb7ab169c804f37b77ab2d7393d3b380351f5a2441ee0'
+readonly PYQT6_QT6_URL='https://files.pythonhosted.org/packages/f7/eb/4540b5d63a68629b62acb02c4163becdd8d41dca6784fa0fc7feffec6ca5/pyqt6_qt6-6.12.1-py3-none-manylinux_2_34_x86_64.whl'
+readonly PYQT6_QT6_SHA256='33208952342131e0477a461e31c654b679fa71b2b32af96422587ed0ea3e47ca'
 readonly PYQT6_SIP_URL='https://files.pythonhosted.org/packages/27/2e/d141b7684ae99c3e46c274247a4d08d957772cebd450808473e7334819f0/pyqt6_sip-13.13.1-cp315-cp315-manylinux1_x86_64.manylinux_2_5_x86_64.whl'
 readonly PYQT6_SIP_SHA256='6478e99eb2a096160987bf4e789fe81e70cf80eeb672a0fae7fedfafe33860f7'
 readonly DEFUSEDXML_URL='https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl'

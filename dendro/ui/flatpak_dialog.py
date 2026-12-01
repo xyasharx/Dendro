@@ -1239,6 +1239,7 @@ def start_flatpak_action(
             operation=operation,
             action=lambda: run_flatpak_user_action(entry, operation, runner=runner),
         )
+        # Preserve signature compatibility with tests monkeypatching __init__.
         worker._cancellable = runner
         runner.set_on_line(progress_line_handler(worker.report_progress))
         _connect_dialog_worker(
@@ -1288,8 +1289,8 @@ def start_flatpak_system_uninstall(
         action=lambda: run_flatpak_system_uninstall(
             entry, delete_data=delete_data, gate=gate, runner=runner
         ),
+        cancellable=runner,
     )
-    worker._cancellable = runner
     _connect_dialog_worker(
         dialog, worker.signals.succeeded, dialog.show_uninstall_done_if_current
     )
@@ -1336,8 +1337,8 @@ def start_flatpak_uninstall_with_runtime(
             action=lambda: uninstall_app_and_runtime(
                 remove_app, runtime, gate=gate, runner=runner
             ),
+            cancellable=runner,
         )
-        worker._cancellable = runner
     else:
 
         def remove_user_app() -> str:
@@ -1405,8 +1406,8 @@ def start_flatpak_system_update(
         entry,
         gate=gate,
         action=lambda: run_flatpak_system_update(entry, gate=gate, runner=runner),
+        cancellable=runner,
     )
-    worker._cancellable = runner
     runner.set_on_line(progress_line_handler(worker.report_progress))
     _connect_dialog_worker(
         dialog, worker.signals.progress, dialog.show_update_progress_if_current
@@ -1486,8 +1487,8 @@ def start_flatpak_unused_cleanup(
         action=lambda: run_flatpak_unused_cleanup(
             scopes, gate=gate, cancellable=runner
         ),
+        cancellable=runner,
     )
-    worker._cancellable = runner
     _connect_dialog_worker(
         dialog, worker.signals.succeeded, dialog.show_cleanup_done_if_current
     )
@@ -1535,8 +1536,9 @@ def start_flatpak_update_all(
             on_progress=_progress,
         )
 
-    worker = FlatpakMaintenanceWorker(serial, "update_all", action=_run_update)
-    worker._cancellable = runner
+    worker = FlatpakMaintenanceWorker(
+        serial, "update_all", action=_run_update, cancellable=runner
+    )
     worker_ref_holder.append(weakref.ref(worker))
     _connect_dialog_worker(
         dialog, worker.signals.progress, dialog.show_update_progress_if_current

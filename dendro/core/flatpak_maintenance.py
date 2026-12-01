@@ -42,7 +42,6 @@ from dendro.core.flatpak_inventory import (
 )
 from dendro.core.flatpak_progress import (
     FlatpakProgress,
-    ProgressTracker,
     progress_line_handler,
 )
 from dendro.core.flatpak_system_update import (
@@ -347,9 +346,7 @@ def run_flatpak_update_all(
         for scope in normalized:
             command = build_update_all_command(scope)
             line_handler = (
-                progress_line_handler(ProgressTracker(on_progress))
-                if on_progress is not None
-                else None
+                progress_line_handler(on_progress) if on_progress is not None else None
             )
             if cancellable is not None and runner is subprocess.run:
                 cancellable.run_action(

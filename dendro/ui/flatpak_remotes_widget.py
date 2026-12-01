@@ -16,6 +16,7 @@ from typing import Final
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -312,6 +313,11 @@ class FlatpakRemotesWidget(QWidget):
         self.load_apps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.load_apps_btn.clicked.connect(self._on_load_apps_clicked)
 
+        self.cached_checkbox = QCheckBox(tr("Cached only"))
+        self.cached_checkbox.setToolTip(
+            tr("Read cached AppStream metadata without refreshing remote indexes.")
+        )
+
         self.app_search = QLineEdit()
         self.app_search.setClearButtonEnabled(True)
         self.app_search.setPlaceholderText(
@@ -332,6 +338,7 @@ class FlatpakRemotesWidget(QWidget):
         browser_bar.addWidget(self.browser_title)
         browser_bar.addWidget(self.remote_picker)
         browser_bar.addWidget(self.load_apps_btn)
+        browser_bar.addWidget(self.cached_checkbox)
         browser_bar.addWidget(self.app_search, stretch=1)
         browser_bar.addWidget(self.install_scope_combo)
         browser_bar.addWidget(self.install_btn)
@@ -421,6 +428,7 @@ class FlatpakRemotesWidget(QWidget):
         self.remove_remote_btn.setEnabled(idle and remote is not None)
         has_remote_choice = self.remote_picker.count() > 0
         self.load_apps_btn.setEnabled(idle and has_remote_choice)
+        self.cached_checkbox.setEnabled(idle and has_remote_choice)
         self.install_btn.setEnabled(idle and app is not None and bool(app.origin))
 
     def retranslate(self) -> None:
@@ -435,6 +443,10 @@ class FlatpakRemotesWidget(QWidget):
         self.browser_title.setText(tr("Browse Remote Apps"))
         self.remote_picker.setAccessibleName(tr("Remote to browse"))
         self.load_apps_btn.setText(tr("Load Catalog"))
+        self.cached_checkbox.setText(tr("Cached only"))
+        self.cached_checkbox.setToolTip(
+            tr("Read cached AppStream metadata without refreshing remote indexes.")
+        )
         self.app_search.setPlaceholderText(
             tr("Filter remote apps by name, ID, or description…")
         )
@@ -547,7 +559,12 @@ class FlatpakRemotesWidget(QWidget):
         self.browser_status.setText(
             tr("Loading app catalog from {remote}…").format(remote=remote_name)
         )
-        worker = FlatpakRemoteAppsWorker(serial, remote_name, scope=scope)
+        worker = FlatpakRemoteAppsWorker(
+            serial,
+            remote_name,
+            scope=scope,
+            cached=self.cached_checkbox.isChecked(),
+        )
         connect_scoped_signal(
             self._worker_scope, worker.signals.loaded, self._on_remote_apps_loaded
         )
@@ -651,8 +668,9 @@ class FlatpakRemotesWidget(QWidget):
             return
         self._active_mutation_op = operation
         self._refresh_remotes_after_mutation = refresh_remotes_after
-        worker = FlatpakRemoteActionWorker(serial, operation, action=action_fn)
-        worker._cancellable = cancellable
+        worker = FlatpakRemoteActionWorker(
+            serial, operation, action=action_fn, cancellable=cancellable
+        )
         if with_progress and self._on_action_progress is not None:
             connect_scoped_signal(
                 self._worker_scope, worker.signals.progress, self._on_action_progress
@@ -782,8 +800,9 @@ class FlatpakRemotesWidget(QWidget):
             return
         self._active_mutation_op = "install"
         self._refresh_remotes_after_mutation = False
-        worker = FlatpakRemoteActionWorker(serial, "install", action=_install)
-        worker._cancellable = runner
+        worker = FlatpakRemoteActionWorker(
+            serial, "install", action=_install, cancellable=runner
+        )
         worker_ref_holder.append(weakref.ref(worker))
         if self._on_action_progress is not None:
             connect_scoped_signal(

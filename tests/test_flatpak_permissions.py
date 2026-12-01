@@ -279,3 +279,90 @@ def test_permissions_widget_populates_controls_and_ignores_stale_results(
     assert widget.portal_table.rowCount() == 2
     assert widget.reset_overrides_btn.isEnabled() is True
     assert widget.portal_reset_btn.isEnabled() is True
+    assert widget.extra_policies_group.isHidden() is False
+    assert "features: if:wayland:true" in widget.extra_policies_display.text()
+
+
+def test_flatpak_119_permissions_host_root_usb_a11y_and_policies(qtbot) -> None:
+    ini_119 = """\
+[Context]
+devices=if:usb:has-usb-portal;dri;
+filesystems=host-root;
+
+[USB Devices]
+enumerable-devices=vnd:1234+dev:5678;cls:03:*;
+hidden-devices=all;
+
+[Accessibility Bus Policy]
+org.a11y.atspi.Registry=own
+
+[Policy Audio]
+devices=all;
+"""
+    combined = fp.combine_permissions("org.mozilla.firefox", ini_119, "")
+    assert "host-root" in combined.filesystems
+    assert "dri" in combined.devices
+    assert combined.conditional_permissions == ("devices: if:usb:has-usb-portal",)
+    assert combined.usb_enumerable == ("vnd:1234+dev:5678", "cls:03:*")
+    assert combined.usb_hidden == ("all",)
+    assert len(combined.a11y_bus) == 1
+    assert combined.a11y_bus[0].bus == "a11y"
+    assert combined.a11y_bus[0].policy == "own"
+    assert combined.generic_policies == (("Audio", "devices", "all"),)
+
+    assert fp.build_override_toggle_command(
+        "org.mozilla.firefox", "filesystems", "host-root", enabled=True
+    ) == [
+        FLATPAK_BINARY,
+        "--user",
+        "override",
+        "--filesystem=host-root",
+        "org.mozilla.firefox",
+    ]
+    assert fp.build_override_usb_command(
+        "org.mozilla.firefox", "vnd:1234+dev:5678", enabled=True
+    ) == [
+        FLATPAK_BINARY,
+        "--user",
+        "override",
+        "--usb=vnd:1234+dev:5678",
+        "org.mozilla.firefox",
+    ]
+    assert fp.build_override_usb_command(
+        "org.mozilla.firefox", "all", enabled=False
+    ) == [
+        FLATPAK_BINARY,
+        "--user",
+        "override",
+        "--nousb=all",
+        "org.mozilla.firefox",
+    ]
+    assert fp.build_override_bus_command(
+        "org.mozilla.firefox", "a11y", "org.a11y.atspi.Registry", "own"
+    ) == [
+        FLATPAK_BINARY,
+        "--user",
+        "override",
+        "--a11y-own-name=org.a11y.atspi.Registry",
+        "org.mozilla.firefox",
+    ]
+    with pytest.raises(ValueError):
+        fp.validate_usb_query("--evil")
+    with pytest.raises(ValueError):
+        fp.build_override_bus_command(
+            "org.mozilla.firefox", "a11y", "org.a11y.atspi.Registry", "none"
+        )
+
+    widget = FlatpakPermissionsWidget()
+    qtbot.addWidget(widget)
+    widget._render_permissions(combined)
+    assert widget._checkboxes[("filesystems", "host-root")].isChecked() is True
+    assert widget.bus_table.rowCount() == 1
+    assert widget.bus_table.item(0, 0).text() == "a11y"
+    widget.bus_table.selectRow(0)
+    widget._update_controls()
+    assert widget.revoke_bus_btn.isEnabled() is False
+    extra_txt = widget.extra_policies_display.text()
+    assert "if:usb:has-usb-portal" in extra_txt
+    assert "USB enumerable: vnd:1234+dev:5678; cls:03:*" in extra_txt
+    assert "[Policy Audio] devices=all" in extra_txt

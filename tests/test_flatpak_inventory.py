@@ -99,8 +99,10 @@ def test_same_ref_in_user_and_system_installations_is_allowed() -> None:
         ("1.0 MiB", 1_048_576),
         ("1.5 GiB", 1_610_612_736),
         ("1.0 TiB", 1_099_511_627_776),
-        # Some builds print a bare byte count.
+        # Some builds print a bare byte count or integer --bytes output.
         ("1048576 bytes", 1_048_576),
+        ("312345678", 312_345_678),
+        ("0", 0),
     ],
 )
 def test_known_size_formats_convert_to_bytes(

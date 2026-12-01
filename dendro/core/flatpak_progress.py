@@ -34,14 +34,21 @@ STAGE_COMPLETE = "complete"
 
 _STEP_PATTERN = re.compile(r"^\s*(\d+)\.\t(.*)$")
 _PERCENT_PATTERN = re.compile(r"(\d{1,3})%")
-_SPEED_PATTERN = re.compile(r"(\d+(?:[.,]\d+)?)\s?(bytes|B|kB|MB|GB)/s")
-_REF_PATTERN = re.compile(r"^Updating\s+(?:app|runtime)?/?([A-Za-z0-9_.\-]+)/")
+_SPEED_PATTERN = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s?(bytes|B|kB|MB|GB|TB|KiB|MiB|GiB|TiB)/s"
+)
+_REF_PATTERN = re.compile(
+    r"^(?:Updating|Installing|Uninstalling)\s+(?:app|runtime)?/?([A-Za-z0-9_.\-]+)/"
+)
+_OPERATION_LINE_PATTERN = re.compile(
+    r"^(Updating|Installing|Uninstalling)(?:\s+\d+/\d+[.…]|\s+(?:app|runtime)/|[.…]|\s*$)"
+)
 _ETA_PATTERN = re.compile(r"(\d{2}:\d{2}(?::\d{2})?)\s*$")
 
 
 @dataclass(frozen=True)
 class FlatpakProgress:
-    """One snapshot of an update, ready for the dialog to display."""
+    """One snapshot of an update, install, or uninstall, ready for the dialog to display."""
 
     stage: str = STAGE_WAITING
     steps: tuple[str, ...] = ()  # planned operations, e.g. "org.test.App stable"
@@ -51,11 +58,12 @@ class FlatpakProgress:
     eta: str | None = None
     completed_steps: int = 0
     finished_ok: bool = False
-    name: str = ""  # application name from the "Updating <ref>" line, if printed
+    name: str = ""  # application name from the operation line, if printed
+    mode: str = "update"  # "update", "install", "uninstall", or "changes"
 
     @property
     def overall_percent(self) -> int | None:
-        """Estimated share of the whole update. None when it cannot be estimated."""
+        """Estimated share of the whole operation. None when it cannot be estimated."""
         if self.stage == STAGE_COMPLETE:
             return 100
         if self.stage != STAGE_UPDATING or self.percent is None:
@@ -68,14 +76,35 @@ class FlatpakProgress:
     @property
     def message(self) -> str:
         if self.stage == STAGE_LOOKING:
-            return "Checking for updates…"
+            return (
+                "Looking for matches…"
+                if self.mode == "install"
+                else "Checking for updates…"
+            )
         if self.stage == STAGE_COMPLETE:
+            if self.mode == "install":
+                return "Installation finished."
+            if self.mode == "uninstall":
+                return "Uninstall finished."
+            if self.mode == "changes":
+                return "Changes finished."
             return "Update finished."
         if self.stage == STAGE_UPDATING:
+            verb = (
+                "Installing"
+                if self.mode == "install"
+                else "Uninstalling"
+                if self.mode == "uninstall"
+                else "Updating"
+            )
             name = self._current_name()
             if self.steps and self.current:
-                return f"Updating {name} (step {self.current} of {len(self.steps)})"
-            return f"Updating {name}"
+                return f"{verb} {name} (step {self.current} of {len(self.steps)})"
+            return f"{verb} {name}"
+        if self.mode == "install":
+            return "Starting installation…"
+        if self.mode == "uninstall":
+            return "Starting uninstall…"
         return "Starting update…"
 
     @property
@@ -131,6 +160,7 @@ class ProgressTracker:
     _percent: int | None = None
     _finished_ok: bool = False
     _name: str = ""
+    _mode: str = "update"
 
     def feed(self, line: str) -> FlatpakProgress | None:
         text = line.strip()
@@ -138,6 +168,11 @@ class ProgressTracker:
             return None
         if text.startswith("Looking for updates"):
             self._stage = STAGE_LOOKING
+            self._mode = "update"
+            return self._snapshot()
+        if text.startswith("Looking for matches"):
+            self._stage = STAGE_LOOKING
+            self._mode = "install"
             return self._snapshot()
         if text.startswith("Nothing to do"):
             self._stage = STAGE_COMPLETE
@@ -145,6 +180,25 @@ class ProgressTracker:
             return self._snapshot()
         if text.startswith("Updates complete"):
             self._stage = STAGE_COMPLETE
+            self._mode = "update"
+            self._finished_ok = True
+            self._percent = 100
+            return self._snapshot()
+        if text.startswith("Installation complete"):
+            self._stage = STAGE_COMPLETE
+            self._mode = "install"
+            self._finished_ok = True
+            self._percent = 100
+            return self._snapshot()
+        if text.startswith("Uninstall complete"):
+            self._stage = STAGE_COMPLETE
+            self._mode = "uninstall"
+            self._finished_ok = True
+            self._percent = 100
+            return self._snapshot()
+        if text.startswith("Changes complete"):
+            self._stage = STAGE_COMPLETE
+            self._mode = "changes"
             self._finished_ok = True
             self._percent = 100
             return self._snapshot()
@@ -152,12 +206,22 @@ class ProgressTracker:
         if step is not None and self._stage in (STAGE_LOOKING, STAGE_WAITING):
             self._steps.append(_describe_step(step.group(2)))
             return self._snapshot()
-        if text.startswith("Updating"):
-            return self._feed_updating(text)
+        op_match = _OPERATION_LINE_PATTERN.match(text)
+        if op_match is not None:
+            verb = op_match.group(1)
+            mode = (
+                "install"
+                if verb == "Installing"
+                else "uninstall"
+                if verb == "Uninstalling"
+                else "update"
+            )
+            return self._feed_updating(text, mode=mode)
         return None
 
-    def _feed_updating(self, text: str) -> FlatpakProgress:
+    def _feed_updating(self, text: str, *, mode: str = "update") -> FlatpakProgress:
         self._stage = STAGE_UPDATING
+        self._mode = mode
         ref = _REF_PATTERN.match(text)
         if ref is not None:
             self._name = ref.group(1)
@@ -200,6 +264,7 @@ class ProgressTracker:
             completed_steps=completed,
             finished_ok=self._finished_ok,
             name=self._name,
+            mode=self._mode,
         )
 
 
@@ -236,4 +301,5 @@ __all__ = (
     "STAGE_WAITING",
     "FlatpakProgress",
     "ProgressTracker",
+    "progress_line_handler",
 )

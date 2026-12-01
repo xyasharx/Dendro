@@ -90,6 +90,7 @@ FEATURE_PERMISSIONS: Final[tuple[tuple[str, str], ...]] = (
 FILESYSTEM_WELL_KNOWN: Final[tuple[tuple[str, str], ...]] = (
     ("home", "All user files"),
     ("host", "All system files"),
+    ("host-root", "All system files (read-only at /run/host/root)"),
     ("host-os", "All system libraries, executables and static data"),
     ("host-etc", "All system configurations"),
     ("xdg-desktop", "Desktop folder"),
@@ -112,6 +113,10 @@ DBUS_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_.-]{0,254}(\.\*)?$"
 )
 PORTAL_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
+USB_QUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?:all|vnd:[0-9A-Fa-f]{4}|dev:[0-9A-Fa-f]{4}|cls:(?:[0-9A-Fa-f]{2}):(?:[0-9A-Fa-f]{2}|\*))"
+    r"(?:\+(?:all|vnd:[0-9A-Fa-f]{4}|dev:[0-9A-Fa-f]{4}|cls:(?:[0-9A-Fa-f]{2}):(?:[0-9A-Fa-f]{2}|\*)))*$"
+)
 
 _FS_SUFFIXES: Final[tuple[str, ...]] = (":ro", ":rw", ":create")
 
@@ -120,11 +125,11 @@ Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
 @dataclass(frozen=True)
 class FlatpakBusPolicyEntry:
-    """Single D-Bus policy entry on session or system bus."""
+    """Single D-Bus policy entry on session, system, or accessibility bus."""
 
-    bus: str  # "session" or "system"
+    bus: str  # "session", "system", or "a11y"
     name: str
-    policy: str  # "talk", "own", or "none"
+    policy: str  # "talk", "own", "see", or "none"
     overridden: bool = False
 
 
@@ -163,6 +168,11 @@ class FlatpakAppPermissions:
     has_user_overrides: bool = False
     raw_permissions_text: str = ""
     raw_overrides_text: str = ""
+    conditional_permissions: tuple[str, ...] = ()
+    usb_enumerable: tuple[str, ...] = ()
+    usb_hidden: tuple[str, ...] = ()
+    a11y_bus: tuple[FlatpakBusPolicyEntry, ...] = ()
+    generic_policies: tuple[tuple[str, str, str], ...] = ()
 
 
 def validate_app_id(app_id: str) -> str:
@@ -231,6 +241,15 @@ def validate_persist_token(token: str) -> str:
     return cleaned
 
 
+def validate_usb_query(query: str) -> str:
+    cleaned = str(query or "").strip()
+    if not USB_QUERY_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            "USB query must match Flatpak syntax (e.g. 'vnd:1234+dev:5678', 'cls:03:*', or 'all')."
+        )
+    return cleaned
+
+
 def strip_filesystem_mode(token: str) -> tuple[str, str]:
     """Return ``(base_path, mode)`` from e.g. ``'xdg-download:ro'``."""
     stripped = token.lstrip("!").strip()
@@ -248,9 +267,18 @@ def _parse_semicolon_tokens(raw_value: str) -> tuple[str, ...]:
             continue
         # Preserve Flatpak 1.17+ conditional entries cleanly by skipping them in
         # plain boolean toggle buckets so we never misinterpret or corrupt them.
-        if tok.startswith("if:"):
+        if tok.startswith(("if:", "!if:")):
             continue
         tokens.append(tok)
+    return tuple(tokens)
+
+
+def _parse_conditional_tokens(category: str, raw_value: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for part in raw_value.split(";"):
+        tok = part.strip()
+        if tok.startswith(("if:", "!if:")):
+            tokens.append(f"{category}: {tok}")
     return tuple(tokens)
 
 
@@ -367,6 +395,28 @@ def combine_permissions(
 
     has_overrides = any(bool(section_map) for section_map in ovr.values())
 
+    conditional_entries: list[str] = []
+    for key in ("shared", "sockets", "devices", "features"):
+        conditional_entries.extend(_parse_conditional_tokens(key, eff_ctx.get(key, "")))
+
+    eff_usb = eff.get("USB Devices", {})
+    ovr_usb = ovr.get("USB Devices", {})
+    usb_enumerable = _parse_semicolon_tokens(
+        eff_usb.get("enumerable-devices", ovr_usb.get("enumerable-devices", ""))
+    )
+    usb_hidden = _parse_semicolon_tokens(
+        eff_usb.get("hidden-devices", ovr_usb.get("hidden-devices", ""))
+    )
+
+    generic_policies: list[tuple[str, str, str]] = []
+    for section_name, section_map in sorted(eff.items()):
+        if section_name.startswith("Policy ") and len(section_name) > len("Policy "):
+            subsys = section_name[len("Policy ") :].strip()
+            for key, value in sorted(section_map.items()):
+                tokens = _parse_semicolon_tokens(value)
+                cleaned_val = "; ".join(tokens) if tokens else value.strip()
+                generic_policies.append((subsys, key, cleaned_val))
+
     return FlatpakAppPermissions(
         app_id=valid_id,
         shared=_active_set("shared"),
@@ -388,6 +438,11 @@ def combine_permissions(
         has_user_overrides=has_overrides,
         raw_permissions_text=permissions_ini,
         raw_overrides_text=overrides_ini,
+        conditional_permissions=tuple(conditional_entries),
+        usb_enumerable=usb_enumerable,
+        usb_hidden=usb_hidden,
+        a11y_bus=_bus_entries("Accessibility Bus Policy", "a11y"),
+        generic_policies=tuple(generic_policies),
     )
 
 
@@ -495,6 +550,16 @@ def build_override_bus_command(
     valid_name = validate_dbus_name(name)
     norm_bus = bus.strip().lower()
     norm_policy = policy.strip().lower()
+    if norm_bus == "a11y":
+        if norm_policy != "own":
+            raise ValueError("Accessibility bus overrides support only 'own' policy.")
+        return [
+            FLATPAK_BINARY,
+            "--user",
+            "override",
+            f"--a11y-own-name={valid_name}",
+            valid_id,
+        ]
     if norm_bus == "session":
         prefix = ""
     elif norm_bus == "system":
@@ -511,6 +576,18 @@ def build_override_bus_command(
     else:
         raise ValueError(f"Invalid D-Bus policy: {policy!r}")
 
+    return [FLATPAK_BINARY, "--user", "override", flag, valid_id]
+
+
+def build_override_usb_command(
+    app_id: str,
+    query: str,
+    *,
+    enabled: bool = True,
+) -> list[str]:
+    valid_id = validate_app_id(app_id)
+    valid_query = validate_usb_query(query)
+    flag = f"--usb={valid_query}" if enabled else f"--nousb={valid_query}"
     return [FLATPAK_BINARY, "--user", "override", flag, valid_id]
 
 
@@ -750,6 +827,7 @@ __all__ = (
     "PORTAL_TOKEN_PATTERN",
     "SHARE_PERMISSIONS",
     "SOCKET_PERMISSIONS",
+    "USB_QUERY_PATTERN",
     "VALID_DEVICES",
     "VALID_FEATURES",
     "VALID_SHARES",
@@ -764,6 +842,7 @@ __all__ = (
     "build_override_bus_command",
     "build_override_env_command",
     "build_override_toggle_command",
+    "build_override_usb_command",
     "build_permission_show_command",
     "build_portal_remove_command",
     "build_portal_reset_command",
@@ -782,4 +861,5 @@ __all__ = (
     "validate_env_value",
     "validate_filesystem_token",
     "validate_persist_token",
+    "validate_usb_query",
 )

@@ -2714,10 +2714,6 @@ class AppStreamCatalog:
         for file_path, filename in self._collect_metainfo_files(metainfo_dirs):
             self._parse_appstream_file(file_path, metainfo_filename=filename)
 
-    def _scan_single_metainfo_dir(self, metainfo_dir: str) -> None:
-        for file_path, filename in self._collect_metainfo_files((metainfo_dir,)):
-            self._parse_appstream_file(file_path, metainfo_filename=filename)
-
     def _index_gi_component(self, appstream_mod: Any, cpt: Any) -> None:
         try:
             kind_enum = cpt.get_kind()

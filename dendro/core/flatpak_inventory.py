@@ -118,7 +118,10 @@ def build_flatpak_list_command(kind: str) -> list[str]:
 
 
 def _parse_size_bytes(text: str) -> int | None:
-    match = _SIZE_PATTERN.match(text.strip())
+    stripped = text.strip()
+    if stripped.isdigit():
+        return int(stripped)
+    match = _SIZE_PATTERN.match(stripped)
     if match is None:
         return None
     number, unit = match.groups()
