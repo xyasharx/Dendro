@@ -566,15 +566,25 @@ class Dnf5DaemonClient:
             if callable(close_fn):
                 close_fn()
 
-    def _expire_metadata_cache(self, error_title: str) -> None:
-        """Expire cached DNF5 repository metadata and validate the daemon reply."""
+    def _clean_cache(
+        self,
+        cache_type: str,
+        *,
+        interactive: bool,
+        error_title: str,
+        invalid_reply_detail: str,
+    ) -> None:
+        """Clean or expire DNF5 caches via ``clean_with_options`` with legacy fallback."""
         result = self._with_session(
-            lambda session_path: self._call(
+            lambda session_path: self._call_with_fallback(
                 session_path,
                 BASE_INTERFACE,
-                "clean_with_options",
-                ("s", "a{sv}"),
-                ("expire-cache", {"interactive": False}),
+                modern_method="clean_with_options",
+                modern_signatures=("s", "a{sv}"),
+                modern_arguments=(cache_type, {"interactive": interactive}),
+                legacy_method="clean",
+                legacy_signatures=("s",),
+                legacy_arguments=(cache_type,),
             ),
             load_system_repo=False,
             load_available_repos=False,
@@ -583,9 +593,18 @@ class Dnf5DaemonClient:
             detail = (
                 _as_text(result[1])
                 if len(result) == 2 and isinstance(result[0], bool)
-                else "The daemon did not provide a valid expiry result."
+                else invalid_reply_detail
             )
             raise Dnf5DaemonCallError(error_title, detail)
+
+    def _expire_metadata_cache(self, error_title: str) -> None:
+        """Expire cached DNF5 repository metadata and validate the daemon reply."""
+        self._clean_cache(
+            "expire-cache",
+            interactive=False,
+            error_title=error_title,
+            invalid_reply_detail="The daemon did not provide a valid expiry result.",
+        )
 
     def resolve(
         self,
@@ -860,6 +879,48 @@ class Dnf5DaemonClient:
             completed_signal_received=False, completed_successfully=True
         )
 
+    def _call_with_fallback(
+        self,
+        path: str,
+        interface: str,
+        *,
+        modern_method: str,
+        modern_signatures: tuple[str, ...],
+        modern_arguments: tuple[Any, ...],
+        legacy_method: str | None = None,
+        legacy_signatures: tuple[str, ...] = (),
+        legacy_arguments: tuple[Any, ...] = (),
+        fallback_on_invalid_args: bool = False,
+    ) -> tuple[Any, ...]:
+        """Call a ``*_with_options`` D-Bus method, falling back to its legacy form."""
+        try:
+            return self._call(
+                path,
+                interface,
+                modern_method,
+                modern_signatures,
+                modern_arguments,
+            )
+        except Dnf5DaemonUnsupportedError:
+            if legacy_method is None:
+                raise
+        except Dnf5DaemonCallError as exc:
+            # dnf5daemon-server 5.2.16.0 registered Repo.confirm_key_with_options
+            # with signature "sb" instead of "sba{sv}" (fixed in 5.2.17.0).
+            if (
+                not fallback_on_invalid_args
+                or legacy_method is None
+                or exc.dbus_name != "org.freedesktop.DBus.Error.InvalidArgs"
+            ):
+                raise
+        return self._call(
+            path,
+            interface,
+            legacy_method,
+            legacy_signatures,
+            legacy_arguments,
+        )
+
     def _call_offline_with_fallback(
         self,
         session_path: str,
@@ -872,24 +933,16 @@ class Dnf5DaemonClient:
         legacy_signatures: tuple[str, ...] = (),
         legacy_arguments: tuple[Any, ...] = (),
     ) -> None:
-        try:
-            response = self._call(
-                session_path,
-                OFFLINE_INTERFACE,
-                modern_method,
-                modern_signatures,
-                modern_arguments,
-            )
-        except Dnf5DaemonUnsupportedError:
-            if legacy_method is None:
-                raise
-            response = self._call(
-                session_path,
-                OFFLINE_INTERFACE,
-                legacy_method,
-                legacy_signatures,
-                legacy_arguments,
-            )
+        response = self._call_with_fallback(
+            session_path,
+            OFFLINE_INTERFACE,
+            modern_method=modern_method,
+            modern_signatures=modern_signatures,
+            modern_arguments=modern_arguments,
+            legacy_method=legacy_method,
+            legacy_signatures=legacy_signatures,
+            legacy_arguments=legacy_arguments,
+        )
         _parse_offline_action_result(operation_label, response)
 
     def _set_offline_finish_action_in_session(
@@ -1126,12 +1179,17 @@ class Dnf5DaemonClient:
         )
         repo_id = _normalise_repository_id(repository_id)
         self._with_session(
-            lambda session_path: self._call(
+            lambda session_path: self._call_with_fallback(
                 session_path,
                 REPOSITORY_INTERFACE,
-                "enable_with_options" if enabled else "disable_with_options",
-                ("as", "a{sv}"),
-                ((repo_id,), {"interactive": True}),
+                modern_method="enable_with_options"
+                if enabled
+                else "disable_with_options",
+                modern_signatures=("as", "a{sv}"),
+                modern_arguments=((repo_id,), {"interactive": True}),
+                legacy_method="enable" if enabled else "disable",
+                legacy_signatures=("as",),
+                legacy_arguments=((repo_id,),),
             ),
             load_system_repo=False,
             load_available_repos=False,
@@ -1139,24 +1197,12 @@ class Dnf5DaemonClient:
 
     def clean_cache(self) -> None:
         self._require_daemon_mutations("clean DNF5 metadata and package caches")
-        result = self._with_session(
-            lambda session_path: self._call(
-                session_path,
-                BASE_INTERFACE,
-                "clean_with_options",
-                ("s", "a{sv}"),
-                ("all", {"interactive": True}),
-            ),
-            load_system_repo=False,
-            load_available_repos=False,
+        self._clean_cache(
+            "all",
+            interactive=True,
+            error_title="DNF cache clean failed",
+            invalid_reply_detail="The daemon did not provide a valid cache-cleaning result.",
         )
-        if len(result) != 2 or not isinstance(result[0], bool) or not result[0]:
-            detail = (
-                _as_text(result[1])
-                if len(result) == 2 and isinstance(result[0], bool)
-                else "The daemon did not provide a valid cache-cleaning result."
-            )
-            raise Dnf5DaemonCallError("DNF cache clean failed", detail)
 
     def _query_available_updates_in_session(
         self, session_path: str
@@ -2194,12 +2240,16 @@ class Dnf5DaemonClient:
     def _confirm_repository_key(
         self, session_path: str, key_id: str, confirmed: bool
     ) -> None:
-        self._get_transport().call(
+        self._call_with_fallback(
             session_path,
             REPOSITORY_INTERFACE,
-            "confirm_key_with_options",
-            ("s", "b", "a{sv}"),
-            (key_id, confirmed, {"interactive": True}),
+            modern_method="confirm_key_with_options",
+            modern_signatures=("s", "b", "a{sv}"),
+            modern_arguments=(key_id, confirmed, {"interactive": True}),
+            legacy_method="confirm_key",
+            legacy_signatures=("s", "b"),
+            legacy_arguments=(key_id, confirmed),
+            fallback_on_invalid_args=True,
         )
 
     def _report_imported_key(self, arguments: tuple[Any, ...]) -> None:

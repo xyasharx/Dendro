@@ -3144,3 +3144,182 @@ def test_parse_dnf5_history_info_json_and_history_workers(
     recent_worker.signals.recent_changes_loaded.connect(recent_results.append)
     recent_worker.run()
     assert recent_results == [expected_summary]
+
+
+def test_repo_base_and_key_with_options_fall_back_to_legacy_methods() -> None:
+    """5.2.16+ ``*_with_options`` methods fall back cleanly on older host daemons."""
+
+    class _LegacyRepoBaseTransport(RecordingTransport):
+        def __init__(self, *, confirm_error: Exception | None = None) -> None:
+            super().__init__()
+            self.confirm_error = confirm_error
+            self.prompt_once = True
+            self.legacy_confirmations: list[tuple[str, bool]] = []
+
+        def call(self, path, interface, method, signatures, arguments):
+            if interface == GOAL_INTERFACE and method == "resolve" and self.prompt_once:
+                self.prompt_once = False
+                self.emit(
+                    path,
+                    BASE_INTERFACE,
+                    "repo_key_import_request",
+                    (path, "ABCDEF12", ["1000"], "FINGERPRINT", "https://k", 0),
+                )
+            if interface == REPOSITORY_INTERFACE and method in {
+                "enable_with_options",
+                "disable_with_options",
+            }:
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                raise Dnf5DaemonUnsupportedError(
+                    "Unsupported",
+                    f"Unknown method: {method}",
+                    dbus_name="org.freedesktop.DBus.Error.UnknownMethod",
+                )
+            if interface == REPOSITORY_INTERFACE and method in {"enable", "disable"}:
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                return ()
+            if (
+                interface == REPOSITORY_INTERFACE
+                and method == "confirm_key_with_options"
+            ):
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                if self.confirm_error is not None:
+                    raise self.confirm_error
+                return ()
+            if interface == REPOSITORY_INTERFACE and method == "confirm_key":
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                self.legacy_confirmations.append((arguments[0], arguments[1]))
+                return ()
+            if interface == BASE_INTERFACE and method == "clean_with_options":
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                raise Dnf5DaemonUnsupportedError(
+                    "Unsupported",
+                    "Unknown method: clean_with_options",
+                    dbus_name="org.freedesktop.DBus.Error.UnknownMethod",
+                )
+            if interface == BASE_INTERFACE and method == "clean":
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                return (True, "")
+            return super().call(path, interface, method, signatures, arguments)
+
+    transport = _LegacyRepoBaseTransport(
+        confirm_error=Dnf5DaemonUnsupportedError(
+            "Unsupported",
+            "Unknown method: confirm_key_with_options",
+            dbus_name="org.freedesktop.DBus.Error.UnknownMethod",
+        )
+    )
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        key_import_policy=lambda: True,
+    )
+
+    client.set_repository_enabled("third-party", True)
+    client.set_repository_enabled("third-party", False)
+    client.clean_cache()
+    client.list_available_updates(refresh=True)
+
+    assert [
+        (c[1], c[2], c[3], c[4])
+        for c in transport.calls
+        if c[2]
+        in {
+            "enable_with_options",
+            "enable",
+            "disable_with_options",
+            "disable",
+            "clean_with_options",
+            "clean",
+        }
+    ] == [
+        (
+            REPOSITORY_INTERFACE,
+            "enable_with_options",
+            ("as", "a{sv}"),
+            (("third-party",), {"interactive": True}),
+        ),
+        (REPOSITORY_INTERFACE, "enable", ("as",), (("third-party",),)),
+        (
+            REPOSITORY_INTERFACE,
+            "disable_with_options",
+            ("as", "a{sv}"),
+            (("third-party",), {"interactive": True}),
+        ),
+        (REPOSITORY_INTERFACE, "disable", ("as",), (("third-party",),)),
+        (
+            BASE_INTERFACE,
+            "clean_with_options",
+            ("s", "a{sv}"),
+            ("all", {"interactive": True}),
+        ),
+        (BASE_INTERFACE, "clean", ("s",), ("all",)),
+        (
+            BASE_INTERFACE,
+            "clean_with_options",
+            ("s", "a{sv}"),
+            ("expire-cache", {"interactive": False}),
+        ),
+        (BASE_INTERFACE, "clean", ("s",), ("expire-cache",)),
+    ]
+
+    plan = client.resolve(TransactionRequest.from_values(installs=["htop"]), set())
+    assert transport.legacy_confirmations == [("ABCDEF12", True)]
+    assert plan.warnings == ()
+    client.discard(plan)
+
+    # 5.2.16.0 registered confirm_key_with_options with signature "sb" instead of
+    # "sba{sv}", returning InvalidArgs; fall back to Repo.confirm_key cleanly.
+    sig_mismatch_transport = _LegacyRepoBaseTransport(
+        confirm_error=Dnf5DaemonCallError(
+            "DNF5 daemon request failed",
+            "Invalid arguments",
+            dbus_name="org.freedesktop.DBus.Error.InvalidArgs",
+        )
+    )
+    sig_mismatch_client = Dnf5DaemonClient(
+        transport=sig_mismatch_transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        key_import_policy=lambda: True,
+    )
+    plan_5216 = sig_mismatch_client.resolve(
+        TransactionRequest.from_values(installs=["htop"]), set()
+    )
+    assert sig_mismatch_transport.legacy_confirmations == [("ABCDEF12", True)]
+    assert plan_5216.warnings == ()
+    sig_mismatch_client.discard(plan_5216)
+
+    # Non-InvalidArgs D-Bus errors (e.g. Failed/NotAuthorized) must NOT silently retry legacy confirm_key.
+    auth_error_transport = _LegacyRepoBaseTransport(
+        confirm_error=Dnf5DaemonCallError(
+            "DNF5 daemon request failed",
+            "Not authorized",
+            dbus_name="org.freedesktop.DBus.Error.Failed",
+        )
+    )
+    auth_error_client = Dnf5DaemonClient(
+        transport=auth_error_transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        key_import_policy=lambda: True,
+    )
+    plan_auth = auth_error_client.resolve(
+        TransactionRequest.from_values(installs=["htop"]), set()
+    )
+    assert auth_error_transport.legacy_confirmations == []
+    assert any("was not trusted" in warning for warning in plan_auth.warnings)
+    auth_error_client.discard(plan_auth)
