@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -470,6 +471,30 @@ def read_rpm_size_bytes(header: Any, rpm_mod: Any) -> int:
         if long_value is not None:
             return int(long_value)
     return int(header[rpm_mod.RPMTAG_SIZE] or 0)
+
+
+def read_rpm_file_sizes(header: Any, rpm_mod: Any) -> Sequence[Any]:
+    """Return per-file sizes preferring 64-bit ``RPMTAG_LONGFILESIZES``."""
+    long_values: Any = None
+    long_tag = getattr(rpm_mod, "RPMTAG_LONGFILESIZES", None)
+    if long_tag is not None:
+        try:
+            long_values = header[long_tag]
+        except (KeyError, IndexError, TypeError):
+            long_values = None
+        if long_values:
+            return long_values
+
+    size_tag = getattr(rpm_mod, "RPMTAG_FILESIZES", None)
+    if size_tag is not None:
+        try:
+            legacy_values = header[size_tag]
+        except (KeyError, IndexError, TypeError):
+            legacy_values = None
+        if legacy_values is not None:
+            return legacy_values
+
+    return () if long_values is None else long_values
 
 
 def create_rpm_transaction_set() -> object | None:
@@ -1289,6 +1314,7 @@ __all__ = (
     "find_package_owning_file_info",
     "get_system_protected_packages",
     "inspect_local_rpm_file",
+    "read_rpm_file_sizes",
     "read_rpm_size_bytes",
     "rpm",
 )

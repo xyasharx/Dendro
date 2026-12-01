@@ -66,6 +66,7 @@ from dendro.core.rpm_inspection import (
     create_rpm_transaction_set,
     extract_header_capabilities,
     get_system_protected_packages,
+    read_rpm_file_sizes,
     read_rpm_size_bytes,
     rpm,
 )
@@ -1413,7 +1414,7 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                                 return
 
                             filenames = hdr[rpm_mod.RPMTAG_FILENAMES] or []
-                            filesizes = hdr[rpm_mod.RPMTAG_FILESIZES] or []
+                            filesizes = read_rpm_file_sizes(hdr, rpm_mod)
                             filemodes = hdr[rpm_mod.RPMTAG_FILEMODES] or []
                             if len(filesizes) != len(filenames) or len(
                                 filemodes
@@ -1463,7 +1464,7 @@ class PackageFilesWorker(ShutdownSafeRunnable):
             else:
                 field_separator = "\x1f"
                 query_format = (
-                    f"[%{{FILENAMES}}{field_separator}%{{FILESIZES}}"
+                    f"[%{{FILENAMES}}{field_separator}%{{LONGFILESIZES}}"
                     f"{field_separator}%{{FILEMODES:octal}}\n]"
                 )
                 cmd = [

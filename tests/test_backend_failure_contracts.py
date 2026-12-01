@@ -819,7 +819,7 @@ def test_file_inspector_fallback_uses_the_selected_multilib_nevra(
             "rpm",
             "-q",
             "--queryformat",
-            "[%{FILENAMES}\x1f%{FILESIZES}\x1f%{FILEMODES:octal}\n]",
+            "[%{FILENAMES}\x1f%{LONGFILESIZES}\x1f%{FILEMODES:octal}\n]",
             "--",
             "shared-runtime-2:4.0-1.fc44.i686",
         ]
@@ -1742,3 +1742,94 @@ def test_local_rpm_fallback_uses_nosignature_and_longsize_tag(
     assert len(qp_cmds) == 2
     assert all("--nosignature" in cmd for cmd in qp_cmds)
     assert "%{LONGSIZE}" in qp_cmds[0][qp_cmds[0].index("--queryformat") + 1]
+
+
+def test_read_rpm_file_sizes_prefers_64bit_longfilesizes_with_legacy_fallback() -> None:
+    from types import SimpleNamespace
+
+    from dendro.core.rpm_inspection import read_rpm_file_sizes
+
+    rpm_stub = SimpleNamespace(RPMTAG_LONGFILESIZES=5008, RPMTAG_FILESIZES=1028)
+    large_header = {
+        5008: [5_368_709_120, 64],
+        1028: [1_073_741_824, 64],
+    }
+    assert list(read_rpm_file_sizes(large_header, rpm_stub)) == [5_368_709_120, 64]
+
+    class _MissingLongFilesTag(dict):
+        def __getitem__(self, key):
+            if key == 5008:
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    assert list(
+        read_rpm_file_sizes(_MissingLongFilesTag({1028: [4096]}), rpm_stub)
+    ) == [4096]
+    assert list(read_rpm_file_sizes({5008: [], 1028: [2048]}, rpm_stub)) == [2048]
+    assert list(read_rpm_file_sizes({5008: []}, rpm_stub)) == []
+
+    legacy_rpm_stub = SimpleNamespace(RPMTAG_FILESIZES=1028)
+    assert list(read_rpm_file_sizes({1028: [1024]}, legacy_rpm_stub)) == [1024]
+
+
+def test_package_files_worker_prefers_64bit_longfilesizes_native_and_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    large_size = 5_368_709_120  # 5 GiB (> 32-bit unsigned max)
+    fake_rpm = SimpleNamespace(
+        RPMTAG_FILENAMES="filenames",
+        RPMTAG_LONGFILESIZES="longfilesizes",
+        RPMTAG_FILESIZES="filesizes",
+        RPMTAG_FILEMODES="filemodes",
+    )
+    native_header = {
+        "filenames": ["/usr/share/data/huge.bin", "/usr/bin/tool"],
+        "longfilesizes": [large_size, 128],
+        "filesizes": [1_073_741_824, 128],
+        "filemodes": [0o100644, 0o100755],
+    }
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
+    monkeypatch.setattr(
+        backend,
+        "create_rpm_transaction_set",
+        lambda: SimpleNamespace(dbMatch=lambda *_args: [native_header]),
+    )
+
+    native_worker = backend.PackageFilesWorker("bigpkg")
+    native_loaded: list[tuple[str, list[object]]] = []
+    native_worker.signals.package_files_loaded.connect(
+        lambda pkg, files: native_loaded.append((pkg, files))
+    )
+    native_worker.run()
+
+    assert len(native_loaded) == 1
+    assert native_loaded[0][1][0].size_bytes == large_size
+    assert native_loaded[0][1][1].size_bytes == 128
+
+    # CLI fallback also uses %{LONGFILESIZES} and preserves > 4 GiB sizes.
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        recorded_cmds.append(list(cmd))
+        return _completed_process(
+            0,
+            stdout=f"/usr/share/data/huge.bin\x1f{large_size}\x1f100644\n",
+        )
+
+    monkeypatch.setattr(backend, "create_rpm_transaction_set", lambda: None)
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+
+    cli_worker = backend.PackageFilesWorker("bigpkg")
+    cli_loaded: list[tuple[str, list[object]]] = []
+    cli_worker.signals.package_files_loaded.connect(
+        lambda pkg, files: cli_loaded.append((pkg, files))
+    )
+    cli_worker.run()
+
+    assert (
+        "%{LONGFILESIZES}"
+        in recorded_cmds[0][recorded_cmds[0].index("--queryformat") + 1]
+    )
+    assert len(cli_loaded) == 1
+    assert cli_loaded[0][1][0].size_bytes == large_size
