@@ -40,6 +40,41 @@ from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 RPM_GLOBAL_LOCK: Final[threading.RLock] = threading.RLock()
 LOGGER = logging.getLogger(__name__)
 
+# Match both RPM 4 (`key ID <hex>`) and RPM 6 (`key fingerprint: <40-or-64-hex>`
+# for OpenPGP v4/v6 certificates, with or without an intervening colon).
+_RPMKEYS_KEY_IDENTIFIER_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\bkey\s+(?:ID|fingerprint)\s*:?\s*([0-9A-Fa-f]{6,64})\b",
+    re.IGNORECASE,
+)
+
+# Match structured `rpmkeys -Kv` / `rpmsinfoMsg()` verifiable lines without
+# splitting inside parenthetical diagnostics that themselves contain colons.
+_RPMKEYS_VERDICT_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<label>.+?):\s*(?P<status>BAD|CORRUPT|NOKEY|NOTTRUSTED|NOTFOUND|OK)\b"
+    r"(?:\s*\((?P<detail>.*)\))?\s*$",
+    re.IGNORECASE,
+)
+_RPMKEYS_FILE_PREFIX_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^.+?:\s*(?=(?:Header|Payload|Legacy|digests?|signatures?)\b)",
+    re.IGNORECASE,
+)
+_RPMKEYS_SUMMARY_NOT_OK_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^.+?:\s*(?P<body>(?:digests\s+)?(?:SIGNATURES?\s+)?NOT\s+OK)\s*$",
+    re.IGNORECASE,
+)
+_RPMKEYS_SUMMARY_SIGNATURES_OK_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^.+?:\s*(?:digests\s+)?signatures?\s+OK\s*$",
+    re.IGNORECASE,
+)
+_RPMKEYS_SUMMARY_DIGESTS_OK_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^.+?:\s*digests\s+OK\s*$",
+    re.IGNORECASE,
+)
+_RPMKEYS_SIGNATURE_LABEL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:OPENPGP|PGP|SIGNATURES?|RSA|DSA|ECDSA|EDDSA|MLDSA|SLHDSA)\b",
+    re.IGNORECASE,
+)
+
 try:
     import rpm  # type: ignore[import-untyped]
 
@@ -212,37 +247,52 @@ def parse_rpmkeys_output(
     ]
     key_id_matches: list[str] = []
     saw_ok_signature = False
+    saw_ok_digest = False
     saw_bad = False
     saw_nokey = False
     saw_nottrusted = False
     saw_notfound = False
+    saw_signatures_not_ok = False
 
-    key_pattern = re.compile(r"\bkey\s+ID\s+([0-9A-Fa-f]{6,40})\b", re.IGNORECASE)
     for line in combined_lines:
         key_id_matches.extend(
-            match.group(1).lower() for match in key_pattern.finditer(line)
+            match.group(1).lower()
+            for match in _RPMKEYS_KEY_IDENTIFIER_PATTERN.finditer(line)
         )
-        upper = line.upper()
-        if ":" not in line:
+        verdict_match = _RPMKEYS_VERDICT_PATTERN.match(line)
+        if verdict_match is not None:
+            raw_label = _RPMKEYS_FILE_PREFIX_PATTERN.sub(
+                "", verdict_match.group("label").strip()
+            )
+            status = verdict_match.group("status").upper()
+            is_signature_line = bool(_RPMKEYS_SIGNATURE_LABEL_PATTERN.search(raw_label))
+            if status in {"BAD", "CORRUPT"}:
+                saw_bad = True
+            elif status == "NOKEY":
+                saw_nokey = True
+            elif status == "NOTTRUSTED":
+                saw_nottrusted = True
+            elif status == "NOTFOUND":
+                if is_signature_line:
+                    saw_notfound = True
+            elif status == "OK":
+                if is_signature_line:
+                    saw_ok_signature = True
+                elif "DIGEST" in raw_label.upper():
+                    saw_ok_digest = True
             continue
-        _label, status_part = line.rsplit(":", 1)
-        tokens = {
-            tok.strip("()[]{}").upper() for tok in status_part.replace(",", " ").split()
-        }
-        is_signature_line = any(
-            marker in upper
-            for marker in ("PGP", "RSA", "DSA", "OPENPGP", "SIG", "V3", "V4", "V6")
-        )
-        if "BAD" in tokens or "CORRUPT" in tokens:
-            saw_bad = True
-        elif "NOKEY" in tokens:
-            saw_nokey = True
-        elif "NOTTRUSTED" in tokens:
-            saw_nottrusted = True
-        elif "NOTFOUND" in tokens and is_signature_line:
-            saw_notfound = True
-        elif "OK" in tokens and is_signature_line:
+
+        not_ok_match = _RPMKEYS_SUMMARY_NOT_OK_PATTERN.match(line)
+        if not_ok_match is not None:
+            summary_body = not_ok_match.group("body")
+            if _RPMKEYS_SIGNATURE_LABEL_PATTERN.search(summary_body):
+                saw_signatures_not_ok = True
+            elif "DIGEST" in summary_body.upper():
+                saw_bad = True
+        elif _RPMKEYS_SUMMARY_SIGNATURES_OK_PATTERN.match(line):
             saw_ok_signature = True
+        elif _RPMKEYS_SUMMARY_DIGESTS_OK_PATTERN.match(line):
+            saw_ok_digest = True
 
     key_ids = tuple(dict.fromkeys(key_id_matches))
     details = tuple(combined_lines)
@@ -254,7 +304,7 @@ def parse_rpmkeys_output(
             details=details,
             key_ids=key_ids,
         )
-    if saw_nokey or saw_nottrusted:
+    if saw_nokey or (saw_nottrusted and not (saw_ok_signature and returncode == 0)):
         return RpmSignatureReport(
             state=RpmSignatureState.UNTRUSTED_OR_MISSING_KEY,
             summary=(
@@ -266,9 +316,15 @@ def parse_rpmkeys_output(
             key_ids=key_ids,
         )
     if saw_ok_signature and returncode == 0:
+        summary = (
+            "Verified OpenPGP signature against trusted RPM keyring "
+            "(an additional co-signature was untrusted or rejected by crypto policy)."
+            if saw_nottrusted
+            else "Verified OpenPGP signature against trusted RPM keyring."
+        )
         return RpmSignatureReport(
             state=RpmSignatureState.TRUSTED,
-            summary="Verified OpenPGP signature against trusted RPM keyring.",
+            summary=summary,
             details=details,
             key_ids=key_ids,
         )
@@ -279,14 +335,14 @@ def parse_rpmkeys_output(
             details=details,
             key_ids=key_ids,
         )
-    if returncode == 0 and any(": OK" in line.upper() for line in combined_lines):
+    if returncode == 0 and saw_ok_digest and not saw_ok_signature:
         return RpmSignatureReport(
-            state=RpmSignatureState.TRUSTED,
-            summary="Verified package digests against RPM header.",
+            state=RpmSignatureState.UNSIGNED,
+            summary="Package digests verified, but no OpenPGP signature was found or verified.",
             details=details,
             key_ids=key_ids,
         )
-    if returncode != 0:
+    if saw_signatures_not_ok or returncode != 0:
         return RpmSignatureReport(
             state=RpmSignatureState.INVALID_OR_TAMPERED,
             summary="Package signature verification failed.",
@@ -321,7 +377,7 @@ def verify_rpm_file_signature(file_path: str) -> RpmSignatureReport:
 
     try:
         proc = subprocess.run(
-            ["rpmkeys", "-Kv", "--", file_path],
+            ["rpmkeys", "-Kv", "--define", "_pkgverify_level all", "--", file_path],
             capture_output=True,
             text=True,
             errors="replace",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +25,11 @@ from dendro.core.repository_addition import (
     resolve_copr_shorthand,
     resolve_repository_input,
 )
-from dendro.core.rpm_inspection import LocalRpmInspectionResult, parse_rpmkeys_output
+from dendro.core.rpm_inspection import (
+    LocalRpmInspectionResult,
+    parse_rpmkeys_output,
+    verify_rpm_file_signature,
+)
 from dendro.main import _normalize_rpm_cli_path
 from dendro.ui.header import HeaderBar
 from dendro.ui.host_dialogs import LocalRpmInstallDialog
@@ -86,6 +91,153 @@ def test_parse_rpmkeys_output_states() -> None:
     )
     assert bad.state == RpmSignatureState.INVALID_OR_TAMPERED
     assert bad.requires_caution is True
+
+
+def test_parse_rpmkeys_output_rpm6_fingerprints_and_multisig() -> None:
+    v4_fp = "771B18D3D7BAA28734333C424344591E1964C5FC"
+    trusted_rpm6_v4 = parse_rpmkeys_output(
+        (
+            "/tmp/hello-2.0-1.x86_64.rpm:\n"
+            f"    Header OpenPGP V4 EdDSA/SHA512 signature, key fingerprint: {v4_fp}: OK\n"
+            "    Header SHA256 digest: OK\n"
+            "    Payload SHA256 digest: OK\n"
+        ),
+        "",
+        0,
+    )
+    assert trusted_rpm6_v4.state == RpmSignatureState.TRUSTED
+    assert trusted_rpm6_v4.key_ids == (v4_fp.lower(),)
+
+    v6_fp = "036824F0AC60AED6F1A3256F88190469F6D7255E3D8E41C577233AA03E0BB9D3"
+    trusted_rpm6_v6 = parse_rpmkeys_output(
+        (
+            "/build/attrtest-1.0-1.noarch.rpm:\n"
+            f"    Header OpenPGP V6 MLDSA87+Ed448/SHA512 signature, key fingerprint {v6_fp}: OK\n"
+            "    Header SHA3-256 digest: OK\n"
+            "    Payload SHA3-256 digest: OK\n"
+        ),
+        "",
+        0,
+    )
+    assert trusted_rpm6_v6.state == RpmSignatureState.TRUSTED
+    assert trusted_rpm6_v6.key_ids == (v6_fp.lower(),)
+
+    not_trusted_with_colons = parse_rpmkeys_output(
+        (
+            "/tmp/hello.rpm:\n"
+            f"    Header OpenPGP V4 RSA/SHA512 signature, key fingerprint: {v4_fp}: NOTTRUSTED (policy error: RSA2048 rejected)\n"
+            "    Header SHA256 digest: OK\n"
+        ),
+        (
+            "error: Verifying a signature using certificate 771B18D3D7BAA28734333C424344591E1964C5FC (test):\n"
+            "  1. Certificate 4344591E1964C5FC invalid: policy violation\n"
+        ),
+        1,
+    )
+    assert not_trusted_with_colons.state == RpmSignatureState.UNTRUSTED_OR_MISSING_KEY
+    assert not_trusted_with_colons.key_ids == (v4_fp.lower(),)
+
+    multisig_missing_key = parse_rpmkeys_output(
+        (
+            "/tmp/hello.rpm:\n"
+            "    Header OpenPGP V4 EdDSA/SHA512 signature, key ID b0645aec757bf69e: NOKEY\n"
+            f"    Header OpenPGP V4 ECDSA/SHA512 signature, key fingerprint: {v4_fp}: OK\n"
+            "    Header SHA256 digest: OK\n"
+        ),
+        "",
+        1,
+    )
+    assert multisig_missing_key.state == RpmSignatureState.UNTRUSTED_OR_MISSING_KEY
+    assert multisig_missing_key.key_ids == ("b0645aec757bf69e", v4_fp.lower())
+
+    second_fp = "152bb32fd9ca982797e835cfb0645aec757bf69e"
+    multisig_policy_transition = parse_rpmkeys_output(
+        (
+            "/tmp/hello.rpm:\n"
+            f"    Header OpenPGP V4 EdDSA/SHA512 signature, key fingerprint: {second_fp}: OK\n"
+            f"    Header OpenPGP V4 RSA/SHA512 signature, key fingerprint: {v4_fp}: NOTTRUSTED\n"
+            "    Header SHA256 digest: OK\n"
+        ),
+        "",
+        0,
+    )
+    assert multisig_policy_transition.state == RpmSignatureState.TRUSTED
+    assert multisig_policy_transition.key_ids == (second_fp, v4_fp.lower())
+
+
+def test_parse_rpmkeys_output_digest_only_and_not_ok_summaries() -> None:
+    digest_only_sig_filename = parse_rpmkeys_output(
+        (
+            "/tmp/my-sig-tool-v4-1.0.rpm:\n"
+            "    Header SHA256 digest: OK\n"
+            "    Payload SHA256 digest: OK\n"
+        ),
+        "",
+        0,
+    )
+    assert digest_only_sig_filename.state == RpmSignatureState.UNSIGNED
+    assert digest_only_sig_filename.requires_caution is True
+
+    digest_only_summary = parse_rpmkeys_output(
+        "/tmp/unsigned-pkg.rpm: digests OK\n",
+        "",
+        0,
+    )
+    assert digest_only_summary.state == RpmSignatureState.UNSIGNED
+    assert digest_only_summary.requires_caution is True
+
+    signatures_not_ok_only = parse_rpmkeys_output(
+        "/tmp/unsigned-or-missing.rpm: digests SIGNATURES NOT OK\n",
+        "",
+        1,
+    )
+    assert signatures_not_ok_only.state == RpmSignatureState.INVALID_OR_TAMPERED
+    assert signatures_not_ok_only.requires_caution is True
+
+    bad_digest_with_colons = parse_rpmkeys_output(
+        (
+            "/tmp/corrupt.rpm:\n"
+            "    Header SHA256 digest: BAD (Expected aa:bb != cc:dd)\n"
+        ),
+        "",
+        1,
+    )
+    assert bad_digest_with_colons.state == RpmSignatureState.INVALID_OR_TAMPERED
+
+
+def test_verify_rpm_file_signature_enforces_signature_level_and_parses_rpm6(
+    tmp_path: Path,
+) -> None:
+    rpm_file = tmp_path / "sample.rpm"
+    rpm_file.write_bytes(b"rpm-placeholder")
+    v4_fp = "771b18d3d7baa28734333c424344591e1964c5fc"
+    fake_proc = subprocess.CompletedProcess(
+        args=["rpmkeys"],
+        returncode=0,
+        stdout=(
+            f"{rpm_file}:\n"
+            f"    Header OpenPGP V4 EdDSA/SHA512 signature, key fingerprint: {v4_fp}: OK\n"
+            "    Header SHA256 digest: OK\n"
+        ),
+        stderr="",
+    )
+    with patch(
+        "dendro.core.rpm_inspection.subprocess.run", return_value=fake_proc
+    ) as run_mock:
+        report = verify_rpm_file_signature(str(rpm_file))
+
+    assert report.state == RpmSignatureState.TRUSTED
+    assert report.key_ids == (v4_fp,)
+    run_mock.assert_called_once()
+    called_cmd = run_mock.call_args.args[0]
+    assert called_cmd == [
+        "rpmkeys",
+        "-Kv",
+        "--define",
+        "_pkgverify_level all",
+        "--",
+        str(rpm_file),
+    ]
 
 
 def test_normalize_rpm_cli_path_handles_file_uris_and_rejects_bad_inputs(
