@@ -32,7 +32,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -79,6 +78,7 @@ from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import WholeRowFitter
 
 SCOPE_NOTICE = (
@@ -510,8 +510,9 @@ class FlatpakInventoryDialog(QDialog):
         layout.addWidget(self.hint_label)
 
         # ---- Tabbed workspace ----
-        self.tab_widget = QTabWidget()
+        self.tab_widget = SegmentedTabWidget(fill_tabs=False)
         self.tab_widget.setObjectName("FlatpakWorkspaceTabs")
+        self._apply_tab_font()
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         # Tab 0: Installed inventory (exact 9-column contract)
@@ -753,12 +754,22 @@ class FlatpakInventoryDialog(QDialog):
         self._last_result = ""
         start_flatpak_refresh(self, QThreadPool.globalInstance())
 
+    def _apply_tab_font(self) -> None:
+        if not hasattr(self, "tab_widget"):
+            return
+        tab_font = QFont(self.font())
+        tab_font.setWeight(QFont.Weight.DemiBold)
+        self.tab_widget.tabBar().setFont(tab_font)
+        self.tab_widget.sync_tab_bar_geometry(relayout=True)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._fit_table_columns()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._apply_tab_font()
         if event.type() == QEvent.Type.FontChange and hasattr(self, "table"):
             self._fit_table_columns()
 

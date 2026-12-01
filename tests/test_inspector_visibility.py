@@ -911,3 +911,112 @@ def test_inspector_upper_metadata_section_collapses_expands_and_persists(
         app.setFont(previous_font)
         app.setStyleSheet(previous_stylesheet)
         app.processEvents()
+
+
+def test_disclosure_chevron_uses_vertical_up_down_axis(qtbot) -> None:
+    """Metadata disclosure chevron points down when collapsed and up when expanded."""
+    from PyQt6.QtGui import QColor
+
+    from dendro.ui.inspector_panel import _disclosure_chevron_icon
+
+    def _alpha_bounds_by_half(expanded: bool) -> tuple[int, int, int, int]:
+        icon = _disclosure_chevron_icon(QColor("#ffffff"), expanded=expanded, size=16)
+        img = icon.pixmap(16, 16).toImage()
+        w, h = img.width(), img.height()
+        cy = h // 2
+        top_xs: list[int] = []
+        bot_xs: list[int] = []
+        for y in range(h):
+            for x in range(w):
+                if img.pixelColor(x, y).alpha() > 64:
+                    if y < cy:
+                        top_xs.append(x)
+                    elif y > cy:
+                        bot_xs.append(x)
+        assert top_xs and bot_xs
+        return (
+            max(top_xs) - min(top_xs),
+            max(bot_xs) - min(bot_xs),
+            sum(top_xs) // len(top_xs),
+            sum(bot_xs) // len(bot_xs),
+        )
+
+    exp_top_span, exp_bot_span, exp_top_cx, exp_bot_cx = _alpha_bounds_by_half(True)
+    col_top_span, col_bot_span, col_top_cx, col_bot_cx = _alpha_bounds_by_half(False)
+
+    # Expanded (collapse action): up-chevron has narrower apex in top half, wider wings in bottom half.
+    assert exp_top_span < exp_bot_span
+    # Collapsed (expand action): down-chevron has wider wings in top half, narrower apex in bottom half.
+    assert col_top_span > col_bot_span
+    # Both glyphs remain horizontally centered along the vertical axis (never right-arrow skewed).
+    assert abs(exp_top_cx - exp_bot_cx) <= 1
+    assert abs(col_top_cx - col_bot_cx) <= 1
+
+
+def test_inspector_sections_share_exact_width_and_full_tab_bar(qtbot) -> None:
+    """Action row, metadata dropdown/card, and tab bar align flush across styles and scroll states."""
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QFont
+    from PyQt6.QtWidgets import QApplication, QStyleFactory
+
+    from dendro.ui.inspector_panel import PackageInspectorPanel
+    from dendro.ui.styles import get_theme_stylesheet
+
+    app = QApplication.instance()
+    previous_font = QFont(app.font())
+    previous_stylesheet = app.styleSheet()
+    previous_style = app.style().objectName()
+    app.setFont(QFont("DejaVu Sans", 9))
+    app.setStyleSheet(get_theme_stylesheet("dark"))
+    pkg = _verbose_package("firefox")
+
+    try:
+        available_styles = set(QStyleFactory.keys())
+        for style_name in ("Fusion", "Windows"):
+            if style_name not in available_styles:
+                continue
+            app.setStyle(style_name)
+            for width, height, expanded in (
+                (560, 540, True),
+                (735, 540, True),
+                (735, 760, False),
+            ):
+                panel = PackageInspectorPanel()
+                qtbot.addWidget(panel)
+                panel.set_dock_compact_floor(True)
+                panel.resize(width, height)
+                panel.show()
+                panel.set_package_info(pkg)
+                panel.set_metadata_expanded(expanded)
+                for _ in range(4):
+                    app.processEvents()
+                try:
+                    q_left = panel.queue_btn.mapTo(panel, QPoint(0, 0)).x()
+                    u_right = (
+                        panel.url_btn.mapTo(panel, QPoint(0, 0)).x()
+                        + panel.url_btn.width()
+                    )
+                    meta_left = panel.metadata_toggle_btn.mapTo(panel, QPoint(0, 0)).x()
+                    meta_right = meta_left + panel.metadata_toggle_btn.width()
+                    tabs_left = panel.tabs.mapTo(panel, QPoint(0, 0)).x()
+                    tabs_right = tabs_left + panel.tabs.width()
+                    bar = panel.tabs.tabBar()
+                    bar_left = bar.mapTo(panel, QPoint(0, 0)).x()
+                    bar_right = bar_left + bar.width()
+
+                    assert q_left == meta_left == tabs_left == bar_left
+                    assert u_right == meta_right == tabs_right == bar_right
+                    assert (
+                        sum(bar.tabRect(i).width() for i in range(panel.tabs.count()))
+                        == bar.width()
+                    )
+                    arch = panel._stat_names["lbl_arch"]
+                    assert arch.width() >= arch.sizeHint().width()
+                finally:
+                    panel.close()
+    finally:
+        if previous_style:
+            app.setStyle(previous_style)
+        app.setFont(previous_font)
+        app.setStyleSheet(previous_stylesheet)
+        app.processEvents()

@@ -3239,18 +3239,22 @@ def test_the_row_fitter_leaves_an_empty_table_alone(qapp) -> None:
 
 
 def test_the_tabs_and_their_pane_share_one_frame(qapp) -> None:
-    """Inspector, Settings, and History tab widgets share modern pill styling."""
+    """Inspector, Settings, History, and Flatpak tab widgets share modern pill styling."""
     from PyQt6.QtWidgets import QTabWidget
 
+    from dendro.ui.flatpak_dialog import FlatpakInventoryDialog
     from dendro.ui.history_dialog import DnfHistoryDialog
     from dendro.ui.settings_dialog import DendroSettingsDialog
 
     qapp.setStyleSheet(get_theme_stylesheet("dark"))
     settings = DendroSettingsDialog()
     history = DnfHistoryDialog()
+    flatpak = FlatpakInventoryDialog()
     panel = PackageInspectorPanel()
     settings.show()
     settings.resize(760, 636)
+    flatpak.show()
+    flatpak.resize(900, 600)
     for _ in range(10):
         qapp.processEvents()
     try:
@@ -3258,6 +3262,7 @@ def test_the_tabs_and_their_pane_share_one_frame(qapp) -> None:
         for widget, expected_name in (
             (settings.findChild(QTabWidget), "SettingsTabs"),
             (history.findChild(QTabWidget), "HistoryTabs"),
+            (flatpak.findChild(QTabWidget), "FlatpakWorkspaceTabs"),
             (panel.findChild(QTabWidget), "InspectorTabs"),
         ):
             assert widget is not None
@@ -3268,9 +3273,12 @@ def test_the_tabs_and_their_pane_share_one_frame(qapp) -> None:
             assert bar.expanding() is False
             assert bar.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
             assert f"QTabWidget#{expected_name}::pane" in stylesheet
+            if widget.isVisible():
+                assert bar.width() == widget.width()
     finally:
         settings.close()
         history.close()
+        flatpak.close()
         panel.close()
         qapp.processEvents()
 
@@ -3336,28 +3344,48 @@ def test_segmented_pill_tabs_paint_distinct_selected_pill_without_top_arc(
 
 
 def test_inspector_tab_cards_align_horizontally_with_metadata_chrome(qapp) -> None:
-    """Overview cards inside InspectorTabs align flush with upper metadata chrome."""
+    """Action row, metadata chrome, tab bar, and overview cards align flush."""
     qapp.setStyleSheet(get_theme_stylesheet("dark"))
     panel = PackageInspectorPanel()
     panel.show()
-    panel.resize(max(panel.minimumWidth(), 420), 820)
+    panel.resize(max(panel.minimumWidth(), 580), 540)
     panel.set_package_info(_package("ripgrep", summary="Line-oriented search tool"))
     for _ in range(6):
         qapp.processEvents()
         panel._panel_body.layout().activate()
         panel.tab_overview.layout().activate()
     try:
+        action_left = panel.queue_btn.mapTo(panel, QPoint(0, 0)).x()
+        action_right = (
+            panel.url_btn.mapTo(panel, QPoint(0, 0)).x() + panel.url_btn.width()
+        )
         meta_left = panel.metadata_toggle_btn.mapTo(panel, QPoint(0, 0)).x()
         meta_right = meta_left + panel.metadata_toggle_btn.width()
         tabs_left = panel.tabs.mapTo(panel, QPoint(0, 0)).x()
         tabs_right = tabs_left + panel.tabs.width()
+        bar = panel.tabs.tabBar()
+        bar_left = bar.mapTo(panel, QPoint(0, 0)).x()
+        bar_right = bar_left + bar.width()
         card_left = panel.safety_card.mapTo(panel, QPoint(0, 0)).x()
         card_right = card_left + panel.safety_card.width()
         desc_left = panel.description_card.mapTo(panel, QPoint(0, 0)).x()
         desc_right = desc_left + panel.description_card.width()
 
-        assert meta_left == tabs_left == card_left == desc_left
-        assert meta_right == tabs_right == card_right == desc_right
+        assert (
+            action_left == meta_left == tabs_left == bar_left == card_left == desc_left
+        )
+        assert (
+            action_right
+            == meta_right
+            == tabs_right
+            == bar_right
+            == card_right
+            == desc_right
+        )
+        assert (
+            sum(bar.tabRect(i).width() for i in range(panel.tabs.count()))
+            == bar.width()
+        )
     finally:
         panel.close()
         qapp.processEvents()

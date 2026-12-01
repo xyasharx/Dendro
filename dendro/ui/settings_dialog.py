@@ -24,7 +24,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -52,6 +51,7 @@ from dendro.core.settings import get_app_settings
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import THEME_DISPLAY_OPTIONS, get_resolved_theme_key
 
 #: Message ids for the Preferences page captions.
@@ -159,15 +159,11 @@ class DendroSettingsDialog(QDialog):
         main_layout.setContentsMargins(16, 14, 16, 14)
         main_layout.setSpacing(12)
 
-        self.tabs = QTabWidget()
+        self.tabs = SegmentedTabWidget(fill_tabs=False)
         # Named so it shares the inspector dock's segmented-pill tab styling
         # rather than falling back to Qt's native frame.
         self.tabs.setObjectName("SettingsTabs")
         self.tabs.setAccessibleName(tr("Settings sections"))
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.tabBar().setExpanding(False)
-        self.tabs.tabBar().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._apply_tab_font()
 
         # Tab 1: Preferences
@@ -627,6 +623,7 @@ class DendroSettingsDialog(QDialog):
         self.tabs.addTab(about_scroll, tr("About && Legal"))
 
         self._apply_tab_font()
+        self.tabs.sync_tab_bar_geometry(relayout=True)
         self._sync_tab_minimum_width()
 
         main_layout.addWidget(self.tabs, stretch=1)
@@ -674,6 +671,7 @@ class DendroSettingsDialog(QDialog):
             if event.type() == QEvent.Type.FontChange:
                 apply_labelled_fonts(self)
             self._apply_tab_font()
+            self.tabs.sync_tab_bar_geometry(relayout=True)
             self._sync_tab_minimum_width()
             self._refit_timer.start()
 
