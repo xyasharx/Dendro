@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import date
+
 from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -16,6 +19,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -25,13 +29,25 @@ from dendro.core.dnf5daemon_types import TransactionRequest
 from dendro.core.fedora_releases import (
     CurrentFedoraRelease,
     FedoraReleaseDiscoveryResult,
+    FedoraSupportStatus,
     FedoraTargetRelease,
     build_local_fallback_targets,
+    evaluate_current_release_support,
     validate_target_releasever,
 )
-from dendro.core.i18n import tr
+from dendro.core.i18n import tr, tr_plural
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+
+
+def _set_dynamic_tone(widget: QWidget, property_name: str, tone: str) -> None:
+    """Update a Qt dynamic style property and repolish only when changed."""
+    if widget.property(property_name) == tone:
+        return
+    widget.setProperty(property_name, tone)
+    if (style := widget.style()) is not None:
+        style.unpolish(widget)
+        style.polish(widget)
 
 
 class SystemReleaseUpgradeDialog(QDialog):
@@ -44,6 +60,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         current_release: CurrentFedoraRelease,
         *,
         initial_discovery: FedoraReleaseDiscoveryResult | None = None,
+        today_provider: Callable[[], date] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -52,6 +69,8 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.resize(640, 560)
 
         self._current_release = current_release
+        self._today_provider = today_provider or date.today
+        self._discovery_pending = initial_discovery is None
         self._targets: tuple[FedoraTargetRelease, ...] = ()
         self._discovery_notice = ""
         self._validated_releasever = ""
@@ -70,6 +89,12 @@ class SystemReleaseUpgradeDialog(QDialog):
     def current_step(self) -> int:
         """Return the active 0-based wizard page index."""
         return self.pages.currentIndex()
+
+    def current_support_status(self) -> FedoraSupportStatus:
+        """Return the evaluated support lifecycle status for the running OS."""
+        return evaluate_current_release_support(
+            self._current_release, today=self._today_provider()
+        )
 
     def selected_request(self) -> TransactionRequest:
         """Return a validated offline system-upgrade ``TransactionRequest``."""
@@ -90,23 +115,91 @@ class SystemReleaseUpgradeDialog(QDialog):
 
     def set_discovery_loading(self) -> None:
         """Show deterministic local candidates while querying Fedora metadata."""
+        self._discovery_pending = True
         self.refresh_btn.setEnabled(False)
         self.discovery_status_label.setText(
             tr("Checking available Fedora releases online…")
         )
+        self._refresh_current_support_ui()
         fallback = build_local_fallback_targets(self._current_release)
         self._populate_targets(fallback, preserve_user_input=self._user_edited_target)
 
     def set_discovery_result(self, result: FedoraReleaseDiscoveryResult) -> None:
         """Apply discovered target releases and status without clobbering manual input."""
+        self._discovery_pending = False
         self.refresh_btn.setEnabled(True)
+        self._current_release = self._current_release.with_upstream_support_info(
+            support_end=result.current_support_end,
+            is_archived=result.current_release_archived,
+        )
         self._discovery_notice = result.notice
         self.discovery_status_label.setText(
             result.notice or tr("Select the target Fedora release below.")
         )
+        self._refresh_current_support_ui()
         self._populate_targets(
             result.targets, preserve_user_input=self._user_edited_target
         )
+
+    def _refresh_current_support_ui(self) -> None:
+        """Render the current OS end-of-support date and lifecycle status."""
+        status = self.current_support_status()
+        tone = status.tone
+
+        if status.state == "eol":
+            support_line = (
+                tr("OS Support End: {date}").format(date=status.support_end)
+                if status.support_end
+                else tr("OS Support End: Unavailable")
+            )
+            badge_text = tr("End of life reached")
+            detail_text = tr(
+                "This OS version has reached end of life and no longer receives updates "
+                "or security fixes. Upgrading to a supported Fedora release is recommended."
+            )
+        elif status.state == "ending_soon":
+            remaining = max(1, status.days_remaining or 1)
+            support_line = tr("OS Support End: {date}").format(date=status.support_end)
+            badge_text = tr("Ending soon")
+            detail_text = tr_plural(
+                "Support ends in {count} day. Plan an upgrade soon to keep receiving security updates.",
+                "Support ends in {count} days. Plan an upgrade soon to keep receiving security updates.",
+                remaining,
+            )
+        elif status.state == "supported":
+            remaining = max(1, status.days_remaining or 1)
+            support_line = tr("OS Support End: {date}").format(date=status.support_end)
+            badge_text = tr("Supported")
+            detail_text = tr_plural(
+                "{count} day of support remaining.",
+                "{count} days of support remaining.",
+                remaining,
+            )
+        elif status.state == "rolling":
+            support_line = tr("OS Support End: None")
+            badge_text = tr("Rolling release")
+            detail_text = tr(
+                "Fedora Rawhide is a rolling development branch with no fixed end-of-support date."
+            )
+        elif self._discovery_pending:
+            support_line = tr("OS Support End: Checking…")
+            badge_text = tr("Checking…")
+            detail_text = tr(
+                "Checking local and online Fedora metadata for the support end date."
+            )
+        else:
+            support_line = tr("OS Support End: Unavailable")
+            badge_text = tr("Unknown")
+            detail_text = tr(
+                "End-of-support date is not listed in local system metadata or Fedora release feeds."
+            )
+
+        self.current_support_label.setText(support_line)
+        self.current_support_badge.setText(badge_text)
+        self.current_support_badge.setToolTip(detail_text)
+        self.current_support_detail_label.setText(detail_text)
+        _set_dynamic_tone(self.current_support_badge, "supportTone", tone)
+        _set_dynamic_tone(self.current_support_detail_label, "supportTone", tone)
 
     def _populate_targets(
         self,
@@ -182,11 +275,7 @@ class SystemReleaseUpgradeDialog(QDialog):
     def _set_notice(self, card: QFrame, label: QLabel, text: str, tone: str) -> None:
         card.setVisible(bool(text))
         label.setText(text)
-        if card.property("noticeTone") != tone:
-            card.setProperty("noticeTone", tone)
-            if (style := card.style()) is not None:
-                style.unpolish(card)
-                style.polish(card)
+        _set_dynamic_tone(card, "noticeTone", tone)
 
     def _validate_and_refresh(self) -> None:
         raw_target = self.target_input.text()
@@ -304,13 +393,13 @@ class SystemReleaseUpgradeDialog(QDialog):
 
         current_card = QFrame()
         current_card.setObjectName("StatsFrame")
-        current_layout = QHBoxLayout(current_card)
+        current_layout = QVBoxLayout(current_card)
         current_layout.setContentsMargins(14, 10, 14, 10)
-        current_layout.setSpacing(12)
+        current_layout.setSpacing(6)
 
-        current_text_col = QVBoxLayout()
-        current_text_col.setContentsMargins(0, 0, 0, 0)
-        current_text_col.setSpacing(3)
+        current_header_row = QHBoxLayout()
+        current_header_row.setContentsMargins(0, 0, 0, 0)
+        current_header_row.setSpacing(12)
 
         self.current_release_label = QLabel(
             tr("Current system: {release}").format(
@@ -320,14 +409,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_release_label.setObjectName("SystemUpgradeCurrentTitle")
         self.current_release_label.setTextFormat(Qt.TextFormat.PlainText)
         self.current_release_label.setWordWrap(True)
-        current_text_col.addWidget(self.current_release_label)
-
-        self.discovery_status_label = QLabel()
-        self.discovery_status_label.setObjectName("SubtleHelpLabel")
-        self.discovery_status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.discovery_status_label.setWordWrap(True)
-        current_text_col.addWidget(self.discovery_status_label)
-        current_layout.addLayout(current_text_col, stretch=1)
+        current_header_row.addWidget(self.current_release_label, stretch=1)
 
         self.refresh_btn = QPushButton(tr("Refresh"))
         refresh_icon = theme_icon("view-refresh")
@@ -338,7 +420,43 @@ class SystemReleaseUpgradeDialog(QDialog):
             tr("Reload available Fedora releases from upstream")
         )
         self.refresh_btn.clicked.connect(self.refresh_releases_requested.emit)
-        current_layout.addWidget(self.refresh_btn)
+        current_header_row.addWidget(self.refresh_btn)
+        current_layout.addLayout(current_header_row)
+
+        support_row = QHBoxLayout()
+        support_row.setContentsMargins(0, 0, 0, 0)
+        support_row.setSpacing(8)
+
+        self.current_support_label = QLabel()
+        self.current_support_label.setObjectName("SystemUpgradeSupportLabel")
+        self.current_support_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_label.setWordWrap(True)
+        support_row.addWidget(self.current_support_label)
+
+        self.current_support_badge = QLabel()
+        self.current_support_badge.setObjectName("SystemUpgradeSupportBadge")
+        self.current_support_badge.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_badge.setProperty("supportTone", "info")
+        self.current_support_badge.setAccessibleName(tr("Installed OS support status"))
+        self.current_support_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+        )
+        support_row.addWidget(self.current_support_badge)
+        support_row.addStretch(1)
+        current_layout.addLayout(support_row)
+
+        self.current_support_detail_label = QLabel()
+        self.current_support_detail_label.setObjectName("SystemUpgradeSupportDetail")
+        self.current_support_detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_detail_label.setProperty("supportTone", "info")
+        self.current_support_detail_label.setWordWrap(True)
+        current_layout.addWidget(self.current_support_detail_label)
+
+        self.discovery_status_label = QLabel()
+        self.discovery_status_label.setObjectName("SubtleHelpLabel")
+        self.discovery_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.discovery_status_label.setWordWrap(True)
+        current_layout.addWidget(self.discovery_status_label)
         root.addWidget(current_card)
 
         self.pages = QStackedWidget()
