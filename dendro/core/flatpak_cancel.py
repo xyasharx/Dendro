@@ -198,7 +198,7 @@ class CancellableRunner:
                 with suppress(ProcessLookupError):
                     process.kill()
                 process.wait()
-                raise subprocess.TimeoutExpired(command, timeout)
+                raise subprocess.TimeoutExpired(command, timeout or 0.0)
 
 
 def _pump_stdout(

@@ -30,16 +30,23 @@ change.
 │   ├── __init__.py                # Package namespace marker
 │   ├── __main__.py                # python3 -m dendro entry point
 │   ├── main.py                    # CLI entry point (--version, -d debug, Qt startup)
+│   ├── locales/                   # Shipped JSON message catalogs (8 files, package data)
 │   ├── core/                      # Domain logic, bindings, D-Bus, models, gates
+│   │   ├── appstream_catalog.py   # Streaming defusedxml AppStream catalog indexing & query API
 │   │   ├── backend.py             # Compatibility facade for RPM/DNF backend symbols
 │   │   ├── backend_parsers.py     # Pure parsers for RPM/DNF CLI and daemon outputs
 │   │   ├── build_provenance.py    # Git commit/tree ID stamping into _build_info.py
 │   │   ├── capability_cache.py    # Thread-safe L1/SQLite WAL capability cache
 │   │   ├── classification_audit.py# Corpus coverage & evidence-gap audit engine
+│   │   ├── comps_catalog.py       # Streaming defusedxml Fedora Comps group/category catalog
 │   │   ├── daemon_locale.py       # Which D-Bus strings are data and which are prose
 │   │   ├── dbus_transport.py      # Pure-Python jeepney system D-Bus transport & FD codec
-│   │   ├── dnf5daemon.py          # Typed org.rpm.dnf.v0 D-Bus client & workers
+│   │   ├── desktop_entries.py     # System .desktop index & desktop entry lookup helpers
+│   │   ├── dnf5daemon.py          # Typed org.rpm.dnf.v0 D-Bus client & session facade
+│   │   ├── dnf5daemon_offline.py  # DNF5 daemon offline update status, finish action & reboot
 │   │   ├── dnf5daemon_parsers.py  # D-Bus payload decoders for repos, history, problems & FD JSON
+│   │   ├── dnf5daemon_progress.py # DNF5 daemon live signal trackers & FD progress helpers
+│   │   ├── dnf5daemon_queries.py  # QThreadPool DNF5 daemon queries for advisories, history & groups
 │   │   ├── dnf5daemon_transport.py# org.rpm.dnf.v0 jeepney transport adapter & marshalling
 │   │   ├── dnf5daemon_types.py    # Typed DNF5 daemon exceptions, constants & DTOs
 │   │   ├── dnf_workers.py         # QThreadPool DNF5 daemon & DNF CLI query workers
@@ -59,12 +66,14 @@ change.
 │   │   ├── flatpak_versions.py    # Available-version queries
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup
+│   │   ├── metadata_codecs.py     # Bounded zlib/xz/zstd decompression & YAML AppStream codecs
 │   │   ├── models.py              # DependencyTreeModel, custom roles & tree nodes
 │   │   ├── network_updates.py     # Scheduled update checks & QNetworkInformation metered gating
 │   │   ├── operation_gate.py      # Serialization of host-affecting operations
+│   │   ├── package_anatomy.py     # FHS physical file anatomy, ELF/script probes & MIME helpers
 │   │   ├── package_classifier.py  # Two-phase taxonomy & removal guidance engine
 │   │   ├── package_filter_model.py# Proxy filtering & natural RPM version sorting
-│   │   ├── package_metadata.py    # defusedxml Comps/AppStream, RPM anatomy, FHS
+│   │   ├── package_metadata.py    # Compatibility facade for Comps/AppStream, anatomy & codecs
 │   │   ├── package_subcategories.py # Desktop/CLI leaf subcategory & safety helpers
 │   │   ├── package_taxonomy_policies.py # Declarative overrides, core sets & role specs
 │   │   ├── package_types.py       # Pure RPM/DNF package dataclasses & formatting
@@ -72,8 +81,10 @@ change.
 │   │   ├── repository_addition.py # Unprivileged HTTPS .repo fetch & helper flow
 │   │   ├── repository_deletion.py # Constrained third-party .repo deletion flow
 │   │   ├── restart_awareness.py   # Post-update reboot/service impact & dnf5 needs-restarting probe
+│   │   ├── rpm_dep_workers.py     # QThreadPool workers for RPM dependency & rdep trees
+│   │   ├── rpm_detail_workers.py  # QThreadPool workers for RPM files, verify, changelogs & versions
 │   │   ├── rpm_inspection.py      # Thread-locked librpm/rpm local RPM & file lookup
-│   │   ├── rpm_workers.py         # QThreadPool librpm/rpm read-only package workers
+│   │   ├── rpm_workers.py         # QThreadPool librpm/rpm installed/available package workers & facade
 │   │   ├── rpmostree_status.py    # Unprivileged read-only rpm-ostreed state reader
 │   │   ├── settings.py            # Centralized QSettings organization/application factory
 │   │   ├── system_manifest.py     # Reproducible JSON, TOML & Kickstart manifest collector/export
@@ -90,7 +101,7 @@ change.
 │       ├── external_links.py      # URL launching with surfaced failures
 │       ├── flatpak_dialog.py      # Flatpak apps, runtimes, remotes & permissions workspace
 │       ├── flatpak_permissions_widget.py # Per-user Flatpak overrides & portal permissions UI
-│       ├── flatpak_remotes_widget.py     # Flatpak remotes management & app browser UI
+│       ├── flatpak_remotes_widget.py # Flatpak remotes management & app browser UI
 │       ├── fonts.py               # Font scaling & labelled-font application
 │       ├── groups_dialog.py       # Browsable Fedora Comps groups & software collections
 │       ├── header.py              # Search bar, theme toggle, update/action bar
@@ -101,22 +112,29 @@ change.
 │       ├── inspector_manifest.py  # Pinned-size file manifest table & rpm -V mixin
 │       ├── inspector_panel.py     # Metadata, scriptlets, CVEs, deps inspector shell
 │       ├── inspector_renderers.py # Pure HTML document builders for inspector tabs
+│       ├── inspector_tabs.py      # Inspector tab builders (overview, deps, files, scripts, advisories)
+│       ├── inspector_widgets.py   # Inspector cards, chips, badges, disclosure buttons & metric strips
 │       ├── key_import_dialog.py   # Repository signing-key trust decision
-│       ├── main_window.py         # Main controller, QThreadPool workers, tray
+│       ├── main_window.py         # Main controller shell, QThreadPool workers, tray
+│       ├── main_window_actions.py # MainWindow mixin for filters, navigation, batches & clipboard
+│       ├── main_window_dialogs.py # MainWindow mixin for settings, manifest, RPM, repo & tool dialogs
 │       ├── main_window_inspector.py # MainWindow mixin for inspector & dependency queries
-│       ├── main_window_transactions.py# MainWindow mixin for DNF5 transactions & dialogs
+│       ├── main_window_queries.py # MainWindow mixin for update scheduling, package & OSTree queries
+│       ├── main_window_transactions.py # MainWindow mixin for DNF5 transactions & drawer callbacks
 │       ├── manifest_export_dialog.py # Reproducible JSON/TOML/Kickstart manifest export dialog
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
+│       ├── qss_controls.py        # QSS templates & SVG helpers for inputs, buttons, tabs & menus
+│       ├── qss_views.py           # QSS templates for trees, tables, banners, drawer & inspector
 │       ├── repo_dialog.py         # DNF5 repository manager & cache controls
 │       ├── restart_banner.py      # Post-update reboot, desktop session & service impact banner
 │       ├── segmented_tabs.py      # Shared full-width segmented-pill QTabBar / QTabWidget
 │       ├── settings_dialog.py     # Application preferences
 │       ├── sidebar.py             # Category tree & package counters
 │       ├── styles.py              # Theme resolution, QSS wiring & delegate palette access
-│       ├── stylesheet_builder.py  # Dynamic QSS template & control icon SVG assets
+│       ├── stylesheet_builder.py  # Dynamic QSS composer combining tokens, controls & view templates
 │       ├── system_upgrade_dialog.py # Guided 2-step Fedora system release upgrade assistant
 │       ├── table_rows.py          # Whole-row table fitting
-│       ├── theme_coordinator.py   # Theme resolution & portal subscription
+│       ├── theme_coordinator.py   # Theme resolution, portal subscription & window theme application
 │       ├── theme_palettes.py      # Light/dark color palettes & display theme options
 │       ├── transaction_drawer.py  # Progress & Polkit authorization status
 │       ├── transaction_plan_dialog.py # Pre-execution transaction plan review
@@ -134,7 +152,6 @@ change.
 ├── ci/                            # CI helper scripts (AppStream, AppImage smoke test)
 ├── docs/                          # Published GitHub Pages landing site, assets & sitemap
 ├── data/
-│   ├── locales/                   # Shipped JSON message catalogs (8 files)
 │   ├── icons/                     # High-DPI raster application icons
 │   ├── screenshots/               # AppStream screenshots
 │   ├── AppRun / dendro.bash / dendro.1 # AppImage entry point, completion, man page
@@ -147,7 +164,7 @@ change.
 │   ├── dendro-taxonomy-audit.py   # Read-only metadata corpus audit CLI
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
-└── tests/                         # 73 test files; unit & headless Qt (fake D-Bus)
+└── tests/                         # 74 test files; unit & headless Qt (fake D-Bus)
 ```
 
 
@@ -266,29 +283,26 @@ export XDG_CACHE_HOME="$(mktemp -d)"
 trap 'rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"' EXIT
 ```
 
-### Bytecode, Lint, Format & Security
+### Bytecode, Lint, Type-Check, Format & Security
 
 ```bash
 python3 -m compileall -q dendro tools setup.py
 
-# Repo-wide lint and formatting configured via [tool.ruff] in pyproject.toml.
+# Repo-wide lint, formatting, i18n, and type checking configured via pyproject.toml.
 ruff check .
 ruff format --check .
+python3 tools/dendro-i18n.py check
+python3 -m mypy
 
-# Bandit over the security-sensitive XML/metadata set in .github/workflows/ci.yml.
-ci_files() {
-  sed -n "/$1/,/$2/p" .github/workflows/ci.yml \
-    | tr -d '\r' | tr ' ' '\n' | grep -E '^[A-Za-z0-9_/]+\.py$'
-}
-.dendro-ci-venv/bin/python -m bandit -q -r -lll \
-  $(ci_files 'bandit -q -r' 'lll')
+# Bandit high-severity rules over application modules, tools, and packaging hooks.
+python3 -m bandit -q -c pyproject.toml -r dendro tools setup.py -lll
 ```
 
 `ruff check .` and `ruff format --check .` automatically enforce the rules in
 `pyproject.toml` (`[tool.ruff]`) across every module and test file without a
-manual file list. Bandit checks the security-sensitive XML/metadata set (16
-paths at the time of writing); if the `bandit` call prints nothing, its block
-has moved in `.github/workflows/ci.yml`.
+manual file list, while `python3 -m mypy` type-checks `dendro`, `tools`, and
+`setup.py` via `[tool.mypy]`. Bandit scans `dendro`, `tools`, and `setup.py`
+using `[tool.bandit]` (`-lll`), matching `.github/workflows/ci.yml`.
 
 Bandit is not packaged for Fedora any more, so CI installs it into its own
 environment; create that venv with `--system-site-packages` rather than
@@ -320,7 +334,7 @@ done
 ```
 
 Use that form, not a single-process run, when a failure looks non-deterministic.
-A single Python process shares one Qt state across 73 files, so a fault takes the
+A single Python process shares one Qt state across 74 test files, so a fault takes the
 whole interpreter with it and reports only the file that died — losing every
 result after it. CI's `-u` is not cosmetic either: on a segfault the interpreter
 dies before `atexit` flushes buffered pipes, so a crash once arrived with an
@@ -398,7 +412,7 @@ Dendro ships its own JSON message catalogs instead of Qt Linguist `.qm` files. `
 - **Never translate at import time.** `dendro/core/taxonomy.py` stores English *message ids* in its frozen registry and exposes `label_text` / `tooltip_text` properties that translate on read. Assigning `tr(...)` into a module-level constant freezes it to whatever locale was active during import, so a language switch silently stops working. Compute translated text inside a method or property.
 - **Plurals go through `tr_plural(singular, plural, count)`.** Each language declares its own boundary in `plural_boundary`; English's "one vs many" rule is wrong for several supported languages.
 - **Coverage is enforced in CI.** Run `python tools/dendro-i18n.py check` after touching any user-visible string. It fails on missing, stale, and empty entries. `python tools/dendro-i18n.py list` prints the authoritative key list; `stats` shows per-locale coverage. `tests/test_i18n.py` asserts the same invariants, so a drifted catalog fails the test suite before CI does.
-- **Adding a language:** add the locale to `SUPPORTED_LOCALES`, `LOCALE_ENDONYMS`, and `LOCALE_NAMES` in `dendro/core/i18n.py`; add the catalog to `[tool.setuptools.data-files]` in `pyproject.toml` (setuptools cannot glob there, and `tests/test_i18n.py` fails if the list and `data/locales/` disagree); create `data/locales/<locale>.json` with full coverage; confirm every word in `LOCALE_ENDONYMS` is the genuine native spelling. German must use `ä ö ü ß`, not `ae oe ue ss`; French, Spanish, and Portuguese must be fully accented; Hindi and Russian must ship real script, not `\u` escapes. Three tests assert these.
+- **Adding a language:** add the locale to `SUPPORTED_LOCALES`, `LOCALE_ENDONYMS`, and `LOCALE_NAMES` in `dendro/core/i18n.py`; ensure `[tool.setuptools.package-data]` in `pyproject.toml` covers `locales/*.json`; create `dendro/locales/<locale>.json` with full coverage; confirm every word in `LOCALE_ENDONYMS` is the genuine native spelling. German must use `ä ö ü ß`, not `ae oe ue ss`; French, Spanish, and Portuguese must be fully accented; Hindi and Russian must ship real script, not `\u` escapes. Three tests assert these.
 - **Typography and script are part of accuracy.** Spanish keeps `¿` and `¡` on questions and exclamations, French uses its own spacing before `:` and `;`, and the quote characters follow each locale rather than the English `"`. A catalogue that reads as translated but is punctuated like English is a defect, not a nuance.
 - **Do not translate:** taxonomy identifiers, icon names, format tokens, product and project names (DNF5, Flatpak, COPR, RPM Fusion, Fedora), and proper nouns such as `Tcl/Tk`, `R & CRAN`, `TeX & LaTeX`. `tests/test_i18n.py` allow-lists exactly these as legitimately unchanged.
 - **Never retranslate inside a signal.** `install(locale)` walks `QApplication.allWidgets()` and calls `retranslate()` on every live widget that defines one, but it does that on the *next event-loop turn*, never inline. A language change normally begins in a widget's own handler (the Preferences combo box emits `currentIndexChanged`), and retranslating the tree from there runs every hook with signal delivery still on the stack — including hooks on the widget that emitted it. That crashed on two Fedora Qt builds, on different tests, and not on a third; deferring costs one turn and removes the class of failure. Any test that switches languages must let the loop turn once before asserting.
@@ -431,7 +445,7 @@ When your changes touch cross-cutting parts of the project, keep these synchroni
 - **Releasing.** The tag drives everything: pushing a `v*.*.*` tag runs `.github/workflows/release.yml`, which runs `tools/verify_release_tag.py` (tag must equal `project.version`), builds the AppImage and distributions, publishes the release with all assets, and triggers COPR. Publish a version bump through a PR and let CI pass **before** tagging; a tag that fails validation publishes nothing and the tag must then be deleted, which is a worse position than a red PR. Never re-use or move a pushed tag.
 - **Release notes are curated, not generated.** The workflow creates the release with GitHub's auto-generated notes; the maintainer then replaces the body with hand-written notes. Match the existing shape: an opening paragraph, `### Highlights`, themed sections, `### Upgrade notes`, `## What's Changed` (one line per PR, in the `* title by @author in <url>` form), the `**Full Changelog**` link, and `### Special Thanks`. Never put a contributor's or tool's name in the title, body, or branch.
 - **New Python modules or data files:** Verify inclusion in `pyproject.toml`/`setup.py`, `dendro.spec` (`%files`), `io.github.xyasharx.Dendro.yml` (`cp -a ...`), and `build_appimage.sh`.
-- **Message catalogs:** every distribution form installs `data/locales/*.json` separately from the Python package (`dendro/core/i18n.py` discovers them beside the package directory, then falls back to `/usr/share/dendro/locales`). Add the install line to the same three manifests, or those builds ship English-only.
+- **Message catalogs:** translation catalogs live under `dendro/locales/*.json` inside the package tree and travel automatically with wheels, sdists, RPMs (`%%pyproject_save_files`), Flatpak, and AppImage (`dendro/core/i18n.py` discovers them via package paths / `importlib.resources` and falls back to `/usr/share/dendro/locales`). Keep `build_appimage.sh`'s catalog verification aligned when bundling.
 - **New runtime dependencies:** Update `requirements.txt`, `dendro.spec` (`Requires:`), `io.github.xyasharx.Dendro.yml` (offline hash-pinned source if not in `PyQt.BaseApp`, such as `defusedxml` and `jeepney`), and `README.md`.
 - **Search syntax or shortcuts changes:** Update `dendro/core/models.py`/`dendro/core/taxonomy.py`, tests, and `README.md` tables together.
 - **Commit style:** Follow the repository's scoped conventional format (e.g., `fix(ui): ...`, `feat(taxonomy): ...`, `docs: ...`, `release: ...`), keeping changes focused and accompanied by regression tests.

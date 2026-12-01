@@ -577,12 +577,12 @@ def call_system_bus_once(
 def _create_qt_main_thread_relay() -> Any | None:
     """Create a Qt GUI-thread callback relay only when a QCoreApplication is active."""
     try:
-        from PyQt6 import sip
         from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal, pyqtSlot
+        from PyQt6.sip import isdeleted as sip_isdeleted
     except ImportError:
         return None
 
-    app = QCoreApplication.instance()
+    app: Any = QCoreApplication.instance()
     if app is None or app.closingDown():
         return None
 
@@ -610,8 +610,8 @@ def _create_qt_main_thread_relay() -> Any | None:
         def dispatch(
             self, callback: Callable[[tuple[Any, ...]], None], args: tuple[Any, ...]
         ) -> bool:
-            current_app = QCoreApplication.instance()
-            if current_app is None or current_app.closingDown() or sip.isdeleted(self):
+            current_app: Any = QCoreApplication.instance()
+            if current_app is None or current_app.closingDown() or sip_isdeleted(self):
                 return False
             try:
                 self._invoke_requested.emit(callback, args)
@@ -777,9 +777,9 @@ class SystemDbusTransport:
             self._qt_relay = None
         if relay is not None:
             try:
-                from PyQt6 import sip
+                from PyQt6.sip import isdeleted as sip_isdeleted
 
-                if not sip.isdeleted(relay):
+                if not sip_isdeleted(relay):
                     relay.deleteLater()
             except Exception:
                 LOGGER.debug("Error scheduling Qt signal relay cleanup.", exc_info=True)
@@ -995,9 +995,9 @@ class SystemDbusTransport:
         with self._qt_relay_lock:
             if self._qt_relay is not None:
                 try:
-                    from PyQt6 import sip
+                    from PyQt6.sip import isdeleted as sip_isdeleted
 
-                    if sip.isdeleted(self._qt_relay):
+                    if sip_isdeleted(self._qt_relay):
                         self._qt_relay = None
                 except ImportError:
                     self._qt_relay = None

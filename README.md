@@ -618,7 +618,7 @@ assignments. Saved JSONL corpora can be audited with `--input corpus.jsonl`.
 ### Translating Dendro
 
 Every user-facing string is written in English in the code and looked up in a
-JSON catalog under `data/locales/`. Adding or fixing a translation needs no
+JSON catalog under `dendro/locales/`. Adding or fixing a translation needs no
 build tools, no Qt linguist, and no extraction step:
 
 ```bash
@@ -656,9 +656,9 @@ Portuguese are separate catalogs rather than one shared file, because they
 differ in ordinary vocabulary (`arquivo`/`ficheiro`, `tela`/`ecrã`,
 `usuário`/`utilizador`), in how the progressive is formed, and in which
 preposition a verb takes. To add a language, create
-`data/locales/<locale>.json` with full coverage, register the locale in
-`dendro/core/i18n.py`, and add the file to `[tool.setuptools.data-files]` in
-`pyproject.toml` so packaged builds ship it. `tests/test_i18n.py` fails if a
+`dendro/locales/<locale>.json` with full coverage, register the locale in
+`dendro/core/i18n.py`, and ensure `[tool.setuptools.package-data]` in
+`pyproject.toml` covers it so packaged builds ship it. `tests/test_i18n.py` fails if a
 catalog drifts behind the code, repeats the English text, ships an empty value,
 leaves German transliterated as `ae`/`oe`/`ue`, drops the opening `¿` from a
 Spanish question, or stops writing Russian and Hindi in their own scripts.

@@ -27,6 +27,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
 from PyQt6.QtCore import (
     QObject,
@@ -74,6 +75,11 @@ from dendro.ui.styles import (
     portal_reduced_motion_to_bool,
 )
 from dendro.ui.window_presentation import select_matching_icon_theme
+
+if TYPE_CHECKING:
+    from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
+    from dendro.ui.inspector_panel import PackageInspectorPanel
+    from dendro.ui.sidebar import CategorySidebar
 
 LOGGER = logging.getLogger(__name__)
 
@@ -207,10 +213,16 @@ class ThemeCoordinator:
 
     #: Widgets this coordinator themes. Declared for type checkers; the window
     #: creates them before the first theme application.
-    tree_view: object
-    tree_delegate: object
-    sidebar: object
-    inspector_panel: object
+    if TYPE_CHECKING:
+        tree_view: DendroTreeView
+        tree_delegate: PackageTreeItemDelegate
+        sidebar: CategorySidebar
+        inspector_panel: PackageInspectorPanel
+    else:
+        tree_view: Any
+        tree_delegate: Any
+        sidebar: Any
+        inspector_panel: Any
 
     def init_theme_state(self, settings: QSettings) -> None:
         """Create the appearance state. Called from the window constructor."""
@@ -249,24 +261,28 @@ class ThemeCoordinator:
             sync_motion(allow_blocking=False)
 
         # 1. Native Qt 6 colorSchemeChanged and QAccessibilityHints signals
-        app = QGuiApplication.instance()
+        app: Any = QGuiApplication.instance()
         style_conns = getattr(self, "_style_hint_connections", None)
         if app and hasattr(app, "styleHints"):
-            style_hints = app.styleHints()
-            color_scheme_sig = getattr(style_hints, "colorSchemeChanged", None)
+            style_hints: Any = app.styleHints()
+            color_scheme_sig: Any = getattr(style_hints, "colorSchemeChanged", None)
             if callable(getattr(color_scheme_sig, "connect", None)):
                 conn = color_scheme_sig.connect(self._on_system_color_scheme_changed)
                 if isinstance(style_conns, list) and conn is not None:
                     style_conns.append((color_scheme_sig, conn))
             accessibility_fn = getattr(style_hints, "accessibility", None)
             if callable(accessibility_fn):
-                accessibility = accessibility_fn()
-                contrast_sig = getattr(accessibility, "contrastPreferenceChanged", None)
+                accessibility: Any = accessibility_fn()
+                contrast_sig: Any = getattr(
+                    accessibility, "contrastPreferenceChanged", None
+                )
                 if callable(getattr(contrast_sig, "connect", None)):
                     conn = contrast_sig.connect(self._on_system_contrast_changed)
                     if isinstance(style_conns, list) and conn is not None:
                         style_conns.append((contrast_sig, conn))
-                motion_sig = getattr(accessibility, "motionPreferenceChanged", None)
+                motion_sig: Any = getattr(
+                    accessibility, "motionPreferenceChanged", None
+                )
                 motion_handler = getattr(self, "_on_system_motion_changed", None)
                 if callable(getattr(motion_sig, "connect", None)) and callable(
                     motion_handler
@@ -287,7 +303,7 @@ class ThemeCoordinator:
 
     def _start_async_portal_sync(self) -> None:
         """Query FreeDesktop portal appearance settings asynchronously at startup."""
-        app = QGuiApplication.instance()
+        app: Any = QGuiApplication.instance()
         style_hints = app.styleHints() if app and hasattr(app, "styleHints") else None
 
         needs_color_scheme = self.current_theme == "auto"
@@ -302,7 +318,7 @@ class ThemeCoordinator:
         bus_ready = False
         if HAS_QTDBUS:
             try:
-                bus = QDBusConnection.sessionBus()
+                bus: Any = QDBusConnection.sessionBus()
                 bus_ready = bool(
                     bus.isConnected() and callable(getattr(bus, "asyncCall", None))
                 )
@@ -392,7 +408,7 @@ class ThemeCoordinator:
     def _query_portal_setting_async(self, key: str, method: str = "ReadOne") -> None:
         """Dispatch a non-blocking ``ReadOne``/``Read`` call for one portal key."""
         try:
-            bus = QDBusConnection.sessionBus()
+            bus: Any = QDBusConnection.sessionBus()
             if not bus.isConnected():
                 if key == "color-scheme":
                     self._trigger_gsettings_fallback_if_available()
@@ -402,7 +418,7 @@ class ThemeCoordinator:
                 if key == "color-scheme":
                     self._trigger_gsettings_fallback_if_available()
                 return
-            message = QDBusMessage.createMethodCall(
+            message: Any = QDBusMessage.createMethodCall(
                 PORTAL_SERVICE,
                 PORTAL_PATH,
                 PORTAL_INTERFACE,
@@ -502,18 +518,18 @@ class ThemeCoordinator:
             return
 
         if key == "contrast":
-            hc = portal_contrast_to_bool(raw_value)
-            _set_portal_contrast_cache(False if hc is None else hc)
-            if hc is not None and not self._theme_state.applying:
+            hc_opt = portal_contrast_to_bool(raw_value)
+            _set_portal_contrast_cache(False if hc_opt is None else hc_opt)
+            if hc_opt is not None and not self._theme_state.applying:
                 applied_key = getattr(self._theme_state, "applied_key", None)
                 current_hc = (
                     applied_key.endswith("_hc")
                     if isinstance(applied_key, str)
                     else None
                 )
-                if current_hc is None or hc != current_hc:
+                if current_hc is None or hc_opt != current_hc:
                     target_key = get_resolved_theme_key(
-                        self.current_theme, high_contrast=hc, allow_blocking=False
+                        self.current_theme, high_contrast=hc_opt, allow_blocking=False
                     )
                     queue_contrast = getattr(self, "_queue_contrast_theme_update", None)
                     if callable(queue_contrast):
@@ -535,7 +551,7 @@ class ThemeCoordinator:
         from dendro.ui.styles import _debug_log
 
         try:
-            bus = QDBusConnection.sessionBus()
+            bus: Any = QDBusConnection.sessionBus()
             if not bus.isConnected():
                 _debug_log(
                     "D-Bus session bus is unavailable; portal theme updates are disabled."
@@ -684,7 +700,7 @@ class ThemeCoordinator:
         if getattr(self, "_portal_signal_connected", False):
             self._portal_signal_connected = False
             try:
-                bus = QDBusConnection.sessionBus()
+                bus: Any = QDBusConnection.sessionBus()
                 if bus.isConnected():
                     bus.disconnect(
                         "org.freedesktop.portal.Desktop",
@@ -754,7 +770,7 @@ class ThemeCoordinator:
         client-side title bar. Qt 6.8 introduced this public process-local hint;
         older PyQt6 releases simply retain their existing platform behaviour.
         """
-        app = QGuiApplication.instance()
+        app: Any = QGuiApplication.instance()
         if app is None:
             return
 
@@ -825,11 +841,11 @@ class ThemeCoordinator:
             self._sync_native_color_scheme(theme_choice, resolved_key)
 
             stylesheet = get_theme_stylesheet(resolved_key)
-            app = QApplication.instance()
+            app: Any = QApplication.instance()
             if app:
                 app.setStyleSheet(stylesheet)
             else:
-                self.setStyleSheet(stylesheet)
+                cast(Any, self).setStyleSheet(stylesheet)
 
             theme_cfg = THEMES_CONFIG.get(resolved_key, {})
             is_dark = theme_cfg.get("is_dark", "true") == "true"
@@ -877,14 +893,19 @@ class ThemeCoordinator:
             # light grey that Qt never derives from the active palette.
             tree_pal.setColor(QPalette.ColorRole.AlternateBase, pal_colors["bg_card"])
             self.tree_view.setPalette(tree_pal)
-            self.tree_view.viewport().setPalette(tree_pal)
+            tree_vp = self.tree_view.viewport()
+            if tree_vp is not None:
+                tree_vp.setPalette(tree_pal)
 
             self.tree_delegate.set_theme(resolved_key)
             self.sidebar.set_theme(resolved_key)
             self.inspector_panel.set_theme(resolved_key)
 
-            self.tree_view.viewport().update()
-            self.sidebar.viewport().update()
+            if tree_vp is not None:
+                tree_vp.update()
+            sidebar_vp = self.sidebar.viewport()
+            if sidebar_vp is not None:
+                sidebar_vp.update()
             self.settings.setValue("theme", theme_choice)
         finally:
             self._theme_state.applying = False

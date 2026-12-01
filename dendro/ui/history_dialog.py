@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont, QIcon
@@ -144,6 +144,7 @@ class DnfHistoryDialog(QDialog):
     recent_changes_requested = pyqtSignal(object, bool)
     package_navigate_requested = pyqtSignal(str)
     reverse_preview_requested = pyqtSignal(object)
+    diff_tree: QTreeWidget
 
     def __init__(
         self,
@@ -229,7 +230,7 @@ class DnfHistoryDialog(QDialog):
         capability_box.setObjectName("CoprBox")
         capability_layout = QHBoxLayout(capability_box)
         capability_layout.setContentsMargins(10, 7, 10, 7)
-        info_icon = QIcon.fromTheme("dialog-information")
+        info_icon: QIcon = QIcon.fromTheme("dialog-information")
         if not info_icon.isNull():
             capability_icon = QLabel(self)
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
@@ -370,31 +371,22 @@ class DnfHistoryDialog(QDialog):
         self.table.setObjectName("HistoryTable")
         self.table.setAccessibleName(tr("DNF transaction history table"))
         self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
-        self.table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.Stretch
-        )
-        self.table.verticalHeader().setVisible(False)
+        if (hh := self.table.horizontalHeader()) is not None:
+            hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
         self.table.setShowGrid(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._row_fitter = WholeRowFitter(self.table)
-        self.table.installEventFilter(self._row_fitter)
-        self.table.selectionModel().selectionChanged.connect(
-            self._update_action_buttons
-        )
+        cast(Any, self.table).installEventFilter(self._row_fitter)
+        if (sel_model := self.table.selectionModel()) is not None:
+            sel_model.selectionChanged.connect(self._update_action_buttons)
         self.table.itemDoubleClicked.connect(self._on_table_item_double_clicked)
         self.history_splitter.addWidget(self.table)
 
@@ -439,16 +431,11 @@ class DnfHistoryDialog(QDialog):
         self.diff_tree.setAccessibleName(tr("Transaction package changes"))
         self.diff_tree.setColumnCount(len(DIFF_COLUMN_HEADERS))
         self.diff_tree.setHeaderLabels([tr(text) for text in DIFF_COLUMN_HEADERS])
-        self.diff_tree.header().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.diff_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.diff_tree.header().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.diff_tree.header().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
+        if (diff_hdr := self.diff_tree.header()) is not None:
+            diff_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            diff_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            diff_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            diff_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.diff_tree.setAlternatingRowColors(True)
         self.diff_tree.setUniformRowHeights(True)
         self.diff_tree.setMinimumHeight(130)
@@ -539,25 +526,15 @@ class DnfHistoryDialog(QDialog):
         self.recent_table.setHorizontalHeaderLabels(
             [tr(text) for text in RECENT_COLUMN_HEADERS]
         )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            4, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.recent_table.horizontalHeader().setSectionResizeMode(
-            5, QHeaderView.ResizeMode.Stretch
-        )
-        self.recent_table.verticalHeader().setVisible(False)
+        if (recent_hh := self.recent_table.horizontalHeader()) is not None:
+            recent_hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            recent_hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            recent_hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            recent_hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            recent_hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            recent_hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        if (recent_vh := self.recent_table.verticalHeader()) is not None:
+            recent_vh.setVisible(False)
         self.recent_table.setShowGrid(False)
         self.recent_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.recent_table.setSelectionBehavior(
@@ -567,7 +544,7 @@ class DnfHistoryDialog(QDialog):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self._recent_row_fitter = WholeRowFitter(self.recent_table)
-        self.recent_table.installEventFilter(self._recent_row_fitter)
+        cast(Any, self.recent_table).installEventFilter(self._recent_row_fitter)
         self.recent_table.itemDoubleClicked.connect(self._on_recent_item_double_clicked)
         tab_layout.addWidget(self.recent_table, stretch=1)
 
@@ -576,7 +553,8 @@ class DnfHistoryDialog(QDialog):
             return
         tab_font = QFont(self.font())
         tab_font.setWeight(QFont.Weight.DemiBold)
-        self.tabs.tabBar().setFont(tab_font)
+        if (bar := self.tabs.tabBar()) is not None:
+            bar.setFont(tab_font)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)

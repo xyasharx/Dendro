@@ -9,12 +9,12 @@ rather than a generic privileged command runner.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Final
+from collections.abc import Mapping, Sequence
+from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QTextCursor
+from PyQt6.QtGui import QColor, QIcon, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -107,7 +107,7 @@ class RepoManagerDialog(QDialog):
         capability_layout = QHBoxLayout(capability)
         capability_layout.setContentsMargins(10, 7, 10, 7)
         capability_icon = QLabel(self)
-        info_icon = QIcon.fromTheme("dialog-information")
+        info_icon: QIcon = QIcon.fromTheme("dialog-information")
         if not info_icon.isNull():
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
             capability_layout.addWidget(capability_icon)
@@ -184,19 +184,13 @@ class RepoManagerDialog(QDialog):
         self.table.setObjectName("RepoTable")
         self.table.setAccessibleName(tr("Software repositories table"))
         self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
-        self.table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Interactive
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch
-        )
-        self.table.horizontalHeader().setSectionResizeMode(
-            3, QHeaderView.ResizeMode.ResizeToContents
-        )
-        self.table.verticalHeader().setVisible(False)
+        if (hh := self.table.horizontalHeader()) is not None:
+            hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
         self.table.setColumnWidth(1, 230)
         self.table.setShowGrid(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -207,8 +201,8 @@ class RepoManagerDialog(QDialog):
         # in half; this filter also lets Space toggle a selected row regardless
         # of which column currently holds the table focus cursor.
         self._row_fitter = WholeRowFitter(self.table)
-        self.table.installEventFilter(self._row_fitter)
-        self.table.installEventFilter(self)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
+        cast(Any, self.table).installEventFilter(self)
         layout.addWidget(self.table, stretch=1)
 
         self.operation_panel = QFrame()
@@ -248,7 +242,8 @@ class RepoManagerDialog(QDialog):
         self.operation_log.setAccessibleName(tr("Repository operation log"))
         self.operation_log.setReadOnly(True)
         self.operation_log.setFont(scaled_fixed_font())
-        self.operation_log.document().setMaximumBlockCount(1000)
+        if (op_doc := self.operation_log.document()) is not None:
+            op_doc.setMaximumBlockCount(1000)
         self.operation_log.setPlaceholderText(
             tr("Live repository operation log will appear here…")
         )
@@ -500,8 +495,9 @@ class RepoManagerDialog(QDialog):
     def _set_operation_status_tone(self, tone: str) -> None:
         if self.operation_status_label.property("statusTone") != tone:
             self.operation_status_label.setProperty("statusTone", tone)
-            self.operation_status_label.style().unpolish(self.operation_status_label)
-            self.operation_status_label.style().polish(self.operation_status_label)
+            if (style := self.operation_status_label.style()) is not None:
+                style.unpolish(self.operation_status_label)
+                style.polish(self.operation_status_label)
 
     def finish_operation(
         self,
@@ -766,7 +762,8 @@ class RepoManagerDialog(QDialog):
             self.clean_cache_requested.emit()
 
     def _on_remove_repo_clicked(self) -> None:
-        selected_rows = self.table.selectionModel().selectedRows()
+        sel_model = self.table.selectionModel()
+        selected_rows = sel_model.selectedRows() if sel_model is not None else []
         if not selected_rows:
             QMessageBox.information(
                 self, tr("No Selection"), tr("Select a repository row to remove.")
@@ -899,8 +896,8 @@ def _repo_info_from_daemon(repository: DnfRepository) -> RepoInfo:
 
 
 def _repository_origin(
-    repository: RepoInfo, palette: dict[str, object]
-) -> tuple[str, object]:
+    repository: RepoInfo, palette: Mapping[str, QColor]
+) -> tuple[str, QColor]:
     if repository.is_core:
         return tr("Fedora Project"), palette["accent"]
     if repository.is_rpmfusion:

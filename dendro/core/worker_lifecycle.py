@@ -27,8 +27,9 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, QRunnable, QThreadPool, pyqtSlot
+from PyQt6.sip import isdeleted as _sip_isdeleted
+from PyQt6.sip import simplewrapper as _sip_simplewrapper
 
 DELETED_QOBJECT_MARKERS = (
     "wrapped C/C++ object",
@@ -48,9 +49,9 @@ def is_qobject_alive(obj: object | None) -> bool:
     """Return True when ``obj`` is non-None and its underlying C++ QObject exists."""
     if obj is None:
         return False
-    if isinstance(obj, sip.simplewrapper):
+    if isinstance(obj, _sip_simplewrapper):
         try:
-            return not sip.isdeleted(obj)
+            return not _sip_isdeleted(obj)
         except TypeError:
             return False
     return True
@@ -181,7 +182,7 @@ def _finalize_scope(
     if pool is None or not is_qobject_alive(pool):
         return
     try:
-        global_pool = QThreadPool.globalInstance()
+        global_pool: QThreadPool | None = QThreadPool.globalInstance()
     except RuntimeError:
         global_pool = None
     if pool is global_pool:
@@ -203,7 +204,11 @@ def _make_ref(obj: object) -> Callable[[], object | None]:
     try:
         return weakref.ref(obj)
     except TypeError:
-        return lambda value=obj: value
+
+        def _direct_ref() -> object | None:
+            return obj
+
+        return _direct_ref
 
 
 class WeakBoundSlot:
@@ -398,7 +403,7 @@ class WorkerScope:
             return True
 
         try:
-            global_pool = QThreadPool.globalInstance()
+            global_pool: QThreadPool | None = QThreadPool.globalInstance()
         except RuntimeError:
             global_pool = None
 

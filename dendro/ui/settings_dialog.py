@@ -10,7 +10,6 @@ from __future__ import annotations
 import html
 import sys
 
-from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (
@@ -27,6 +26,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PyQt6.sip import isdeleted as _sip_isdeleted
 
 from dendro.core.dnf5daemon import AUTOMATIC_KEY_IMPORT_PREFERENCE
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
@@ -469,7 +469,8 @@ class DendroSettingsDialog(QDialog):
         prefs_scroll.setFrameShape(QFrame.Shape.NoFrame)
         prefs_scroll.setWidgetResizable(True)
         prefs_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        prefs_scroll.viewport().setAutoFillBackground(False)
+        if (vp := prefs_scroll.viewport()) is not None:
+            vp.setAutoFillBackground(False)
         prefs_scroll.setWidget(tab_prefs)
         tab_prefs.setAutoFillBackground(False)
         self._prefs_page = prefs_scroll
@@ -613,7 +614,8 @@ class DendroSettingsDialog(QDialog):
         about_scroll.setFrameShape(QFrame.Shape.NoFrame)
         about_scroll.setWidgetResizable(True)
         about_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        about_scroll.viewport().setAutoFillBackground(False)
+        if (vp := about_scroll.viewport()) is not None:
+            vp.setAutoFillBackground(False)
         about_scroll.setWidget(tab_about)
         tab_about.setAutoFillBackground(False)
         self._about_page = about_scroll
@@ -652,10 +654,12 @@ class DendroSettingsDialog(QDialog):
     def _apply_tab_font(self) -> None:
         tab_font = QFont(self.font())
         tab_font.setWeight(QFont.Weight.DemiBold)
-        self.tabs.tabBar().setFont(tab_font)
+        if (bar := self.tabs.tabBar()) is not None:
+            bar.setFont(tab_font)
 
     def _sync_tab_minimum_width(self) -> None:
-        bar_width = self.tabs.tabBar().sizeHint().width()
+        bar = self.tabs.tabBar()
+        bar_width = bar.sizeHint().width() if bar is not None else 0
         content_width = max(
             self._prefs_content.sizeHint().width(),
             self._about_content.sizeHint().width(),
@@ -678,7 +682,7 @@ class DendroSettingsDialog(QDialog):
     def _resize_if_alive(self) -> None:
         """Re-fit the dialog, unless it has been closed in the meantime."""
 
-        if sip.isdeleted(self):
+        if _sip_isdeleted(self):
             return
         self._size_to_content()
 

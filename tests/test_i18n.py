@@ -36,7 +36,7 @@ from dendro.core.i18n import (
 )
 
 PROJECT_ROOT = Path(__file__).parents[1]
-LOCALE_DIR = PROJECT_ROOT / "data" / "locales"
+LOCALE_DIR = PROJECT_ROOT / "dendro" / "locales"
 
 #: The languages this feature is required to ship, with regional variants.
 REQUIRED_LOCALES = ("es", "pt_BR", "pt_PT", "fr", "hi", "de", "ru")
@@ -510,28 +510,26 @@ def test_retranslate_rewrites_the_inspector_chrome(locale: str) -> None:
 
 
 def test_packaging_declares_every_catalog() -> None:
-    """A new language must reach the wheel, not just the source checkout.
+    """Every shipped language must be declared via package-data in pyproject.toml."""
 
-    ``pyproject.toml`` enumerates the catalogs for ``data-files`` because
-    setuptools cannot glob there. Adding a locale without touching that list
-    ships a language that silently falls back to English once installed.
-    """
-
+    import fnmatch
     import tomllib
 
     project_root = Path(__file__).resolve().parent.parent
     declared = tomllib.loads((project_root / "pyproject.toml").read_text())
-    data_files = declared["tool"]["setuptools"]["data-files"]
-    packaged = {
-        Path(entry).name
-        for entries in data_files.values()
-        for entry in entries
-        if entry.endswith(".json")
-    }
+    setuptools_cfg = declared["tool"]["setuptools"]
+    assert "data-files" not in setuptools_cfg, (
+        "pyproject.toml must use [tool.setuptools.package-data], not data-files"
+    )
+    patterns = setuptools_cfg["package-data"]["dendro"]
     on_disk = {path.name for path in LOCALE_DIR.glob("*.json")}
+    packaged = {
+        path.name
+        for path in LOCALE_DIR.glob("*.json")
+        if any(fnmatch.fnmatch(f"locales/{path.name}", pat) for pat in patterns)
+    }
     assert packaged == on_disk, (
-        f"pyproject.toml is out of step: unpackaged={sorted(on_disk - packaged)}, "
-        f"missing on disk={sorted(packaged - on_disk)}"
+        f"pyproject.toml package-data missed catalogs: {sorted(on_disk - packaged)}"
     )
 
 

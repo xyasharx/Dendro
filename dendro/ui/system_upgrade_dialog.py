@@ -184,8 +184,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         label.setText(text)
         if card.property("noticeTone") != tone:
             card.setProperty("noticeTone", tone)
-            card.style().unpolish(card)
-            card.style().polish(card)
+            if (style := card.style()) is not None:
+                style.unpolish(card)
+                style.polish(card)
 
     def _validate_and_refresh(self) -> None:
         raw_target = self.target_input.text()

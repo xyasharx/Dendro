@@ -1,0 +1,873 @@
+"""Thread-safe Fedora Comps XML and DNF5 daemon group catalog."""
+
+from __future__ import annotations
+
+import configparser
+import glob
+import logging
+import os
+import re
+import threading
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
+from typing import Any, Final
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
+
+from dendro.core.metadata_codecs import (
+    _ZSTD_ERROR_TYPES,
+    UnsupportedMetadataCompression,
+    _facade_attr,
+    _first_child,
+    _local_name,
+    _metadata_fingerprint,
+    _python_zstd_available,
+    _read_validated_json_cache,
+    _strip_compression_suffix,
+    _unlink_quietly,
+    _write_json_cache_atomically,
+    _xdg_cache_home,
+    _zstd_available,
+    open_compressed_xml_metadata,
+)
+from dendro.core.process_utils import is_running_in_flatpak
+
+LOGGER = logging.getLogger(__name__)
+
+_COMPS_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    EOFError,
+    ET.ParseError,
+    DefusedXmlException,
+    UnicodeError,
+    ValueError,
+    *_ZSTD_ERROR_TYPES,
+)
+
+
+class FedoraCompsCatalog:
+    """Thread-safe, auxiliary index of Fedora Comps group membership."""
+
+    _instance: FedoraCompsCatalog | None = None
+    _lock = threading.Lock()
+
+    # Verified against Fedora 44 comps-f44.xml.in and taxonomy_registry.py.
+    # Broad mixed groups such as ``standard`` or desktop-spin metapackages are
+    # intentionally omitted so CLI utilities, docs, or themes are not forced
+    # into critical system risk.
+    COMPS_GROUP_MAP: Final[Mapping[str, str]] = {
+        "core": "fedora_core",
+        "base": "fedora_core",
+        "critical-path-base": "fedora_core",
+        "system-tools": "cli_tools",
+        "security-lab": "cli_tools",
+        "development-tools": "devel",
+        "c-development": "devel",
+        "rpm-development-tools": "devel",
+        "buildsys-build": "devel",
+        "critical-path-build": "devel",
+        "gnome-software-development": "devel",
+        "kde-software-development": "devel",
+        "kf6-software-development": "devel",
+        "x-software-development": "devel",
+        "xfce-software-development": "devel",
+        "libreoffice-development": "devel",
+        "development-libs": "c_libs",
+        "haskell": "haskell_pkgs",
+        "ocaml": "ocaml_pkgs",
+        "perl": "perl_pkgs",
+        "perl-web": "perl_pkgs",
+        "php": "php_pkgs",
+        "ruby": "ruby_pkgs",
+        "rubyonrails": "ruby_pkgs",
+        "mingw32": "mingw_pkgs",
+        "java": "jvm_pkgs",
+        "java-development": "jvm_pkgs",
+        "javaenterprise": "jvm_pkgs",
+        "base-graphical": "graphics_drivers",
+        "base-x": "graphics_drivers",
+        "fonts": "fonts",
+        "legacy-fonts": "fonts",
+        "input-methods": "desktop_addons",
+        "guest-agents": "systemd_services",
+        "guest-desktop-agents": "systemd_services",
+        "networkmanager-submodules": "systemd_services",
+        "directory-server": "systemd_services",
+        "dns-server": "systemd_services",
+        "freeipa-server": "systemd_services",
+        "ftp-server": "systemd_services",
+        "ha": "systemd_services",
+        "haproxy": "systemd_services",
+        "load-balancer": "systemd_services",
+        "mail-server": "systemd_services",
+        "mysql": "systemd_services",
+        "network-server": "systemd_services",
+        "news-server": "systemd_services",
+        "printing": "systemd_services",
+        "smb-server": "systemd_services",
+        "sql-server": "systemd_services",
+        "tomcat": "systemd_services",
+        "web-server": "systemd_services",
+        "headless-management": "systemd_services",
+    }
+
+    _DOMAIN_PRIORITY: Final[Mapping[str, int]] = {
+        "fedora_core": 100,
+        "security_pkgs": 90,
+        "haskell_pkgs": 85,
+        "ocaml_pkgs": 85,
+        "perl_pkgs": 85,
+        "php_pkgs": 85,
+        "ruby_pkgs": 85,
+        "mingw_pkgs": 85,
+        "jvm_pkgs": 85,
+        "graphics_drivers": 80,
+        "fonts": 80,
+        "desktop_addons": 75,
+        "cli_tools": 70,
+        "systemd_services": 65,
+        "c_libs": 60,
+        "devel": 50,
+    }
+
+    _REPO_CONFIG_PATTERNS: Final[tuple[str, ...]] = (
+        "/usr/share/dnf5/repos.d/*.repo",
+        "/etc/dnf/repos.d/*.repo",
+        "/etc/distro.repos.d/*.repo",
+        "/etc/yum.repos.d/*.repo",
+        "/usr/share/dnf5/repos.override.d/*.repo",
+        "/etc/dnf/repos.override.d/*.repo",
+    )
+
+    def __init__(
+        self,
+        *,
+        load_comps: bool = True,
+        use_daemon: bool | None = None,
+    ) -> None:
+        self.package_to_comps: dict[str, str] = {}
+        self._package_groups: dict[str, set[str]] = {}
+        self._instance_lock = threading.RLock()
+        self._daemon_fetch_lock = threading.Lock()
+        self._loaded = False
+        self._daemon_groups_loaded = False
+        self._daemon_groups_unsupported = False
+        if load_comps:
+            self._load_comps(use_daemon=use_daemon)
+
+    @property
+    def daemon_groups_loaded(self) -> bool:
+        with self._instance_lock:
+            return self._daemon_groups_loaded
+
+    _CACHE_VERSION: Final[int] = 1
+    _COMPS_STREAM_KEEP_TAGS: Final[frozenset[str]] = frozenset(
+        {"comps", "group", "id", "packagelist", "packagereq"}
+    )
+
+    @staticmethod
+    def _cache_file_path() -> str:
+        return os.path.join(_xdg_cache_home(), "dendro", "comps-index-v1.json")
+
+    @classmethod
+    def get_instance(cls) -> FedoraCompsCatalog:
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        """Drop the cached singleton so subsequent reads reload Comps groups."""
+        with cls._lock:
+            cls._instance = None
+            _unlink_quietly(cls._cache_file_path())
+
+    @classmethod
+    def _configured_repo_states(cls) -> dict[str, bool]:
+        """Return explicit repo enabled states from DNF/DNF5 ``.repo`` files."""
+        states: dict[str, bool] = {}
+        for pattern in cls._REPO_CONFIG_PATTERNS:
+            for repo_file in sorted(glob.glob(pattern, recursive=False)):
+                parser = configparser.RawConfigParser()
+                try:
+                    with open(repo_file, encoding="utf-8", errors="replace") as handle:
+                        parser.read_file(handle)
+                except (OSError, configparser.Error):
+                    continue
+                for section in parser.sections():
+                    repoid = section.strip()
+                    if not repoid or repoid.lower() == "main":
+                        continue
+                    if parser.has_option(section, "enabled"):
+                        try:
+                            states[repoid] = parser.getboolean(section, "enabled")
+                        except ValueError:
+                            raw_val = parser.get(section, "enabled").strip().lower()
+                            if raw_val in {"1", "true", "yes", "on"}:
+                                states[repoid] = True
+                            elif raw_val in {"0", "false", "no", "off"}:
+                                states[repoid] = False
+        return states
+
+    @staticmethod
+    def _repoid_for_cache_dir(cache_dir: str) -> str:
+        repoid_file = os.path.join(cache_dir, "attrs", "repoid")
+        try:
+            with open(repoid_file, encoding="utf-8", errors="replace") as handle:
+                value = handle.read().strip()
+                if value:
+                    return value
+        except OSError:
+            pass
+        return re.sub(r"-[0-9a-fA-F]{8,}$", "", os.path.basename(cache_dir))
+
+    @staticmethod
+    def _parse_repomd_group_file(repomd_path: str, cache_dir: str) -> str | None:
+        """Select the single active supported group metadata path in ``repomd.xml``."""
+        zstd_supported = _zstd_available()
+        zck_supported = _python_zstd_available()
+        type_rank = {
+            "group": 0,
+            "group_zst": 1 if zstd_supported else 99,
+            "group_xz": 2,
+            "group_bz2": 3,
+            "group_gz": 4,
+            "group_zck": 5 if zck_supported else 99,
+        }
+        try:
+            tree = ET.parse(repomd_path)
+        except (OSError, ET.ParseError, DefusedXmlException):
+            return None
+
+        root = tree.getroot()
+        if root is None:
+            return None
+
+        cache_real = os.path.realpath(cache_dir)
+        repomd_dir = os.path.dirname(repomd_path)
+        candidates: list[tuple[int, str]] = []
+        for elem in root:
+            if _local_name(elem.tag) != "data":
+                continue
+            data_type = (elem.attrib.get("type") or "").strip().lower()
+            rank = type_rank.get(data_type)
+            if rank is None or rank >= 99:
+                continue
+            loc = _first_child(elem, "location")
+            if loc is None:
+                continue
+            href = (loc.attrib.get("href") or "").strip()
+            if not href or os.path.isabs(href):
+                continue
+            for base_dir in (cache_dir, repomd_dir):
+                candidate = os.path.realpath(os.path.join(base_dir, href))
+                try:
+                    common = os.path.commonpath((cache_real, candidate))
+                except ValueError:
+                    continue
+                if common == cache_real and os.path.isfile(candidate):
+                    candidates.append((rank, candidate))
+                    break
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][1]
+
+    @staticmethod
+    def _deduplicate_comps_paths(paths: Sequence[str]) -> list[str]:
+        zstd_supported = _zstd_available()
+        zck_supported = _python_zstd_available()
+        rank = {
+            ".zst": 0 if zstd_supported else 99,
+            ".zstd": 0 if zstd_supported else 99,
+            ".xz": 1,
+            ".bz2": 2,
+            ".gz": 3,
+            "": 4,
+            ".zck": 5 if zck_supported else 99,
+        }
+        chosen: dict[str, tuple[int, str]] = {}
+        for path in sorted(paths):
+            base_name, comp_suffix = _strip_compression_suffix(os.path.basename(path))
+            file_rank = rank.get(comp_suffix, 50)
+            previous = chosen.get(base_name)
+            if previous is None or file_rank < previous[0]:
+                chosen[base_name] = (file_rank, path)
+        return [chosen[key][1] for key in sorted(chosen)]
+
+    @classmethod
+    def _discover_local_comps_files(cls) -> list[str]:
+        """Discover local ``@System`` and active enabled repo Comps XML files."""
+        sysimage_patterns = (
+            "/usr/lib/sysimage/libdnf5/comps_groups/groups/*.xml",
+            "/usr/lib/sysimage/libdnf5/comps_groups/*.xml",
+        )
+        sysimage_chosen: dict[str, str] = {}
+        for pattern in sysimage_patterns:
+            for path in sorted(glob.glob(pattern, recursive=False)):
+                stem = os.path.basename(path)
+                if stem not in sysimage_chosen:
+                    sysimage_chosen[stem] = path
+
+        repomd_patterns = (
+            "/var/cache/libdnf5/*/repodata/repomd.xml",
+            "/var/cache/dnf/*/repodata/repomd.xml",
+            "/var/cache/rpm-ostree/repomd/*/repomd.xml",
+            os.path.expanduser("~/.cache/libdnf5/*/repodata/repomd.xml"),
+        )
+        comps_patterns = (
+            "/var/cache/libdnf5/*/repodata/*comps*.xml*",
+            "/var/cache/dnf/*/repodata/*comps*.xml*",
+            "/var/cache/rpm-ostree/repomd/*/*comps*.xml*",
+            os.path.expanduser("~/.cache/libdnf5/*/repodata/*comps*.xml*"),
+        )
+
+        repo_states = cls._configured_repo_states()
+        repomd_by_dir: dict[str, str] = {}
+        comps_by_dir: dict[str, list[str]] = {}
+
+        def _cache_dir_for_metadata(path: str) -> str:
+            parent = os.path.dirname(path)
+            if os.path.basename(parent) == "repodata":
+                return os.path.dirname(parent)
+            return parent
+
+        for pattern in repomd_patterns:
+            for path in glob.glob(pattern, recursive=False):
+                cache_dir = _cache_dir_for_metadata(path)
+                if os.path.basename(path) == "repomd.xml":
+                    repomd_by_dir.setdefault(cache_dir, path)
+                else:
+                    comps_by_dir.setdefault(cache_dir, []).append(path)
+
+        for pattern in comps_patterns:
+            for path in glob.glob(pattern, recursive=False):
+                cache_dir = _cache_dir_for_metadata(path)
+                comps_by_dir.setdefault(cache_dir, []).append(path)
+
+        best_dir_by_repoid: dict[str, tuple[float, int, str]] = {}
+        for cache_dir in sorted(set(repomd_by_dir) | set(comps_by_dir)):
+            repoid = cls._repoid_for_cache_dir(cache_dir)
+            if repo_states.get(repoid) is False:
+                continue
+            mtime = 0.0
+            repomd_path = repomd_by_dir.get(cache_dir)
+            if repomd_path is not None:
+                try:
+                    mtime = os.path.getmtime(repomd_path)
+                except OSError:
+                    mtime = 0.0
+            else:
+                for path in comps_by_dir.get(cache_dir, ()):
+                    with suppress(OSError):
+                        mtime = max(mtime, os.path.getmtime(path))
+            is_libdnf5 = 1 if "libdnf5" in cache_dir else 0
+            score = (mtime, is_libdnf5, cache_dir)
+            existing = best_dir_by_repoid.get(repoid)
+            if existing is None or score > existing:
+                best_dir_by_repoid[repoid] = score
+
+        selected_files = [sysimage_chosen[key] for key in sorted(sysimage_chosen)]
+        for repoid in sorted(best_dir_by_repoid):
+            cache_dir = best_dir_by_repoid[repoid][2]
+            repomd_path = repomd_by_dir.get(cache_dir)
+            if repomd_path is not None and os.path.isfile(repomd_path):
+                active = cls._parse_repomd_group_file(repomd_path, cache_dir)
+                if active is not None:
+                    selected_files.append(active)
+                continue
+            direct_paths = comps_by_dir.get(cache_dir, ())
+            selected_files.extend(cls._deduplicate_comps_paths(direct_paths))
+
+        return selected_files
+
+    def _load_comps(self, *, use_daemon: bool | None = None) -> None:
+        if self._loaded:
+            return
+
+        flatpak_check = _facade_attr("is_running_in_flatpak", is_running_in_flatpak)
+        if use_daemon is True or (use_daemon is None and flatpak_check()):
+            loaded_via_daemon = self.ensure_daemon_groups(
+                scope="all",
+                load_system_repo=True,
+                load_available_repos=True,
+            )
+            if loaded_via_daemon or use_daemon is True:
+                self._loaded = True
+                return
+
+        files = self._discover_local_comps_files()
+        fingerprint = (
+            _metadata_fingerprint(files) if use_daemon is None and files else None
+        )
+        if fingerprint is not None and self._load_from_json_cache(fingerprint):
+            self._loaded = True
+            return
+
+        reported_unsupported_codecs: set[str] = set()
+
+        for file_path in files:
+            try:
+                with open_compressed_xml_metadata(file_path) as stream:
+                    self._index_comps_stream(stream)
+            except UnsupportedMetadataCompression as exc:
+                reason = str(exc)
+                if reason not in reported_unsupported_codecs:
+                    LOGGER.info(
+                        "Skipping Fedora Comps metadata %s: %s", file_path, reason
+                    )
+                    reported_unsupported_codecs.add(reason)
+            except _COMPS_XML_PARSE_ERRORS:
+                LOGGER.warning(
+                    "Could not parse Fedora Comps metadata %s; skipping that file.",
+                    file_path,
+                    exc_info=True,
+                )
+
+        if fingerprint is not None and self._package_groups:
+            self._save_to_json_cache(fingerprint)
+
+        if use_daemon is None and not self._package_groups:
+            self.ensure_daemon_groups(
+                scope="installed",
+                load_system_repo=True,
+                load_available_repos=False,
+            )
+
+        self._loaded = True
+
+    def _load_from_json_cache(self, fingerprint: list[list[Any]]) -> bool:
+        cached = _read_validated_json_cache(
+            self._cache_file_path(),
+            fingerprint,
+            expected_version=self._CACHE_VERSION,
+        )
+        if cached is None:
+            return False
+        raw_groups = cached.get("groups")
+        if not isinstance(raw_groups, list):
+            return False
+        parsed_groups: list[tuple[str, list[str]]] = []
+        for entry in raw_groups:
+            if not isinstance(entry, list) or len(entry) != 2:
+                return False
+            group_id, pkgs = entry
+            if not isinstance(group_id, str) or not isinstance(pkgs, list):
+                return False
+            if not all(isinstance(pkg, str) for pkg in pkgs):
+                return False
+            parsed_groups.append((group_id, pkgs))
+        with self._instance_lock:
+            for group_id, pkgs in parsed_groups:
+                for pkg in pkgs:
+                    self._record_group_package_unlocked(group_id, pkg)
+        return True
+
+    def _save_to_json_cache(self, fingerprint: list[list[Any]]) -> None:
+        grouped: dict[str, list[str]] = {}
+        with self._instance_lock:
+            for pkg, groups in self._package_groups.items():
+                for group_id in groups:
+                    grouped.setdefault(group_id, []).append(pkg)
+        payload = {
+            "version": self._CACHE_VERSION,
+            "fingerprint": fingerprint,
+            "groups": [
+                [group_id, sorted(pkgs)] for group_id, pkgs in sorted(grouped.items())
+            ],
+        }
+        _write_json_cache_atomically(self._cache_file_path(), payload)
+
+    def _record_group_package_unlocked(self, group_id: str, package_name: str) -> None:
+        clean_group = group_id.strip().lower()
+        clean_pkg = package_name.strip().lower()
+        if not clean_group or not clean_pkg:
+            return
+        self._package_groups.setdefault(clean_pkg, set()).add(clean_group)
+        domain = self.COMPS_GROUP_MAP.get(clean_group)
+        if not domain:
+            return
+        existing = self.package_to_comps.get(clean_pkg)
+        if existing is None or (
+            self._DOMAIN_PRIORITY.get(domain, 0)
+            > self._DOMAIN_PRIORITY.get(existing, -1)
+        ):
+            self.package_to_comps[clean_pkg] = domain
+
+    def _record_group_package(self, group_id: str, package_name: str) -> None:
+        with self._instance_lock:
+            self._record_group_package_unlocked(group_id, package_name)
+
+    def merge_daemon_groups(self, groups: Iterable[Any]) -> int:
+        """Index ``DnfCompsGroup`` items returned by ``org.rpm.dnf.v0.comps.Group``."""
+        count = 0
+        with self._instance_lock:
+            for group in groups:
+                groupid = (
+                    group.get("groupid", "")
+                    if isinstance(group, Mapping)
+                    else getattr(group, "groupid", "")
+                )
+                clean_group = str(groupid or "").strip().lower()
+                if not clean_group:
+                    continue
+                packages = (
+                    group.get("packages", ())
+                    if isinstance(group, Mapping)
+                    else getattr(group, "packages", ())
+                )
+                count += 1
+                for pkg in packages or ():
+                    pkg_name = (
+                        pkg
+                        if isinstance(pkg, str)
+                        else (
+                            pkg.get("name", "")
+                            if isinstance(pkg, Mapping)
+                            else getattr(pkg, "name", "")
+                        )
+                    )
+                    if pkg_name:
+                        self._record_group_package_unlocked(clean_group, str(pkg_name))
+            self._daemon_groups_loaded = True
+        return count
+
+    def ensure_daemon_groups(
+        self,
+        client: Any = None,
+        *,
+        scope: str = "all",
+        load_system_repo: bool = True,
+        load_available_repos: bool = True,
+    ) -> bool:
+        """Best-effort load of Comps groups from ``dnf5daemon-server``."""
+        with self._instance_lock:
+            if self._daemon_groups_loaded or self._daemon_groups_unsupported:
+                return False
+
+        with self._daemon_fetch_lock:
+            with self._instance_lock:
+                if self._daemon_groups_loaded or self._daemon_groups_unsupported:
+                    return False
+
+            try:
+                from dendro.core.dnf5daemon import (
+                    Dnf5DaemonClient,
+                    Dnf5DaemonError,
+                    Dnf5DaemonUnsupportedError,
+                )
+            except ImportError:
+                return False
+
+            owns_client = False
+            active_client = client
+            if active_client is None:
+                try:
+                    active_client = Dnf5DaemonClient()
+                    owns_client = True
+                except (Dnf5DaemonError, OSError, RuntimeError):
+                    return False
+
+            list_groups_fn = getattr(active_client, "list_groups", None)
+            if not callable(list_groups_fn):
+                return False
+
+            try:
+                groups = list_groups_fn(
+                    scope=scope,
+                    with_hidden=True,
+                    attributes=("groupid", "packages"),
+                    load_system_repo=load_system_repo,
+                    load_available_repos=load_available_repos,
+                )
+                self.merge_daemon_groups(groups)
+                return True
+            except Dnf5DaemonUnsupportedError:
+                with self._instance_lock:
+                    self._daemon_groups_unsupported = True
+                return False
+            except (Dnf5DaemonError, OSError, RuntimeError, ValueError):
+                LOGGER.debug(
+                    "Could not load Fedora Comps groups via DNF5 daemon.",
+                    exc_info=True,
+                )
+                return False
+            finally:
+                if owns_client:
+                    close_fn = getattr(active_client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            LOGGER.debug(
+                                "Failed closing temporary DNF5 daemon client.",
+                                exc_info=True,
+                            )
+
+    def _index_comps_stream(self, stream: Any) -> None:
+        current_group_id = ""
+        element_stack: list[str] = []
+        with self._instance_lock:
+            for event, element in ET.iterparse(stream, events=("start", "end")):
+                tag = _local_name(element.tag)
+                if event == "start":
+                    element_stack.append(tag)
+                    continue
+
+                parent_tag = element_stack[-2] if len(element_stack) > 1 else ""
+                if tag == "id" and parent_tag == "group" and element.text:
+                    current_group_id = element.text.strip().lower()
+                elif tag == "packagereq" and element.text and current_group_id:
+                    self._record_group_package_unlocked(current_group_id, element.text)
+                    element.clear()
+                elif tag == "group":
+                    current_group_id = ""
+                    element.clear()
+                elif tag not in self._COMPS_STREAM_KEEP_TAGS:
+                    element.clear()
+                element_stack.pop()
+
+    def get_groups_for_package(self, package_name: str) -> tuple[str, ...]:
+        with self._instance_lock:
+            groups = self._package_groups.get(package_name.lower())
+            return tuple(sorted(groups)) if groups else ()
+
+    def get_domain_for_package(self, package_name: str) -> str | None:
+        with self._instance_lock:
+            return self.package_to_comps.get(package_name.lower())
+
+    def load_local_comps_groups(self, *, lang: str = "") -> tuple[Any, ...]:
+        """Parse full ``DnfCompsGroup`` metadata from local Comps XML caches."""
+        from dendro.core.dnf5daemon_types import (
+            COMPS_PACKAGE_TYPE_CONDITIONAL,
+            COMPS_PACKAGE_TYPE_DEFAULT,
+            COMPS_PACKAGE_TYPE_MANDATORY,
+            COMPS_PACKAGE_TYPE_OPTIONAL,
+            DnfCompsGroup,
+            DnfCompsPackage,
+        )
+
+        xml_lang_attr = "{http://www.w3.org/XML/1998/namespace}lang"
+        tier_map = {
+            "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
+            "default": COMPS_PACKAGE_TYPE_DEFAULT,
+            "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
+            "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
+        }
+        normalized_lang = str(lang or "").strip().replace("-", "_")
+        lang_candidates: list[str] = []
+        if normalized_lang:
+            lang_candidates.append(normalized_lang.casefold())
+            if "_" in normalized_lang:
+                lang_candidates.append(normalized_lang.split("_", 1)[0].casefold())
+
+        def _pick_localized(values: dict[str, str]) -> str:
+            for candidate in lang_candidates:
+                matched = values.get(candidate, "")
+                if matched:
+                    return matched
+            return ""
+
+        files = self._discover_local_comps_files()
+        merged: dict[str, dict[str, Any]] = {}
+        reported_unsupported_codecs: set[str] = set()
+
+        for file_path in files:
+            try:
+                with open_compressed_xml_metadata(file_path) as stream:
+                    element_stack: list[str] = []
+                    current: dict[str, Any] | None = None
+                    for event, element in ET.iterparse(stream, events=("start", "end")):
+                        tag = _local_name(element.tag)
+                        if event == "start":
+                            element_stack.append(tag)
+                            if tag == "group" and len(element_stack) == 2:
+                                current = {
+                                    "groupid": "",
+                                    "name": "",
+                                    "names_by_lang": {},
+                                    "description": "",
+                                    "descs_by_lang": {},
+                                    "uservisible": True,
+                                    "is_default": False,
+                                    "order_int": 0,
+                                    "langonly": "",
+                                    "packages": {},
+                                }
+                            continue
+
+                        parent_tag = element_stack[-2] if len(element_stack) > 1 else ""
+                        if current is not None:
+                            text = (element.text or "").strip()
+                            if tag == "id" and parent_tag == "group" and text:
+                                current["groupid"] = text
+                            elif tag == "name" and parent_tag == "group" and text:
+                                el_lang = (
+                                    (element.attrib.get(xml_lang_attr) or "")
+                                    .strip()
+                                    .replace("-", "_")
+                                    .casefold()
+                                )
+                                if el_lang:
+                                    current["names_by_lang"][el_lang] = text
+                                elif not current["name"]:
+                                    current["name"] = text
+                            elif (
+                                tag == "description" and parent_tag == "group" and text
+                            ):
+                                el_lang = (
+                                    (element.attrib.get(xml_lang_attr) or "")
+                                    .strip()
+                                    .replace("-", "_")
+                                    .casefold()
+                                )
+                                if el_lang:
+                                    current["descs_by_lang"][el_lang] = text
+                                elif not current["description"]:
+                                    current["description"] = text
+                            elif (
+                                tag == "uservisible" and parent_tag == "group" and text
+                            ):
+                                current["uservisible"] = text.casefold() in {
+                                    "true",
+                                    "1",
+                                    "yes",
+                                }
+                            elif tag == "default" and parent_tag == "group" and text:
+                                current["is_default"] = text.casefold() in {
+                                    "true",
+                                    "1",
+                                    "yes",
+                                }
+                            elif (
+                                tag == "display_order"
+                                and parent_tag == "group"
+                                and text
+                            ):
+                                with suppress(ValueError):
+                                    current["order_int"] = int(text)
+                            elif tag == "langonly" and parent_tag == "group" and text:
+                                current["langonly"] = text
+                            elif tag == "packagereq" and text:
+                                raw_type = (
+                                    (element.attrib.get("type") or "default")
+                                    .strip()
+                                    .casefold()
+                                )
+                                pkg_type = tier_map.get(
+                                    raw_type, COMPS_PACKAGE_TYPE_DEFAULT
+                                )
+                                cond = (element.attrib.get("requires") or "").strip()
+                                existing_pkg = current["packages"].get(text)
+                                if existing_pkg is None:
+                                    current["packages"][text] = (pkg_type, cond)
+                                else:
+                                    current["packages"][text] = (
+                                        existing_pkg[0] | pkg_type,
+                                        existing_pkg[1] or cond,
+                                    )
+                            elif tag == "group" and parent_tag == "comps":
+                                gid = current["groupid"]
+                                if gid:
+                                    bucket = merged.setdefault(
+                                        gid,
+                                        {
+                                            "groupid": gid,
+                                            "name": "",
+                                            "names_by_lang": {},
+                                            "description": "",
+                                            "descs_by_lang": {},
+                                            "uservisible": current["uservisible"],
+                                            "is_default": current["is_default"],
+                                            "order_int": current["order_int"],
+                                            "langonly": current["langonly"],
+                                            "packages": {},
+                                        },
+                                    )
+                                    if not bucket["name"] and current["name"]:
+                                        bucket["name"] = current["name"]
+                                    bucket["names_by_lang"].update(
+                                        current["names_by_lang"]
+                                    )
+                                    if (
+                                        not bucket["description"]
+                                        and current["description"]
+                                    ):
+                                        bucket["description"] = current["description"]
+                                    bucket["descs_by_lang"].update(
+                                        current["descs_by_lang"]
+                                    )
+                                    if current["order_int"] and not bucket["order_int"]:
+                                        bucket["order_int"] = current["order_int"]
+                                    if current["langonly"] and not bucket["langonly"]:
+                                        bucket["langonly"] = current["langonly"]
+                                    bucket["uservisible"] = (
+                                        bucket["uservisible"] or current["uservisible"]
+                                    )
+                                    bucket["is_default"] = (
+                                        bucket["is_default"] or current["is_default"]
+                                    )
+                                    for pname, (ptype, pcond) in current[
+                                        "packages"
+                                    ].items():
+                                        prev = bucket["packages"].get(pname)
+                                        if prev is None:
+                                            bucket["packages"][pname] = (ptype, pcond)
+                                        else:
+                                            bucket["packages"][pname] = (
+                                                prev[0] | ptype,
+                                                prev[1] or pcond,
+                                            )
+                                current = None
+                                element.clear()
+                        if tag not in self._COMPS_STREAM_KEEP_TAGS:
+                            element.clear()
+                        element_stack.pop()
+            except UnsupportedMetadataCompression as exc:
+                reason = str(exc)
+                if reason not in reported_unsupported_codecs:
+                    LOGGER.info(
+                        "Skipping local Fedora Comps metadata %s: %s",
+                        file_path,
+                        reason,
+                    )
+                    reported_unsupported_codecs.add(reason)
+            except _COMPS_XML_PARSE_ERRORS:
+                LOGGER.warning(
+                    "Could not parse local Fedora Comps metadata %s; skipping.",
+                    file_path,
+                    exc_info=True,
+                )
+
+        result: list[DnfCompsGroup] = []
+        for gid, item in merged.items():
+            packages = tuple(
+                DnfCompsPackage(
+                    name=pname,
+                    package_type=ptype,
+                    condition=pcond,
+                )
+                for pname, (ptype, pcond) in item["packages"].items()
+            )
+            result.append(
+                DnfCompsGroup(
+                    groupid=gid,
+                    name=item["name"],
+                    installed=False,
+                    uservisible=bool(item["uservisible"]),
+                    repos=(),
+                    packages=packages,
+                    description=item["description"],
+                    translated_name=_pick_localized(item["names_by_lang"]),
+                    translated_description=_pick_localized(item["descs_by_lang"]),
+                    order_int=int(item["order_int"]),
+                    langonly=item["langonly"],
+                    is_default=bool(item["is_default"]),
+                    reason="",
+                )
+            )
+        result.sort(key=lambda g: (g.order_int, g.display_name.casefold(), g.groupid))
+        return tuple(result)

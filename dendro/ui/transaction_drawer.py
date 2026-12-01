@@ -8,6 +8,7 @@ Uses native FreeDesktop theme icons.
 from __future__ import annotations
 
 import html
+from typing import Any, cast
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtGui import QTextCursor
@@ -38,7 +39,7 @@ class TransactionDrawer(QWidget):
     closed = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self.setObjectName("TransactionDrawer")
         self._cancel_state = "cancel"
         self._summary_state = "empty"
@@ -50,9 +51,10 @@ class TransactionDrawer(QWidget):
         self.reset()
 
     def _init_ui(self):
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(16, 12, 16, 12)
-        self.layout.setSpacing(10)
+        drawer_layout = QVBoxLayout(self)
+        self._drawer_layout = drawer_layout
+        drawer_layout.setContentsMargins(16, 12, 16, 12)
+        drawer_layout.setSpacing(10)
 
         # Header Info Bar
         header_layout = QHBoxLayout()
@@ -73,20 +75,20 @@ class TransactionDrawer(QWidget):
 
         header_layout.addWidget(self.title_label, stretch=1)
         header_layout.addWidget(self.close_btn)
-        self.layout.addLayout(header_layout)
+        drawer_layout.addLayout(header_layout)
 
         # Transaction Summary Metrics
         self.summary_label = QLabel(tr("No operations queued."))
         self.summary_label.setObjectName("DrawerSummaryLabel")
         self.summary_label.setTextFormat(Qt.TextFormat.RichText)
         self.summary_label.setWordWrap(True)
-        self.layout.addWidget(self.summary_label)
+        drawer_layout.addWidget(self.summary_label)
 
         # Separator line
         line = QFrame()
         line.setObjectName("StatSeparator")
         line.setFixedHeight(1)
-        self.layout.addWidget(line)
+        drawer_layout.addWidget(line)
 
         # Progress Bar (Hidden by default, shown during run)
         self.progress_bar = QProgressBar()
@@ -95,7 +97,7 @@ class TransactionDrawer(QWidget):
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.hide()
-        self.layout.addWidget(self.progress_bar)
+        drawer_layout.addWidget(self.progress_bar)
 
         # Real-time Terminal Log Console
         self.console = QTextEdit()
@@ -106,10 +108,10 @@ class TransactionDrawer(QWidget):
         self.console.setPlaceholderText(
             tr("DNF5 daemon progress and authorization status will appear here…")
         )
-        self.console.document().setMaximumBlockCount(
-            5000
-        )  # Prevents unbound RAM growth
-        self.layout.addWidget(self.console, stretch=1)
+        doc = self.console.document()
+        if doc is not None:
+            doc.setMaximumBlockCount(5000)  # Prevents unbound RAM growth
+        drawer_layout.addWidget(self.console, stretch=1)
 
         # Bottom Action Bar
         action_layout = QHBoxLayout()
@@ -126,7 +128,7 @@ class TransactionDrawer(QWidget):
 
         action_layout.addWidget(self.cancel_btn)
         action_layout.addWidget(self.commit_btn)
-        self.layout.addLayout(action_layout)
+        drawer_layout.addLayout(action_layout)
         self._sync_scaled_chrome()
         self.setTabOrder(self.close_btn, self.cancel_btn)
         self.setTabOrder(self.cancel_btn, self.commit_btn)

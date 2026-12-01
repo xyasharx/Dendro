@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from typing import Any
 
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
@@ -88,7 +89,7 @@ def _current_session_bus_identity() -> tuple[str, str] | None:
     if not HAS_QTDBUS:
         return None
     try:
-        bus = QDBusConnection.sessionBus()
+        bus: Any = QDBusConnection.sessionBus()
         if not bus.isConnected():
             return None
         name_fn = getattr(bus, "name", None)
@@ -210,10 +211,10 @@ def portal_color_scheme_to_theme_key(value: object) -> str | None:
     add an extra variant layer, so unwrap defensively for both the startup read
     and the live ``SettingChanged`` signal.
     """
-    value = _unwrap_dbus_variant(value)
+    unwrapped: Any = _unwrap_dbus_variant(value)
 
     try:
-        preference = int(value)
+        preference = int(unwrapped)
     except (TypeError, ValueError):
         return None
 
@@ -231,12 +232,12 @@ def portal_contrast_to_bool(value: object) -> bool | None:
     ``0`` = normal preference, ``1`` = high contrast. Unwraps nested D-Bus
     variants defensively for both ``Read``/``ReadOne`` and ``SettingChanged``.
     """
-    value = _unwrap_dbus_variant(value)
+    unwrapped: Any = _unwrap_dbus_variant(value)
 
-    if isinstance(value, bool):
-        return value
+    if isinstance(unwrapped, bool):
+        return unwrapped
     try:
-        preference = int(value)
+        preference = int(unwrapped)
     except (TypeError, ValueError):
         return None
 
@@ -253,12 +254,12 @@ def portal_reduced_motion_to_bool(value: object) -> bool | None:
     The FreeDesktop appearance portal defines ``reduced-motion`` as a
     ``uint32``: ``0`` = no preference, ``1`` = reduced motion.
     """
-    value = _unwrap_dbus_variant(value)
+    unwrapped: Any = _unwrap_dbus_variant(value)
 
-    if isinstance(value, bool):
-        return value
+    if isinstance(unwrapped, bool):
+        return unwrapped
     try:
-        preference = int(value)
+        preference = int(unwrapped)
     except (TypeError, ValueError):
         return None
 
@@ -489,11 +490,11 @@ def _query_portal_appearance_setting(key: str) -> object | None:
     if not HAS_QTDBUS:
         return None
     try:
-        bus = QDBusConnection.sessionBus()
+        bus: Any = QDBusConnection.sessionBus()
         if not bus.isConnected():
             return None
         for method in ("ReadOne", "Read"):
-            message = QDBusMessage.createMethodCall(
+            message: Any = QDBusMessage.createMethodCall(
                 PORTAL_SERVICE,
                 PORTAL_PATH,
                 PORTAL_SETTINGS_INTERFACE,
@@ -531,7 +532,7 @@ def has_non_gsettings_color_scheme() -> bool:
     """Return True if a higher-priority non-``gsettings`` source resolved the theme."""
     if _env_gtk_theme_dark_mode() is not None:
         return True
-    app = QGuiApplication.instance()
+    app: Any = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
         color_scheme_fn = getattr(style_hints, "colorScheme", None)
@@ -564,7 +565,7 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
         return env_result
 
     # 2. Qt 6.5+/6.8+ QStyleHints (in-process native Wayland / X11 colorScheme)
-    app = QGuiApplication.instance()
+    app: Any = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
         color_scheme_fn = getattr(style_hints, "colorScheme", None)
@@ -637,7 +638,7 @@ def is_system_high_contrast(*, allow_blocking: bool = True) -> bool:
     ):
         return True
 
-    app = QGuiApplication.instance()
+    app: Any = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
         accessibility_fn = getattr(style_hints, "accessibility", None)
@@ -682,7 +683,7 @@ def is_system_reduced_motion(*, allow_blocking: bool = True) -> bool:
        ``reduced-motion`` setting (when ``allow_blocking`` is true).
     3. In-process GTK 3/4 ``gtk-enable-animations`` and KDE ``AnimationDurationFactor``.
     """
-    app = QGuiApplication.instance()
+    app: Any = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
         accessibility_fn = getattr(style_hints, "accessibility", None)

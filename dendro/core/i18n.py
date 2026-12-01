@@ -28,9 +28,11 @@ catalog rather than hard-coding English grammar.
 
 from __future__ import annotations
 
+import importlib.resources as importlib_resources
 import json
 import os
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -100,9 +102,10 @@ class LocaleResolution:
 def catalog_directory() -> Path:
     """Return the directory holding the shipped ``.json`` catalogs.
 
-    Resolution order lets tests and packagers relocate the catalogs without
-    touching code: the ``DENDRO_LOCALE_DIR`` environment variable, then the
-    copy next to the installed package, then the source checkout.
+    Resolution order lets tests and packagers relocate or override catalogs
+    without touching code: ``DENDRO_LOCALE_DIR`` first, then the package-local
+    ``dendro/locales`` directory (with bundle, prefix, and system fallbacks),
+    and finally ``importlib.resources`` for non-filesystem package loaders.
     """
 
     override = os.environ.get(_CATALOG_ENV_VAR)
@@ -110,35 +113,27 @@ def catalog_directory() -> Path:
         return Path(override)
 
     package_root = Path(__file__).resolve().parent
+    dendro_root = package_root.parent
     project_root = package_root.parents[1]
-    # Each distribution form keeps the catalogs somewhere different:
-    #   source checkout : <repo>/data/locales
-    #   Flatpak         : /app/share/dendro/locales  (beside the copied package)
-    #   AppImage        : <AppDir>/usr/app/locales    (beside the copied package)
-    #   RPM             : /usr/share/dendro/locales
-    # Checking the sibling directory before the absolute path keeps the
-    # self-contained bundles from reading the host's system-wide catalogs.
-    # ``data-files`` in pyproject.toml are installed relative to the
-    # interpreter's prefix, which is where a ``pip install`` puts them.
     prefix_share = Path(sys.prefix) / "share" / "dendro" / "locales"
     candidates = (
-        # Bundle layouts: catalogs sit directly beside or inside the package tree.
+        # Canonical package-data layout: dendro/locales/
+        dendro_root / "locales",
         package_root / "locales",
-        package_root.parent / "locales",
+        # Legacy bundle and checkout layouts
         project_root / "locales",
-        # Source checkout keeps them under the repository's data directory.
         project_root / "data" / "locales",
-        package_root.parent / "data" / "locales",
-        package_root / "data" / "locales",
-        # pip install into a virtualenv or --prefix.
+        # Legacy pip data-files or system override locations
         prefix_share,
-        # System installation.
         Path("/usr/share/dendro/locales"),
     )
     for candidate in candidates:
         if candidate.is_dir():
             return candidate
-    # Return the source-checkout path so error messages name a real location.
+    with suppress(ModuleNotFoundError, TypeError, ValueError):
+        resource = importlib_resources.files("dendro").joinpath("locales")
+        if isinstance(resource, (Path, os.PathLike)) and resource.is_dir():
+            return Path(resource)
     return candidates[0]
 
 

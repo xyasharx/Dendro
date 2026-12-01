@@ -25,7 +25,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -285,7 +285,9 @@ def _parse_conditional_tokens(category: str, raw_value: str) -> tuple[str, ...]:
 def parse_flatpak_permissions_ini(text: str) -> dict[str, dict[str, str]]:
     """Parse INI output from ``flatpak info --show-permissions`` or ``override --show``."""
     parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
-    parser.optionxform = str  # preserve exact case for ENV vars and D-Bus names
+    cast(
+        Any, parser
+    ).optionxform = str  # preserve exact case for ENV vars and D-Bus names
     parser.read_string(text or "")
     parsed: dict[str, dict[str, str]] = {}
     for section in parser.sections():

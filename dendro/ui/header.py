@@ -12,9 +12,11 @@ from __future__ import annotations
 import html
 import itertools
 import os
+from typing import Any, cast
 
 from PyQt6.QtCore import (
     QEvent,
+    QObject,
     QPoint,
     QPointF,
     QRect,
@@ -24,7 +26,7 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QAction, QMouseEvent
+from PyQt6.QtGui import QAction, QKeyEvent, QMouseEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QCompleter,
@@ -413,12 +415,13 @@ def _active_token_bounds(text: str, cursor_position: int) -> tuple[int, int]:
 class FilterCompleter(QCompleter):
     """Complete only the active filter token while preserving earlier filters."""
 
-    def splitPath(self, path: str) -> list[str]:
+    def splitPath(self, path: str | None) -> list[str]:
+        safe_path = path or ""
         line_edit = self.widget()
         if isinstance(line_edit, QLineEdit):
-            start, end = _active_token_bounds(path, line_edit.cursorPosition())
-            return [path[start:end]]
-        return [path.rsplit(maxsplit=1)[-1]] if path else [""]
+            start, end = _active_token_bounds(safe_path, line_edit.cursorPosition())
+            return [safe_path[start:end]]
+        return [safe_path.rsplit(maxsplit=1)[-1]] if safe_path else [""]
 
     def pathFromIndex(self, index) -> str:
         completion = super().pathFromIndex(index)
@@ -464,8 +467,9 @@ class _HeaderFlowLayout(QLayout):
     def set_trailing_widgets(self, *widgets: QWidget) -> None:
         self._trailing_widgets = set(widgets)
 
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
+    def addItem(self, a0: QLayoutItem | None) -> None:
+        if a0 is not None:
+            self._items.append(a0)
 
     def count(self) -> int:
         return len(self._items)
@@ -517,8 +521,12 @@ class _HeaderFlowLayout(QLayout):
             return QSize(1, 24)
         return hint
 
+    def _resolved_margins(self) -> tuple[int, int, int, int]:
+        m0, m1, m2, m3 = self.getContentsMargins()
+        return m0 or 0, m1 or 0, m2 or 0, m3 or 0
+
     def sizeHint(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         visible = self._visible_items()
         width = 0
         height = 0
@@ -531,7 +539,7 @@ class _HeaderFlowLayout(QLayout):
         return QSize(width + left + right, height + top + bottom)
 
     def minimumSize(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         max_width = 0
         max_height = 0
         for item in self._visible_items():
@@ -548,7 +556,7 @@ class _HeaderFlowLayout(QLayout):
         return QSize(max_width + left + right, max_height + top + bottom)
 
     def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         effective = rect.adjusted(left, top, -right, -bottom)
         avail_w = max(1, effective.width())
 
@@ -750,7 +758,8 @@ class SearchFilterHelpDialog(QDialog):
         self.scroll_area.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
-        self.scroll_area.viewport().setAutoFillBackground(False)
+        if (vp := self.scroll_area.viewport()) is not None:
+            vp.setAutoFillBackground(False)
 
         content = QWidget()
         content.setAutoFillBackground(False)
@@ -857,7 +866,7 @@ class HeaderBar(QWidget):
     remote_search_requested = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self.setObjectName("HeaderContainer")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._host_environment: HostEnvironment = HostEnvironment.traditional()
@@ -886,7 +895,9 @@ class HeaderBar(QWidget):
         child = self.childAt(pos)
         return child is None or child is self._search_group
 
-    def mousePressEvent(self, event: QMouseEvent) -> None:
+    def mousePressEvent(self, event: QMouseEvent | None) -> None:
+        if event is None:
+            return
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self._is_draggable_background(event.position().toPoint())
@@ -896,7 +907,9 @@ class HeaderBar(QWidget):
             self._drag_press_pos = None
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+    def mouseMoveEvent(self, event: QMouseEvent | None) -> None:
+        if event is None:
+            return
         if (
             self._drag_press_pos is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
@@ -914,11 +927,13 @@ class HeaderBar(QWidget):
                 return
         super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+    def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:
         self._drag_press_pos = None
         super().mouseReleaseEvent(event)
 
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+    def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:
+        if event is None:
+            return
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self._is_draggable_background(event.position().toPoint())
@@ -1024,10 +1039,10 @@ class HeaderBar(QWidget):
         self.search_input.setCompleter(self.filter_completer)
         # Install our event filter after setCompleter() so we observe Return
         # while the popup is still open before QCompleter hides it.
-        self.search_input.installEventFilter(self)
+        cast(Any, self.search_input).installEventFilter(self)
         completer_popup = self.filter_completer.popup()
         if completer_popup is not None:
-            completer_popup.installEventFilter(self)
+            cast(Any, completer_popup).installEventFilter(self)
 
         # Hook live syntax validation
         self.search_input.textChanged.connect(self._validate_search_syntax)
@@ -1430,8 +1445,9 @@ class HeaderBar(QWidget):
         if not tokens:
             self.search_input.setProperty("filterState", "neutral")
             self.search_input.setToolTip(self._default_search_tooltip())
-            self.search_input.style().unpolish(self.search_input)
-            self.search_input.style().polish(self.search_input)
+            if (style := self.search_input.style()) is not None:
+                style.unpolish(self.search_input)
+                style.polish(self.search_input)
             return
 
         invalid_reasons = []
@@ -1515,19 +1531,22 @@ class HeaderBar(QWidget):
                 f"<b>{tr('Valid filters:')}</b><br>- " + "<br>- ".join(escaped_tokens)
             )
 
-        self.search_input.style().unpolish(self.search_input)
-        self.search_input.style().polish(self.search_input)
+        if (style := self.search_input.style()) is not None:
+            style.unpolish(self.search_input)
+            style.polish(self.search_input)
 
     def _clear_completer_return_guard(self) -> None:
         self._suppress_completer_return = False
 
-    def eventFilter(self, watched: object, event: QEvent) -> bool:
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        if event is None:
+            return False
         popup = (
             self.filter_completer.popup() if hasattr(self, "filter_completer") else None
         )
         if watched in (getattr(self, "search_input", None), popup):
             event_type = event.type()
-            if event_type == QEvent.Type.KeyPress:
+            if event_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
                 if (
                     watched is getattr(self, "search_input", None)
                     and event.key() == Qt.Key.Key_F1
@@ -1543,14 +1562,14 @@ class HeaderBar(QWidget):
                 ):
                     self._suppress_completer_return = True
                     self._completer_return_reset_timer.start()
-            elif event_type == QEvent.Type.KeyRelease:
+            elif event_type == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
                 if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     self._suppress_completer_return = False
             elif event_type == QEvent.Type.FocusOut and watched is getattr(
                 self, "search_input", None
             ):
                 self._suppress_completer_return = False
-        return super().eventFilter(watched, event)
+        return super().eventFilter(cast(Any, watched), event)
 
     def _commit_local_search_now(self) -> None:
         if self.debounce_timer.isActive():

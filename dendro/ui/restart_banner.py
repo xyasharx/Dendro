@@ -154,8 +154,9 @@ class RestartImpactBanner(QFrame):
 
         phase = report.phase
         self.setProperty("restartPhase", phase)
-        self.style().unpolish(self)
-        self.style().polish(self)
+        if (style := self.style()) is not None:
+            style.unpolish(self)
+            style.polish(self)
 
         icon = (
             theme_icon("system-reboot", "view-refresh")

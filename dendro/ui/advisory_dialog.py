@@ -203,14 +203,16 @@ class SecurityAdvisoryDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
-        self.table.verticalHeader().setVisible(False)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        # The title needs real width; the reference list can be elided and is
-        # always available in full in the detail pane below.
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        if header is not None:
+            header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            # The title needs real width; the reference list can be elided and is
+            # always available in full in the detail pane below.
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         self.table.setColumnWidth(2, 300)
         self.table.setColumnWidth(3, 250)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
@@ -562,7 +564,8 @@ class SecurityAdvisoryDialog(QDialog):
         self.detail.setHtml(self._detail_html(advisory))
         # Reading a long description should start at the top rather than at
         # whatever offset the previously selected advisory was left at.
-        self.detail.verticalScrollBar().setValue(0)
+        if (vbar := self.detail.verticalScrollBar()) is not None:
+            vbar.setValue(0)
         self.copy_button.setEnabled(True)
 
         openable = self._openable_references()
@@ -630,9 +633,10 @@ class SecurityAdvisoryDialog(QDialog):
         palette = get_delegate_palette(
             get_app_settings().value("theme", "auto", type=str)
         )
-        self.detail.document().setDefaultStyleSheet(
-            f"a {{ color: {palette['accent'].name()}; text-decoration: underline; }}"
-        )
+        if (doc := self.detail.document()) is not None:
+            doc.setDefaultStyleSheet(
+                f"a {{ color: {palette['accent'].name()}; text-decoration: underline; }}"
+            )
 
         parts: list[str] = []
         severity = escape(self._severity_text(advisory.severity))

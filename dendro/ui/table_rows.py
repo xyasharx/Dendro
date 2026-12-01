@@ -18,6 +18,7 @@ view reports a zero remainder, so the next pass does nothing.
 """
 
 import weakref
+from typing import Any, cast
 
 from PyQt6.QtCore import QEvent, QObject
 from PyQt6.QtWidgets import QAbstractItemView
@@ -35,7 +36,7 @@ class WholeRowFitter(QObject):
     """
 
     def __init__(self, view: QAbstractItemView) -> None:
-        super().__init__(view)
+        super().__init__(cast(Any, view))
         self._view_ref = weakref.ref(view)
         self._fitting = False
         self._pending_refit = False
@@ -49,31 +50,31 @@ class WholeRowFitter(QObject):
             weakref.ref(parent) if parent is not None else None
         )
         if parent is not None:
-            parent.installEventFilter(self)
+            cast(Any, parent).installEventFilter(self)
         viewport = view.viewport()
         self._viewport_ref: weakref.ref[object] | None = (
             weakref.ref(viewport) if viewport is not None else None
         )
         if viewport is not None:
-            viewport.installEventFilter(self)
+            cast(Any, viewport).installEventFilter(self)
 
     def _view(self) -> QAbstractItemView | None:
         view = self._view_ref()
         return view if is_qobject_alive(view) else None
 
-    def _parent(self) -> object | None:
+    def _parent(self) -> QObject | None:
         ref = self._parent_ref
         if ref is None:
             return None
         parent = ref()
-        return parent if is_qobject_alive(parent) else None
+        return cast(QObject, parent) if is_qobject_alive(parent) else None
 
-    def _viewport(self) -> object | None:
+    def _viewport(self) -> QObject | None:
         ref = self._viewport_ref
         if ref is None:
             return None
         viewport = ref()
-        return viewport if is_qobject_alive(viewport) else None
+        return cast(QObject, viewport) if is_qobject_alive(viewport) else None
 
     def _release_height_cap(self) -> None:
         view = self._view()
@@ -96,7 +97,9 @@ class WholeRowFitter(QObject):
             self._floor = self._default_min_height
             view.setMinimumHeight(self._default_min_height)
 
-    def eventFilter(self, watched: object, event: QEvent) -> bool:
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        if event is None:
+            return False
         event_type = event.type()
         view = self._view()
         if view is None:
@@ -115,44 +118,45 @@ class WholeRowFitter(QObject):
             else:
                 self.fit()
             return False
-        if watched is view:
+        if watched is view and view is not None:
             if event_type == QEvent.Type.ParentAboutToChange:
                 if parent is not None:
-                    parent.removeEventFilter(self)
+                    parent.removeEventFilter(cast(Any, self))
                 self._parent_ref = None
             elif event_type == QEvent.Type.ParentChange:
                 new_parent = view.parentWidget()
                 if new_parent is not parent:
                     if parent is not None:
-                        parent.removeEventFilter(self)
+                        parent.removeEventFilter(cast(Any, self))
                     self._parent_ref = (
                         weakref.ref(new_parent) if new_parent is not None else None
                     )
                     if new_parent is not None:
-                        new_parent.installEventFilter(self)
+                        cast(Any, new_parent).installEventFilter(self)
             elif event_type == QEvent.Type.Show:
                 current_viewport = view.viewport()
                 if current_viewport is not viewport:
                     if viewport is not None:
-                        viewport.removeEventFilter(self)
+                        viewport.removeEventFilter(cast(Any, self))
                     self._viewport_ref = (
                         weakref.ref(current_viewport)
                         if current_viewport is not None
                         else None
                     )
                     if current_viewport is not None:
-                        current_viewport.installEventFilter(self)
+                        cast(Any, current_viewport).installEventFilter(self)
                 self.fit()
         return False
 
     def fit(self) -> None:
         """Shrink the view to a whole number of rows without locking min height."""
-        view = self._view()
+        view: Any = self._view()
         if view is None or self._fitting:
             return
         # An empty table has no partial row to fix, and shrinking it would only
         # open a gap below its frame.
-        if view.model() is None or view.model().rowCount() == 0:
+        model = view.model()
+        if model is None or model.rowCount() == 0:
             self._release_height_cap()
             self._release_height_floor()
             return
@@ -162,7 +166,8 @@ class WholeRowFitter(QObject):
         # of resizing removes, so take the laid-out height first.
         row_height = view.rowHeight(0)
         if row_height <= 0:
-            row_height = view.verticalHeader().defaultSectionSize()
+            header = view.verticalHeader()
+            row_height = header.defaultSectionSize() if header is not None else 0
         if row_height <= 0:
             return
 
@@ -174,7 +179,10 @@ class WholeRowFitter(QObject):
         try:
             for _ in range(4):
                 self._pending_refit = False
-                viewport_height = view.viewport().height()
+                viewport = view.viewport()
+                if viewport is None:
+                    break
+                viewport_height = viewport.height()
                 chrome = view.height() - viewport_height
                 in_layout = (
                     view.parentWidget() is not None

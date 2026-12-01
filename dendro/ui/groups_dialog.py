@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Any, Final, cast
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -348,17 +348,19 @@ class CompsGroupsDialog(QDialog):
         self.packages_table.setAlternatingRowColors(True)
         self.packages_table.setShowGrid(False)
         self.packages_table.setWordWrap(False)
-        self.packages_table.verticalHeader().setVisible(False)
+        if (vh := self.packages_table.verticalHeader()) is not None:
+            vh.setVisible(False)
         pkg_header = self.packages_table.horizontalHeader()
-        pkg_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        pkg_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        pkg_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        pkg_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        if pkg_header is not None:
+            pkg_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+            pkg_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            pkg_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            pkg_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.packages_table.setColumnWidth(0, 220)
         self.packages_table.itemChanged.connect(self._on_package_item_changed)
         self._row_fitter = WholeRowFitter(self.packages_table)
-        self.packages_table.installEventFilter(self._row_fitter)
-        self.packages_table.installEventFilter(self)
+        cast(Any, self.packages_table).installEventFilter(self._row_fitter)
+        cast(Any, self.packages_table).installEventFilter(self)
         right_layout.addWidget(self.packages_table, stretch=1)
 
         self.splitter.addWidget(right_pane)
@@ -421,17 +423,18 @@ class CompsGroupsDialog(QDialog):
             max(240, self.fontMetrics().averageCharWidth() * 30)
         )
 
-    def changeEvent(self, event: QEvent) -> None:
+    def changeEvent(self, event: QEvent | None) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange:
+        if event is not None and event.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
             self._sync_scaled_chrome()
             if self._active_group is not None:
                 self._populate_packages_table()
 
-    def eventFilter(self, watched: object, event: QEvent) -> bool:
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if (
-            watched is getattr(self, "packages_table", None)
+            event is not None
+            and watched is getattr(self, "packages_table", None)
             and event.type() == QEvent.Type.KeyPress
             and getattr(event, "key", lambda: None)()
             in (Qt.Key.Key_Space, Qt.Key.Key_Select)
@@ -462,8 +465,9 @@ class CompsGroupsDialog(QDialog):
             return
         self.notice_label.setText(self._notice_text)
         self.notice_card.setProperty("noticeTone", tone)
-        self.notice_card.style().unpolish(self.notice_card)
-        self.notice_card.style().polish(self.notice_card)
+        if (style := self.notice_card.style()) is not None:
+            style.unpolish(self.notice_card)
+            style.polish(self.notice_card)
         self.notice_card.show()
 
     def set_mutations_supported(self, supported: bool, reason: str = "") -> None:
@@ -706,8 +710,9 @@ class CompsGroupsDialog(QDialog):
         self.group_status_badge.setProperty(
             "statusTone", "installed" if group.installed else "available"
         )
-        self.group_status_badge.style().unpolish(self.group_status_badge)
-        self.group_status_badge.style().polish(self.group_status_badge)
+        if (style := self.group_status_badge.style()) is not None:
+            style.unpolish(self.group_status_badge)
+            style.polish(self.group_status_badge)
         self.group_status_badge.show()
 
         if not group.uservisible:

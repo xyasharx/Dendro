@@ -10,7 +10,7 @@ reviewable and prevents UI/category drift.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
@@ -1839,7 +1839,7 @@ class ProductionTaxonomyEngine:
         categories: set[str] | frozenset[str],
         is_settings_panel: bool,
         *,
-        mimehandlers: Sequence[str] = (),
+        mimehandlers: Collection[str] = (),
         summary: str = "",
         description: str = "",
     ) -> str:

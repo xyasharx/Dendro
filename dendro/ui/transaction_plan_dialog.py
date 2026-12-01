@@ -74,7 +74,10 @@ class TransactionPlanReviewDialog(QDialog):
     def _sync_offline_controls(self) -> None:
         staged = self.stage_checkbox.isChecked()
         self.offline_options_frame.setVisible(staged)
-        if getattr(self, "restart_impact_note", None) is not None:
+        if (
+            hasattr(self, "restart_impact_note")
+            and self.restart_impact_note is not None
+        ):
             self.restart_impact_note.setVisible(
                 not staged and self._restart_impact.has_any_impact
             )
@@ -127,7 +130,7 @@ class TransactionPlanReviewDialog(QDialog):
             warning_layout.setSpacing(6)
             header_layout = QHBoxLayout()
             icon_label = QLabel()
-            warning_icon = QIcon.fromTheme("dialog-warning")
+            warning_icon: QIcon = QIcon.fromTheme("dialog-warning")
             if not warning_icon.isNull():
                 icon_label.setPixmap(warning_icon.pixmap(22, 22))
                 header_layout.addWidget(icon_label)
@@ -153,7 +156,7 @@ class TransactionPlanReviewDialog(QDialog):
         else:
             safe_layout = QHBoxLayout()
             safe_icon = QLabel()
-            icon = QIcon.fromTheme("emblem-ok-symbolic")
+            icon: QIcon = QIcon.fromTheme("emblem-ok-symbolic")
             if not icon.isNull():
                 safe_icon.setPixmap(icon.pixmap(20, 20))
                 safe_layout.addWidget(safe_icon)
@@ -365,7 +368,7 @@ class TransactionPlanReviewDialog(QDialog):
 
         button_layout = QHBoxLayout()
         cancel_button = QPushButton(tr("Discard Plan"))
-        cancel_icon = QIcon.fromTheme("process-stop")
+        cancel_icon: QIcon = QIcon.fromTheme("process-stop")
         if not cancel_icon.isNull():
             cancel_button.setIcon(cancel_icon)
         cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -373,7 +376,7 @@ class TransactionPlanReviewDialog(QDialog):
 
         self.execute_button = QPushButton(tr("Execute and Authenticate"))
         self.execute_button.setObjectName("ApplyButton")
-        execute_icon = QIcon.fromTheme("dialog-ok-apply")
+        execute_icon: QIcon = QIcon.fromTheme("dialog-ok-apply")
         if not execute_icon.isNull():
             self.execute_button.setIcon(execute_icon)
         self.execute_button.setCursor(Qt.CursorShape.PointingHandCursor)

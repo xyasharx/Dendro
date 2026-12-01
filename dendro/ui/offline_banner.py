@@ -41,8 +41,9 @@ class _ActionFlowLayout(QLayout):
         self._h_spacing = h_spacing
         self._v_spacing = v_spacing
 
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
+    def addItem(self, a0: QLayoutItem | None) -> None:
+        if a0 is not None:
+            self._items.append(a0)
 
     def count(self) -> int:
         return len(self._items)
@@ -81,8 +82,12 @@ class _ActionFlowLayout(QLayout):
                 visible.append(item)
         return visible
 
+    def _resolved_margins(self) -> tuple[int, int, int, int]:
+        m0, m1, m2, m3 = self.getContentsMargins()
+        return m0 or 0, m1 or 0, m2 or 0, m3 or 0
+
     def sizeHint(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         visible = self._visible_items()
         width = 0
         height = 0
@@ -95,7 +100,7 @@ class _ActionFlowLayout(QLayout):
         return QSize(width + left + right, height + top + bottom)
 
     def minimumSize(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         max_w = 0
         max_h = 0
         for item in self._visible_items():
@@ -105,7 +110,7 @@ class _ActionFlowLayout(QLayout):
         return QSize(max_w + left + right, max_h + top + bottom)
 
     def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
-        left, top, right, bottom = self.getContentsMargins()
+        left, top, right, bottom = self._resolved_margins()
         effective = rect.adjusted(left, top, -right, -bottom)
         avail_w = max(1, effective.width())
 
@@ -346,8 +351,9 @@ class OfflineUpdateBanner(QFrame):
     def _set_phase_property(self, value: str) -> None:
         if self.property("offlinePhase") != value:
             self.setProperty("offlinePhase", value)
-            self.style().unpolish(self)
-            self.style().polish(self)
+            if (style := self.style()) is not None:
+                style.unpolish(self)
+                style.polish(self)
 
     def _refresh_presentation(self) -> None:
         status = self._status

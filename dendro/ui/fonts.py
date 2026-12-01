@@ -16,7 +16,7 @@ base size still comes from the user's setting.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Any, Final
 
 from PyQt6.QtGui import QFont, QFontMetrics
 from PyQt6.QtWidgets import QApplication, QWidget
@@ -49,7 +49,7 @@ def application_font_base() -> QFont:
     ``QApplication.font()`` is what the desktop's font setting resolves to, so
     deriving every size from it is what makes the interface follow that setting.
     """
-    app = QApplication.instance()
+    app: Any = QApplication.instance()
     if app is None:
         return QFont()
     return QFont(app.font())

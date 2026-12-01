@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -25,6 +25,7 @@ test = [
     "pytest-qt>=4.4",
     "ruff>=0.8",
     "bandit>=1.7",
+    "mypy>=1.14",
 ]
 
 [project.gui-scripts]
@@ -38,21 +39,72 @@ Issues = "https://github.com/xyasharx/Dendro/issues"
 [tool.setuptools.packages.find]
 include = ["dendro*"]
 
-# The translation catalogs travel with the distribution. ``dendro.core.i18n``
-# looks for a ``locales`` directory beside the package first, so a wheel or
-# sdist install keeps working without the system-wide copy. Keep this list in
-# step with the catalog filenames under ``data/locales`` when a language is added.
-[tool.setuptools.data-files]
-"share/dendro/locales" = [
-    "data/locales/de.json",
-    "data/locales/en.json",
-    "data/locales/es.json",
-    "data/locales/fr.json",
-    "data/locales/hi.json",
-    "data/locales/pt_BR.json",
-    "data/locales/pt_PT.json",
-    "data/locales/ru.json",
+# Ship translation catalogs directly inside the package (`dendro/locales/`)
+# per modern setuptools packaging guidance instead of legacy ``data-files``.
+[tool.setuptools.package-data]
+dendro = ["locales/*.json"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "build", "dist"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["dendro", "tools", "setup.py"]
+warn_unused_configs = true
+warn_redundant_casts = true
+strict_equality = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "gi",
+    "gi.*",
+    "jeepney",
+    "jeepney.*",
+    "PyQt6.*",
+    "rpm",
+    "setuptools",
+    "setuptools.*",
+    "yaml",
+    "zstandard",
+    "defusedxml",
+    "defusedxml.*",
 ]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "dendro.core.dbus_transport",
+    "dendro.core.dnf5daemon",
+    "dendro.core.dnf5daemon_queries",
+    "dendro.core.dnf_workers",
+    "dendro.core.fedora_releases",
+    "dendro.core.flatpak_inventory",
+    "dendro.core.flatpak_maintenance",
+    "dendro.core.flatpak_permissions",
+    "dendro.core.flatpak_remotes",
+    "dendro.core.flatpak_system_uninstall",
+    "dendro.core.flatpak_system_update",
+    "dendro.core.flatpak_uninstall",
+    "dendro.core.models",
+    "dendro.core.network_updates",
+    "dendro.core.package_filter_model",
+    "dendro.core.repository_addition",
+    "dendro.core.repository_deletion",
+    "dendro.core.restart_awareness",
+    "dendro.core.rpm_dep_workers",
+    "dendro.core.rpm_inspection",
+    "dendro.core.rpm_workers",
+    "dendro.core.rpmostree_status",
+    "dendro.core.system_manifest",
+    "dendro.core.transaction_controller",
+    "dendro.core.worker_lifecycle",
+    "dendro.ui.*",
+    "dendro.main",
+]
+# PyQt6 6.12.x upstream stubs omit defaults on pyqtSignal(..., arguments)
+# and type QObject.__init__/installEventFilter with typing.Self.
+disable_error_code = ["call-arg"]
 
 [tool.ruff]
 target-version = "py312"

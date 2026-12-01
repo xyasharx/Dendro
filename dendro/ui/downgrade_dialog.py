@@ -90,7 +90,8 @@ class DowngradePackageDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.table.setShowGrid(False)
-        self.table.verticalHeader().setVisible(False)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
         header = self.table.horizontalHeader()
         if header is not None:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PyQt6 import sip
 from PyQt6.QtCore import Qt, QThreadPool
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
@@ -23,6 +22,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PyQt6.sip import isdeleted as _sip_isdeleted
 
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
 from dendro.core.i18n import format_number, tr
@@ -254,7 +254,7 @@ class SystemManifestDialog(QDialog):
             self.feedback_label.setVisible(True)
             self._refresh_preview()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent | None) -> None:
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:
@@ -265,7 +265,7 @@ class SystemManifestDialog(QDialog):
         super().closeEvent(event)
 
     def _on_manifest_loaded(self, manifest: object) -> None:
-        if sip.isdeleted(self) or not isinstance(manifest, SystemManifest):
+        if _sip_isdeleted(self) or not isinstance(manifest, SystemManifest):
             return
         self._active_worker = None
         self._loading_live_sources = False
@@ -277,7 +277,7 @@ class SystemManifestDialog(QDialog):
         self._refresh_preview()
 
     def _on_manifest_failed(self, detail: str) -> None:
-        if sip.isdeleted(self):
+        if _sip_isdeleted(self):
             return
         self._active_worker = None
         self._loading_live_sources = False

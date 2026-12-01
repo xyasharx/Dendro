@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PyQt6.QtCore import QItemSelection, QModelIndex, QPersistentModelIndex
+from PyQt6.QtCore import QItemSelection, QModelIndex, QPersistentModelIndex, QThreadPool
+from PyQt6.QtWidgets import QSplitter, QStatusBar
 
 from dendro.core.backend import (
     DependencyNode,
     DependencyTreeWorker,
+    FileVerificationResult,
     PackageCapabilitiesWorker,
     PackageChangelogWorker,
     PackageFilesWorker,
@@ -20,11 +22,20 @@ from dendro.core.backend import (
     ReverseDependencyWorker,
 )
 from dendro.core.i18n import tr
-from dendro.core.models import TreeItem
+from dendro.core.models import (
+    DependencyTreeModel,
+    PackageFilterProxyModel,
+    TreeItem,
+)
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.window_presentation import (
     window_host_environment as _window_host_environment,
 )
+
+if TYPE_CHECKING:
+    from dendro.ui.delegates import DendroTreeView
+    from dendro.ui.inspector_panel import PackageInspectorPanel
+    from dendro.ui.sidebar import CategorySidebar
 
 
 def _mw_hook(name: str, default: Any) -> Any:
@@ -33,17 +44,17 @@ def _mw_hook(name: str, default: Any) -> Any:
     return getattr(module, name, default) if module is not None else default
 
 
-def _inspector_pane(window) -> object:
+def _inspector_pane(window: Any) -> PackageInspectorPanel:
     """Return the widget owned by the splitter for the inspector slot."""
     return window.inspector_panel
 
 
-def _inspector_open_min_width(window, pane: object) -> int:
+def _inspector_open_min_width(_window: Any, pane: PackageInspectorPanel) -> int:
     """Return the width threshold above which the inspector counts as open."""
     return max(pane.minimumWidth(), 1)
 
 
-def _refresh_responsive_panes(window) -> None:
+def _refresh_responsive_panes(window: Any) -> None:
     update_panes = getattr(window, "_update_responsive_panes", None)
     if callable(update_panes):
         update_panes()
@@ -51,6 +62,21 @@ def _refresh_responsive_panes(window) -> None:
 
 class MainWindowInspectorMixin:
     """Inspector selection, lazy dependency tree loading, and detail workers."""
+
+    if TYPE_CHECKING:
+        thread_pool: QThreadPool
+        status_bar: QStatusBar
+        main_splitter: QSplitter
+        tree_view: DendroTreeView
+        tree_model: DependencyTreeModel
+        proxy_model: PackageFilterProxyModel
+        sidebar: CategorySidebar
+        inspector_panel: PackageInspectorPanel
+        _inspector_generation: int
+        _inspector_request_serials: dict[str, int]
+        _package_tree_generation: int
+
+        def _on_query_error(self, pkg_name: str, message: str) -> None: ...
 
     def _set_inspector_package_info(self, package: PackageInfo) -> None:
         """Replace inspector content and invalidate every older RPM-detail query."""
@@ -583,7 +609,7 @@ class MainWindowInspectorMixin:
         request_serial: int,
         source_worker: object,
         package: str,
-        results: object,
+        results: list[FileVerificationResult],
     ) -> None:
         if self._is_current_inspector_request(
             "verification", inspector_generation, request_serial, package

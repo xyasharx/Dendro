@@ -6,7 +6,7 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from PyQt6.QtCore import QModelIndex, QObject, QSortFilterProxyModel, Qt
 
@@ -144,9 +144,12 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
 
     def _end_row_filter_change(self, scoped: bool) -> None:
         if scoped:
-            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
-        else:
-            self.invalidateFilter()
+            direction_cls = getattr(QSortFilterProxyModel, "Direction", None)
+            end_filter = getattr(self, "endFilterChange", None)
+            if direction_cls is not None and callable(end_filter):
+                end_filter(direction_cls.Rows)
+                return
+        self.invalidateFilter()
 
     def refresh_filter(self) -> None:
         """Re-evaluate row filtering after source-model metadata changes."""
@@ -541,7 +544,7 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         tree_model_cls = _package_tree_models.DependencyTreeModel
-        model: DependencyTreeModel | None = self.sourceModel()
+        model = cast("DependencyTreeModel | None", self.sourceModel())
         if model is None:
             return False
 

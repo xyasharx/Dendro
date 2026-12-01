@@ -4,9 +4,16 @@
 from __future__ import annotations
 
 import heapq
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final, cast
 
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QObject, QRect, Qt, pyqtSlot
+from PyQt6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QRect,
+    Qt,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QBrush, QIcon, QPainter
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -367,7 +374,7 @@ class ManifestTableView(QTableView):
     def item(self, row: int, column: int) -> _ManifestCellProxy | None:
         model = self.model()
         if (
-            model is None
+            not isinstance(model, QAbstractTableModel)
             or row < 0
             or column < 0
             or row >= model.rowCount()
@@ -415,19 +422,25 @@ class ManifestHeaderView(QHeaderView):
 
     def sectionRect(self, logical_index: int) -> QRect:
         """The full rectangle of *logical_index*, in viewport coordinates."""
+        vp = self.viewport()
+        vp_height = vp.height() if vp is not None else self.height()
         return QRect(
             self.sectionViewportPosition(logical_index),
             0,
             self.sectionSize(logical_index),
-            self.viewport().height(),
+            vp_height,
         )
 
     def visibleSectionRect(self, logical_index: int) -> QRect:
         """The part of :meth:`sectionRect` that is actually on screen."""
-        return self.sectionRect(logical_index).intersected(self.viewport().rect())
+        vp = self.viewport()
+        vp_rect = vp.rect() if vp is not None else QRect()
+        return self.sectionRect(logical_index).intersected(vp_rect)
 
-    def paintSection(self, painter: QPainter, rect: QRect, logical_index: int) -> None:
-        if not rect.isValid():
+    def paintSection(
+        self, painter: QPainter | None, rect: QRect, logical_index: int
+    ) -> None:
+        if painter is None or not rect.isValid():
             return
 
         strip = self.visibleSectionRect(logical_index)
@@ -445,9 +458,11 @@ class ManifestHeaderView(QHeaderView):
 
         title = option.text
         option.text = ""
+        style = self.style()
         painter.save()
         painter.setClipRect(rect)
-        self.style().drawControl(QStyle.ControlElement.CE_Header, option, painter, self)
+        if style is not None:
+            style.drawControl(QStyle.ControlElement.CE_Header, option, painter, self)
         painter.restore()
 
         if not title:
@@ -457,9 +472,10 @@ class ManifestHeaderView(QHeaderView):
         option.rect = strip
         painter.save()
         painter.setClipRect(strip)
-        self.style().drawControl(
-            QStyle.ControlElement.CE_HeaderLabel, option, painter, self
-        )
+        if style is not None:
+            style.drawControl(
+                QStyle.ControlElement.CE_HeaderLabel, option, painter, self
+            )
         painter.restore()
 
 
@@ -468,6 +484,18 @@ class PackageManifestMixin:
 
     _MAX_PATH_COLUMN_WIDTH = 2400
     _PINNED_VIEW_SLACK = 8
+    _last_verification: tuple[list[FileVerificationResult], bool] | None
+
+    if TYPE_CHECKING:
+        from dendro.core.backend import PackageInfo
+
+        tab_files: QWidget
+        _current_package: PackageInfo | None
+        _current_theme: str
+        reinstall_requested: Any
+
+        def _on_verify_clicked(self) -> None: ...
+        def _sync_empty_states(self) -> None: ...
 
     def _init_files_tab(self):
         layout = QVBoxLayout(self.tab_files)
@@ -517,7 +545,7 @@ class PackageManifestMixin:
         self.file_search_input.textChanged.connect(self._filter_files_view)
         layout.addWidget(self.file_search_input)
 
-        self.files_model = PackageFilesTableModel(self)
+        self.files_model = PackageFilesTableModel(cast(Any, self))
         self.files_table = ManifestTableView()
         self.files_table.setObjectName("InspectorFilesTable")
         self.files_table.setAccessibleName(tr("Installed package files"))
@@ -539,7 +567,8 @@ class PackageManifestMixin:
         )
         self.files_table.setWordWrap(False)
         self.files_table.setTextElideMode(Qt.TextElideMode.ElideNone)
-        self.files_table.verticalHeader().setVisible(False)
+        if (files_vh := self.files_table.verticalHeader()) is not None:
+            files_vh.setVisible(False)
         self.files_table.setShowGrid(False)
         self.files_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.files_table.setSelectionBehavior(
@@ -561,11 +590,11 @@ class PackageManifestMixin:
         self.files_size_view.setVerticalScrollMode(
             QAbstractItemView.ScrollMode.ScrollPerPixel
         )
-        self.files_size_view.verticalHeader().setVisible(False)
-        self.files_size_view.horizontalHeader().setStretchLastSection(False)
-        self.files_size_view.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Fixed
-        )
+        if (size_vh := self.files_size_view.verticalHeader()) is not None:
+            size_vh.setVisible(False)
+        if (size_hh := self.files_size_view.horizontalHeader()) is not None:
+            size_hh.setStretchLastSection(False)
+            size_hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.files_size_view.setWordWrap(False)
         self.files_size_view.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.files_size_view.setShowGrid(False)
@@ -627,14 +656,14 @@ class PackageManifestMixin:
         card_grid.setRowStretch(0, 10000)
         card_grid.setRowStretch(2, 1)
         self._files_grid = card_grid
-        self._files_card.installEventFilter(self)
+        cast(Any, self._files_card).installEventFilter(self)
         self._files_viewport = self.files_table.viewport()
-        self._files_viewport.installEventFilter(self)
+        if self._files_viewport is not None:
+            cast(Any, self._files_viewport).installEventFilter(self)
         self._files_hbar.setVisible(False)
         self._files_hbar.rangeChanged.connect(self._sync_files_hbar_visibility)
-        self.files_table.horizontalScrollBar().rangeChanged.connect(
-            self._sync_files_hbar_visibility
-        )
+        if (hbar := self.files_table.horizontalScrollBar()) is not None:
+            hbar.rangeChanged.connect(self._sync_files_hbar_visibility)
         self._files_vbar.setVisible(False)
         self._files_vbar.rangeChanged.connect(self._sync_files_vbar_visibility)
 
@@ -751,13 +780,16 @@ class PackageManifestMixin:
 
         width = min(widest + decoration + padding, self._MAX_PATH_COLUMN_WIDTH)
         header_width = metrics.horizontalAdvance(tr(COLUMN_HEADERS[0])) + padding
-        width = max(width, header_width, table.viewport().width())
+        table_vp = table.viewport()
+        table_vp_width = table_vp.width() if table_vp is not None else 0
+        width = max(width, header_width, table_vp_width)
         table.setColumnWidth(0, width)
         size_width = self._size_column_width()
         table.setColumnWidth(1, size_width)
         view = self.files_size_view
         view.setColumnWidth(1, size_width)
-        chrome = view.width() - view.viewport().width()
+        size_vp = view.viewport()
+        chrome = view.width() - size_vp.width() if size_vp is not None else 0
         if chrome <= 0:
             chrome = 2 * view.frameWidth()
         view.setFixedWidth(size_width + chrome)

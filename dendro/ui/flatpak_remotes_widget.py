@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
@@ -188,7 +188,7 @@ class FlatpakRemotesWidget(QWidget):
         thread_pool: QThreadPool | None = None,
         worker_scope: WorkerScope | None = None,
     ):
-        super().__init__(parent_dialog)
+        super().__init__(cast(Any, parent_dialog))
         self._parent_dialog_ref: weakref.ref[QWidget] | None = (
             weakref.ref(parent_dialog) if parent_dialog is not None else None
         )
@@ -287,11 +287,13 @@ class FlatpakRemotesWidget(QWidget):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.remotes_table.setAlternatingRowColors(True)
-        self.remotes_table.verticalHeader().setVisible(False)
-        self.remotes_table.horizontalHeader().setStretchLastSection(True)
+        if (remotes_vh := self.remotes_table.verticalHeader()) is not None:
+            remotes_vh.setVisible(False)
+        if (remotes_hh := self.remotes_table.horizontalHeader()) is not None:
+            remotes_hh.setStretchLastSection(True)
         self.remotes_table.itemSelectionChanged.connect(self._update_controls)
         self._remotes_row_fitter = WholeRowFitter(self.remotes_table)
-        self.remotes_table.installEventFilter(self._remotes_row_fitter)
+        cast(Any, self.remotes_table).installEventFilter(self._remotes_row_fitter)
         remotes_layout.addWidget(self.remotes_table, stretch=1)
 
         # ---- Bottom: Remote app browser & installer ----
@@ -367,15 +369,16 @@ class FlatpakRemotesWidget(QWidget):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.apps_table.setAlternatingRowColors(True)
-        self.apps_table.verticalHeader().setVisible(False)
+        if (apps_vh := self.apps_table.verticalHeader()) is not None:
+            apps_vh.setVisible(False)
         self.apps_table.setSortingEnabled(True)
-        self.apps_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
-        self.apps_table.horizontalHeader().setStretchLastSection(True)
+        apps_hh = self.apps_table.horizontalHeader()
+        if apps_hh is not None:
+            apps_hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            apps_hh.setStretchLastSection(True)
         self.apps_table.itemSelectionChanged.connect(self._update_controls)
         self._apps_row_fitter = WholeRowFitter(self.apps_table)
-        self.apps_table.installEventFilter(self._apps_row_fitter)
+        cast(Any, self.apps_table).installEventFilter(self._apps_row_fitter)
         browser_layout.addWidget(self.apps_table, stretch=1)
 
         splitter.addWidget(remotes_box)

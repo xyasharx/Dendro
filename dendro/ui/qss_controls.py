@@ -1,0 +1,918 @@
+# dendro/ui/qss_controls.py
+"""QSS stylesheet fragments for buttons, header controls, and form widgets."""
+
+from __future__ import annotations
+
+from typing import TypedDict
+
+
+class QssThemeTokens(TypedDict):
+    """Precomputed border, surface, and marker declarations shared across QSS builders."""
+
+    is_hc: bool
+    is_dark: bool
+    btn_border: str
+    btn_hover_border: str
+    btn_bg: str
+    btn_hover_bg: str
+    btn_pressed_bg: str
+    btn_disabled_border: str
+    toolbar_btn_border: str
+    toolbar_btn_bg: str
+    input_border: str
+    input_hover_border: str
+    combo_sep: str
+    card_border: str
+    card_focus_rest_border: str
+    pane_border: str
+    hc_pane_padding: str
+    tab_track_bg: str
+    tab_track_border: str
+    tab_selected_bg: str
+    tab_selected_fg: str
+    tab_selected_border: str
+    tab_hover_bg: str
+    header_col_sep: str
+    header_bottom: str
+    pill_border_update: str
+    pill_border_scope: str
+    pill_border_inst: str
+    pill_border_rm: str
+    pill_border_muted: str
+    pill_border_danger: str
+    check_image: str
+    check_muted_image: str
+    radio_image: str
+    radio_muted_image: str
+    chevron_image: str
+
+
+def build_global_header_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+    """Emit global base rules, action buttons, and top header bar QSS."""
+    return f"""
+/* Global Reset & Base Typography
+
+   This rule must NOT set a background. A universal `QWidget` background makes
+   Qt paint a filled rectangle behind every child label, checkbox and inline
+   widget, including ones that should be transparent on a card. The result was
+   text sitting on visibly darker "navy" patched rectangles wherever a card
+   surface differed from the window surface. Containers opt into a background
+   through their own named rules below. */
+QWidget {{
+    background: transparent;
+    color: {c["text_primary"]};
+    selection-background-color: {c["bg_selected"]};
+    selection-color: {c["text_primary"]};
+}}
+
+/* Top-level surfaces paint the window colour; children stay transparent. */
+QMainWindow, QDialog {{
+    background-color: {c["bg_base"]};
+}}
+
+/* Dialog Windows */
+QDialog {{
+    background-color: {c["bg_base"]};
+    color: {c["text_primary"]};
+}}
+
+/* Tooltips (Synchronized with Active Theme) */
+QToolTip {{
+    background-color: {c["bg_card"]};
+    color: {c["text_primary"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+    padding: 6px 10px;
+}}
+
+/* --------------------------------------------------------------------------
+   Global Button Sizing & Appearance (Dialogs, Drawers & Windows)
+   -------------------------------------------------------------------------- */
+QPushButton {{
+    background-color: {t["btn_bg"]};
+    border: {t["btn_border"]};
+    border-radius: 7px;
+    color: {c["text_primary"]};
+    padding: 6px 14px;
+    min-height: 28px;
+    font-weight: 600;
+}}
+
+QPushButton:hover {{
+    background-color: {t["btn_hover_bg"]};
+    border: {t["btn_hover_border"]};
+    color: {c["text_primary"]};
+}}
+
+/* Keyboard focus must be visible, including on the default button of a
+   confirmation dialog: a user who tabs to an answer has to be able to see
+   which button Enter will press. */
+QPushButton:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 5px 13px;
+}}
+
+QPushButton:pressed {{
+    background-color: {t["btn_pressed_bg"]};
+}}
+
+QPushButton:disabled {{
+    background-color: {c["bg_input"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+/* Primary Accent Action Button (Apply, Commit, Proceed, Undo) */
+QPushButton#ApplyButton {{
+    background-color: {c["accent"]};
+    color: {c["accent_text"]};
+    border: 1px solid {c["accent"]};
+    border-radius: 7px;
+    padding: 5px 16px;
+    min-height: 26px;
+    font-weight: 700;
+}}
+
+/* A destructive confirmation must not wear the same blue as a routine
+   "apply". Used for a DNF5 plan that removes protected system packages. */
+QPushButton#DangerButton {{
+    background-color: {c["danger_bg"]};
+    color: {c["danger_text"]};
+    border: 1px solid {c["danger_bg"]};
+    border-radius: 7px;
+    padding: 5px 16px;
+    min-height: 26px;
+    font-weight: 700;
+}}
+
+QPushButton#DangerButton:hover {{
+    background-color: {c["danger_hover"]};
+    border-color: {c["danger_hover"]};
+    color: {c["danger_text"]};
+}}
+
+QPushButton#DangerButton:pressed {{
+    background-color: {c["danger_pressed"]};
+    border-color: {c["danger_pressed"]};
+    color: {c["danger_text"]};
+}}
+
+QPushButton#DangerButton:focus {{
+    border: 2px solid {c["focus_solid_border"]};
+    padding: 4px 15px;
+    color: {c["danger_text"]};
+}}
+
+QPushButton#DangerButton:hover:focus {{
+    background-color: {c["danger_hover"]};
+    border: 2px solid {c["focus_solid_border"]};
+    padding: 4px 15px;
+    color: {c["danger_text"]};
+}}
+
+QPushButton#DangerButton:disabled {{
+    background-color: {c["bg_hover"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+QPushButton#ApplyButton:hover {{
+    background-color: {c["accent_hover"]};
+    border-color: {c["accent_hover"]};
+    color: {c["accent_text"]};
+}}
+
+QPushButton#ApplyButton:pressed {{
+    background-color: {c["accent"]};
+    border-color: {c["accent"]};
+    color: {c["accent_text"]};
+}}
+
+QPushButton#ApplyButton:focus {{
+    border: 2px solid {c["focus_solid_border"]};
+    padding: 4px 15px;
+    color: {c["accent_text"]};
+}}
+
+QPushButton#ApplyButton:hover:focus {{
+    background-color: {c["accent_hover"]};
+    border: 2px solid {c["focus_solid_border"]};
+    padding: 4px 15px;
+    color: {c["accent_text"]};
+}}
+
+QPushButton#ApplyButton:disabled {{
+    background-color: {c["bg_hover"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+/* --------------------------------------------------------------------------
+   Top Header & Control Toolbar
+   -------------------------------------------------------------------------- */
+QWidget#HeaderContainer {{
+    background-color: {c["bg_surface"]};
+    border-bottom: 1px solid {t["header_bottom"]};
+    min-height: 48px;
+}}
+
+/* Compact Toolbar Sizing Specifically for Header Bar */
+QWidget#HeaderContainer QPushButton {{
+    min-height: 26px;
+    border-radius: 7px;
+    padding: 3px 10px;
+    font-weight: 600;
+}}
+
+QWidget#HeaderContainer QPushButton:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 2px 9px;
+}}
+
+QWidget#HeaderContainer QPushButton#ApplyButton {{
+    padding: 3px 14px;
+    font-weight: 700;
+}}
+
+QWidget#HeaderContainer QPushButton#ApplyButton:focus,
+QWidget#HeaderContainer QPushButton#ApplyButton:hover:focus {{
+    border: 2px solid {c["focus_solid_border"]};
+    padding: 2px 13px;
+}}
+
+QWidget#HeaderContainer QPushButton#HeaderIconBtn {{
+    padding: 3px;
+}}
+
+QWidget#HeaderContainer QPushButton#HeaderIconBtn:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 2px;
+}}
+
+QLineEdit#SearchBar {{
+    background-color: {c["bg_input"]};
+    border: {t["input_border"]};
+    border-radius: 7px;
+    padding: 3px 10px;
+    min-height: 26px;
+    color: {c["text_primary"]};
+    selection-background-color: {c["accent"]};
+    selection-color: {c["accent_text"]};
+}}
+
+QLineEdit#SearchBar:hover {{
+    border: {t["input_hover_border"]};
+}}
+
+QLineEdit#SearchBar:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 2px 9px;
+    background-color: {c["bg_input"]};
+}}
+
+/* Real-Time Filter Syntax Validation Feedback */
+QLineEdit#SearchBar[filterState="valid"] {{
+    border: 1px solid {c["badge_fg_installed"]};
+}}
+
+QLineEdit#SearchBar[filterState="valid"]:focus {{
+    border: 2px solid {c["badge_fg_installed"]};
+    padding: 2px 9px;
+}}
+
+QLineEdit#SearchBar[filterState="invalid"] {{
+    border: 1px solid {c["badge_fg_tag"]};
+}}
+
+QLineEdit#SearchBar[filterState="invalid"]:focus {{
+    border: 2px solid {c["badge_fg_tag"]};
+    padding: 2px 9px;
+}}
+
+/* Header Secondary Tool Buttons (Borderless Tonal Cluster) */
+QFrame#HeaderSeparator {{
+    background-color: transparent;
+    border: none;
+    border-left: 1px solid {t["header_bottom"]};
+}}
+
+QPushButton#HeaderToolBtn {{
+    background-color: {t["toolbar_btn_bg"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_secondary"]};
+    padding: 3px 10px;
+    font-weight: 600;
+}}
+
+/* Header Compact Icon-Only Buttons (Sidebar Toggle & Theme Toggle) */
+QPushButton#HeaderIconBtn {{
+    background-color: {t["toolbar_btn_bg"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_secondary"]};
+    padding: 3px;
+}}
+
+QPushButton#HeaderToolBtn:hover,
+QPushButton#HeaderIconBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#HeaderToolBtn:focus,
+QWidget#HeaderContainer QPushButton#HeaderToolBtn:focus {{
+    border: 2px solid {c["accent"]};
+    color: {c["text_primary"]};
+    padding: 2px 9px;
+}}
+
+QPushButton#HeaderIconBtn:focus {{
+    border: 2px solid {c["accent"]};
+    color: {c["text_primary"]};
+    padding: 2px;
+}}
+
+QPushButton#HeaderToolBtn:pressed,
+QPushButton#HeaderIconBtn:pressed {{
+    background-color: {c["bg_selected"]};
+}}
+
+/* Search Scope Toggle Chip (All Packages vs In Category) */
+QPushButton#SearchScopeBtn,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn {{
+    background-color: {t["toolbar_btn_bg"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_secondary"]};
+    font-weight: 600;
+    padding: 3px 10px;
+}}
+
+QPushButton#SearchScopeBtn:hover,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#SearchScopeBtn:checked,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:checked {{
+    background-color: {c["badge_bg_update"]};
+    border: {t["pill_border_scope"]};
+    color: {c["badge_fg_update"]};
+    font-weight: 700;
+}}
+
+QPushButton#SearchScopeBtn:checked:hover,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:checked:hover {{
+    background-color: {c["bg_selected"]};
+    border: 1px solid {c["accent"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#SearchScopeBtn:focus,
+QPushButton#SearchScopeBtn:hover:focus,
+QPushButton#SearchScopeBtn:checked:focus,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:focus,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:hover:focus,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:checked:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 2px 9px;
+}}
+
+QPushButton#SearchScopeBtn:pressed,
+QWidget#HeaderContainer QPushButton#SearchScopeBtn:pressed {{
+    background-color: {c["bg_selected"]};
+}}
+
+/* Dynamic Update Indicator Button */
+QPushButton#UpdatesIndicatorBtn {{
+    background-color: {c["badge_bg_queued_in"]};
+    border: {t["pill_border_update"]};
+    color: {c["badge_fg_queued_in"]};
+    font-weight: 700;
+    padding: 3px 12px;
+}}
+
+QPushButton#UpdatesIndicatorBtn:hover {{
+    background-color: {c["badge_fg_queued_in"]};
+    color: {c["bg_base"]};
+}}
+
+QWidget#HeaderContainer QPushButton#UpdatesIndicatorBtn {{
+    padding: 3px 12px;
+}}
+
+QPushButton#UpdatesIndicatorBtn:focus,
+QWidget#HeaderContainer QPushButton#UpdatesIndicatorBtn:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 2px 11px;
+}}
+
+QPushButton#UpdatesIndicatorBtn:hover:focus,
+QWidget#HeaderContainer QPushButton#UpdatesIndicatorBtn:hover:focus {{
+    background-color: {c["badge_fg_queued_in"]};
+    border: 2px solid {c["accent"]};
+    color: {c["bg_base"]};
+    padding: 2px 11px;
+}}
+
+QPushButton#UpdatesIndicatorBtn:disabled {{
+    background-color: {c["bg_input"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+QPushButton#UpdatesIndicatorBtn[queued="true"]:disabled {{
+    background-color: {c["badge_bg_installed"]};
+    border: {t["pill_border_inst"]};
+    color: {c["badge_fg_installed"]};
+}}
+"""
+
+
+def build_form_controls_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+    """Emit form inputs, checkboxes, dropdowns, and dialog/inspector buttons QSS."""
+    return f"""
+/* Progress Bar */
+QProgressBar {{
+    background-color: {c["bg_input"]};
+    border: {t["card_border"]};
+    border-radius: 5px;
+    text-align: center;
+    color: {c["text_primary"]};
+}}
+
+QProgressBar::chunk {{
+    background-color: {c["accent"]};
+    border-radius: 4px;
+}}
+
+/* Cards & Frames */
+QFrame#AICard, QFrame#StatsFrame {{
+    background-color: {c["bg_card"]};
+    border: {t["card_border"]};
+    border-radius: 10px;
+}}
+
+/* --------------------------------------------------------------------------
+   Checkboxes and radio buttons
+
+   The native Fusion indicator is drawn from palette roles Qt still resolves
+   from a light scheme, so on a dark surface the unchecked box rendered as
+   almost the same colour as its background (measured 1.05:1). The indicator is
+   therefore drawn explicitly: an outlined well that reads at any font size,
+   with a checkmark pushed in through an inline SVG image so the checked state
+   cannot be confused with the unchecked one.
+   -------------------------------------------------------------------------- */
+QCheckBox, QRadioButton {{
+    spacing: 8px;
+    color: {c["text_primary"]};
+    min-height: 18px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0px 2px;
+}}
+
+QCheckBox:focus, QRadioButton:focus {{
+    border: 1px solid {c["accent"]};
+    color: {c["accent"]};
+}}
+
+QCheckBox::indicator, QRadioButton::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {c["border_strong"]};
+    background-color: {c["bg_input"]};
+}}
+
+QCheckBox::indicator {{
+    border-radius: 4px;
+}}
+
+QRadioButton::indicator {{
+    border-radius: 8px;
+}}
+
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {{
+    border-color: {c["accent"]};
+    background-color: {c["bg_hover"]};
+}}
+
+QCheckBox::indicator:focus, QRadioButton::indicator:focus {{
+    width: 14px;
+    height: 14px;
+    border: 2px solid {c["accent"]};
+    background-color: {c["bg_hover"]};
+}}
+
+QCheckBox::indicator:checked {{
+    background-color: {c["accent"]};
+    border-color: {c["accent"]};
+{t["check_image"]}}}
+
+QCheckBox::indicator:checked:hover {{
+    background-color: {c["accent_hover"]};
+    border-color: {c["accent_hover"]};
+}}
+
+QCheckBox::indicator:checked:focus {{
+    width: 14px;
+    height: 14px;
+    border: 2px solid {c["focus_solid_border"]};
+    background-color: {c["accent"]};
+{t["check_image"]}}}
+
+/* A filled accent dot inside a ring, rather than a thick border which Qt
+   renders as a square-cornered blob at this size. */
+QRadioButton::indicator:checked {{
+    border: 2px solid {c["accent"]};
+    background-color: {c["bg_input"]};
+{t["radio_image"]}}}
+
+QRadioButton::indicator:checked:focus {{
+    width: 14px;
+    height: 14px;
+    border: 2px solid {c["focus_solid_border"]};
+    background-color: {c["bg_input"]};
+{t["radio_image"]}}}
+
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
+    border-color: {c["border_subtle"]};
+    background-color: {c["bg_base"]};
+}}
+
+QCheckBox::indicator:checked:disabled {{
+    background-color: {c["bg_hover"]};
+    border-color: {c["border_subtle"]};
+{t["check_muted_image"]}}}
+
+QRadioButton::indicator:checked:disabled {{
+    border-color: {c["text_dim"]};
+    background-color: {c["bg_input"]};
+{t["radio_muted_image"]}}}
+
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {c["text_dim"]};
+}}
+
+/* --------------------------------------------------------------------------
+   Drop-downs
+
+   Without explicit sizing a QComboBox collapses to the font's own height
+   (~22px) while every themed button is 34px, which read as a "too short"
+   control. Fixed minimum height, explicit padding and a themed chevron keep it
+   consistent with the buttons and inputs around it.
+   -------------------------------------------------------------------------- */
+QComboBox {{
+    background-color: {c["bg_input"]};
+    border: {t["input_border"]};
+    border-radius: 7px;
+    color: {c["text_primary"]};
+    padding: 0px 10px;
+    min-height: 30px;
+    min-width: 140px;
+}}
+
+QComboBox:hover {{
+    border: {t["input_hover_border"]};
+    background-color: {c["bg_hover"]};
+}}
+
+QComboBox:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 0px 9px;
+}}
+
+QComboBox:disabled {{
+    background-color: {c["bg_base"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 26px;
+    border-left: {t["combo_sep"]};
+}}
+
+QComboBox::down-arrow {{
+{t["chevron_image"]}    width: 12px;
+    height: 12px;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {c["bg_card"]};
+    border: 1px solid {c["border"]};
+    border-radius: 8px;
+    color: {c["text_primary"]};
+    selection-background-color: {c["bg_selected"]};
+    selection-color: {c["text_primary"]};
+    padding: 4px;
+    outline: none;
+}}
+
+/* Text inputs share the combo's height so a form never mixes tall and short
+   controls on the same row. */
+QLineEdit {{
+    background-color: {c["bg_input"]};
+    border: {t["input_border"]};
+    border-radius: 7px;
+    color: {c["text_primary"]};
+    padding: 0px 8px;
+    min-height: 30px;
+    selection-background-color: {c["accent"]};
+    selection-color: {c["accent_text"]};
+}}
+
+QLineEdit:hover {{
+    border: {t["input_hover_border"]};
+}}
+
+QLineEdit:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 0px 7px;
+}}
+
+QLineEdit:disabled {{
+    background-color: {c["bg_base"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+/* Repository Dialog capability and direct-configuration controls */
+QFrame#CoprBox, QFrame#RepoAddBox, QFrame#RepoOperationPanel {{
+    background-color: {c["bg_card"]};
+    border: {t["card_border"]};
+    border-radius: 10px;
+}}
+
+QLabel#RepoOperationStatus {{
+    color: {c["text_primary"]};
+    font-weight: 600;
+}}
+
+QLabel#RepoOperationStatus[statusTone="success"] {{
+    color: {c["badge_fg_installed"]};
+}}
+
+QLabel#RepoOperationStatus[statusTone="error"] {{
+    color: {c["badge_fg_missing"]};
+}}
+
+/* These fields sit in the same row as a button -- "+ Add Repo" is beside the
+   address box -- so they must be as tall as one. They carried their own shorter
+   min-height, which left the field 4px shorter than the button, so the button
+   stood proud of the row on both edges.
+
+   A styled field's height is its min-height plus its padding, independent of the
+   font, so matching this value to the field rules above is all it takes. */
+QLineEdit#RepoAddressInput, QLineEdit#RepoFilterInput {{
+    background-color: {c["bg_input"]};
+    border: {t["input_border"]};
+    border-radius: 7px;
+    padding: 5px 12px;
+    min-height: 30px;
+    color: {c["text_primary"]};
+    selection-background-color: {c["accent"]};
+    selection-color: {c["accent_text"]};
+}}
+
+QLineEdit#RepoAddressInput:hover, QLineEdit#RepoFilterInput:hover {{
+    border: {t["input_hover_border"]};
+}}
+
+QLineEdit#RepoAddressInput:focus, QLineEdit#RepoFilterInput:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 4px 11px;
+    background-color: {c["bg_input"]};
+}}
+
+/* Compact Close & History Header Buttons */
+QPushButton#InspectorCloseBtn,
+QPushButton#DrawerCloseBtn,
+QPushButton#InspectorHistoryBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    /* The generic QPushButton rule adds 14px horizontal padding and a 28px
+       minimum height. Both would defeat the fixed 26-28px square these
+       compact close buttons ask for, so the fallback glyph disappears. */
+    padding: 0px;
+    min-height: 0px;
+    color: {c["text_dim"]};
+    font-weight: 700;
+}}
+
+QPushButton#InspectorCloseBtn:hover,
+QPushButton#DrawerCloseBtn:hover,
+QPushButton#InspectorHistoryBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border: 1px solid transparent;
+    color: {c["text_primary"]};
+}}
+
+QPushButton#InspectorCloseBtn:focus, QPushButton#DrawerCloseBtn:focus,
+QPushButton#InspectorHistoryBtn:focus {{
+    background-color: {c["bg_hover"]};
+    border: 2px solid {c["accent"]};
+    color: {c["text_primary"]};
+    padding: 0px;
+}}
+
+QPushButton#InspectorHistoryBtn:disabled {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    color: {c["text_dim"]};
+}}
+
+/* Dynamic Action Button in Inspector Panel */
+QPushButton#InspectorQueueBtn[queueState="installed"] {{
+    background-color: {c["badge_bg_queued_rm"]};
+    color: {c["badge_fg_queued_rm"]};
+    border: {t["pill_border_rm"]};
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 6px 11px;
+}}
+
+QPushButton#InspectorQueueBtn[queueState="installed"]:hover {{
+    background-color: {c["danger_bg"]};
+    color: {c["danger_text"]};
+}}
+
+QPushButton#InspectorQueueBtn[queueState="queued_remove"] {{
+    background-color: {c["bg_selected"]};
+    color: {c["badge_fg_queued_in"]};
+    border: {t["pill_border_muted"]};
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 6px 11px;
+}}
+
+QPushButton#InspectorQueueBtn[queueState="queued_upgrade"],
+QPushButton#InspectorQueueBtn[queueState="queued_reinstall"],
+QPushButton#InspectorQueueBtn[queueState="queued_downgrade"],
+QPushButton#InspectorQueueBtn[queueState="queued_sync"] {{
+    background-color: {c["bg_selected"]};
+    color: {c["badge_fg_queued_in"]};
+    border: {t["pill_border_muted"]};
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 6px 11px;
+}}
+
+QPushButton#InspectorQueueBtn[queueState="available"] {{
+    background-color: {c["badge_bg_installed"]};
+    color: {c["badge_fg_installed"]};
+    border: {t["pill_border_inst"]};
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 6px 11px;
+}}
+
+QPushButton#InspectorQueueBtn[queueState="available"]:hover {{
+    background-color: {c["badge_fg_installed"]};
+    color: {c["bg_surface"]};
+}}
+
+QPushButton#InspectorQueueBtn[queueState="queued_install"] {{
+    background-color: {c["bg_selected"]};
+    color: {c["badge_fg_queued_in"]};
+    border: {t["pill_border_muted"]};
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 6px 11px;
+}}
+
+QPushButton#InspectorQueueBtn[queueState="queued_remove"]:hover,
+QPushButton#InspectorQueueBtn[queueState="queued_upgrade"]:hover,
+QPushButton#InspectorQueueBtn[queueState="queued_reinstall"]:hover,
+QPushButton#InspectorQueueBtn[queueState="queued_downgrade"]:hover,
+QPushButton#InspectorQueueBtn[queueState="queued_sync"]:hover,
+QPushButton#InspectorQueueBtn[queueState="queued_install"]:hover {{
+    background-color: {c["bg_hover"]};
+}}
+
+QPushButton#InspectorQueueBtn:focus,
+QPushButton#InspectorQueueBtn[queueState="installed"]:focus,
+QPushButton#InspectorQueueBtn[queueState="installed"]:hover:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_remove"]:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_upgrade"]:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_reinstall"]:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_downgrade"]:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_sync"]:focus,
+QPushButton#InspectorQueueBtn[queueState="available"]:focus,
+QPushButton#InspectorQueueBtn[queueState="available"]:hover:focus,
+QPushButton#InspectorQueueBtn[queueState="queued_install"]:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 5px 10px;
+}}
+
+QPushButton#InspectorVerifyReinstallBtn {{
+    background-color: {c["badge_bg_update"]};
+    border: {t["pill_border_update"]};
+    border-radius: 7px;
+    color: {c["badge_fg_update"]};
+    padding: 4px 10px;
+    min-height: 24px;
+    font-weight: 700;
+}}
+
+QPushButton#InspectorVerifyReinstallBtn:hover {{
+    background-color: {c["bg_hover"]};
+    border: 1px solid {c["badge_fg_update"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#InspectorVerifyReinstallBtn[queued="true"] {{
+    background-color: {c["bg_selected"]};
+    border: {t["pill_border_muted"]};
+    color: {c["badge_fg_queued_in"]};
+}}
+
+QPushButton#InspectorVerifyReinstallBtn[queued="true"]:hover {{
+    background-color: {c["bg_hover"]};
+    border: 1px solid {c["accent"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#InspectorVerifyReinstallBtn:focus,
+QPushButton#InspectorVerifyReinstallBtn:hover:focus,
+QPushButton#InspectorVerifyReinstallBtn[queued="true"]:focus,
+QPushButton#InspectorVerifyReinstallBtn[queued="true"]:hover:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 3px 9px;
+}}
+
+QPushButton#InspectorVerifyReinstallBtn:disabled {{
+    background-color: {c["bg_input"]};
+    border: {t["btn_disabled_border"]};
+    color: {c["text_dim"]};
+}}
+
+QPushButton#InspectorCopyBtn,
+QPushButton#InspectorHomepageBtn {{
+    padding: 6px 10px;
+}}
+
+QPushButton#InspectorCopyBtn[copied="true"],
+QPushButton#AdvisorySecondaryButton[copied="true"],
+QPushButton#AdvisorySecondaryButton[queued="true"] {{
+    background-color: {c["badge_bg_installed"]};
+    border: {t["pill_border_inst"]};
+    color: {c["badge_fg_installed"]};
+    font-weight: 700;
+}}
+
+QPushButton#InspectorCopyBtn[copied="true"]:hover,
+QPushButton#AdvisorySecondaryButton[copied="true"]:hover,
+QPushButton#AdvisorySecondaryButton[queued="true"]:hover {{
+    background-color: {c["badge_bg_installed"]};
+    border: 1px solid {c["badge_fg_installed"]};
+    color: {c["badge_fg_installed"]};
+}}
+
+QPushButton#InspectorCopyBtn:focus,
+QPushButton#InspectorCopyBtn[copied="true"]:focus,
+QPushButton#InspectorCopyBtn[copied="true"]:hover:focus,
+QPushButton#InspectorHomepageBtn:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 5px 9px;
+}}
+
+QPushButton#AdvisorySecondaryButton:focus,
+QPushButton#AdvisorySecondaryButton[copied="true"]:focus,
+QPushButton#AdvisorySecondaryButton[copied="true"]:hover:focus,
+QPushButton#AdvisorySecondaryButton[queued="true"]:focus,
+QPushButton#AdvisorySecondaryButton[queued="true"]:hover:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 5px 13px;
+}}
+
+QPushButton#FilterExampleChip {{
+    background-color: {c["bg_card"]};
+    border: {t["toolbar_btn_border"]};
+    border-radius: 999px;
+    color: {c["accent"]};
+    padding: 4px 10px;
+    min-height: 22px;
+    font-weight: 600;
+}}
+
+QPushButton#FilterExampleChip:hover {{
+    background-color: {c["bg_selected"]};
+    border: 1px solid {c["accent"]};
+    color: {c["text_primary"]};
+}}
+
+QPushButton#FilterExampleChip:pressed {{
+    background-color: {c["bg_hover"]};
+}}
+
+QPushButton#FilterExampleChip:focus,
+QPushButton#FilterExampleChip:hover:focus {{
+    border: 2px solid {c["accent"]};
+    padding: 3px 9px;
+}}
+"""

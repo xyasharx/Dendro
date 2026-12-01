@@ -10,7 +10,7 @@ blocking, polling, or triggering privilege prompts.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
 from PyQt6.QtNetwork import QNetworkInformation
@@ -82,7 +82,7 @@ def ensure_network_information_backend() -> QNetworkInformation | None:
     if QCoreApplication.instance() is None:
         return None
     try:
-        instance = QNetworkInformation.instance()
+        instance: QNetworkInformation | None = QNetworkInformation.instance()
         if instance is not None:
             return instance
         if QNetworkInformation.loadBackendByFeatures(
@@ -228,7 +228,7 @@ class MeteredNetworkMonitor(QObject):
         *,
         info: QNetworkInformation | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self._info = info if info is not None else ensure_network_information_backend()
         self._connected = False
         self._connect_signals()
