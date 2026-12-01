@@ -16,6 +16,7 @@ BuildRequires:  pyproject-rpm-macros
 BuildRequires:  python3-defusedxml
 BuildRequires:  python3-devel
 BuildRequires:  python3-gobject
+BuildRequires:  python3-jeepney >= 0.9.0
 BuildRequires:  python3-pip
 BuildRequires:  python3-pyqt6-base >= 6.6.0
 BuildRequires:  python3-pytest
@@ -28,8 +29,8 @@ BuildRequires:  python3-wheel
 # package-manager authority and invokes Polkit for privileged operations.
 # Fedora 43 GA shipped dnf5daemon-server 5.2.17 (with *_with_options, the
 # fixed confirm_key_with_options D-Bus signature, History.recent_changes, and
-# unprivileged expire-cache).  PyQt6 and defusedxml requirements are generated
-# automatically from pyproject.toml metadata during %%pyproject_install.
+# unprivileged expire-cache).  PyQt6, defusedxml, and jeepney requirements are
+# generated automatically from pyproject.toml metadata during %%pyproject_install.
 Requires:       dnf5daemon-server >= 5.2.17
 Requires:       dnf5daemon-server-polkit
 Requires:       polkit

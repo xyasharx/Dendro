@@ -124,6 +124,7 @@ def test_appimage_pinned_downloads_carry_valid_sha256_digests() -> None:
         "PYQT6_QT6_SHA256",
         "PYQT6_SIP_SHA256",
         "DEFUSEDXML_SHA256",
+        "JEEPNEY_SHA256",
     }
     assert expected_vars.issubset(digest_pins)
     for var_name, digest in digest_pins.items():

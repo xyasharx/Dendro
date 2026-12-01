@@ -37,9 +37,10 @@ change.
 │   │   ├── capability_cache.py    # Thread-safe L1/SQLite WAL capability cache
 │   │   ├── classification_audit.py# Corpus coverage & evidence-gap audit engine
 │   │   ├── daemon_locale.py       # Which D-Bus strings are data and which are prose
+│   │   ├── dbus_transport.py      # Pure-Python jeepney system D-Bus transport & FD codec
 │   │   ├── dnf5daemon.py          # Typed org.rpm.dnf.v0 D-Bus client & workers
-│   │   ├── dnf5daemon_parsers.py  # D-Bus payload decoders for repos, history & FD JSON
-│   │   ├── dnf5daemon_transport.py# D-Bus transport layer & QDBusUnixFileDescriptor codec
+│   │   ├── dnf5daemon_parsers.py  # D-Bus payload decoders for repos, history, problems & FD JSON
+│   │   ├── dnf5daemon_transport.py# org.rpm.dnf.v0 jeepney transport adapter & marshalling
 │   │   ├── dnf5daemon_types.py    # Typed DNF5 daemon exceptions, constants & DTOs
 │   │   ├── dnf_workers.py         # QThreadPool DNF5 daemon & DNF CLI query workers
 │   │   ├── ecosystems.py          # Declarative RPM ecosystem evidence registry
@@ -190,7 +191,7 @@ change.
 10. **Preserve Fedora Atomic, composefs `bootc`, read-only `/usr`, and unbooted-container guardrails.**
     - Classify host mode strictly through kernel/filesystem facts in `dendro/core/host_environment.py` (never environment variables or `os-release` strings), checking `/sysroot/composefs` and `/proc/self/mountinfo` (`composefs:` / `transient:composefs=`) before `statvfs('/usr')`.
     - Never run `org.rpm.dnf.v0` mutations/overrides, `dnf5 --transient`, `usroverlay`, `bootc usr-overlay` writes, `pkexec rpm-ostree`, or `tools/dendro-repo-helper.py` on Fedora Atomic / OSTree, native composefs `bootc`, or read-only `/usr` hosts, and never forward container calls to a host system bus when PID 1 is not booted `systemd`.
-    - Keep `dendro/core/rpmostree_status.py` strictly unprivileged and read-only (`Properties.Get` on `org.projectatomic.rpmostree1.Sysroot.Deployments` outside Flatpak via `Gio` primary or `QtDBus` fallback; never spawn root-only `bootc status`).
+    - Keep `dendro/core/rpmostree_status.py` strictly unprivileged and read-only (`Properties.Get` on `org.projectatomic.rpmostree1.Sysroot.Deployments` outside Flatpak via pure-Python `jeepney` in `dendro/core/dbus_transport.py`; never spawn root-only `bootc status`).
 11. **Gate offline reboots and `needs-restarting` probes strictly to booted `TRADITIONAL_FEDORA`.**
     - `dendro/core/system_reboot.py` (`org.freedesktop.login1.Manager`) and `dendro/core/restart_awareness.py` (bounded read-only `dnf5 needs-restarting --reboothint --json` / `--services --json`) must execute **only** when `env.kind == HostEnvironmentKind.TRADITIONAL_FEDORA` (`not is_flatpak` and writable booted Fedora). Never probe `dnf5 needs-restarting` inside `UNBOOTED_CONTAINER`, `ATOMIC_OSTREE`, `READ_ONLY_USR`, or `FLATPAK_SANDBOX`, and always gate `Reboot(True)` behind explicit user confirmation after querying `CanReboot()`.
 12. **Keep scheduled update checks non-intrusive and manifest exports sanitized & read-only.**
@@ -207,7 +208,7 @@ change.
 - **Degrade optional bindings explicitly:** Missing native `librpm` bindings (e.g., in AppImage/Flatpak/non-host environments) must result in explicit reduced capability or subprocess fallback, never silent failure or crashes.
 - **Handle RPM pseudo-packages cleanly:** In `_query_native_librpm` (`dendro/core/backend.py`), skip `gpg-pubkey` pseudo-package records (which intentionally lack an architecture) rather than treating them as malformed and triggering a full `'rpm -qa'` fallback. Reserve fallback for genuinely incomplete package records.
 - **Keep DNF5 vs DNF4 `Provides:` framing honest:** DNF5 remote search safely record-frames newline-valued `Provides:` records before classification; keep legacy DNF4 scalar-only rather than guessing list boundaries.
-- **Respect explicit D-Bus integer widths:** `org.rpm.dnf.v0.History.list` requires signed 64-bit `limit` (`INT64` via `dendro/core/dnf5daemon_types.py::DbusInt64`), whereas bare Python `int` values in `QDBusVariant` marshal as signed 32-bit `INT32` (such as `Rpm.list_fd`'s `'latest-limit'`). Do not conflate them or break depth-bounded `_unwrap_dbus_value` type validation.
+- **Respect explicit D-Bus integer widths:** `org.rpm.dnf.v0.History.list` requires signed 64-bit `limit` (`INT64` via `dendro/core/dnf5daemon_types.py::DbusInt64`), whereas bare Python `int` values in `a{sv}` variants marshal as signed 32-bit `INT32` (such as `Rpm.list_fd`'s `'latest-limit'`). Do not conflate them or break depth-bounded `_unwrap_dbus_value` / `unwrap_message_body` validation.
 - **Keep `rpm -V` parsing C-locale deterministic:** Force `LC_ALL=C` in `PackageVerifyWorker`, preserve parenthesized filenames by matching only recognized C-locale errno/state suffixes, and render unreadable root-only entries as `[UNREADABLE]` rather than missing/modified (`dendro/core/backend_parsers.py`, `dendro/ui/inspector_manifest.py`).
 - **Isolate AppImage child environments on desktop handoffs:** Preserve pre-bundle host paths under `DENDRO_ORIG_*` in `data/AppRun` and launch desktop URLs (`dendro/ui/external_links.py`, `dendro/core/process_utils.py`) with a sanitized host environment.
 - **Workers outlive the widgets that own them.** A `QThreadPool` runnable can still be running when the window closes and Qt destroys the window's children; emitting a signal from it then raises `RuntimeError: wrapped C/C++ object ... has been deleted` inside the pool thread. Build every background worker on `dendro/core/worker_lifecycle.py::ShutdownSafeRunnable`, which turns that specific teardown error into a silent terminal no-op while letting genuine programming errors propagate. Do not catch `RuntimeError` by hand and do not swallow it broadly — a blanket catch also hides the bugs that are not teardown.
@@ -431,6 +432,6 @@ When your changes touch cross-cutting parts of the project, keep these synchroni
 - **Release notes are curated, not generated.** The workflow creates the release with GitHub's auto-generated notes; the maintainer then replaces the body with hand-written notes. Match the existing shape: an opening paragraph, `### Highlights`, themed sections, `### Upgrade notes`, `## What's Changed` (one line per PR, in the `* title by @author in <url>` form), the `**Full Changelog**` link, and `### Special Thanks`. Never put a contributor's or tool's name in the title, body, or branch.
 - **New Python modules or data files:** Verify inclusion in `pyproject.toml`/`setup.py`, `dendro.spec` (`%files`), `io.github.xyasharx.Dendro.yml` (`cp -a ...`), and `build_appimage.sh`.
 - **Message catalogs:** every distribution form installs `data/locales/*.json` separately from the Python package (`dendro/core/i18n.py` discovers them beside the package directory, then falls back to `/usr/share/dendro/locales`). Add the install line to the same three manifests, or those builds ship English-only.
-- **New runtime dependencies:** Update `requirements.txt`, `dendro.spec` (`Requires:`), `io.github.xyasharx.Dendro.yml` (offline hash-pinned source if not in `PyQt.BaseApp`), and `README.md`.
+- **New runtime dependencies:** Update `requirements.txt`, `dendro.spec` (`Requires:`), `io.github.xyasharx.Dendro.yml` (offline hash-pinned source if not in `PyQt.BaseApp`, such as `defusedxml` and `jeepney`), and `README.md`.
 - **Search syntax or shortcuts changes:** Update `dendro/core/models.py`/`dendro/core/taxonomy.py`, tests, and `README.md` tables together.
 - **Commit style:** Follow the repository's scoped conventional format (e.g., `fix(ui): ...`, `feat(taxonomy): ...`, `docs: ...`, `release: ...`), keeping changes focused and accompanied by regression tests.

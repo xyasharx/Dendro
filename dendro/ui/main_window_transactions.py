@@ -2184,10 +2184,16 @@ class MainWindowTransactionsMixin:
             return
         if (
             error.allow_erasing_attempted
+            or not error.is_allow_erasing_actionable
             or not isinstance(request, TransactionRequest)
             or getattr(self, "_close_after_transaction", False)
         ):
-            self._on_dnf_operation_failed(error.title, error.detail)
+            title = (
+                tr("Protected System Package Cannot Be Removed")
+                if error.requires_protected_removal
+                else error.title
+            )
+            self._on_dnf_operation_failed(title, error.detail)
             return
 
         transaction_kind = getattr(self, "_pending_transaction_kind", "") or "queued"

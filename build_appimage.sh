@@ -33,6 +33,8 @@ readonly PYQT6_SIP_URL='https://files.pythonhosted.org/packages/27/2e/d141b7684a
 readonly PYQT6_SIP_SHA256='6478e99eb2a096160987bf4e789fe81e70cf80eeb672a0fae7fedfafe33860f7'
 readonly DEFUSEDXML_URL='https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl'
 readonly DEFUSEDXML_SHA256='a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61'
+readonly JEEPNEY_URL='https://files.pythonhosted.org/packages/b2/a3/e137168c9c44d18eff0376253da9f1e9234d0239e0ee230d2fee6cea8e55/jeepney-0.9.0-py3-none-any.whl'
+readonly JEEPNEY_SHA256='97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683'
 
 # PyQt6 supplies Qt and libqxcb.so but not these XKB/XCB helper libraries.
 # Bundle verified Ubuntu 22.04 packages: their ABI baseline matches the
@@ -177,6 +179,7 @@ PyQt6 @ ${PYQT6_URL} --hash=sha256:${PYQT6_SHA256}
 PyQt6-Qt6 @ ${PYQT6_QT6_URL} --hash=sha256:${PYQT6_QT6_SHA256}
 PyQt6-sip @ ${PYQT6_SIP_URL} --hash=sha256:${PYQT6_SIP_SHA256}
 defusedxml @ ${DEFUSEDXML_URL} --hash=sha256:${DEFUSEDXML_SHA256}
+jeepney @ ${JEEPNEY_URL} --hash=sha256:${JEEPNEY_SHA256}
 EOF
 "$BUNDLED_PYTHON" -m pip install \
     --disable-pip-version-check \

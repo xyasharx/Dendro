@@ -53,6 +53,7 @@ class ResolvedPins:
     pyqt6_qt6: ResolvedArtifact
     pyqt6_sip: ResolvedArtifact
     defusedxml: ResolvedArtifact
+    jeepney: ResolvedArtifact
     build_version: str
     setuptools_version: str
     wheel_version: str
@@ -493,6 +494,7 @@ def resolve_latest_pins(
     pyqt6_qt6_meta = fetch_json("https://pypi.org/pypi/PyQt6-Qt6/json")
     pyqt6_sip_meta = fetch_json("https://pypi.org/pypi/PyQt6-sip/json")
     defusedxml_meta = fetch_json("https://pypi.org/pypi/defusedxml/json")
+    jeepney_meta = fetch_json("https://pypi.org/pypi/jeepney/json")
     build_meta = fetch_json("https://pypi.org/pypi/build/json")
     setuptools_meta = fetch_json("https://pypi.org/pypi/setuptools/json")
     wheel_meta = fetch_json("https://pypi.org/pypi/wheel/json")
@@ -565,9 +567,19 @@ def resolve_latest_pins(
     if pyqt6_art is None or pyqt6_qt6_art is None or pyqt6_sip_art is None:
         raise RuntimeError("Could not find mutually compatible PyQt6/Qt6/sip wheels")
 
+    project_deps = project["project"].get("dependencies", [])
+    defusedxml_spec = _extract_requires_dist_specifier(project_deps, "defusedxml") or ""
+    jeepney_spec = _extract_requires_dist_specifier(project_deps, "jeepney") or ""
+
     defusedxml_art = _select_pypi_wheel(
         defusedxml_meta,
         python_major_minor=py_major_minor,
+        specifier=defusedxml_spec,
+    )
+    jeepney_art = _select_pypi_wheel(
+        jeepney_meta,
+        python_major_minor=py_major_minor,
+        specifier=jeepney_spec,
     )
 
     return ResolvedPins(
@@ -586,6 +598,7 @@ def resolve_latest_pins(
         pyqt6_qt6=pyqt6_qt6_art,
         pyqt6_sip=pyqt6_sip_art,
         defusedxml=defusedxml_art,
+        jeepney=jeepney_art,
         build_version=_latest_pypi_version(build_meta),
         setuptools_version=_latest_pypi_version(
             setuptools_meta, min_version=setuptools_floor
@@ -635,6 +648,7 @@ def _update_build_appimage(
         ("PYQT6_QT6", pins.pyqt6_qt6, "PyQt6-Qt6"),
         ("PYQT6_SIP", pins.pyqt6_sip, "PyQt6-sip"),
         ("DEFUSEDXML", pins.defusedxml, "defusedxml"),
+        ("JEEPNEY", pins.jeepney, "jeepney"),
     ):
         updated = _replace_readonly_pin(updated, prefix, artifact, label, changes)
     return updated
@@ -677,44 +691,43 @@ def _update_release_workflow(
     return updated
 
 
+def _update_flatpak_wheel_block(
+    text: str,
+    *,
+    pkg: str,
+    artifact: ResolvedArtifact,
+    changes: list[PinChange],
+) -> str:
+    wheel_name = artifact.url.rsplit("/", 1)[-1]
+    block_pattern = re.compile(
+        rf"(?ms)(^\s*- name:\s*python3-{re.escape(pkg)}\b.*?--prefix=/app\s+)({re.escape(pkg)}-[^\s]+\.whl)"
+        rf"(.*?^\s*url:\s*)(https://files\.pythonhosted\.org/packages/[^\s]+/{re.escape(pkg)}-[^\s]+\.whl)"
+        rf"(.*?^\s*sha256:\s*)([0-9a-f]{{64}})"
+    )
+    match = block_pattern.search(text)
+    if match is None:
+        raise ValueError(f"Could not locate {pkg} block in Flatpak manifest")
+
+    old_wheel, old_url, old_sha = match.group(2), match.group(4), match.group(6)
+    if old_wheel != wheel_name or old_url != artifact.url or old_sha != artifact.sha256:
+        changes.append(PinChange(f"{pkg} (Flatpak)", old_wheel, wheel_name))
+        return (
+            text[: match.start()]
+            + f"{match.group(1)}{wheel_name}{match.group(3)}{artifact.url}{match.group(5)}{artifact.sha256}"
+            + text[match.end() :]
+        )
+    return text
+
+
 def _update_flatpak_manifest(
     text: str, pins: ResolvedPins, changes: list[PinChange]
 ) -> str:
-    wheel_name = pins.defusedxml.url.rsplit("/", 1)[-1]
-    updated = text
-
-    pip_pattern = re.compile(
-        r"^(\s*- python3 -m pip install --no-index --no-deps --prefix=/app )(defusedxml-[^\s]+\.whl)$",
-        re.MULTILINE,
+    updated = _update_flatpak_wheel_block(
+        text, pkg="defusedxml", artifact=pins.defusedxml, changes=changes
     )
-    url_pattern = re.compile(
-        r"^(\s*url:\s*)(https://files\.pythonhosted\.org/packages/[^\s]+/defusedxml-[^\s]+\.whl)$",
-        re.MULTILINE,
+    return _update_flatpak_wheel_block(
+        updated, pkg="jeepney", artifact=pins.jeepney, changes=changes
     )
-    sha_pattern = re.compile(
-        r"^(\s*sha256:\s*)([0-9a-f]{64})$",
-        re.MULTILINE,
-    )
-
-    pip_match = pip_pattern.search(updated)
-    url_match = url_pattern.search(updated)
-    sha_match = sha_pattern.search(updated)
-    if pip_match is None or url_match is None or sha_match is None:
-        raise ValueError("Could not locate defusedxml block in Flatpak manifest")
-
-    if (
-        pip_match.group(2) != wheel_name
-        or url_match.group(2) != pins.defusedxml.url
-        or sha_match.group(2) != pins.defusedxml.sha256
-    ):
-        changes.append(
-            PinChange("defusedxml (Flatpak)", pip_match.group(2), wheel_name)
-        )
-        updated = pip_pattern.sub(rf"\g<1>{wheel_name}", updated, count=1)
-        updated = url_pattern.sub(rf"\g<1>{pins.defusedxml.url}", updated, count=1)
-        updated = sha_pattern.sub(rf"\g<1>{pins.defusedxml.sha256}", updated, count=1)
-
-    return updated
 
 
 def apply_updates(

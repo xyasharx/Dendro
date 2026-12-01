@@ -19,8 +19,13 @@ from dendro.core.dnf5daemon_types import (
     Dnf5DaemonUnsupportedError,
     DnfCompsGroup,
     DnfCompsPackage,
+    DNFGoalAction,
+    DNFGoalProblem,
     DnfHistoryTransaction,
     DnfPackageRecord,
+    DNFProblemRule,
+    DnfSolverProblemRule,
+    DnfTransactionProblem,
     HistoryPackageChange,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
@@ -1010,3 +1015,472 @@ def _parse_offline_action_result(method_label: str, response: Sequence[Any]) -> 
             f"Could not {method_label}",
             detail or f"The DNF5 daemon rejected {method_label}.",
         )
+
+
+_SOLVER_RULE_TEMPLATES: dict[int, tuple[int, str]] = {
+    DNFProblemRule.RULE_DISTUPGRADE: (
+        1,
+        "{0} does not belong to a distupgrade repository",
+    ),
+    DNFProblemRule.RULE_INFARCH: (2, "{0} from {1} has inferior architecture"),
+    DNFProblemRule.RULE_UPDATE: (0, "problem with installed package"),
+    DNFProblemRule.RULE_JOB: (0, "conflicting requests"),
+    DNFProblemRule.RULE_JOB_UNSUPPORTED: (0, "unsupported request"),
+    DNFProblemRule.RULE_JOB_NOTHING_PROVIDES_DEP: (1, "nothing provides requested {0}"),
+    DNFProblemRule.RULE_JOB_UNKNOWN_PACKAGE: (1, "package {0} does not exist"),
+    DNFProblemRule.RULE_JOB_PROVIDED_BY_SYSTEM: (1, "{0} is provided by the system"),
+    DNFProblemRule.RULE_PKG: (0, "some dependency problem"),
+    DNFProblemRule.RULE_BEST_1: (
+        1,
+        "cannot install the best update candidate for package {0}",
+    ),
+    DNFProblemRule.RULE_BEST_2: (0, "cannot install the best candidate for the job"),
+    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_1: (
+        2,
+        "package {0} from {1} is filtered out by modular filtering",
+    ),
+    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_2: (
+        2,
+        "package {0} from {1} does not have a compatible architecture",
+    ),
+    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_3: (
+        2,
+        "package {0} from {1} is not installable",
+    ),
+    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_4: (
+        2,
+        "package {0} from {1} is filtered out by exclude filtering",
+    ),
+    DNFProblemRule.RULE_PKG_NOTHING_PROVIDES_DEP: (
+        3,
+        "nothing provides {0} needed by {1} from {2}",
+    ),
+    DNFProblemRule.RULE_PKG_SAME_NAME: (
+        4,
+        "cannot install both {0} from {1} and {2} from {3}",
+    ),
+    DNFProblemRule.RULE_PKG_CONFLICTS: (
+        5,
+        "package {0} from {1} conflicts with {2} provided by {3} from {4}",
+    ),
+    DNFProblemRule.RULE_PKG_INSTALLED_CONFLICTS: (
+        4,
+        "installed package {0} conflicts with {1} provided by {2} from {3}",
+    ),
+    DNFProblemRule.RULE_PKG_OBSOLETES: (
+        5,
+        "package {0} from {1} obsoletes {2} provided by {3} from {4}",
+    ),
+    DNFProblemRule.RULE_PKG_INSTALLED_OBSOLETES: (
+        4,
+        "installed package {0} obsoletes {1} provided by {2} from {3}",
+    ),
+    DNFProblemRule.RULE_PKG_IMPLICIT_OBSOLETES: (
+        5,
+        "package {0} from {1} implicitly obsoletes {2} provided by {3} from {4}",
+    ),
+    DNFProblemRule.RULE_PKG_REQUIRES: (
+        3,
+        "package {1} from {2} requires {0}, but none of the providers can be installed",
+    ),
+    DNFProblemRule.RULE_PKG_INSTALLED_REQUIRES: (
+        2,
+        "installed package {1} requires {0}, but none of the providers can be installed",
+    ),
+    DNFProblemRule.RULE_PKG_SELF_CONFLICT: (
+        3,
+        "package {0} from {1} conflicts with {2} provided by itself",
+    ),
+    DNFProblemRule.RULE_YUMOBS: (
+        5,
+        "both package {0} from {1} and {3} from {4} obsolete {2}",
+    ),
+    DNFProblemRule.RULE_MODULE_DISTUPGRADE: (
+        1,
+        "module {0} does not belong to a distupgrade repository",
+    ),
+    DNFProblemRule.RULE_MODULE_INFARCH: (1, "module {0} has inferior architecture"),
+    DNFProblemRule.RULE_MODULE_UPDATE: (1, "problem with installed module {0}"),
+    DNFProblemRule.RULE_MODULE_JOB: (0, "conflicting requests"),
+    DNFProblemRule.RULE_MODULE_JOB_UNSUPPORTED: (0, "unsupported request"),
+    DNFProblemRule.RULE_MODULE_JOB_NOTHING_PROVIDES_DEP: (
+        1,
+        "nothing provides requested {0}",
+    ),
+    DNFProblemRule.RULE_MODULE_JOB_UNKNOWN_PACKAGE: (1, "module {0} does not exist"),
+    DNFProblemRule.RULE_MODULE_JOB_PROVIDED_BY_SYSTEM: (
+        1,
+        "{0} is provided by the system",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG: (0, "some dependency problem"),
+    DNFProblemRule.RULE_MODULE_BEST_1: (
+        1,
+        "cannot install the best update candidate for module {0}",
+    ),
+    DNFProblemRule.RULE_MODULE_BEST_2: (
+        0,
+        "cannot install the best candidate for the job",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_1: (1, "module {0} is disabled"),
+    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_2: (
+        1,
+        "module {0} does not have a compatible architecture",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_3: (
+        1,
+        "module {0} is not installable",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_4: (1, "module {0} is disabled"),
+    DNFProblemRule.RULE_MODULE_PKG_NOTHING_PROVIDES_DEP: (
+        2,
+        "nothing provides {0} needed by module {1}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_SAME_NAME: (
+        2,
+        "cannot install both modules {0} and {1}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_CONFLICTS: (
+        3,
+        "module {0} conflicts with {1} provided by {2}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_OBSOLETES: (
+        3,
+        "module {0} obsoletes {1} provided by {2}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_INSTALLED_OBSOLETES: (
+        3,
+        "installed module {0} obsoletes {1} provided by {2}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_IMPLICIT_OBSOLETES: (
+        3,
+        "module {0} implicitly obsoletes {1} provided by {2}",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_REQUIRES: (
+        2,
+        "module {1} requires {0}, but none of the providers can be installed",
+    ),
+    DNFProblemRule.RULE_MODULE_PKG_SELF_CONFLICT: (
+        2,
+        "module {1} conflicts with {0} provided by itself",
+    ),
+    DNFProblemRule.RULE_MODULE_YUMOBS: (3, "both module {0} and {2} obsolete {1}"),
+}
+
+_PROTECTED_RULE_PREFIXES: dict[int, str] = {
+    DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED: (
+        "The operation would result in removing the following protected packages: {}"
+    ),
+    DNFProblemRule.RULE_PKG_REMOVAL_OF_RUNNING_KERNEL: (
+        "The operation would result in removing of running kernel: {}"
+    ),
+    DNFProblemRule.RULE_PKG_BROKEN_DEPS_OF_PROTECTED: (
+        "The operation would result in broken dependencies for the following protected packages: {}"
+    ),
+}
+
+_GOAL_ACTION_NAMES: dict[int, str] = {
+    DNFGoalAction.INSTALL: "install",
+    DNFGoalAction.INSTALL_OR_REINSTALL: "install",
+    DNFGoalAction.INSTALL_VIA_PROVIDE: "install",
+    DNFGoalAction.INSTALL_BY_COMPS: "group install",
+    DNFGoalAction.REINSTALL: "reinstall",
+    DNFGoalAction.UPGRADE: "upgrade",
+    DNFGoalAction.UPGRADE_MINIMAL: "upgrade-minimal",
+    DNFGoalAction.UPGRADE_ALL: "upgrade",
+    DNFGoalAction.UPGRADE_ALL_MINIMAL: "upgrade-minimal",
+    DNFGoalAction.DISTRO_SYNC: "distro-sync",
+    DNFGoalAction.DISTRO_SYNC_ALL: "distro-sync",
+    DNFGoalAction.DOWNGRADE: "downgrade",
+    DNFGoalAction.REMOVE: "remove",
+    DNFGoalAction.RESOLVE: "resolve",
+    DNFGoalAction.REASON_CHANGE: "reason change",
+    DNFGoalAction.ENABLE: "module enable",
+    DNFGoalAction.DISABLE: "module disable",
+    DNFGoalAction.RESET: "module reset",
+    DNFGoalAction.REPLAY_PARSE: "replay parse",
+    DNFGoalAction.REPLAY_INSTALL: "replay install",
+    DNFGoalAction.REPLAY_REMOVE: "replay remove",
+    DNFGoalAction.REPLAY_UPGRADE: "replay upgrade",
+    DNFGoalAction.REPLAY_REINSTALL: "replay reinstall",
+    DNFGoalAction.REPLAY_REASON_CHANGE: "replay reason change",
+    DNFGoalAction.REPLAY_REASON_OVERRIDE: "replay reason override",
+    DNFGoalAction.REVERT_COMPS_UPGRADE: "revert group upgrade",
+    DNFGoalAction.INSTALL_DEBUG: "debuginfo install",
+    DNFGoalAction.MERGE: "merge",
+}
+
+
+def _format_solver_rule(rule_code: int, elements: Sequence[str]) -> str:
+    """Format one ``libdnf5::ProblemRules`` rule entry with strict bounds checks."""
+    clean = [sanitize_display_text(_as_text(item), max_length=256) for item in elements]
+    if rule_code in {DNFProblemRule.RULE_UNKNOWN, DNFProblemRule.RULE_MODULE_UNKNOWN}:
+        return clean[0] if clean else "unknown solver problem"
+    if rule_code in _PROTECTED_RULE_PREFIXES:
+        joined = ", ".join(item for item in clean if item) or "unknown package"
+        return _PROTECTED_RULE_PREFIXES[rule_code].format(joined)
+
+    entry = _SOLVER_RULE_TEMPLATES.get(rule_code)
+    if entry is not None:
+        expected_arity, template = entry
+        if len(clean) >= expected_arity:
+            return template.format(*clean[:expected_arity])
+
+    if clean:
+        return f"Solver rule {rule_code}: {', '.join(clean)}"
+    return f"Solver rule {rule_code}"
+
+
+def _format_solver_problems(
+    groups: Sequence[Sequence[DnfSolverProblemRule]],
+) -> str:
+    """Format ``Goal.get_transaction_problems()[*]['solver_problems']`` cleanly."""
+    if not groups:
+        return ""
+    lines: list[str] = []
+    for index, group in enumerate(groups, start=1):
+        lines.append(f"Problem {index}:")
+        for idx, rule in enumerate(group):
+            prefix = "  - " if idx == 0 else "    - "
+            lines.append(f"{prefix}{rule.message}")
+    return "\n".join(lines)
+
+
+def _format_goal_problem(
+    action: int,
+    problem: int,
+    *,
+    spec: str,
+    additional_data: Sequence[str],
+    to_repo_ids: Sequence[str],
+    solver_problems: Sequence[Sequence[DnfSolverProblemRule]],
+) -> str:
+    """Format a structured ``Goal.get_transaction_problems()`` entry for display."""
+    clean_spec = sanitize_display_text(spec, max_length=512)
+    clean_extra = [
+        sanitize_display_text(item, max_length=256) for item in additional_data if item
+    ]
+    clean_repos = [
+        sanitize_display_text(repo, max_length=128) for repo in to_repo_ids if repo
+    ]
+    action_name = _GOAL_ACTION_NAMES.get(action, f"action {action}")
+    solver_text = _format_solver_problems(solver_problems)
+
+    if problem & DNFGoalProblem.SOLVER_ERROR:
+        return solver_text or "Transaction dependency resolution failed."
+    if problem & DNFGoalProblem.SOLVER_PROBLEM_STRICT_RESOLVEMENT:
+        return solver_text or "Strict dependency resolution failed."
+    if problem & DNFGoalProblem.MODULE_SOLVER_ERROR:
+        return (
+            f"Modular dependency problems:\n{solver_text}"
+            if solver_text
+            else "Modular dependency problems occurred."
+        )
+    if problem & DNFGoalProblem.MODULE_SOLVER_ERROR_LATEST:
+        return (
+            f"Modular dependency problems with the latest modules:\n{solver_text}"
+            if solver_text
+            else "Modular dependency problems with the latest modules."
+        )
+    if problem & DNFGoalProblem.MODULE_SOLVER_ERROR_DEFAULTS:
+        return (
+            f"Modular dependency problems with the defaults:\n{solver_text}"
+            if solver_text
+            else "Modular dependency problems with the defaults."
+        )
+    if problem & DNFGoalProblem.NOT_FOUND:
+        return (
+            f"No match for argument: {clean_spec}"
+            if clean_spec
+            else "No matching package was found."
+        )
+    if problem & DNFGoalProblem.NOT_FOUND_IN_REPOSITORIES:
+        repos = ", ".join(clean_repos) or "selected repositories"
+        return f"No match for argument '{clean_spec}' in repositories '{repos}'"
+    if problem & DNFGoalProblem.NOT_FOUND_IN_ADVISORIES:
+        return (
+            f"No match for argument '{clean_spec}' in selected advisories"
+            if clean_spec
+            else "No match in selected advisories"
+        )
+    if problem & DNFGoalProblem.NOT_FOUND_DEBUGINFO:
+        return f"No debuginfo package match for argument: {clean_spec}"
+    if problem & DNFGoalProblem.NOT_FOUND_DEBUGSOURCE:
+        return f"No debugsource package match for argument: {clean_spec}"
+    if problem & DNFGoalProblem.NOT_INSTALLED:
+        return f"Packages for argument '{clean_spec}' available, but not installed."
+    if problem & DNFGoalProblem.NOT_INSTALLED_FOR_ARCHITECTURE:
+        return f"Packages for argument '{clean_spec}' available, but installed for a different architecture."
+    if problem & DNFGoalProblem.ONLY_SRC:
+        return f"Argument '{clean_spec}' matches only source packages."
+    if problem & DNFGoalProblem.EXCLUDED:
+        return f"Argument '{clean_spec}' matches only excluded packages."
+    if problem & DNFGoalProblem.EXCLUDED_VERSIONLOCK:
+        return f"Argument '{clean_spec}' matches only packages excluded by versionlock."
+    if problem & DNFGoalProblem.HINT_ICASE:
+        hint = clean_extra[0] if clean_extra else clean_spec
+        return f"Maybe you meant: {hint}"
+    if problem & DNFGoalProblem.HINT_ALTERNATIVES:
+        alts = ", ".join(clean_extra)
+        return f"Alternatives for '{clean_spec}': {alts}" if alts else clean_spec
+    if problem & DNFGoalProblem.INSTALLED_LOWEST_VERSION:
+        pkg = clean_extra[0] if clean_extra else clean_spec
+        return f'The lowest available version of the "{pkg}" package is already installed, cannot downgrade it.'
+    if problem & DNFGoalProblem.INSTALLED_IN_DIFFERENT_VERSION:
+        if action == DNFGoalAction.REINSTALL and clean_extra:
+            return (
+                f"Installed packages for argument '{clean_spec}' are not available in repositories "
+                f"in the same version, available versions: {', '.join(clean_extra)}, cannot reinstall."
+            )
+        return f"Packages for argument '{clean_spec}' installed and available, but in a different version."
+    if problem & DNFGoalProblem.NOT_AVAILABLE:
+        return f"Packages for argument '{clean_spec}' installed, but not available."
+    if problem & DNFGoalProblem.ALREADY_INSTALLED:
+        pkg = clean_extra[0] if clean_extra else clean_spec
+        if action == DNFGoalAction.REASON_CHANGE and clean_extra:
+            return f'Package "{clean_spec}" is already installed with reason "{clean_extra[0]}".'
+        return f'Package "{pkg}" is already installed.'
+    if problem & DNFGoalProblem.UNSUPPORTED_ACTION:
+        return f'{action_name} action for argument "{clean_spec}" is not supported.'
+    if problem & DNFGoalProblem.MULTIPLE_STREAMS:
+        return f"Unable to resolve argument '{clean_spec}': multiple non-enabled module streams matched."
+    if problem & DNFGoalProblem.MODULE_CANNOT_SWITH_STREAMS:
+        return f"The operation would result in switching module '{clean_spec}' stream."
+    if problem & DNFGoalProblem.OVERLIMIT_INSTALLONLY:
+        return (
+            f"Installonly package limit reached while resolving '{clean_spec}'."
+            if clean_spec
+            else "Installonly package limit reached."
+        )
+    if problem & DNFGoalProblem.MALFORMED:
+        return (
+            f"Malformed specification: {clean_spec}"
+            if clean_spec
+            else "Malformed request."
+        )
+    if problem & DNFGoalProblem.MERGE_ERROR:
+        return f"Transaction merge failed: {', '.join(clean_extra) or clean_spec}"
+    if problem & DNFGoalProblem.EXTRA:
+        return f"Unexpected extra element in transaction: {clean_spec}"
+    if solver_text:
+        return solver_text
+    if clean_spec:
+        return (
+            f"Transaction problem ({action_name}, code {problem}) for '{clean_spec}'."
+        )
+    return f"Transaction problem ({action_name}, code {problem})."
+
+
+def _parse_solver_problems(
+    raw_groups: Any,
+) -> tuple[tuple[DnfSolverProblemRule, ...], ...]:
+    if raw_groups is None:
+        return ()
+    groups_seq = _require_sequence(raw_groups, "solver_problems")
+    parsed_groups: list[tuple[DnfSolverProblemRule, ...]] = []
+    for raw_group in groups_seq:
+        rules_seq = _require_sequence(raw_group, "solver problem group")
+        parsed_rules: list[DnfSolverProblemRule] = []
+        for raw_rule in rules_seq:
+            pair = _require_sequence(raw_rule, "solver problem rule")
+            if (
+                len(pair) != 2
+                or isinstance(pair[0], bool)
+                or not isinstance(pair[0], int)
+            ):
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon returned invalid transaction problems",
+                    "A solver problem rule entry did not contain (rule_code, elements).",
+                )
+            rule_code = int(pair[0])
+            raw_elements = _require_sequence(pair[1], "solver rule elements")
+            elements = tuple(
+                sanitize_display_text(_as_text(item), max_length=256)
+                for item in raw_elements
+            )
+            parsed_rules.append(
+                DnfSolverProblemRule(
+                    rule=rule_code,
+                    elements=elements,
+                    message=_format_solver_rule(rule_code, elements),
+                )
+            )
+        if parsed_rules:
+            parsed_groups.append(tuple(parsed_rules))
+    return tuple(parsed_groups)
+
+
+def _parse_transaction_problems(raw_problems: Any) -> tuple[DnfTransactionProblem, ...]:
+    """Validate and decode ``org.rpm.dnf.v0.Goal.get_transaction_problems()``."""
+    entries = _require_sequence(raw_problems, "transaction problems")
+    parsed: list[DnfTransactionProblem] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise Dnf5DaemonCallError(
+                "DNF5 daemon returned invalid transaction problems",
+                "Goal.get_transaction_problems returned a non-mapping entry.",
+            )
+        unwrapped = {str(key): _unwrap_dbus_value(val) for key, val in entry.items()}
+        action = unwrapped.get("action")
+        problem = unwrapped.get("problem")
+        if (
+            isinstance(action, bool)
+            or not isinstance(action, int)
+            or isinstance(problem, bool)
+            or not isinstance(problem, int)
+        ):
+            raise Dnf5DaemonCallError(
+                "DNF5 daemon returned invalid transaction problems",
+                "A Goal.get_transaction_problems entry is missing integer 'action' or 'problem'.",
+            )
+        spec = sanitize_display_text(_as_text(unwrapped.get("spec")), max_length=512)
+        raw_extra = unwrapped.get("additional_data")
+        additional_data = (
+            tuple(
+                sanitize_display_text(_as_text(item), max_length=256)
+                for item in _require_sequence(raw_extra, "additional_data")
+            )
+            if raw_extra is not None
+            else ()
+        )
+        raw_settings = unwrapped.get("goal_job_settings")
+        to_repo_ids: tuple[str, ...] = ()
+        if isinstance(raw_settings, Mapping):
+            raw_repos = raw_settings.get("to_repo_ids")
+            if raw_repos is not None:
+                to_repo_ids = tuple(
+                    sanitize_display_text(_as_text(item), max_length=128)
+                    for item in _require_sequence(raw_repos, "to_repo_ids")
+                )
+        solver_problems = _parse_solver_problems(unwrapped.get("solver_problems"))
+        message = _format_goal_problem(
+            int(action),
+            int(problem),
+            spec=spec,
+            additional_data=additional_data,
+            to_repo_ids=to_repo_ids,
+            solver_problems=solver_problems,
+        )
+        parsed.append(
+            DnfTransactionProblem(
+                action=int(action),
+                problem=int(problem),
+                spec=spec,
+                additional_data=additional_data,
+                to_repo_ids=to_repo_ids,
+                solver_problems=solver_problems,
+                message=message,
+            )
+        )
+    return tuple(parsed)
+
+
+def _format_problem_summaries(
+    problems: Sequence[DnfTransactionProblem],
+) -> tuple[str, ...]:
+    """Extract clean ordered display messages from structured transaction problems."""
+    messages: list[str] = []
+    for item in problems:
+        text = item.message.strip()
+        if text:
+            messages.append(text)
+    return tuple(messages)

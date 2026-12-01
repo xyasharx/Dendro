@@ -186,6 +186,17 @@ def _fake_catalog() -> dict[str, object]:
                 ]
             }
         },
+        "https://pypi.org/pypi/jeepney/json": {
+            "releases": {
+                "0.9.1": [
+                    {
+                        "filename": "jeepney-0.9.1-py3-none-any.whl",
+                        "url": "https://files.pythonhosted.org/packages/xx/jeepney-0.9.1-py3-none-any.whl",
+                        "digests": {"sha256": SHA_B},
+                    }
+                ]
+            }
+        },
         "https://pypi.org/pypi/build/json": {
             "releases": {"1.7.0": [{"yanked": False}]}
         },
@@ -216,6 +227,7 @@ def test_resolve_latest_pins_enforces_abi_glibc_and_constraints() -> None:
     assert pins.pyqt6.version == "6.12.2"
     assert pins.pyqt6_qt6.version == "6.12.1"
     assert pins.pyqt6_sip.version == "13.13.2"
+    assert pins.jeepney.version == "0.9.1"
     assert pins.build_version == "1.7.0"
     assert pins.setuptools_version == "85.0.0"
     assert pins.wheel_version == "0.49.0"
@@ -243,11 +255,14 @@ def test_apply_updates_rewrites_copied_repo_cleanly(tmp_path: Path) -> None:
 
     assert changes
     appimage = (tmp_path / "build_appimage.sh").read_text(encoding="utf-8")
+    flatpak = (tmp_path / "io.github.xyasharx.Dendro.yml").read_text(encoding="utf-8")
     release_yml = (tmp_path / ".github" / "workflows" / "release.yml").read_text(
         encoding="utf-8"
     )
     assert "cpython-3.15.3%2B20261201" in appimage
     assert f"readonly PYTHON_SHA256='{SHA_A}'" in appimage
+    assert "jeepney-0.9.1-py3-none-any.whl" in appimage
+    assert "jeepney-0.9.1-py3-none-any.whl" in flatpak
     assert release_yml.count("python-version: '3.15.3'") == 2
     assert "'setuptools==85.0.0'" in release_yml
 
