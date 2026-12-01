@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -65,8 +66,8 @@ class SystemReleaseUpgradeDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Fedora System Release Upgrade"))
-        self.setMinimumSize(560, 480)
-        self.resize(640, 560)
+        self.setMinimumSize(560, 520)
+        self.resize(640, 600)
 
         self._current_release = current_release
         self._today_provider = today_provider or date.today
@@ -483,6 +484,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.target_list = QListWidget()
         self.target_list.setObjectName("SystemUpgradeTargetList")
         self.target_list.setAccessibleName(tr("Available Fedora upgrade targets"))
+        self.target_list.setMinimumHeight(100)
         self.target_list.currentRowChanged.connect(self._on_target_row_changed)
         page1_layout.addWidget(self.target_list, stretch=1)
 
@@ -628,7 +630,16 @@ class SystemReleaseUpgradeDialog(QDialog):
         page2_layout.addWidget(safety_card)
         page2_layout.addStretch(1)
 
-        self.pages.addWidget(page2)
+        page2_scroll = QScrollArea()
+        page2_scroll.setObjectName("SystemUpgradePageScroll")
+        page2_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        page2_scroll.setWidgetResizable(True)
+        page2_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if (viewport := page2_scroll.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
+        page2.setAutoFillBackground(False)
+        page2_scroll.setWidget(page2)
+        self.pages.addWidget(page2_scroll)
 
         # Footer wizard buttons
         btn_row = QHBoxLayout()

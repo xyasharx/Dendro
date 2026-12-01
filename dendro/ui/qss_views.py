@@ -261,7 +261,8 @@ QWidget#InspectorPinnedHeader {{
 
 QScrollArea#InspectorPanelScroll,
 QScrollArea#SearchFilterHelpScroll,
-QScrollArea#SettingsPageScroll {{
+QScrollArea#SettingsPageScroll,
+QScrollArea#SystemUpgradePageScroll {{
     background: transparent;
     border: none;
 }}

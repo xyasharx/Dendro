@@ -1140,7 +1140,7 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
         today_provider=lambda: date(2026, 11, 17),
     )
     qtbot.addWidget(eol_dlg)
-    eol_dlg.resize(560, 480)
+    eol_dlg.resize(560, 520)
     eol_dlg.show()
     for _ in range(4):
         qapp.processEvents()
@@ -1212,7 +1212,7 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
             today_provider=lambda: date(2026, 11, 17),
         )
         qtbot.addWidget(dlg)
-        dlg.resize(560, 480)
+        dlg.resize(560, 520)
         dlg.show()
         for _ in range(4):
             qapp.processEvents()
