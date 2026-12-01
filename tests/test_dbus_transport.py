@@ -417,6 +417,21 @@ def test_wire_errors_and_depth_bounds_map_cleanly(tmp_path: Path) -> None:
             nested_py = {"k": nested_py}
         _unwrap_dbus_value(nested_py)
 
+
+def test_wire_rapid_one_shot_calls_do_not_drop_pipelined_hello(tmp_path: Path) -> None:
+    """Rapid one-shot connections must not lose Hello pipelined behind SASL BEGIN."""
+    sock_path = tmp_path / "system.sock"
+    with FakeDBusDaemon(sock_path) as daemon:
+        daemon.register(GOAL_INTERFACE, "ping", lambda _m, _b: ("s", ("pong",)))
+        for _ in range(25):
+            assert call_system_bus_once(
+                "org.rpm.dnf.v0",
+                "/org/rpm/dnf/v0/session/1",
+                GOAL_INTERFACE,
+                "ping",
+                address=daemon.address,
+            ) == ("pong",)
+
     with pytest.raises(Dnf5DaemonUnavailable):
         JeepneyDbusTransport(address=f"unix:path={tmp_path / 'missing.sock'}")
 

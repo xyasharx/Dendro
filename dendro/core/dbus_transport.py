@@ -539,7 +539,7 @@ def call_system_bus_once(
         raise DbusTransportError(
             "unavailable",
             "System D-Bus communication failed",
-            f"{interface}.{method}: {exc}",
+            f"{interface}.{method}: {str(exc) or type(exc).__name__}",
         ) from exc
     except SizeLimitError as exc:
         raise DbusTransportError(
@@ -824,7 +824,7 @@ class SystemDbusTransport:
             raise DbusTransportError(
                 "unavailable",
                 "System D-Bus communication failed",
-                f"{interface}.{method}: {exc}",
+                f"{interface}.{method}: {str(exc) or type(exc).__name__}",
             ) from exc
         except SizeLimitError as exc:
             raise DbusTransportError(

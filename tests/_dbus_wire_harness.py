@@ -185,20 +185,24 @@ class FakeDBusDaemon:
             thread.start()
 
     def _perform_sasl(self, sock: socket.socket) -> bool:
+        """Read SASL negotiation lines up to ``BEGIN\\r\\n`` without over-reading.
+
+        ``jeepney`` immediately writes ``Hello()`` after ``BEGIN\\r\\n``; reading
+        one byte at a time stops on the exact ``\\n`` boundary so the first
+        D-Bus frame stays intact in the socket buffer for ``DBusConnection``.
+        """
         sock.settimeout(2.0)
         buf = bytearray()
-        # First byte from D-Bus client is NUL ('\x00').
         while True:
-            while b"\r\n" not in buf:
-                chunk = sock.recv(4096)
-                if not chunk:
+            while not buf.endswith(b"\r\n"):
+                byte = sock.recv(1)
+                if not byte:
                     return False
-                buf.extend(chunk)
-                if buf.startswith(b"\x00"):
-                    del buf[:1]
-            line_bytes, _, rest = bytes(buf).partition(b"\r\n")
-            buf = bytearray(rest)
-            line = line_bytes.decode("ascii", errors="replace")
+                if not buf and byte == b"\x00":
+                    continue
+                buf.extend(byte)
+            line = bytes(buf[:-2]).decode("ascii", errors="replace")
+            buf.clear()
             if line.startswith("AUTH EXTERNAL "):
                 guid = os.urandom(16).hex().encode("ascii")
                 sock.sendall(b"OK " + guid + b"\r\n")
