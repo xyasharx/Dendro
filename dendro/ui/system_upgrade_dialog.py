@@ -35,7 +35,7 @@ from dendro.core.fedora_releases import (
     evaluate_current_release_support,
     validate_target_releasever,
 )
-from dendro.core.i18n import tr, tr_plural
+from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 
@@ -165,7 +165,7 @@ class SystemReleaseUpgradeDialog(QDialog):
                 "Support ends in {count} day. Plan an upgrade soon to keep receiving security updates.",
                 "Support ends in {count} days. Plan an upgrade soon to keep receiving security updates.",
                 remaining,
-            )
+            ).format(count=format_number(remaining))
         elif status.state == "supported":
             remaining = max(1, status.days_remaining or 1)
             support_line = tr("OS Support End: {date}").format(date=status.support_end)
@@ -174,7 +174,7 @@ class SystemReleaseUpgradeDialog(QDialog):
                 "{count} day of support remaining.",
                 "{count} days of support remaining.",
                 remaining,
-            )
+            ).format(count=format_number(remaining))
         elif status.state == "rolling":
             support_line = tr("OS Support End: None")
             badge_text = tr("Rolling release")
@@ -391,9 +391,13 @@ class SystemReleaseUpgradeDialog(QDialog):
         title_row.addWidget(self.step_badge)
         root.addLayout(title_row)
 
-        current_card = QFrame()
-        current_card.setObjectName("StatsFrame")
-        current_layout = QVBoxLayout(current_card)
+        self.current_card = QFrame()
+        self.current_card.setObjectName("StatsFrame")
+        card_policy = self.current_card.sizePolicy()
+        card_policy.setHeightForWidth(True)
+        card_policy.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+        self.current_card.setSizePolicy(card_policy)
+        current_layout = QVBoxLayout(self.current_card)
         current_layout.setContentsMargins(14, 10, 14, 10)
         current_layout.setSpacing(6)
 
@@ -450,6 +454,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.current_support_detail_label.setProperty("supportTone", "info")
         self.current_support_detail_label.setWordWrap(True)
+        self.current_support_detail_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
         current_layout.addWidget(self.current_support_detail_label)
 
         self.discovery_status_label = QLabel()
@@ -457,7 +464,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.discovery_status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.discovery_status_label.setWordWrap(True)
         current_layout.addWidget(self.discovery_status_label)
-        root.addWidget(current_card)
+        root.addWidget(self.current_card)
 
         self.pages = QStackedWidget()
         root.addWidget(self.pages, stretch=1)

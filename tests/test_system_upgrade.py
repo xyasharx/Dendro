@@ -1109,7 +1109,7 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
     assert dlg.current_support_badge.property("supportTone") == "ok"
     assert "386 days" in dlg.current_support_detail_label.text()
 
-    # Ending soon (<= 30 days) transitions to warn badge.
+    # Ending soon (<= 30 days) transitions to warn badge (both singular & plural).
     soon_dlg = SystemReleaseUpgradeDialog(
         supported_os,
         today_provider=lambda: date(2027, 11, 20),
@@ -1118,6 +1118,14 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
     assert soon_dlg.current_support_badge.text() == "Ending soon"
     assert soon_dlg.current_support_badge.property("supportTone") == "warn"
     assert "18 days" in soon_dlg.current_support_detail_label.text()
+
+    one_day_dlg = SystemReleaseUpgradeDialog(
+        supported_os,
+        today_provider=lambda: date(2027, 12, 7),
+    )
+    qtbot.addWidget(one_day_dlg)
+    assert one_day_dlg.current_support_badge.text() == "Ending soon"
+    assert "1 day." in one_day_dlg.current_support_detail_label.text()
 
     # Past or at EOL renders clear 'End of life reached' error state on Step 1 & Step 2.
     eol_os = CurrentFedoraRelease(
@@ -1134,7 +1142,12 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
     qtbot.addWidget(eol_dlg)
     eol_dlg.resize(560, 480)
     eol_dlg.show()
-    qapp.processEvents()
+    for _ in range(4):
+        qapp.processEvents()
+        if (dlg_layout := eol_dlg.layout()) is not None:
+            dlg_layout.activate()
+        if (card_layout := eol_dlg.current_card.layout()) is not None:
+            card_layout.activate()
     assert "2025-12-15" in eol_dlg.current_support_label.text()
     assert eol_dlg.current_support_badge.text() == "End of life reached"
     assert eol_dlg.current_support_badge.property("supportTone") == "error"
@@ -1182,6 +1195,9 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
 def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
     qtbot, qapp
 ) -> None:
+    from dendro.ui.styles import get_theme_stylesheet
+
+    qapp.setStyleSheet(get_theme_stylesheet("dark"))
     eol_os = CurrentFedoraRelease(
         distro_id="fedora",
         version_id="41",
@@ -1198,7 +1214,12 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
         qtbot.addWidget(dlg)
         dlg.resize(560, 480)
         dlg.show()
-        qapp.processEvents()
+        for _ in range(4):
+            qapp.processEvents()
+            if (dlg_layout := dlg.layout()) is not None:
+                dlg_layout.activate()
+            if (card_layout := dlg.current_card.layout()) is not None:
+                card_layout.activate()
         assert "2025-12-15" in dlg.current_support_label.text()
         assert dlg.current_support_badge.text() != "End of life reached"
         assert (
