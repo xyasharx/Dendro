@@ -178,7 +178,7 @@ def _advisory_affected_packages(raw: Any) -> tuple[str, ...]:
     return tuple(affected)
 
 
-def _advisory_references(raw: Any) -> tuple[tuple[str, str], tuple[str, str]]:
+def _advisory_references(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Split advisory references into CVE ids and Bugzilla ids."""
     cves: list[str] = []
     bugzillas: list[str] = []

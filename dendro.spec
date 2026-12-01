@@ -102,11 +102,8 @@ done
 install -Dpm 0644 io.github.xyasharx.Dendro.svg \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
 
-# Message catalogs live outside the Python package so translators can rebuild
-# and install them without touching the wheel's installed module tree.
-install -d %{buildroot}%{_datadir}/dendro/locales
-install -pm 0644 data/locales/*.json \
-    %{buildroot}%{_datadir}/dendro/locales/
+# Translation catalogs ship inside the installed dendro package under
+# %%{python3_sitelib}/dendro/locales/ via %%pyproject_save_files.
 
 %check
 bash -n data/dendro.bash
@@ -160,7 +157,6 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/256x256/apps/io.github.xyasharx.Dendro.png
 %{_datadir}/icons/hicolor/512x512/apps/io.github.xyasharx.Dendro.png
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
-%{_datadir}/dendro/
 
 %changelog
 * Sat Nov 28 2026 Dendro maintainers <yashar@duck.com> - 2.22.0-1

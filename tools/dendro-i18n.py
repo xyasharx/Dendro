@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CATALOG_DIR = PROJECT_ROOT / "data" / "locales"
+CATALOG_DIR = PROJECT_ROOT / "dendro" / "locales"
 
 #: Call targets whose first positional argument is shown to the user.
 _TRANSLATED_CALLS = frozenset(
@@ -266,29 +266,34 @@ _TEXT_SEQUENCES = frozenset(
 def _table_display_strings(node: ast.AST) -> list[str]:
     """Return display text stored in a module-level label table."""
 
-    target = None
+    if not isinstance(node, ast.Assign | ast.AnnAssign):
+        return []
+    target: ast.AST | None = None
     if isinstance(node, ast.Assign) and len(node.targets) == 1:
         target = node.targets[0]
     elif isinstance(node, ast.AnnAssign):
         target = node.target
     if not isinstance(target, ast.Name):
         return []
+    value_node = node.value
+    if value_node is None:
+        return []
     if target.id in _TEXT_SEQUENCES:
-        if not isinstance(node.value, ast.Tuple | ast.List):
+        if not isinstance(value_node, ast.Tuple | ast.List):
             return []
         return [
             element.value
-            for element in node.value.elts
+            for element in value_node.elts
             if isinstance(element, ast.Constant)
             and isinstance(element.value, str)
             and _is_translatable(element.value)
         ]
     if target.id in _DISPLAY_DICT_TABLES:
-        if not isinstance(node.value, ast.Dict):
+        if not isinstance(value_node, ast.Dict):
             return []
         return [
             value.value
-            for value in node.value.values
+            for value in value_node.values
             if isinstance(value, ast.Constant)
             and isinstance(value.value, str)
             and _is_translatable(value.value)
@@ -296,10 +301,10 @@ def _table_display_strings(node: ast.AST) -> list[str]:
     if target.id not in _DISPLAY_TABLES:
         return []
     index = _DISPLAY_TABLES[target.id]
-    if not isinstance(node.value, ast.List | ast.Tuple):
+    if not isinstance(value_node, ast.List | ast.Tuple):
         return []
     found: list[str] = []
-    for row in node.value.elts:
+    for row in value_node.elts:
         if not isinstance(row, ast.Tuple) or len(row.elts) <= index:
             continue
         cell = row.elts[index]

@@ -10,12 +10,11 @@ Exclusively utilizes native FreeDesktop vector icons with zero font emoji glyphs
 
 from __future__ import annotations
 
-from typing import Any, Final
+from typing import Any, cast
 
 from PyQt6.QtCore import (
     QEvent,
     QPoint,
-    QRect,
     QSize,
     Qt,
     QTimer,
@@ -23,38 +22,14 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import (
-    QAction,
-    QColor,
-    QFont,
-    QFontMetrics,
-    QGuiApplication,
-    QIcon,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
-)
+from PyQt6.QtGui import QFont, QFontMetrics, QGuiApplication, QIcon, QResizeEvent
 from PyQt6.QtWidgets import (
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLayout,
-    QLayoutItem,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-    QMenu,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QStyle,
-    QStyleOptionTabWidgetFrame,
-    QTextBrowser,
-    QTextEdit,
-    QTreeWidget,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -72,7 +47,7 @@ from dendro.core.backend import (
     RemovalSafetyAssessment,
 )
 from dendro.core.host_environment import HostEnvironment
-from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.i18n import format_number, tr
 from dendro.core.rpmostree_status import RpmOstreeOriginKind
 from dendro.core.taxonomy import (
     category_label,
@@ -80,7 +55,6 @@ from dendro.core.taxonomy import (
     pillar_label,
     taxonomy_input_scope_label,
 )
-from dendro.core.worker_lifecycle import WeakBoundSlot
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
@@ -100,394 +74,23 @@ from dendro.ui.inspector_manifest import (
 from dendro.ui.inspector_renderers import (
     CHANGELOG_BUGZILLA_PATTERN,
     CHANGELOG_CVE_PATTERN,
-    changelog_error_html,
-    changelog_html,
-    placeholder_document_html,
-    scriptlets_error_html,
-    scriptlets_html,
 )
-from dendro.ui.segmented_tabs import SegmentedTabWidget
+from dendro.ui.inspector_tabs import _InspectorTabsMixin
+from dendro.ui.inspector_widgets import (
+    _INSTALLED_INSPECTION_STATES,
+    _CollapsibleSectionButton,
+    _disclosure_chevron_icon,
+    _InspectorTabWidget,
+    _PanelScrollArea,
+    _WrappingButtonRowLayout,
+    build_stats_card,
+    install_event_filter,
+)
 from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
 
-#: Message ids for the metadata card. Declared once so the extraction tool can
-#: see them; the card itself looks them up rather than repeating the literals
-#: in three separate grids.
-_STATS_CARD_MESSAGES: Final[tuple[str, ...]] = (
-    # Group headings
-    "Package",
-    "Installation",
-    "Update status",
-    # Field names
-    "Size",
-    "Architecture",
-    "License",
-    "Repository",
-    "Type",
-    "Installed",
-    "Status",
-)
 
-_CAPABILITY_SECTIONS: Final[tuple[tuple[str, str, str], ...]] = (
-    ("provides", "Provides", "whatrequires"),
-    ("requires", "Requires", "provides"),
-    ("requires_pre", "Pre-Requires", "provides"),
-    ("recommends", "Recommends", "provides"),
-    ("suggests", "Suggests", "provides"),
-    ("supplements", "Supplements", "provides"),
-    ("enhances", "Enhances", "provides"),
-    ("conflicts", "Conflicts", "provides"),
-    ("obsoletes", "Obsoletes", "provides"),
-)
-
-
-def _box_layout_min_height_for_width(layout: QVBoxLayout, width: int) -> int:
-    """Wrapped minimum height of a tab page without inflating stretch items."""
-    margins = layout.contentsMargins()
-    inner_w = max(1, width - margins.left() - margins.right())
-    spacing = max(0, layout.spacing())
-    total = margins.top() + margins.bottom()
-    visible = 0
-    for index in range(layout.count()):
-        item = layout.itemAt(index)
-        if item is None or item.isEmpty():
-            continue
-        if visible:
-            total += spacing
-        visible += 1
-        if layout.stretch(index) > 0:
-            total += item.minimumSize().height()
-        elif item.hasHeightForWidth():
-            total += item.heightForWidth(inner_w)
-        else:
-            total += item.sizeHint().height()
-    return total
-
-
-class _InspectorTabWidget(SegmentedTabWidget):
-    """Tab widget whose size hint tracks only the active tab page.
-
-    Scrollable views inside the tabs report ~192 px default ``sizeHint()``
-    heights, and ``QTabWidget`` normally reports the maximum floor across all
-    pages in its internal stack (so a tall Overview page would inflate the
-    Files tab past 700 px). Tracking only ``currentWidget()`` keeps compact
-    tabs un-scrolled when they fit while letting Overview scroll inside the
-    single outer ``_panel_scroll`` area.
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, fill_tabs=True)
-        self.currentChanged.connect(self._on_current_tab_changed)
-
-    def _on_current_tab_changed(self, _index: int) -> None:
-        self.updateGeometry()
-        parent = self.parentWidget()
-        if parent is not None:
-            layout = parent.layout()
-            if layout is not None:
-                layout.invalidate()
-            parent.updateGeometry()
-        self.sync_tab_bar_geometry()
-
-    def _pane_size_for_page(self, content_size: QSize) -> QSize:
-        opt = QStyleOptionTabWidgetFrame()
-        self.initStyleOption(opt)
-        styled = self.style().sizeFromContents(
-            QStyle.ContentsType.CT_TabWidget,
-            opt,
-            content_size,
-            self,
-        )
-        bar_hint = self.tabBar().sizeHint()
-        return QSize(
-            max(styled.width(), bar_hint.width()),
-            max(styled.height(), bar_hint.height() + content_size.height()),
-        )
-
-    def minimumSizeHint(self) -> QSize:
-        page = self.currentWidget()
-        if page is None:
-            return super().minimumSizeHint()
-        return self._pane_size_for_page(page.minimumSizeHint())
-
-    def sizeHint(self) -> QSize:
-        return self.minimumSizeHint()
-
-    def hasHeightForWidth(self) -> bool:
-        page = self.currentWidget()
-        layout = page.layout() if page is not None else None
-        return bool(isinstance(layout, QVBoxLayout) and layout.hasHeightForWidth())
-
-    def heightForWidth(self, width: int) -> int:
-        min_hint = self.minimumSizeHint().height()
-        page = self.currentWidget()
-        layout = page.layout() if page is not None else None
-        if not isinstance(layout, QVBoxLayout) or not layout.hasHeightForWidth():
-            return min_hint
-        page_w = max(1, width - 4)
-        page_h = _box_layout_min_height_for_width(layout, page_w)
-        return max(min_hint, self._pane_size_for_page(QSize(page_w, page_h)).height())
-
-
-class _WrappingButtonRowLayout(QLayout):
-    """Responsive button bar that stays single-row when wide and wraps when narrow.
-
-    At standard dock widths (>= 360 px), all buttons share one row using
-    configured proportional weights (2:1:1 for Queue, Copy, Homepage). When
-    docked into a narrow tile (< ~320 px) or a verbose locale, buttons wrap
-    onto a second row instead of pushing the pinned header horizontally past
-    the visible dock edge.
-    """
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        *,
-        h_spacing: int = 8,
-        v_spacing: int = 6,
-    ) -> None:
-        super().__init__(parent)
-        self._items: list[tuple[QLayoutItem, int]] = []
-        self._h_spacing = h_spacing
-        self._v_spacing = v_spacing
-
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append((item, 1))
-
-    def addWeightedWidget(self, widget: QWidget, weight: int = 1) -> None:
-        self.addChildWidget(widget)
-        from PyQt6.QtWidgets import QWidgetItem
-
-        self._items.append((QWidgetItem(widget), max(1, weight)))
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            return self._items[index][0]
-        return None
-
-    def takeAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            item, _weight = self._items.pop(index)
-            return item
-        return None
-
-    def expandingDirections(self) -> Qt.Orientation:
-        return Qt.Orientation(0)
-
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def heightForWidth(self, width: int) -> int:
-        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
-
-    def setGeometry(self, rect: QRect) -> None:
-        super().setGeometry(rect)
-        self._do_layout(rect, test_only=False)
-
-    def _visible_entries(self) -> list[tuple[QLayoutItem, int]]:
-        visible: list[tuple[QLayoutItem, int]] = []
-        for item, weight in self._items:
-            widget = item.widget()
-            if widget is not None:
-                if not widget.isHidden():
-                    visible.append((item, weight))
-            elif not item.isEmpty():
-                visible.append((item, weight))
-        return visible
-
-    def sizeHint(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
-        visible = self._visible_entries()
-        width = 0
-        height = 0
-        for index, (item, _weight) in enumerate(visible):
-            hint = item.sizeHint()
-            width += hint.width()
-            if index > 0:
-                width += self._h_spacing
-            height = max(height, hint.height())
-        return QSize(width + left + right, height + top + bottom)
-
-    def minimumSize(self) -> QSize:
-        left, top, right, bottom = self.getContentsMargins()
-        max_w = 0
-        max_h = 0
-        for item, _weight in self._visible_entries():
-            hint = item.sizeHint()
-            max_w = max(max_w, min(hint.width(), 160))
-            max_h = max(max_h, hint.height())
-        return QSize(max_w + left + right, max_h + top + bottom)
-
-    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
-        left, top, right, bottom = self.getContentsMargins()
-        effective = rect.adjusted(left, top, -right, -bottom)
-        avail_w = max(1, effective.width())
-
-        rows: list[list[tuple[QLayoutItem, int, int, int]]] = []
-        current_row: list[tuple[QLayoutItem, int, int, int]] = []
-        current_w = 0
-
-        for item, weight in self._visible_entries():
-            hint = item.sizeHint()
-            item_w = min(hint.width(), avail_w)
-            item_h = hint.height()
-            needed = item_w if not current_row else self._h_spacing + item_w
-            if current_row and current_w + needed > avail_w:
-                rows.append(current_row)
-                current_row = [(item, item_w, item_h, weight)]
-                current_w = item_w
-            else:
-                current_row.append((item, item_w, item_h, weight))
-                current_w += needed
-        if current_row:
-            rows.append(current_row)
-
-        y = effective.y()
-        for row_index, row in enumerate(rows):
-            if row_index > 0:
-                y += self._v_spacing
-            row_h = max(ih for _item, _iw, ih, _w in row)
-            used_w = sum(iw for _item, iw, _ih, _w in row) + self._h_spacing * max(
-                0, len(row) - 1
-            )
-            leftover = max(0, avail_w - used_w)
-            total_weight = sum(weight for _item, _iw, _ih, weight in row)
-            x = effective.x()
-            distributed = 0
-            for idx, (item, iw, _ih, weight) in enumerate(row):
-                if idx == len(row) - 1:
-                    extra = leftover - distributed
-                else:
-                    extra = (leftover * weight) // max(1, total_weight)
-                    distributed += extra
-                alloc_w = iw + extra
-                if not test_only:
-                    item.setGeometry(QRect(x, y, alloc_w, row_h))
-                x += alloc_w + self._h_spacing
-            y += row_h
-
-        return (y - effective.y()) + top + bottom
-
-
-def _disclosure_chevron_icon(color: QColor, *, expanded: bool, size: int = 14) -> QIcon:
-    """Paint a crisp HiDPI disclosure chevron matching the tree view strokes."""
-    scale = 2
-    side = max(12, int(size))
-    pixmap = QPixmap(side * scale, side * scale)
-    pixmap.setDevicePixelRatio(scale)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(color)
-    pen.setWidthF(1.7)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-
-    cx = side / 2.0
-    cy = side / 2.0
-    path = QPainterPath()
-    if expanded:
-        # Vertical accordion: up-chevron when expanded (collapse upward).
-        path.moveTo(cx - 3.8, cy + 1.9)
-        path.lineTo(cx, cy - 1.9)
-        path.lineTo(cx + 3.8, cy + 1.9)
-    else:
-        # Vertical accordion: down-chevron when collapsed (expand downward).
-        path.moveTo(cx - 3.8, cy - 1.9)
-        path.lineTo(cx, cy + 1.9)
-        path.lineTo(cx + 3.8, cy - 1.9)
-    painter.drawPath(path)
-    painter.end()
-    return QIcon(pixmap)
-
-
-class _CollapsibleSectionButton(QPushButton):
-    """Checkable section toggle with a muted right-aligned summary when collapsed."""
-
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
-        super().__init__(text, parent)
-        self._compact_summary: str = ""
-        self._preview_color: QColor = QColor("#888ea8")
-
-    def set_compact_summary(self, summary: str) -> None:
-        normalized = summary.strip()
-        if normalized != self._compact_summary:
-            self._compact_summary = normalized
-            self.update()
-
-    def set_preview_color(self, color: QColor) -> None:
-        if color != self._preview_color:
-            self._preview_color = QColor(color)
-            self.update()
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.click()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if self.isChecked() or not self._compact_summary:
-            return
-        fm = self.fontMetrics()
-        pad = 10
-        icon_gap = (self.iconSize().width() + 8) if not self.icon().isNull() else 0
-        title_width = fm.horizontalAdvance(self.text())
-        if self.layoutDirection() == Qt.LayoutDirection.RightToLeft:
-            left = pad
-            right = self.width() - (pad + icon_gap + title_width + 14)
-            align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        else:
-            left = pad + icon_gap + title_width + 14
-            right = self.width() - pad
-            align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        avail = right - left
-        if avail < 48:
-            return
-        elided = fm.elidedText(
-            self._compact_summary, Qt.TextElideMode.ElideRight, avail
-        )
-        painter = QPainter(self)
-        painter.setPen(self._preview_color)
-        painter.setFont(self.font())
-        painter.drawText(QRect(left, 0, avail, self.height()), align, elided)
-        painter.end()
-
-
-class _PanelScrollArea(QScrollArea):
-    """Single outer scroll area whose minimum height stays compact."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setSizeAdjustPolicy(QScrollArea.SizeAdjustPolicy.AdjustIgnored)
-
-    def minimumSizeHint(self) -> QSize:
-        hint = super().minimumSizeHint()
-        return QSize(min(180, hint.width()), min(16, hint.height()))
-
-
-_INSTALLED_INSPECTION_STATES: Final[frozenset[PackageState]] = frozenset(
-    {
-        PackageState.INSTALLED,
-        PackageState.QUEUED_REMOVE,
-        PackageState.QUEUED_UPGRADE,
-        PackageState.QUEUED_REINSTALL,
-        PackageState.QUEUED_DOWNGRADE,
-        PackageState.QUEUED_DISTRO_SYNC,
-    }
-)
-
-
-class PackageInspectorPanel(PackageManifestMixin, QWidget):
-    """
-    Side panel displaying package metadata, two-tier taxonomy paths,
-    native system removal safety analysis, file verification, and changelogs.
-    """
+class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
+    """Side panel displaying package metadata, taxonomy paths, and inspection tabs."""
 
     package_action_requested = pyqtSignal(object)
     reinstall_requested = pyqtSignal(object)
@@ -507,8 +110,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
     _QUERY_DEBOUNCE_MS = 140
     _COPY_FEEDBACK_MS = 1800
 
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(cast(Any, parent))
         self.setObjectName("InspectorPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._dock_compact_floor: bool = False
@@ -541,8 +144,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._copy_feedback_timer.timeout.connect(self._reset_copy_button)
 
         self._init_ui()
-        # One sweep gives every labelled child the size its object name calls
-        # for, so the sizes follow the user's font instead of the stylesheet.
         apply_labelled_fonts(self)
         self._refresh_stat_name_gutter()
         self._sync_metadata_toggle_ui()
@@ -573,54 +174,43 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         if self._current_package is not None:
             self._populate_package_overview(self._current_package)
 
-    # Mirrors the ``letter-spacing`` in the ``StatFieldName`` stylesheet rule.
-    # The two have to agree: this value is measured against the font, and a
-    # stylesheet change that is not reflected here clips the widest name.
     STAT_NAME_TRACKING_PX = 0.3
     _STAT_NAME_GUTTER_PADDING = 4
 
-    def eventFilter(self, watched, event) -> bool:
+    def eventFilter(self, a0: Any, a1: QEvent | None) -> bool:
         """Re-fit the manifest and keep header margins aligned with scroll viewport."""
-        event_type = event.type()
-        if watched is getattr(self, "_panel_scroll_viewport", None):
+        super_filter: Any = super()
+        if a1 is None:
+            return False
+        event_type = a1.type()
+        if a0 is getattr(self, "_panel_scroll_viewport", None):
             if event_type in (QEvent.Type.Resize, QEvent.Type.Show):
                 self._sync_header_scroll_alignment()
-            return super().eventFilter(watched, event)
-        if watched is getattr(self, "_panel_scroll_vbar", None):
+            return bool(super_filter.eventFilter(a0, a1))
+        if a0 is getattr(self, "_panel_scroll_vbar", None):
             if event_type in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Resize):
                 self._sync_header_scroll_alignment()
-            return super().eventFilter(watched, event)
+            return bool(super_filter.eventFilter(a0, a1))
         if event_type not in (QEvent.Type.Resize, QEvent.Type.Show):
-            return super().eventFilter(watched, event)
-        if watched is getattr(self, "_files_card", None):
+            return bool(super_filter.eventFilter(a0, a1))
+        if a0 is getattr(self, "_files_card", None):
             self._snap_manifest_rows()
             self._fit_files_columns()
-        elif watched is getattr(self, "_files_viewport", None):
-            # The column is sized to the viewport, and the viewport narrows by
-            # the vertical bar's width the moment the manifest starts to
-            # overflow. Without this the column keeps its old width and the
-            # strip beside the header reappears.
+        elif a0 is getattr(self, "_files_viewport", None):
             self._fit_files_columns()
-        return super().eventFilter(watched, event)
+        return bool(super_filter.eventFilter(a0, a1))
 
-    def changeEvent(self, event) -> None:
-        """Re-measure the name gutter and tab floor when font or style changes.
-
-        The gutter is a fixed width derived from font metrics, so a font change
-        leaves it stale: the names then either clip or drift away from their
-        values. Qt delivers this event to every widget when the font changes,
-        which is cheaper and more reliable than polling metrics on each paint.
-        """
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
-            if event.type() == QEvent.Type.FontChange:
+    def changeEvent(self, a0: QEvent | None) -> None:
+        """Re-measure the name gutter and tab floor when font or style changes."""
+        super().changeEvent(a0)
+        if a0 is not None and a0.type() in (
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+        ):
+            if a0.type() == QEvent.Type.FontChange:
                 self._sync_close_button_size()
                 if hasattr(self, "scriptlets_browser"):
                     self.scriptlets_browser.setFont(scaled_fixed_font())
-                # The manifest's two halves are separate views; the pinned one does
-                # not inherit a font from the path table, so it follows here. Row
-                # and header heights need no equivalent hook: both views are
-                # configured identically, so Qt derives the same geometry for both.
                 self._apply_manifest_font()
                 self._snap_manifest_rows()
             self._refresh_stat_name_gutter()
@@ -642,29 +232,12 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             label.setFixedWidth(self._stat_name_width)
 
     def _measure_stat_name_width(self) -> int:
-        """Width the fixed field-name gutter needs at the current font.
-
-        The names are a small overline step below body text, so their metrics
-        are measured with that font rather than the panel's; a stylesheet alone
-        would not tell us, because the size is applied per label.
-
-        ``letter-spacing`` from the ``StatFieldName`` rule has to be applied to
-        the font before measuring. ``QFontMetrics`` does not see stylesheet
-        styling, so measuring the bare font understates the advance by roughly
-        one tracking step per character. That is enough for the longest name
-        (``Architecture``) to come out flush: it measured 77 px against an 81 px
-        gutter, but needs 81 px once the 0.3 px tracking is included.
-        """
+        """Width the fixed field-name gutter needs at the current font."""
         font = scaled_font(OVERLINE_PT_DELTA, weight=QFont.Weight.DemiBold)
         font.setLetterSpacing(
             QFont.SpacingType.AbsoluteSpacing, self.STAT_NAME_TRACKING_PX
         )
         metrics = QFontMetrics(font)
-        # Measure the text that is actually painted. ``_stat_name_labels`` holds
-        # the English message ids, which are narrower than the translation in
-        # most locales (Russian "Архитектура" and German "Aktualisierungsstatus"
-        # both overflow an English-sized gutter), so ask the built labels first
-        # and fall back to the ids only before the card exists.
         painted = [
             label.text()
             for label in getattr(self, "_stat_names", {}).values()
@@ -682,18 +255,13 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             )
             widths.append(QFontMetrics(label_font).horizontalAdvance(text))
             widths.append(label.fontMetrics().horizontalAdvance(text))
-        # A couple of pixels of slack: the widest name must not sit flush against
-        # the value column, and metrics differ slightly between paint engines.
         return max(widths) + self._STAT_NAME_GUTTER_PADDING
 
-    def _init_ui(self):
+    def _init_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
-        # ---------------------------------------------------------------------
-        # 1. Pinned Header & Primary Action Toolbar (never scrolls off-screen)
-        # ---------------------------------------------------------------------
         self._pinned_header = QWidget(self)
         self._pinned_header.setObjectName("InspectorPinnedHeader")
         self._pinned_layout = QVBoxLayout(self._pinned_header)
@@ -778,9 +346,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
 
         outer_layout.addWidget(self._pinned_header)
 
-        # ---------------------------------------------------------------------
-        # 2. Single Scroll Container for Metadata & Tabs
-        # ---------------------------------------------------------------------
         self._panel_scroll = _PanelScrollArea(self)
         self._panel_scroll.setObjectName("InspectorPanelScroll")
         self._panel_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -792,18 +357,18 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
         self._panel_scroll_viewport = self._panel_scroll.viewport()
-        self._panel_scroll_viewport.setAutoFillBackground(False)
-        self._panel_scroll_viewport.installEventFilter(self)
+        if self._panel_scroll_viewport is not None:
+            self._panel_scroll_viewport.setAutoFillBackground(False)
+            install_event_filter(self._panel_scroll_viewport, self)
         self._panel_scroll_vbar = self._panel_scroll.verticalScrollBar()
-        self._panel_scroll_vbar.installEventFilter(self)
+        if self._panel_scroll_vbar is not None:
+            install_event_filter(self._panel_scroll_vbar, self)
 
         self._panel_body = QWidget()
         main_layout = QVBoxLayout(self._panel_body)
         main_layout.setContentsMargins(14, 0, 14, 6)
         main_layout.setSpacing(6)
 
-        # Collapsible upper metadata section (summary + key package stats) so
-        # users can reclaim vertical space for extensive tab content below.
         metadata_section_layout = QVBoxLayout()
         metadata_section_layout.setContentsMargins(0, 0, 0, 0)
         metadata_section_layout.setSpacing(4)
@@ -837,24 +402,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self.summary_label.setWordWrap(True)
         metadata_layout.addWidget(self.summary_label)
 
-        # ---------------------------------------------------------------------
-        # 3. Quick Stats
-        #
-        # Three labelled groups of field/value cells instead of one flat column
-        # of "Label: value" strings. Grouping, a small uppercase field name over
-        # a full-contrast value, and a rule between groups give the eye somewhere
-        # to land; none of it adds information that was not already shown.
-        #
-        # ``lbl_size`` and friends keep carrying the whole "Field: value" string,
-        # because callers and tests read them directly. ``_set_stat`` updates the
-        # attribute and the visible value label together so the two cannot drift.
-        # ---------------------------------------------------------------------
-        stats_frame = QFrame()
-        stats_frame.setObjectName("StatGridCard")
-        stats_outer = QVBoxLayout(stats_frame)
-        stats_outer.setContentsMargins(12, 6, 12, 6)
-        stats_outer.setSpacing(0)
-
         self.lbl_size = QLabel(tr("Size: -"), self)
         self.lbl_arch = QLabel(tr("Arch: -"), self)
         self.lbl_license = QLabel(tr("License: -"), self)
@@ -873,21 +420,11 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self.lbl_installed_on,
         ):
             stat_label.setTextFormat(Qt.TextFormat.PlainText)
-            # The attribute is the data holder; the card renders its own value
-            # label so the field name and the value can differ typographically.
             stat_label.setVisible(False)
 
-        # Visible value labels, keyed by the attribute that owns the same text.
         self._stat_values: dict[str, QLabel] = {}
         self._stat_names: dict[str, QLabel] = {}
         self._stat_chips: dict[str, QFrame] = {}
-        # One width for every name column keeps all values on a single left edge.
-        #
-        # Measure with the font the names actually paint in, including the
-        # stylesheet's tracking, and re-measure on font changes (see
-        # ``changeEvent``). Measuring the bare font left "Architecture" flush
-        # against its value because stylesheet letter-spacing is invisible to
-        # QFontMetrics.
         self._stat_name_labels = (
             "Size",
             "Architecture",
@@ -899,243 +436,73 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         )
         self._stat_name_width = self._measure_stat_name_width()
 
-        def field_cell(
-            attribute: str,
-            field_name: str,
-            grid: QGridLayout,
-            row: int,
-            *,
-            pill: bool = False,
-        ) -> None:
-            """One table row: a fixed-width field name, then its value."""
-            name = QLabel(tr(field_name))
-            # Remember the message id: ``retranslate`` rewrites every field name
-            # and has to re-measure the gutter from the translated text.
-            name.setProperty("fieldName", field_name)
-            name.setObjectName("StatFieldName")
-            name.setAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            # The name column is a fixed gutter. Without a fixed width the label
-            # itself would grow to fill a sparse group's column.
-            name.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            name.setFixedWidth(self._stat_name_width)
-            grid.addWidget(name, row, 0)
-            self._stat_names[attribute] = name
-
-            value = QLabel("-")
-            value.setObjectName("StatFieldValue")
-            value.setTextFormat(Qt.TextFormat.PlainText)
-            # Nothing is known yet, so the placeholder is shown in the muted
-            # weight rather than looking like a real, emphatic value.
-            value.setProperty("muted", True)
-            value.setWordWrap(True)
-            value.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            )
-            self._stat_values[attribute] = value
-
-            if pill:
-                # A status reads as a chip that hugs its own text: the chip is a
-                # framed box and the text sits inside it as a separate label.
-                # The chip's padding is layout margins rather than stylesheet
-                # padding, because a stylesheet's padding does not feed a
-                # QLabel's size hint -- the label then measures one line, paints
-                # its text inside padding it never reserved, and wraps the text
-                # to two lines that the box clips.
-                value.setWordWrap(False)
-                value.setAlignment(
-                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-                )
-                chip = QFrame()
-                chip.setObjectName("StatStatusChip")
-                chip_row = QHBoxLayout(chip)
-                chip_row.setContentsMargins(10, 3, 10, 3)
-                chip_row.setSpacing(0)
-                chip_row.addWidget(value)
-                chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-                # The holder row keeps the chip at the column's left edge instead
-                # of letting a Maximum-policy widget float to the centre.
-                holder = QWidget()
-                holder_row = QHBoxLayout(holder)
-                holder_row.setContentsMargins(0, 0, 0, 0)
-                holder_row.setSpacing(0)
-                holder_row.addWidget(chip)
-                holder_row.addStretch(1)
-                grid.addWidget(holder, row, 1)
-                self._stat_chips[attribute] = chip
-                return
-            grid.addWidget(value, row, 1)
-
-        def field_group(
-            title: str, fields: list[tuple[str, str]], *, pill_first: bool = False
-        ) -> QVBoxLayout:
-            group = QVBoxLayout()
-            group.setContentsMargins(0, 0, 0, 0)
-            group.setSpacing(2)
-
-            heading = QLabel(tr(title))
-            heading.setProperty("fieldName", title)
-            heading.setObjectName("StatGroupTitle")
-            group.addWidget(heading)
-
-            grid = QGridLayout()
-            grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(12)
-            grid.setVerticalSpacing(3)
-            # The names hold a fixed gutter; the values take the remaining width,
-            # so every value in the card starts on the same vertical line.
-            grid.setColumnStretch(0, 0)
-            grid.setColumnStretch(1, 1)
-            grid.setColumnMinimumWidth(0, self._stat_name_width)
-            for row, (attribute, field_name) in enumerate(fields):
-                field_cell(
-                    attribute,
-                    field_name,
-                    grid,
-                    row,
-                    pill=pill_first and row == 0,
-                )
-            group.addLayout(grid)
-            return group
-
-        def add_group(group: QVBoxLayout) -> QWidget:
-            container = QWidget()
-            container.setLayout(group)
-            stats_outer.addWidget(container)
-            return container
-
-        def add_separator() -> None:
-            rule = QFrame()
-            rule.setObjectName("StatSeparator")
-            rule.setFixedHeight(1)
-            stats_outer.addSpacing(5)
-            stats_outer.addWidget(rule)
-            stats_outer.addSpacing(5)
-
-        add_group(
-            field_group(
-                "Package",
-                [
-                    ("lbl_size", "Size"),
-                    ("lbl_arch", "Architecture"),
-                    ("lbl_license", "License"),
-                    ("lbl_repo", "Repository"),
-                ],
-            )
+        stats_frame = build_stats_card(
+            self._stat_names,
+            self._stat_values,
+            self._stat_chips,
+            self._stat_name_width,
         )
-        add_separator()
-        add_group(
-            field_group(
-                "Installation",
-                [
-                    ("lbl_install_type", "Type"),
-                    ("lbl_installed_on", "Installed"),
-                ],
-            )
-        )
-        add_separator()
-        add_group(
-            field_group(
-                "Update status",
-                [("lbl_upgrade_status", "Status")],
-                pill_first=True,
-            )
-        )
-
         self._stats_card = stats_frame
-        # The labels now hold translated text, which is wider than the English
-        # ids the gutter was first measured from; re-measure before showing.
         self._stat_name_width = self._measure_stat_name_width()
         for name_label in self._stat_names.values():
             name_label.setFixedWidth(self._stat_name_width)
         metadata_layout.addWidget(stats_frame)
         self._metadata_content.setVisible(self._metadata_expanded)
 
-        # ---------------------------------------------------------------------
-        # 4. Detail Tabs
-        # ---------------------------------------------------------------------
         self.tabs = _InspectorTabWidget()
         self.tabs.setObjectName("InspectorTabs")
         self.tabs.setAccessibleName(tr("Package inspector sections"))
-        # Tab titles are kept as message ids so a language change can retitle
-        # them without rebuilding the tab pages.
         self._tab_titles: list[str] = []
-        # The inspector is a narrow dock by design. Keep every tab label
-        # readable at the minimum panel width instead of hiding tabs behind
-        # scrolling arrows that appear at ~500px of label text.
         self.tabs.setUsesScrollButtons(False)
         self.tabs.setDocumentMode(True)
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.tabBar().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
-        self.tabs.tabBar().setExpanding(False)
-        # The stylesheet paints the tabs in a semibold weight, but Qt measures
-        # a tab label with the bar's own QFont. When the two weights differ,
-        # Qt reserves regular-width space for text it then draws 45px wider
-        # across the row, and every label elides to a stub. Give the bar the
-        # same weight the stylesheet paints with so measurement matches paint.
+        tab_bar = self.tabs.tabBar()
+        if tab_bar is not None:
+            tab_bar.setDrawBase(False)
+            tab_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+            tab_bar.setExpanding(False)
         self._apply_tab_font()
 
-        # Tab 1: Overview & Insights
         self.tab_overview = QWidget()
         self._init_overview_tab()
         self._tab_titles.append("Overview")
         self.tabs.addTab(self.tab_overview, tr("Overview"))
 
-        # Tab 2: RPM Capabilities (Provides, Requires, Weak Deps, Conflicts)
         self.tab_capabilities = QWidget()
         self._init_capabilities_tab()
         self._tab_titles.append("Capabilities")
         self.tabs.addTab(self.tab_capabilities, tr("Capabilities"))
 
-        # Tab 3: Files Manifest & Verification
         self.tab_files = QWidget()
         self._init_files_tab()
         self._tab_titles.append("Files")
         self.tabs.addTab(self.tab_files, tr("Files"))
 
-        # Tab 3: Reverse Dependents
         self.tab_reverse = QWidget()
         self._init_reverse_tab()
         self._tab_titles.append("Required By")
         self.tabs.addTab(self.tab_reverse, tr("Required By"))
 
-        # Tab 4: Native RPM Changelog & CVEs
         self.tab_changelog = QWidget()
         self._init_changelog_tab()
         self._tab_titles.append("Changelog")
         self.tabs.addTab(self.tab_changelog, tr("Changelog"))
 
-        # Tab 5: Maintainer Scriptlets & Triggers (%pre, %post)
         self.tab_scriptlets = QWidget()
         self._init_scriptlets_tab()
         self._tab_titles.append("Scripts")
         self.tabs.addTab(self.tab_scriptlets, tr("Scripts"))
 
-        # The five labels must stay whole, but their pixel width is a property
-        # of the desktop font: at 11pt on Fedora's default font the row is wider
-        # than the old fixed 360px dock minimum, so Qt elided every label to a
-        # stub ("Overv...", "Fi...", "Require...").
-        # Ask the bar how wide it needs to be and make that the dock's floor.
         self._sync_tab_bar_minimum_width()
         main_layout.addWidget(self.tabs, stretch=1)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self._panel_scroll.setWidget(self._panel_body)
-        # QScrollArea::setWidget calls setAutoFillBackground(true) internally,
-        # which would otherwise paint QPalette::Window behind transparent cards.
         self._panel_body.setAutoFillBackground(False)
         outer_layout.addWidget(self._panel_scroll, stretch=1)
-        # Re-apply once the tabs sit inside their parent hierarchy so
-        # stylesheet polishing during layout attachment cannot drop the bar's
-        # DemiBold measurement weight before sizing runs.
         self._apply_tab_font()
         self._sync_tab_bar_minimum_width()
 
-        # Start on the empty states: nothing is selected yet, so no content
-        # surface has anything to show. The two text surfaces would otherwise
-        # present a completely blank card on first launch.
         self._sync_empty_states()
         self._show_text_empty_states()
 
@@ -1165,10 +532,13 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             content.setVisible(expanded)
             content.updateGeometry()
         self._sync_metadata_toggle_ui()
-        if hasattr(self, "_panel_body") and self._panel_body.layout() is not None:
-            self._panel_body.layout().invalidate()
-            self._panel_body.layout().activate()
-            self._panel_body.updateGeometry()
+        body = getattr(self, "_panel_body", None)
+        if body is not None:
+            body_layout = body.layout()
+            if body_layout is not None:
+                body_layout.invalidate()
+                body_layout.activate()
+            body.updateGeometry()
         if hasattr(self, "tabs"):
             self.tabs.updateGeometry()
         if hasattr(self, "files_model"):
@@ -1225,13 +595,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         btn.setAccessibleDescription(action_hint)
 
     def set_dock_compact_floor(self, enabled: bool) -> None:
-        """Allow narrow split-pane tiling without shrinking readable tab bodies.
-
-        When hosted in MainWindow's splitter, the panel can narrow down to
-        240 px (wrapping the pinned header actions cleanly while allowing
-        ``_panel_scroll`` to scroll wide tab strips horizontally). Standalone
-        instantiations keep ``minimumWidth() == preferred_dock_width()``.
-        """
+        """Allow narrow split-pane tiling without shrinking readable tab bodies."""
         self._dock_compact_floor = bool(enabled)
         self._apply_tab_font()
         self._sync_tab_bar_minimum_width()
@@ -1239,24 +603,33 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
     def _body_min_width(self) -> int:
         """Minimum width needed inside ``_panel_body`` for readable tabs."""
         bar = self.tabs.tabBar()
-        margins = self._panel_body.layout().contentsMargins()
-        return max(
-            360,
-            bar.sizeHint().width() + margins.left() + margins.right() + 8,
-        )
+        bar_w = bar.sizeHint().width() if bar is not None else 0
+        body_layout = self._panel_body.layout()
+        if body_layout is not None:
+            margins = body_layout.contentsMargins()
+            margin_w = margins.left() + margins.right()
+        else:
+            margin_w = 0
+        return max(360, bar_w + margin_w + 8)
 
     def _scroll_vbar_extent(self) -> int:
         vbar = self._panel_scroll.verticalScrollBar()
-        vbar_extent = max(
-            vbar.sizeHint().width(),
-            vbar.width() if vbar.isVisible() else 0,
-            self._panel_scroll.style().pixelMetric(
+        style = self._panel_scroll.style()
+        pm_extent = (
+            style.pixelMetric(
                 QStyle.PixelMetric.PM_ScrollBarExtent,
                 None,
                 self._panel_scroll,
-            ),
+            )
+            if style is not None
+            else 0
         )
-        return max(0, vbar_extent)
+        vbar_w = (
+            max(vbar.sizeHint().width(), vbar.width() if vbar.isVisible() else 0)
+            if vbar is not None
+            else 0
+        )
+        return max(0, max(vbar_w, pm_extent))
 
     def _chrome_width_overhead(self) -> int:
         margins = self.contentsMargins()
@@ -1271,8 +644,12 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         )
 
     def _reset_outer_scroll(self) -> None:
-        self._panel_scroll.verticalScrollBar().setValue(0)
-        self._panel_scroll.horizontalScrollBar().setValue(0)
+        vbar = self._panel_scroll.verticalScrollBar()
+        hbar = self._panel_scroll.horizontalScrollBar()
+        if vbar is not None:
+            vbar.setValue(0)
+        if hbar is not None:
+            hbar.setValue(0)
 
     def _apply_tab_font(self) -> None:
         """Keep the tab bar's measurement weight synced with the panel font."""
@@ -1282,18 +659,12 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         else:
             tab_font.setPointSizeF(max(tab_font.pointSizeF(), 9.0))
         tab_font.setWeight(QFont.Weight.DemiBold)
-        self.tabs.tabBar().setFont(tab_font)
+        bar = self.tabs.tabBar()
+        if bar is not None:
+            bar.setFont(tab_font)
 
     def _sync_header_scroll_alignment(self) -> None:
-        """Align ``_pinned_header`` horizontal edges with ``_panel_scroll``'s viewport.
-
-        ``_pinned_header`` sits above ``_panel_scroll`` so its buttons remain
-        pinned while scrolling. Whenever ``_panel_scroll`` displays a vertical
-        scrollbar, its viewport narrows by that bar's width, shifting the right
-        (or left in RTL) edges of ``metadata_toggle_btn``, ``_stats_card``, and
-        ``InspectorTabs`` inward. Mirroring the viewport's horizontal inset in
-        ``_pinned_layout`` keeps all three inspector sections flush.
-        """
+        """Align ``_pinned_header`` horizontal edges with ``_panel_scroll``'s viewport."""
         pinned_layout = getattr(self, "_pinned_layout", None)
         scroll = getattr(self, "_panel_scroll", None)
         if pinned_layout is None or scroll is None:
@@ -1302,7 +673,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         scroll_w = scroll.width()
         left_inset = 0
         right_inset = 0
-        if scroll_w > 0 and vp.width() > 0:
+        if scroll_w > 0 and vp is not None and vp.width() > 0:
             vp_x = vp.mapTo(scroll, QPoint(0, 0)).x()
             left_inset = max(0, vp_x)
             right_inset = max(0, scroll_w - (vp_x + vp.width()))
@@ -1315,14 +686,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self._pinned_header.updateGeometry()
 
     def _sync_tab_bar_minimum_width(self) -> None:
-        """Keep ``_panel_body`` wide enough for all five tab labels.
-
-        The bar's own ``sizeHint()`` accounts for the stylesheet's font weight,
-        tab padding, and per-tab margin, and tracks desktop font scaling.
-        ``_panel_body`` enforces that readable floor so tabs never elide, while
-        in dock mode ``PackageInspectorPanel`` itself can shrink to 240 px and
-        keep its pinned header + action controls completely on screen.
-        """
+        """Keep ``_panel_body`` wide enough for all five tab labels."""
         body_min_w = self._body_min_width()
         self._panel_body.setMinimumWidth(body_min_w)
         if self._dock_compact_floor:
@@ -1333,181 +697,15 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             )
         self.tabs.sync_tab_bar_geometry(relayout=True)
 
-    def _init_overview_tab(self):
-        layout = QVBoxLayout(self.tab_overview)
-        layout.setContentsMargins(0, 4, 0, 2)
-        layout.setSpacing(8)
-
-        # Native Taxonomy & System Safety Card
-        self.safety_card = QFrame()
-        self.safety_card.setObjectName("AICard")
-        # The card contains three wrapped labels. Without an explicit
-        # height-for-width policy Qt lays them out at their single-line minimum
-        # and clips the provenance, risk and rationale text mid-line.
-        card_policy = self.safety_card.sizePolicy()
-        card_policy.setHeightForWidth(True)
-        card_policy.setVerticalPolicy(QSizePolicy.Policy.Minimum)
-        self.safety_card.setSizePolicy(card_policy)
-        card_layout = QVBoxLayout(self.safety_card)
-        card_layout.setContentsMargins(14, 12, 14, 12)
-        card_layout.setSpacing(6)
-
-        # Section title, matching the Description card so the page reads as a
-        # series of sections rather than a stack of unrelated boxes.
-        self.classification_title_label = QLabel(tr("Classification"))
-        self.classification_title_label.setProperty("messageId", "Classification")
-        self.classification_title_label.setObjectName("InspectorSectionTitle")
-        card_layout.addWidget(self.classification_title_label)
-
-        # Hierarchy Path (Pillar -> Subcategory)
-        header_row = QHBoxLayout()
-        self.taxonomy_badge = QLabel(tr("Category: Unknown"))
-        self.taxonomy_badge.setProperty("messageId", "Category: Unknown")
-        self.taxonomy_badge.setObjectName("AICategoryBadge")
-        self.taxonomy_badge.setTextFormat(Qt.TextFormat.PlainText)
-        self.taxonomy_badge.setWordWrap(True)
-
-        header_row.addWidget(self.taxonomy_badge, stretch=1)
-        card_layout.addLayout(header_row)
-
-        self.provenance_label = QLabel(tr("Evidence: Unknown"))
-        self.provenance_label.setProperty("messageId", "Evidence: Unknown")
-        self.provenance_label.setObjectName("AIProvenanceLabel")
-        self.provenance_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.provenance_label.setWordWrap(True)
-        card_layout.addWidget(self.provenance_label)
-
-        # Removal Safety Status Indicator
-        self.safety_status_badge = QLabel(tr("Removal Risk: Assessment Pending"))
-        self.safety_status_badge.setProperty(
-            "messageId", "Removal Risk: Assessment Pending"
-        )
-        self.safety_status_badge.setTextFormat(Qt.TextFormat.PlainText)
-        self.safety_status_badge.setWordWrap(True)
-        style_text(
-            self.safety_status_badge,
-            delta=DETAIL_PT_DELTA,
-            bold=True,
-            padding="2px 0px",
-        )
-        card_layout.addWidget(self.safety_status_badge)
-
-        # A thin divider separates the assessment from its justification.
-        divider = QFrame()
-        divider.setObjectName("InspectorCardDivider")
-        divider.setFixedHeight(1)
-        card_layout.addWidget(divider)
-
-        self.rationale_title_label = QLabel(tr("Why this classification"))
-        self.rationale_title_label.setProperty("messageId", "Why this classification")
-        self.rationale_title_label.setObjectName("InspectorBasisLabel")
-        card_layout.addWidget(self.rationale_title_label)
-
-        self.rationale_label = QLabel(tr("Classification rationale will appear here."))
-        self.rationale_label.setProperty(
-            "messageId", "Classification rationale will appear here."
-        )
-        self.rationale_label.setObjectName("AIRationaleLabel")
-        self.rationale_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.rationale_label.setWordWrap(True)
-        card_layout.addWidget(self.rationale_label)
-
-        layout.addWidget(self.safety_card)
-
-        # ---------------------------------------------------------------------
-        # Description card
-        # ---------------------------------------------------------------------
-        # The description used to be the only widget with stretch, so it grew
-        # into a large empty box on every package whose text was shorter than
-        # the page. It now sizes to its own content inside a card and the page
-        # keeps the slack at the end, where empty space reads as breathing room
-        # rather than as a hole in the middle of the panel.
-        self.description_card = QFrame()
-        self.description_card.setObjectName("InspectorSectionCard")
-        description_layout = QVBoxLayout(self.description_card)
-        description_layout.setContentsMargins(14, 12, 14, 12)
-        description_layout.setSpacing(6)
-
-        self.description_title_label = QLabel(tr("Description"))
-        self.description_title_label.setProperty("messageId", "Description")
-        self.description_title_label.setObjectName("InspectorSectionTitle")
-        description_layout.addWidget(self.description_title_label)
-
-        self.desc_text = QTextEdit()
-        self.desc_text.setObjectName("InspectorDescText")
-        self.desc_text.setReadOnly(True)
-        self.desc_text.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
-        self.desc_text.setFrameShape(QFrame.Shape.NoFrame)
-        self.desc_text.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.desc_text.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.desc_text.document().setDocumentMargin(0)
-        # Follow the text height up to a comfortable ceiling; a long
-        # description then scrolls inside its card instead of pushing the
-        # packager footer off the page.
-        self.desc_text.document().documentLayout().documentSizeChanged.connect(
-            self._sync_description_height
-        )
-        description_layout.addWidget(self.desc_text)
-        # Let the card absorb the panel's spare height instead of leaving an
-        # unbounded gap below the content: the text stays top-aligned and the
-        # card surface carries the rest, which reads as a section rather than
-        # as empty space.
-        description_layout.addStretch(1)
-        # Nothing is selected yet, so there is no description to show.
-        self.description_card.setVisible(False)
-        layout.addWidget(self.description_card)
-
-        # ---------------------------------------------------------------------
-        # Footer: packager and build provenance
-        # ---------------------------------------------------------------------
-        self.packager_label = QLabel(tr("Packager: -"))
-        self.packager_label.setProperty("messageId", "Packager: -")
-        self.packager_label.setObjectName("InspectorPackagerLabel")
-        self.packager_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.packager_label.setWordWrap(True)
-        layout.addWidget(self.packager_label)
-        layout.addStretch(1)
-
-    def _sync_description_height(self, *args) -> None:
-        """Grow the description box to its text, up to a sensible ceiling.
-
-        A ``QTextEdit`` has no height-for-width of its own, so it is given an
-        explicit height from the measured document instead. Without this it
-        either collapses or claims the whole page.
-        """
-        document = self.desc_text.document()
-        # ``document.size()`` is the laid-out text; the extra pixels are the
-        # caret and the last line's descenders, so the final line is not clipped.
-        text_height = int(document.size().height()) + 6
-        ceiling = self._description_max_height()
-        self.desc_text.setFixedHeight(max(30, min(text_height, ceiling)))
-
-    def _description_max_height(self) -> int:
-        """Roughly a third of the dock, so long text scrolls rather than dominates."""
-        height = self.height() if self.height() > 0 else 720
-        return max(120, int(height * 0.34))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
         if hasattr(self, "desc_text"):
             self._sync_description_height()
         if hasattr(self, "_panel_scroll"):
             self._sync_header_scroll_alignment()
 
     def retranslate(self) -> None:
-        """Repaint the panel in the newly active language.
-
-        The panel is built once and then fed by selection events, so a language
-        change has to walk the static chrome explicitly. Fields that are
-        rewritten by ``_set_stat``/``clear`` pick the new language up on their
-        next render, which is why only the labels created in ``__init__`` and the
-        tab titles are revisited here. Field-name gutters are re-measured because
-        a translation such as "Architektur" is wider than "Architecture" is tall
-        in the original layout, and the fixed gutter would otherwise clip it.
-        """
-
+        """Repaint the panel in the newly active language."""
         for label in (
             self.classification_title_label,
             self.rationale_title_label,
@@ -1538,9 +736,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             if message:
                 label.setText(tr(message))
 
-        # Group headings are the ``StatGroupTitle`` labels; they carry the same
-        # property, so collect them from the stats card rather than tracking
-        # them individually during construction.
         for heading in self._stats_card.findChildren(QLabel, "StatGroupTitle"):
             message = heading.property("fieldName")
             if message:
@@ -1641,7 +836,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._sync_metadata_toggle_ui()
         self._sync_header_scroll_alignment()
 
-    def clear(self):
+    def clear(self) -> None:
         """Resets the inspector panel to its default empty state."""
         self._query_debounce_timer.stop()
         self._reset_copy_button()
@@ -1738,302 +933,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             icon_side = max(14, side - 10)
             history_btn.setIconSize(QSize(icon_side, icon_side))
 
-    def _init_capabilities_tab(self):
-        layout = QVBoxLayout(self.tab_capabilities)
-        layout.setContentsMargins(0, 4, 0, 2)
-        layout.setSpacing(8)
-
-        self.capabilities_status_label = QLabel(
-            tr("Provides, requires & weak dependencies")
-        )
-        self.capabilities_status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.capabilities_status_label.setWordWrap(True)
-        layout.addWidget(self.capabilities_status_label)
-
-        self.capabilities_search_input = QLineEdit()
-        self.capabilities_search_input.setObjectName("InspectorCapabilityFilterInput")
-        self.capabilities_search_input.setAccessibleName(tr("Filter capabilities"))
-        self.capabilities_search_input.setPlaceholderText(
-            tr("Filter capabilities (libssl, python3, /usr/bin/...)")
-        )
-        self.capabilities_search_input.setClearButtonEnabled(True)
-        self.capabilities_search_input.setEnabled(False)
-        self.capabilities_search_input.textChanged.connect(
-            self._filter_capabilities_tree
-        )
-        layout.addWidget(self.capabilities_search_input)
-
-        self.capabilities_tree = QTreeWidget()
-        self.capabilities_tree.setObjectName("InspectorCapabilitiesTree")
-        self.capabilities_tree.setAccessibleName(tr("RPM capabilities"))
-        self.capabilities_tree.setHeaderHidden(True)
-        self.capabilities_tree.setUniformRowHeights(True)
-        self.capabilities_tree.setRootIsDecorated(True)
-        self.capabilities_tree.setIndentation(18)
-        self.capabilities_tree.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu
-        )
-        self.capabilities_tree.itemActivated.connect(self._on_capability_item_activated)
-        self.capabilities_tree.customContextMenuRequested.connect(
-            self._on_capabilities_context_menu
-        )
-
-        caps_container = QWidget()
-        caps_stack = QVBoxLayout(caps_container)
-        caps_stack.setContentsMargins(0, 0, 0, 0)
-        caps_stack.setSpacing(0)
-        caps_stack.addWidget(self.capabilities_tree, stretch=1)
-
-        self.capabilities_empty_label = QLabel(
-            tr("Select a package to inspect capabilities.")
-        )
-        self.capabilities_empty_label.setProperty(
-            "messageId", "Select a package to inspect capabilities."
-        )
-        self.capabilities_empty_label.setObjectName("InspectorEmptyState")
-        self.capabilities_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.capabilities_empty_label.setWordWrap(True)
-        caps_stack.addWidget(self.capabilities_empty_label, stretch=1)
-
-        layout.addWidget(caps_container, stretch=1)
-
-    @staticmethod
-    def _capability_filter_target(entry: str) -> str:
-        """Extract the capability token before any version comparator."""
-        clean = (entry or "").strip()
-        if not clean:
-            return ""
-        for sep in (" >= ", " <= ", " == ", " = ", " > ", " < "):
-            if sep in clean:
-                return clean.split(sep, 1)[0].strip()
-        return clean
-
-    def _populate_capabilities_tree(self, caps: PackageCapabilities) -> None:
-        self.capabilities_tree.clear()
-        total_entries = 0
-        for attr_name, label, default_filter_key in _CAPABILITY_SECTIONS:
-            entries = getattr(caps, attr_name, ()) or ()
-            if not entries:
-                continue
-            section_title = tr(label)
-            group_item = QTreeWidgetItem(
-                [f"{section_title} ({format_number(len(entries))})"]
-            )
-            group_font = group_item.font(0)
-            group_font.setWeight(QFont.Weight.DemiBold)
-            group_item.setFont(0, group_font)
-            group_item.setFlags(group_item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-            for entry in entries:
-                child = QTreeWidgetItem([entry])
-                child.setFont(0, scaled_fixed_font())
-                child.setToolTip(0, entry)
-                child.setData(
-                    0,
-                    Qt.ItemDataRole.UserRole,
-                    (entry, default_filter_key),
-                )
-                group_item.addChild(child)
-                total_entries += 1
-            self.capabilities_tree.addTopLevelItem(group_item)
-            group_item.setExpanded(attr_name in ("provides", "requires"))
-
-        if total_entries > 0:
-            self.capabilities_status_label.setText(
-                tr_plural(
-                    "Loaded {count} capability entry across {sections} group.",
-                    "Loaded {count} capability entries across {sections} groups.",
-                    total_entries,
-                ).format(
-                    count=format_number(total_entries),
-                    sections=format_number(self.capabilities_tree.topLevelItemCount()),
-                )
-            )
-            self.capabilities_status_label.setStyleSheet("")
-            self.capabilities_search_input.setEnabled(True)
-            self._filter_capabilities_tree(self.capabilities_search_input.text())
-        else:
-            self.capabilities_status_label.setText(
-                tr("No explicit capabilities recorded for this package.")
-            )
-            self.capabilities_status_label.setStyleSheet("")
-            self.capabilities_empty_label.setText(
-                tr("No explicit capabilities recorded for this package.")
-            )
-            self.capabilities_search_input.setEnabled(False)
-        self._sync_empty_states()
-
-    def _filter_capabilities_tree(self, query: str) -> None:
-        term = query.strip().casefold()
-        for top_idx in range(self.capabilities_tree.topLevelItemCount()):
-            group_item = self.capabilities_tree.topLevelItem(top_idx)
-            if group_item is None:
-                continue
-            visible_children = 0
-            for child_idx in range(group_item.childCount()):
-                child = group_item.child(child_idx)
-                if child is None:
-                    continue
-                matches = not term or term in child.text(0).casefold()
-                child.setHidden(not matches)
-                if matches:
-                    visible_children += 1
-            group_item.setHidden(visible_children == 0)
-            if term and visible_children > 0:
-                group_item.setExpanded(True)
-
-    def _on_capability_item_activated(self, item: QTreeWidgetItem, _col: int) -> None:
-        payload = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            return
-        entry, filter_key = payload
-        target = self._capability_filter_target(entry)
-        if target:
-            self.filter_query_requested.emit(f"{filter_key}:{target}")
-
-    def _on_capabilities_context_menu(self, position) -> None:
-        item = self.capabilities_tree.itemAt(position)
-        if item is None:
-            return
-        payload = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            return
-        entry, _filter_key = payload
-        target = self._capability_filter_target(entry)
-        if not target:
-            return
-        menu = QMenu(self)
-        act_provides = QAction(
-            tr("Find Packages Providing '{target}'").format(target=target), menu
-        )
-        act_provides.triggered.connect(
-            WeakBoundSlot(
-                self,
-                lambda owner, _checked=False, query=f"whatprovides:{target}": (
-                    owner.filter_query_requested.emit(query)
-                ),
-                pass_owner=True,
-            )
-        )
-        menu.addAction(act_provides)
-
-        act_requires = QAction(
-            tr("Find Packages Requiring '{target}'").format(target=target), menu
-        )
-        act_requires.triggered.connect(
-            WeakBoundSlot(
-                self,
-                lambda owner, _checked=False, query=f"whatrequires:{target}": (
-                    owner.filter_query_requested.emit(query)
-                ),
-                pass_owner=True,
-            )
-        )
-        menu.addAction(act_requires)
-
-        menu.addSeparator()
-        act_copy = QAction(tr("Copy Capability"), menu)
-        act_copy.triggered.connect(
-            WeakBoundSlot(
-                self,
-                lambda owner, _checked=False, value=entry: owner._copy_capability_text(
-                    value
-                ),
-                pass_owner=True,
-            )
-        )
-        menu.addAction(act_copy)
-        try:
-            menu.exec(self.capabilities_tree.viewport().mapToGlobal(position))
-        finally:
-            menu.deleteLater()
-
-    def _copy_capability_text(self, text: str) -> None:
-        clipboard = QGuiApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(text)
-        self.text_copied.emit(text)
-
-    @pyqtSlot(str, object)
-    def set_package_capabilities(self, pkg_name: str, capabilities: Any) -> None:
-        """Render resolved RPM provides/requires/weak-dependency capabilities."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-        if not isinstance(capabilities, PackageCapabilities):
-            return
-        self._capabilities_requested = True
-        self._current_capabilities = capabilities
-        self._populate_capabilities_tree(capabilities)
-
-    @pyqtSlot(str, str)
-    def set_package_capabilities_error(self, pkg_name: str, detail: str) -> None:
-        """Surface capability lookup failure without claiming zero capabilities."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-        self._capabilities_requested = True
-        pal = get_delegate_palette(self._current_theme)
-        self.capabilities_status_label.setText(
-            tr("Could not inspect package capabilities.")
-        )
-        style_text(
-            self.capabilities_status_label,
-            delta=DETAIL_PT_DELTA,
-            bold=True,
-            color=pal["badge_fg_missing"].name(),
-        )
-        self.capabilities_status_label.setToolTip(detail)
-        if self.capabilities_tree.topLevelItemCount() == 0:
-            self.capabilities_empty_label.setText(
-                tr("Capability information could not be loaded.")
-            )
-        self._sync_empty_states()
-
-    def _init_reverse_tab(self):
-        layout = QVBoxLayout(self.tab_reverse)
-        layout.setContentsMargins(0, 4, 0, 2)
-        layout.setSpacing(8)
-
-        btn_layout = QHBoxLayout()
-        self.rev_status_label = QLabel(tr("Packages requiring this package:"))
-        self.rev_status_label.setWordWrap(True)
-        self.rev_status_label.setStyleSheet("")
-
-        self.btn_refresh_rev = QPushButton(tr("Re-Scan"))
-        self.btn_refresh_rev.setIcon(QIcon.fromTheme("view-refresh"))
-        self.btn_refresh_rev.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh_rev.clicked.connect(self._request_reverse_deps)
-
-        btn_layout.addWidget(self.rev_status_label, stretch=1)
-        btn_layout.addWidget(self.btn_refresh_rev)
-        layout.addLayout(btn_layout)
-
-        self.reverse_list = QListWidget()
-        self.reverse_list.setObjectName("InspectorReverseList")
-        self.reverse_list.setAccessibleName(tr("Packages requiring this package"))
-        self.reverse_list.itemActivated.connect(self._on_reverse_item_activated)
-
-        reverse_container = QWidget()
-        reverse_stack = QVBoxLayout(reverse_container)
-        reverse_stack.setContentsMargins(0, 0, 0, 0)
-        reverse_stack.setSpacing(0)
-        reverse_stack.addWidget(self.reverse_list, stretch=1)
-
-        self.reverse_empty_label = QLabel(tr("No reverse dependencies reported yet."))
-        self.reverse_empty_label.setProperty(
-            "messageId", "No reverse dependencies reported yet."
-        )
-        self.reverse_empty_label.setObjectName("InspectorEmptyState")
-        self.reverse_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.reverse_empty_label.setWordWrap(True)
-        reverse_stack.addWidget(self.reverse_empty_label, stretch=1)
-
-        layout.addWidget(reverse_container, stretch=1)
-
     def _set_stat(self, attribute: str, prefix: str, value: str) -> None:
-        """Update one metadata field, keeping its attribute and cell in step.
-
-        ``prefix`` is the field name used in the plain-text form the attribute
-        exposes ("Size: 7.2 MB"); the visible value cell shows only the value.
-        """
+        """Update one metadata field, keeping its attribute and cell in step."""
         display = (value or "").strip()
         label = getattr(self, attribute, None)
         if label is not None:
@@ -2043,116 +944,23 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             placeholder = "-" if not display or display == "-" else display
             cell.setText(placeholder)
             cell.setProperty("muted", not display or display == "-")
-            cell.style().unpolish(cell)
-            cell.style().polish(cell)
+            style = cell.style()
+            if style is not None:
+                style.unpolish(cell)
+                style.polish(cell)
 
     def _set_status_tone(self, tone: str) -> None:
-        """Tag the update cell with a status tone so it can be styled as a pill.
-
-        ``tone`` is one of ``current``, ``update`` or ``unknown``. Styling lives
-        in the theme, keyed off this property, so switching themes restyles it
-        without the caller knowing any colours.
-        """
+        """Tag the update cell with a status tone so it can be styled as a pill."""
         target = getattr(self, "_stat_chips", {}).get("lbl_upgrade_status")
         if target is None:
             return
         target.setProperty("tone", tone)
-        target.style().unpolish(target)
-        target.style().polish(target)
+        style = target.style()
+        if style is not None:
+            style.unpolish(target)
+            style.polish(target)
 
-    def _show_text_empty_states(self) -> None:
-        """Fill the text-browser tabs with a note while no package is selected."""
-        pal = get_delegate_palette(self._current_theme)
-        self.changelog_browser.setHtml(
-            self._placeholder_document(
-                tr("Select a package to read its changelog."), pal["text_dim"]
-            )
-        )
-        self.scriptlets_browser.setHtml(
-            self._placeholder_document(
-                tr("Select a package to inspect its maintainer scriptlets."),
-                pal["text_dim"],
-            )
-        )
-
-    def _sync_empty_states(self) -> None:
-        """Show one centred note in place of an empty content surface.
-
-        The surface itself is hidden rather than merely overlaid: an empty table
-        still paints its header strip and card border, which reads as a broken
-        widget behind the note.
-        """
-        files_empty = self.files_model.rowCount() == 0
-        if files_empty:
-            self.files_table.setMinimumHeight(0)
-            self.files_table.setMaximumHeight(16777215)
-        self.files_table.setVisible(not files_empty)
-        # The card's frame and fill are painted by the container now, not by the
-        # views, so hiding the views alone leaves an outlined empty box behind
-        # the note. The card goes with them.
-        card = getattr(self, "_files_card", None)
-        if card is not None:
-            if files_empty:
-                card.setMinimumHeight(0)
-            card.setVisible(not files_empty)
-        # The pinned size column is part of the same surface: leaving it behind
-        # would show a bare size slab next to the empty-state note.
-        size_view = getattr(self, "files_size_view", None)
-        if size_view is not None:
-            if files_empty:
-                size_view.setMinimumHeight(0)
-                size_view.setMaximumHeight(16777215)
-            size_view.setVisible(not files_empty)
-        vbar = getattr(self, "_files_vbar", None)
-        if vbar is not None and files_empty:
-            vbar.setMinimumHeight(0)
-            vbar.setMaximumHeight(16777215)
-        self.files_empty_label.setVisible(files_empty)
-
-        reverse_empty = self.reverse_list.count() == 0
-        self.reverse_list.setVisible(not reverse_empty)
-        self.reverse_empty_label.setVisible(reverse_empty)
-
-        if hasattr(self, "capabilities_tree"):
-            caps_empty = self.capabilities_tree.topLevelItemCount() == 0
-            self.capabilities_tree.setVisible(not caps_empty)
-            self.capabilities_empty_label.setVisible(caps_empty)
-
-    @staticmethod
-    def _placeholder_document(message: str, colour: QColor) -> str:
-        """Render a centred, muted message for an empty content surface."""
-        return placeholder_document_html(message, colour)
-
-    def _init_changelog_tab(self):
-        layout = QVBoxLayout(self.tab_changelog)
-        layout.setContentsMargins(0, 4, 0, 2)
-        layout.setSpacing(8)
-
-        self.changelog_browser = QTextBrowser()
-        self.changelog_browser.setObjectName("InspectorChangelogBrowser")
-        self.changelog_browser.setAccessibleName(tr("Package changelog"))
-        # Route every changelog link through Dendro's common failure feedback,
-        # rather than allowing QTextBrowser to fail silently in the desktop.
-        self.changelog_browser.setOpenLinks(False)
-        self.changelog_browser.setOpenExternalLinks(False)
-        self.changelog_browser.anchorClicked.connect(self._open_changelog_url)
-        layout.addWidget(self.changelog_browser, stretch=1)
-
-    def _init_scriptlets_tab(self):
-        layout = QVBoxLayout(self.tab_scriptlets)
-        layout.setContentsMargins(0, 4, 0, 2)
-        layout.setSpacing(8)
-
-        self.scriptlets_browser = QTextBrowser()
-        self.scriptlets_browser.setObjectName("InspectorScriptletsBrowser")
-        self.scriptlets_browser.setAccessibleName(tr("RPM maintainer scripts"))
-        self.scriptlets_browser.setFont(scaled_fixed_font())
-        layout.addWidget(self.scriptlets_browser, stretch=1)
-
-    # -------------------------------------------------------------------------
-    # Theme Coordination & Dynamic Re-rendering
-    # -------------------------------------------------------------------------
-    def set_theme(self, theme_choice: str):
+    def set_theme(self, theme_choice: str) -> None:
         """Updates internal theme palette and re-renders active package views."""
         self._current_theme = theme_choice
         if hasattr(self, "files_model"):
@@ -2190,7 +998,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             badge_color = pal["badge_fg_tag"].name()
         elif safety.level == RemovalRiskLevel.SAFE:
             badge_color = pal["badge_fg_installed"].name()
-        else:  # RemovalRiskLevel.LOW
+        else:
             badge_color = pal["accent"].name()
 
         style_text(
@@ -2201,7 +1009,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             padding="2px 0px",
         )
 
-        # Provenance / User-Installed Status
         if pkg.state == PackageState.INSTALLED:
             if pkg.ostree_origin == RpmOstreeOriginKind.OVERRIDE:
                 install_type = tr("Base Override (OSTree)")
@@ -2237,9 +1044,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             install_type = tr("Dependency (Auto)")
         self._set_stat("lbl_install_type", "Type", install_type)
 
-        # Upgrade Target Status. The cell keeps a status tone so "up to date",
-        # "update available" and "state unknown" are distinguishable at a glance
-        # rather than only by reading the words.
         if pkg.state == PackageState.QUEUED_DOWNGRADE and pkg.queued_target_version:
             self._set_stat(
                 "lbl_upgrade_status", "Update", f"-> {pkg.queued_target_version}"
@@ -2257,8 +1061,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             )
             self._set_status_tone("update")
         elif pkg.has_update and pkg.available_update_version:
-            # The attribute keeps the plain arrow form it has always used; the
-            # chip shows the version alone, which is what the reader needs.
             self._set_stat(
                 "lbl_upgrade_status", "Update", f"-> {pkg.available_update_version}"
             )
@@ -2276,7 +1078,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self._set_stat("lbl_upgrade_status", "Update", tr("Up to Date"))
             self._set_status_tone("current")
 
-        # Dynamic Action Button State
         if not self._host_environment.supports_dnf5_daemon_mutations:
             _title, reason = self._host_environment.dnf5_daemon_unavailable(
                 tr("modify packages")
@@ -2320,21 +1121,19 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 self.queue_btn.setProperty("queueState", "queued_install")
             self.queue_btn.setEnabled(True)
 
-        self.queue_btn.style().unpolish(self.queue_btn)
-        self.queue_btn.style().polish(self.queue_btn)
+        queue_style = self.queue_btn.style()
+        if queue_style is not None:
+            queue_style.unpolish(self.queue_btn)
+            queue_style.polish(self.queue_btn)
         self._sync_verify_reinstall_button()
         self._sync_metadata_toggle_ui()
 
-    # -------------------------------------------------------------------------
-    # Population & State Handlers
-    # -------------------------------------------------------------------------
     def _populate_package_overview(self, pkg: PackageInfo) -> None:
         """Render package identity, classification, metadata card, and action state."""
         self._current_package = pkg
         self.pkg_name_label.setText(f"{pkg.name} {pkg.version}")
         self.summary_label.setText(pkg.summary or tr("No summary provided."))
 
-        # Two-tier taxonomy path and provenance come from the shared registry.
         pillar_title = pillar_label(pkg.parent_pillar)
         sub_title = category_label(
             pkg.sub_category, category_label(pkg.primary_category)
@@ -2360,7 +1159,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 tr("Classified via FHS structural manifest and FreeDesktop standards.")
             )
 
-        # Reflow RPM 70-column hard-wrapped descriptions to fit panel width cleanly
         raw_desc = (
             pkg.description or pkg.summary or tr("No detailed description available.")
         ).strip()
@@ -2375,11 +1173,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 reflowed_paragraphs.append(" ".join(lines))
         description = "\n\n".join(reflowed_paragraphs)
         self.desc_text.setPlainText(description)
-        # An empty card is just a box in the middle of the panel; only show it
-        # once there is a description to read.
         self.description_card.setVisible(bool(description.strip()))
 
-        # Stats Cards
         self._set_stat("lbl_size", "Size", pkg.human_size)
         self._set_stat("lbl_arch", "Arch", pkg.arch)
         self._set_stat("lbl_license", "License", pkg.license or tr("Unknown"))
@@ -2435,7 +1230,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             )
         )
 
-    def set_package_info(self, pkg: PackageInfo):
+    def set_package_info(self, pkg: PackageInfo) -> None:
         """Populates the panel with metadata and native system safety verification."""
         self._query_debounce_timer.stop()
         self._last_verification = None
@@ -2444,9 +1239,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._populate_package_overview(pkg)
         pal = get_delegate_palette(self._current_theme)
 
-        # Installed-RPM inspection has a different data source from remote
-        # repository metadata. Do not start commands that cannot answer for an
-        # available-but-not-installed package.
         installed_for_inspection = pkg.state in _INSTALLED_INSPECTION_STATES
         self._all_files = []
         self._files_loaded = False
@@ -2475,15 +1267,15 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._current_reverse_deps = None
 
         cached_caps = PackageCapabilities(
-            provides=list(pkg.provides),
-            requires=list(pkg.requires),
-            requires_pre=list(pkg.requires_pre),
-            recommends=list(pkg.recommends),
-            suggests=list(pkg.suggests),
-            supplements=list(pkg.supplements),
-            enhances=list(pkg.enhances),
-            conflicts=list(pkg.conflicts),
-            obsoletes=list(pkg.obsoletes),
+            provides=tuple(pkg.provides),
+            requires=tuple(pkg.requires),
+            requires_pre=tuple(pkg.requires_pre),
+            recommends=tuple(pkg.recommends),
+            suggests=tuple(pkg.suggests),
+            supplements=tuple(pkg.supplements),
+            enhances=tuple(pkg.enhances),
+            conflicts=tuple(pkg.conflicts),
+            obsoletes=tuple(pkg.obsoletes),
         )
         if not cached_caps.is_empty:
             self._current_capabilities = cached_caps
@@ -2524,8 +1316,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 tr("Loading maintainer install scriptlets..."), pal["text_dim"]
             )
         )
-        # Debounce selection-triggered workers and only query non-active tabs
-        # lazily when the user activates them.
         self._query_debounce_timer.start()
 
     def _on_tab_changed(self, _index: int) -> None:
@@ -2581,143 +1371,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self._scriptlets_requested = True
             self.scriptlets_requested.emit(pkg.name)
 
-    @pyqtSlot(str, object)
-    def set_package_scriptlets(self, pkg_name: str, scripts: Any):
-        """Displays maintainer install/uninstall scripts using active theme palette."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-
-        self._scriptlets_requested = True
-        self._current_scriptlets = scripts
-        self._render_scriptlets(scripts)
-
-    def _render_scriptlets(self, scripts: Any) -> None:
-        self.scriptlets_browser.setHtml(scriptlets_html(scripts, self._current_theme))
-
-    @pyqtSlot(str, str)
-    def set_package_scriptlets_error(self, pkg_name: str, detail: str) -> None:
-        """Replace the Scripts loading placeholder with a visible failure."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-        self._scriptlets_requested = True
-        self._current_scriptlets = None
-        self.scriptlets_browser.setHtml(
-            scriptlets_error_html(detail, self._current_theme)
-        )
-
-    def _on_reverse_item_activated(self, item: QListWidgetItem):
-        pkg_name = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(pkg_name, str) and pkg_name.strip():
-            self.package_navigate_requested.emit(pkg_name.strip())
-
-    @pyqtSlot(str, list)
-    def set_package_changelog(
-        self, pkg_name: str, entries: list[PackageChangelogEntry]
-    ):
-        """Caches and renders changelog entries using active theme colors."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-
-        self._changelog_requested = True
-        self._current_changelog_entries = entries
-        self._render_changelog()
-
-    @pyqtSlot(str, str)
-    def set_package_changelog_error(self, pkg_name: str, detail: str) -> None:
-        """Replace the changelog loading placeholder with a visible failure."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-        self._changelog_requested = True
-        self._current_changelog_entries = []
-        self.changelog_browser.setHtml(
-            changelog_error_html(detail, self._current_theme)
-        )
-
-    def _render_changelog(self):
-        """Renders HTML changelog with palette-derived colors for active theme."""
-        self.changelog_browser.setHtml(
-            changelog_html(self._current_changelog_entries, self._current_theme)
-        )
-
-    def _render_reverse_dependencies_status(
-        self, reverse_deps: list[DependencyNode]
-    ) -> None:
-        if reverse_deps:
-            count = len(reverse_deps)
-            self.rev_status_label.setText(
-                tr_plural(
-                    "Found {count} package depending on this:",
-                    "Found {count} packages depending on this:",
-                    count,
-                ).format(count=format_number(count))
-            )
-        else:
-            self.rev_status_label.setText(
-                tr("No other packages depend on this package (Safe to remove).")
-            )
-
-    @pyqtSlot(str, list)
-    def set_reverse_dependencies(
-        self, pkg_name: str, reverse_deps: list[DependencyNode]
-    ):
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-
-        self._reverse_deps_requested = True
-        self._current_reverse_deps = list(reverse_deps)
-        self.reverse_list.clear()
-        self.rev_status_label.setStyleSheet("")
-        self.rev_status_label.setToolTip("")
-        # A leaf package has no dependents. That is a result, not a sentinel row:
-        # the list is left genuinely empty and the empty-state note carries the
-        # message, so no caller sees a fake package in the manifest.
-        self.reverse_empty_label.setText(
-            tr("No other packages depend on this package.")
-            + "\n"
-            + tr("Safe to remove.")
-        )
-        if reverse_deps:
-            for dep in reverse_deps:
-                item = QListWidgetItem(f" {dep.resolved_package_name}")
-                item.setData(Qt.ItemDataRole.UserRole, dep.resolved_package_name)
-                item.setIcon(theme_icon("package-x-generic", "system-software-install"))
-                self.reverse_list.addItem(item)
-        self._render_reverse_dependencies_status(reverse_deps)
-
-        # The list and the note are mutually exclusive surfaces. Every path that
-        # changes the list has to re-evaluate which of them is shown: adding rows
-        # without this call left a populated list hidden behind the empty-state
-        # note, so a successful Re-Scan looked like it had found nothing.
-        self._sync_empty_states()
-
-    @pyqtSlot(str, str)
-    def set_reverse_dependencies_error(self, pkg_name: str, detail: str) -> None:
-        """Never present a failed reverse-dependency query as safe removal."""
-        if not self._current_package or self._current_package.name != pkg_name:
-            return
-        self._reverse_deps_requested = True
-        self._current_reverse_deps = None
-        pal = get_delegate_palette(self._current_theme)
-        self.reverse_list.clear()
-        self.rev_status_label.setText(tr("Could not determine reverse dependencies."))
-        style_text(
-            self.rev_status_label,
-            delta=DETAIL_PT_DELTA,
-            bold=True,
-            color=pal["badge_fg_missing"].name(),
-        )
-        self.rev_status_label.setToolTip(detail)
-        self.reverse_list.addItem(tr("Dependency information could not be loaded."))
-        self.reverse_empty_label.setText(tr("No reverse dependencies reported yet."))
-        self._sync_empty_states()
-
-    # -------------------------------------------------------------------------
-    # Interactions
-    # -------------------------------------------------------------------------
-    def _on_queue_btn_clicked(self):
+    def _on_queue_btn_clicked(self) -> None:
         if self._current_package:
-            # Keep the selected RPM record intact; a bare name is ambiguous on
-            # multilib and install-only systems.
             self.package_action_requested.emit(self._current_package)
 
     def _reset_copy_button(self) -> None:
@@ -2732,7 +1387,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 style.unpolish(self.copy_btn)
                 style.polish(self.copy_btn)
 
-    def _copy_package_name(self):
+    def _copy_package_name(self) -> None:
         if not self._current_package:
             return
         pkg_name = self._current_package.name
@@ -2754,7 +1409,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._copy_feedback_timer.start()
         self.text_copied.emit(pkg_name)
 
-    def _open_project_url(self):
+    def _open_project_url(self) -> None:
         if self._current_package and self._current_package.url:
             open_external_web_url(
                 self,
@@ -2771,15 +1426,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         """Open an auto-linked CVE or Bugzilla page with visible failure feedback."""
         open_external_web_url(self, url, link_label=tr("changelog link"))
 
-    def _request_reverse_deps(self):
-        if self._current_package and self.btn_refresh_rev.isEnabled():
-            self._reverse_deps_requested = True
-            self.rev_status_label.setText(tr("Querying reverse dependencies..."))
-            self.rev_status_label.setStyleSheet("")
-            self.rev_status_label.setToolTip("")
-            self.reverse_deps_requested.emit(self._current_package.name)
-
-    def _on_verify_clicked(self):
+    def _on_verify_clicked(self) -> None:
         if self._current_package and self.btn_verify.isEnabled():
             self.lbl_verify_status.setText(tr("Auditing checksums & permissions..."))
             self.lbl_verify_status.setStyleSheet("")
@@ -2793,4 +1440,6 @@ __all__ = (
     "COLUMN_HEADERS",
     "ManifestHeaderView",
     "PackageInspectorPanel",
+    "_disclosure_chevron_icon",
+    "open_external_web_url",
 )

@@ -254,7 +254,7 @@ class SystemManifestDialog(QDialog):
             self.feedback_label.setVisible(True)
             self._refresh_preview()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent | None) -> None:
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:

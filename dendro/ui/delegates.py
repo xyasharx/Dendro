@@ -8,10 +8,13 @@ Zero font emoji glyphs to prevent Fontconfig shaping failures.
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from PyQt6.QtCore import (
     QEvent,
     QItemSelection,
     QModelIndex,
+    QObject,
     QPersistentModelIndex,
     QPointF,
     QRect,
@@ -23,6 +26,7 @@ from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFontMetrics,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -70,8 +74,9 @@ class DendroTreeView(QTreeView):
         self.setAllColumnsShowFocus(True)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.viewport().setMouseTracking(True)
-        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        if (vp := self.viewport()) is not None:
+            vp.setMouseTracking(True)
+            vp.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setAccessibleName(tr("Packages"))
         self.chevron_color = QColor("#89b4fa")
         self._empty_title_color = QColor("#a6adc8")
@@ -85,8 +90,11 @@ class DendroTreeView(QTreeView):
     def retranslate(self) -> None:
         """Update accessible labels and repaint view/headers in the active locale."""
         self.setAccessibleName(tr("Packages"))
-        self.viewport().update()
-        self.header().viewport().update()
+        if (vp := self.viewport()) is not None:
+            vp.update()
+        hdr = self.header()
+        if hdr is not None and (hvp := hdr.viewport()) is not None:
+            hvp.update()
 
     def changeEvent(self, event) -> None:
         """Rebuild the row delegate when the application font changes.
@@ -97,7 +105,7 @@ class DendroTreeView(QTreeView):
         recomputed, which is what makes this hook necessary.
         """
         super().changeEvent(event)
-        if event.type() != QEvent.Type.FontChange:
+        if event is None or event.type() != QEvent.Type.FontChange:
             return
         delegate = self.itemDelegate()
         refresh = getattr(delegate, "refresh_fonts", None)
@@ -107,7 +115,8 @@ class DendroTreeView(QTreeView):
             # be told the cached sizes are stale (including uniformRowHeights).
             self.scheduleDelayedItemsLayout()
             self.updateGeometries()
-            self.viewport().update()
+            if (vp := self.viewport()) is not None:
+                vp.update()
 
     def _branch_gutter_rect(self, index: QModelIndex) -> QRect:
         if not index.isValid() or not self.rootIsDecorated():
@@ -117,7 +126,10 @@ class DendroTreeView(QTreeView):
         rect = self.visualRect(tree_idx)
         if not rect.isValid():
             return QRect()
-        col_left = self.header().sectionViewportPosition(tree_col)
+        hdr = self.header()
+        if hdr is None:
+            return QRect()
+        col_left = hdr.sectionViewportPosition(tree_col)
         width = rect.left() - col_left
         if width <= 0:
             return QRect()
@@ -125,8 +137,8 @@ class DendroTreeView(QTreeView):
 
     def _invalidate_branch_gutter(self, index: QModelIndex) -> None:
         gutter = self._branch_gutter_rect(index)
-        if not gutter.isEmpty():
-            self.viewport().update(gutter)
+        if not gutter.isEmpty() and (vp := self.viewport()) is not None:
+            vp.update(gutter)
 
     def _set_hovered_index(self, index: QModelIndex) -> None:
         old = (
@@ -151,19 +163,23 @@ class DendroTreeView(QTreeView):
             for idx in sel.selectedRows(self.treePosition()):
                 self._invalidate_branch_gutter(idx)
 
-    def viewportEvent(self, event: QEvent) -> bool:
+    def viewportEvent(self, event: QEvent | None) -> bool:
+        if event is None:
+            return False
         etype = event.type()
         if etype in (
             QEvent.Type.HoverEnter,
             QEvent.Type.HoverMove,
             QEvent.Type.MouseMove,
         ):
-            pos = (
-                event.position().toPoint()
-                if hasattr(event, "position")
-                else event.pos()
-            )
-            self._set_hovered_index(self.indexAt(pos).siblingAtColumn(0))
+            if hasattr(event, "position"):
+                pos = cast(Any, event).position().toPoint()
+            elif isinstance(event, QMouseEvent):
+                pos = event.pos()
+            else:
+                pos = None
+            if pos is not None:
+                self._set_hovered_index(self.indexAt(pos).siblingAtColumn(0))
         elif etype in (QEvent.Type.HoverLeave, QEvent.Type.Leave):
             self._set_hovered_index(QModelIndex())
         return super().viewportEvent(event)
@@ -197,10 +213,9 @@ class DendroTreeView(QTreeView):
         curr = self.currentIndex()
         if curr.isValid():
             rect = self.visualRect(curr.siblingAtColumn(0))
-            if rect.isValid() and rect.height() > 0:
-                self.viewport().update(
-                    QRect(0, rect.top(), self.viewport().width(), rect.height())
-                )
+            vp = self.viewport()
+            if rect.isValid() and rect.height() > 0 and vp is not None:
+                vp.update(QRect(0, rect.top(), vp.width(), rect.height()))
 
     def _row_has_focus_ring(self, index: QModelIndex) -> bool:
         if not self.hasFocus() or not self._keyboard_focus or not index.isValid():
@@ -250,13 +265,15 @@ class DendroTreeView(QTreeView):
 
     def set_chevron_color(self, color: QColor):
         self.chevron_color = color
-        self.viewport().update()
+        if (vp := self.viewport()) is not None:
+            vp.update()
 
     def set_empty_state_colors(self, title_color: QColor, detail_color: QColor) -> None:
         """Update empty-state typography colors to match the active theme."""
         self._empty_title_color = title_color
         self._empty_detail_color = detail_color
-        self.viewport().update()
+        if (vp := self.viewport()) is not None:
+            vp.update()
 
     def set_empty_state(self, title: str, detail: str = "") -> None:
         """Set the placeholder message painted when the model exposes zero rows."""
@@ -269,7 +286,8 @@ class DendroTreeView(QTreeView):
             return
         self._empty_title = normalized_title
         self._empty_detail = normalized_detail
-        self.viewport().update()
+        if (vp := self.viewport()) is not None:
+            vp.update()
 
     def clear_empty_state(self) -> None:
         self.set_empty_state("", "")
@@ -286,7 +304,10 @@ class DendroTreeView(QTreeView):
         if model is None or model.rowCount() > 0:
             return
 
-        vp_rect = self.viewport().rect()
+        vp = self.viewport()
+        if vp is None:
+            return
+        vp_rect = vp.rect()
         max_width = min(460, vp_rect.width() - 48)
         if max_width < 120 or vp_rect.height() < 72:
             return
@@ -342,8 +363,8 @@ class DendroTreeView(QTreeView):
 
         painter.restore()
 
-    def drawBranches(self, painter: QPainter, rect: QRect, index: QModelIndex):
-        if not rect.isValid() or rect.width() <= 0:
+    def drawBranches(self, painter: QPainter | None, rect: QRect, index: QModelIndex):
+        if painter is None or not rect.isValid() or rect.width() <= 0:
             return
 
         model = self.model()
@@ -361,9 +382,10 @@ class DendroTreeView(QTreeView):
             is_active_selection = (
                 is_selected and self.isActiveWindow() and self.hasFocus()
             )
+            hdr = self.header()
             seg_pos = (
                 QStyleOptionViewItem.ViewItemPosition.Beginning
-                if self.header().visualIndex(self.treePosition()) == 0
+                if hdr is not None and hdr.visualIndex(self.treePosition()) == 0
                 else QStyleOptionViewItem.ViewItemPosition.Middle
             )
 
@@ -483,8 +505,8 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             self.fm_badge.height() + 10,
         )
 
-    def __init__(self, parent: QStyledItemDelegate | None = None):
-        super().__init__(parent)
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(cast(Any, parent))
 
         self.refresh_fonts()
 
@@ -654,8 +676,10 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         return QSize(default_size.width(), self.row_height)
 
     def paint(
-        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
+        self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex
     ):
+        if painter is None:
+            return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -680,7 +704,8 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             isinstance(option.widget, DendroTreeView)
             and option.widget.rootIsDecorated()
             and index.column() == option.widget.treePosition()
-            and option.widget.header().visualIndex(index.column()) == 0
+            and (opt_hdr := option.widget.header()) is not None
+            and opt_hdr.visualIndex(index.column()) == 0
         ):
             if seg_pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
                 seg_pos = QStyleOptionViewItem.ViewItemPosition.Middle

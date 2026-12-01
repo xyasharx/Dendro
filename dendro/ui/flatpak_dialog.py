@@ -18,7 +18,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, QRunnable, Qt, QThreadPool, pyqtSlot
 from PyQt6.QtGui import QCloseEvent, QFont, QFontMetrics
@@ -159,7 +159,7 @@ class _SizeItem(QTableWidgetItem):
     def __lt__(self, other: QTableWidgetItem) -> bool:
         if isinstance(other, _SizeItem):
             return self._size_bytes < other._size_bytes
-        return super().__lt__(other)
+        return self.text() < other.text()
 
 
 @dataclass(frozen=True)
@@ -281,8 +281,10 @@ class _UnusedRuntimesDialog(QDialog):
         table.setHorizontalHeaderLabels([tr(h) for h in _UNUSED_PREVIEW_HEADERS])
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setStretchLastSection(True)
+        if (vh := table.verticalHeader()) is not None:
+            vh.setVisible(False)
+        if (hh := table.horizontalHeader()) is not None:
+            hh.setStretchLastSection(True)
         for row, entry in enumerate(preview.entries):
             values = (
                 entry.name,
@@ -571,21 +573,25 @@ class FlatpakInventoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
         self.table.setSortingEnabled(True)
         self.table.itemSelectionChanged.connect(self._update_controls)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(False)
+        if header is not None:
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            header.setStretchLastSection(False)
         self._row_fitter = WholeRowFitter(self.table)
-        self.table.installEventFilter(self._row_fitter)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
         installed_layout.addWidget(self.table, stretch=1)
 
         # Tab 1: Remotes and App Browser
         self.remotes_widget = FlatpakRemotesWidget(
             self,
             on_begin_action=self.begin_external_action,
-            on_action_progress=self.show_update_progress_if_current,
+            on_action_progress=cast(
+                Callable[[int, object], bool], self.show_update_progress_if_current
+            ),
             on_action_done=self.finish_external_done_if_current,
             on_action_failed=self.finish_external_failed_if_current,
             thread_pool=self._thread_pool,
@@ -656,7 +662,9 @@ class FlatpakInventoryDialog(QDialog):
         if self._can_close_now():
             super().reject()
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        if event is None:
+            return
         if self._can_close_now():
             scope = getattr(self, "_worker_scope", None)
             if scope is not None:
@@ -776,7 +784,8 @@ class FlatpakInventoryDialog(QDialog):
             return
         tab_font = QFont(self.font())
         tab_font.setWeight(QFont.Weight.DemiBold)
-        self.tab_widget.tabBar().setFont(tab_font)
+        if (bar := self.tab_widget.tabBar()) is not None:
+            bar.setFont(tab_font)
         self.tab_widget.sync_tab_bar_geometry(relayout=True)
 
     def showEvent(self, event) -> None:
@@ -1100,6 +1109,8 @@ class FlatpakInventoryDialog(QDialog):
         """Size inventory columns for both their heading and their widest cell."""
         metrics = QFontMetrics(self.table.font())
         header = self.table.horizontalHeader()
+        if header is None:
+            return
         heading_font = QFont(header.font())
         heading_font.setWeight(QFont.Weight.Bold)
         header_metrics = QFontMetrics(heading_font)
@@ -1122,7 +1133,8 @@ class FlatpakInventoryDialog(QDialog):
         sorted_column = header.sortIndicatorSection()
         if 0 <= sorted_column < len(needed):
             needed[sorted_column] += _SORT_INDICATOR_WIDTH
-        available = self.table.viewport().width()
+        viewport = self.table.viewport()
+        available = viewport.width() if viewport is not None else 0
         if available <= 0:
             return
         total = sum(needed)
@@ -1181,7 +1193,9 @@ class FlatpakInventoryDialog(QDialog):
         self._update_controls()
 
 
-def _connect_dialog_worker(dialog: object, signal: object, slot: object) -> None:
+def _connect_dialog_worker(
+    dialog: object, signal: Any, slot: Callable[..., Any]
+) -> None:
     scope = getattr(dialog, "_worker_scope", None)
     if scope is not None:
         connect_scoped_signal(scope, signal, slot)
@@ -1329,7 +1343,7 @@ def start_flatpak_uninstall_with_runtime(
                 entry, delete_data=delete_data, gate=gate, runner=runner
             )
 
-        worker: QRunnable = FlatpakSystemUninstallWorker(
+        worker: Any = FlatpakSystemUninstallWorker(
             serial,
             entry,
             delete_data=delete_data,

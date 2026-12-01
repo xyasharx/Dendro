@@ -87,9 +87,10 @@ class SegmentedTabWidget(QTabWidget):
         self.setTabBar(SegmentedTabBar(self, fill_tabs=fill_tabs))
         self.setDocumentMode(True)
         bar = self.tabBar()
-        bar.setDrawBase(False)
-        bar.setExpanding(False)
-        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        if bar is not None:
+            bar.setDrawBase(False)
+            bar.setExpanding(False)
+            bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
     def sync_tab_bar_geometry(self, *, relayout: bool = False) -> None:
         """Keep the segmented pill bar spanning the full width of the tab widget."""
@@ -110,7 +111,7 @@ class SegmentedTabWidget(QTabWidget):
         finally:
             self._syncing_tab_bar = False
 
-    def setTabText(self, index: int, label: str) -> None:
+    def setTabText(self, index: int, label: str | None) -> None:
         super().setTabText(index, label)
         self.sync_tab_bar_geometry(relayout=True)
 

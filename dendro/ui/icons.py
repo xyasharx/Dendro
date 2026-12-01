@@ -16,7 +16,7 @@ def theme_icon(*names: str) -> QIcon:
     a working fallback. Check ``isNull()`` explicitly instead.
     """
     for name in names:
-        icon = QIcon.fromTheme(name)
+        icon: QIcon = QIcon.fromTheme(name)
         if not icon.isNull():
             return icon
     return QIcon()
@@ -35,7 +35,7 @@ def bundled_icon(name: str) -> QIcon:
     svg = ICON_SVGS.get(name)
     if svg is None:
         return QIcon()
-    image = QImage.fromData(QByteArray(svg.encode("utf-8")), "SVG")
+    image: QImage = QImage.fromData(QByteArray(svg.encode("utf-8")), "SVG")
     if image.isNull():
         return QIcon()
     return QIcon(QPixmap.fromImage(image))

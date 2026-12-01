@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import PurePosixPath
+from typing import Any, cast
 
 from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
@@ -120,7 +121,7 @@ class RepositoryDeletionRunner(QObject):
         host_operation_gate: HostOperationGate | None = None,
         parent: QObject | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self._helper_path = helper_path
         self._explicit_flatpak_detector = flatpak_detector
         self._flatpak_detector = flatpak_detector or (
@@ -189,7 +190,7 @@ class RepositoryDeletionRunner(QObject):
         try:
             process = QProcess(self)
             process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-            environment = QProcessEnvironment.systemEnvironment()
+            environment: QProcessEnvironment = QProcessEnvironment.systemEnvironment()
             for variable in (
                 "LD_AUDIT",
                 "LD_LIBRARY_PATH",

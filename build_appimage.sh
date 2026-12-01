@@ -206,12 +206,10 @@ PYTHONDONTWRITEBYTECODE=1 "$BUNDLED_PYTHON" -m dendro.core.build_provenance \
 find "$APPDIR/usr/app" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$APPDIR/usr/app" -type f -name '*.py[co]' -delete
 
-# Message catalogs ship outside the module tree. dendro.core.i18n discovers them
-# in a locales/ directory beside the package directory.
-install -d "$APPDIR/usr/app/locales"
-install -m0644 data/locales/*.json "$APPDIR/usr/app/locales"
-if [[ "$(ls -1 data/locales/*.json | wc -l)" -ne "$(ls -1 "$APPDIR/usr/app/locales"/*.json | wc -l)" ]]; then
-    printf 'Bundled locale catalog count mismatch in %s/usr/app/locales.\n' "$APPDIR" >&2
+# Translation catalogs travel inside the copied dendro/ package under
+# $APPDIR/usr/app/dendro/locales/. Verify none were dropped during copy.
+if [[ "$(ls -1 dendro/locales/*.json | wc -l)" -ne "$(ls -1 "$APPDIR/usr/app/dendro/locales"/*.json | wc -l)" ]]; then
+    printf 'Bundled locale catalog count mismatch in %s/usr/app/dendro/locales.\n' "$APPDIR" >&2
     exit 1
 fi
 

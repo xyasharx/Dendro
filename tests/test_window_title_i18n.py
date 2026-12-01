@@ -23,7 +23,7 @@ import dendro.core.i18n as core_i18n
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
 
 PROJECT_ROOT = Path(__file__).parents[1]
-LOCALE_DIR = PROJECT_ROOT / "data" / "locales"
+LOCALE_DIR = PROJECT_ROOT / "dendro" / "locales"
 
 #: What the title says in each language. One id, translated, never replaced.
 EXPECTED_TITLES = {

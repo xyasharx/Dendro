@@ -1092,7 +1092,9 @@ class DependencyTreeModel(QAbstractItemModel):
             return self.createIndex(row, column, child_item)
         return QModelIndex()
 
-    def parent(self, index: QModelIndex) -> QModelIndex:
+    def parent(self, index: QModelIndex | None = None) -> Any:
+        if index is None:
+            return super().parent()
         if not index.isValid():
             return QModelIndex()
 

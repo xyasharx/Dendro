@@ -582,7 +582,7 @@ def _create_qt_main_thread_relay() -> Any | None:
     except ImportError:
         return None
 
-    app = QCoreApplication.instance()
+    app: Any = QCoreApplication.instance()
     if app is None or app.closingDown():
         return None
 
@@ -610,7 +610,7 @@ def _create_qt_main_thread_relay() -> Any | None:
         def dispatch(
             self, callback: Callable[[tuple[Any, ...]], None], args: tuple[Any, ...]
         ) -> bool:
-            current_app = QCoreApplication.instance()
+            current_app: Any = QCoreApplication.instance()
             if current_app is None or current_app.closingDown() or sip.isdeleted(self):
                 return False
             try:

@@ -80,7 +80,8 @@ def _default_fetch_json(url: str) -> Any:
             headers["Authorization"] = f"Bearer {token}"
 
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler())
+    with opener.open(request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -468,7 +469,7 @@ def resolve_latest_pins(
     ) or (3, 12, 0)
 
     build_requires = project.get("build-system", {}).get("requires", [])
-    setuptools_floor = (77, 0, 0)
+    setuptools_floor: tuple[int, ...] = (77, 0, 0)
     for req in build_requires:
         if isinstance(req, str) and req.startswith("setuptools"):
             floor_match = re.search(r">=\s*(\d+(?:\.\d+)*)", req)

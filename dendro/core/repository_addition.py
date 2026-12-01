@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -435,7 +436,7 @@ class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
         self._redirect_count = 0
 
     def http_error_302(self, request, file_pointer, code, message, headers):  # type: ignore[no-untyped-def]
-        bounded = (
+        bounded: Any = (
             _BoundedRedirectBody(file_pointer, self._cancellation, self._deadline)
             if file_pointer is not None
             else None
@@ -630,7 +631,7 @@ class RepositoryAdditionRunner(QObject):
         thread_pool: QThreadPool | None = None,
         parent: QObject | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self._helper_path = helper_path
         self._explicit_flatpak_detector = flatpak_detector
         self._flatpak_detector = flatpak_detector or (
@@ -816,7 +817,7 @@ class RepositoryAdditionRunner(QObject):
 
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        environment = QProcessEnvironment.systemEnvironment()
+        environment: QProcessEnvironment = QProcessEnvironment.systemEnvironment()
         for variable in (
             "LD_AUDIT",
             "LD_LIBRARY_PATH",

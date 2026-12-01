@@ -1338,7 +1338,7 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             if self._is_cancelled.is_set():
                 return
 
-            results: list[PackageInfo] = []
+            results = []
             if res.returncode != 0:
                 detail = (
                     res.stderr.strip()

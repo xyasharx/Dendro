@@ -87,7 +87,7 @@ def normalized_web_url(raw_url: str | QUrl) -> QUrl | None:
     if text.startswith("//"):
         url = QUrl(f"https:{text}", QUrl.ParsingMode.TolerantMode)
     else:
-        candidate = QUrl.fromUserInput(text)
+        candidate: QUrl = QUrl.fromUserInput(text)
         if candidate.scheme().lower() not in _WEB_SCHEMES:
             return None
         if text.lower().startswith(("http://", "https://")):

@@ -76,13 +76,14 @@ _RPMKEYS_SIGNATURE_LABEL_PATTERN: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
+HAS_NATIVE_RPM: bool
 try:
     import rpm  # type: ignore[import-untyped]
 
-    HAS_NATIVE_RPM: Final[bool] = True
+    HAS_NATIVE_RPM = True
 except ImportError:
     rpm = None  # type: ignore[assignment]
-    HAS_NATIVE_RPM: Final[bool] = False
+    HAS_NATIVE_RPM = False
 
 
 def _backend_hook(name: str, default: Any) -> Any:
@@ -652,7 +653,7 @@ def inspect_local_rpm_file(
         # Hold RPM_GLOBAL_LOCK strictly for librpm C API calls; manifest anatomy,
         # catalog lookups, and classification run after releasing the lock.
         with RPM_GLOBAL_LOCK:
-            ts = None
+            ts: Any = None
             matches = None
             try:
                 ts = _create_read_only_rpm_transaction_set_unlocked()

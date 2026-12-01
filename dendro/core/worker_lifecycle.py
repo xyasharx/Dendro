@@ -181,7 +181,7 @@ def _finalize_scope(
     if pool is None or not is_qobject_alive(pool):
         return
     try:
-        global_pool = QThreadPool.globalInstance()
+        global_pool: QThreadPool | None = QThreadPool.globalInstance()
     except RuntimeError:
         global_pool = None
     if pool is global_pool:
@@ -203,7 +203,11 @@ def _make_ref(obj: object) -> Callable[[], object | None]:
     try:
         return weakref.ref(obj)
     except TypeError:
-        return lambda value=obj: value
+
+        def _direct_ref() -> object | None:
+            return obj
+
+        return _direct_ref
 
 
 class WeakBoundSlot:
@@ -398,7 +402,7 @@ class WorkerScope:
             return True
 
         try:
-            global_pool = QThreadPool.globalInstance()
+            global_pool: QThreadPool | None = QThreadPool.globalInstance()
         except RuntimeError:
             global_pool = None
 

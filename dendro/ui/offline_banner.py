@@ -41,8 +41,9 @@ class _ActionFlowLayout(QLayout):
         self._h_spacing = h_spacing
         self._v_spacing = v_spacing
 
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
+    def addItem(self, a0: QLayoutItem | None) -> None:
+        if a0 is not None:
+            self._items.append(a0)
 
     def count(self) -> int:
         return len(self._items)
@@ -346,8 +347,9 @@ class OfflineUpdateBanner(QFrame):
     def _set_phase_property(self, value: str) -> None:
         if self.property("offlinePhase") != value:
             self.setProperty("offlinePhase", value)
-            self.style().unpolish(self)
-            self.style().polish(self)
+            if (style := self.style()) is not None:
+                style.unpolish(self)
+                style.polish(self)
 
     def _refresh_presentation(self) -> None:
         status = self._status

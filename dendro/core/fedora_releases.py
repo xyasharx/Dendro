@@ -460,7 +460,7 @@ class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
         self._redirect_count = 0
 
     def http_error_302(self, request, file_pointer, code, message, headers):  # type: ignore[no-untyped-def]
-        bounded = (
+        bounded: Any = (
             _BoundedRedirectBody(file_pointer, self._cancellation, self._deadline)
             if file_pointer is not None
             else None

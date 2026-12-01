@@ -99,7 +99,7 @@ class SQLiteCapabilityCache:
         if not self._disk_cache_enabled or not self.db_path:
             raise sqlite3.OperationalError("capability cache persistence is disabled")
         thread_id = threading.get_ident()
-        conn = getattr(self._local_storage, "conn", None)
+        conn: sqlite3.Connection | None = getattr(self._local_storage, "conn", None)
         if conn is not None:
             with self._conn_lock:
                 if self._connections.get(thread_id) is conn:

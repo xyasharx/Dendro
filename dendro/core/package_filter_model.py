@@ -6,7 +6,7 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from PyQt6.QtCore import QModelIndex, QObject, QSortFilterProxyModel, Qt
 
@@ -541,7 +541,7 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         tree_model_cls = _package_tree_models.DependencyTreeModel
-        model: DependencyTreeModel | None = self.sourceModel()
+        model = cast("DependencyTreeModel | None", self.sourceModel())
         if model is None:
             return False
 

@@ -121,8 +121,10 @@ class SidebarItemDelegate(QStyledItemDelegate):
         return QSize(option.rect.width(), height)
 
     def paint(
-        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
+        self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex
     ):
+        if painter is None:
+            return
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -309,6 +311,28 @@ class SidebarItemDelegate(QStyledItemDelegate):
 # =============================================================================
 
 
+def _build_category_icons() -> dict[str, list[str]]:
+    icons: dict[str, list[str]] = {}
+    for row in sidebar_rows():
+        if row.is_header:
+            continue
+        spec = category_spec(row.tag)
+        if spec is not None:
+            icons[row.tag] = list(spec.icon_names)
+    return icons
+
+
+def _build_category_tooltips() -> dict[str, str]:
+    tooltips: dict[str, str] = {}
+    for row in sidebar_rows():
+        if row.is_header:
+            continue
+        spec = category_spec(row.tag)
+        if spec is not None:
+            tooltips[row.tag] = spec.tooltip
+    return tooltips
+
+
 class CategorySidebar(QListWidget):
     """Registry-driven, two-tier package taxonomy navigation sidebar."""
 
@@ -326,18 +350,10 @@ class CategorySidebar(QListWidget):
         )
         for row in sidebar_rows()
     ]
-    CATEGORY_ICONS: Final[dict[str, list[str]]] = {
-        row.tag: list(category_spec(row.tag).icon_names)
-        for row in sidebar_rows()
-        if not row.is_header and category_spec(row.tag) is not None
-    }
+    CATEGORY_ICONS: Final[dict[str, list[str]]] = _build_category_icons()
     # Like CATEGORIES_CONFIG, this holds English message ids for structural
     # inspection. Rendered text comes from ``CategorySpec.tooltip_text``.
-    CATEGORY_TOOLTIPS: Final[dict[str, str]] = {
-        row.tag: category_spec(row.tag).tooltip
-        for row in sidebar_rows()
-        if not row.is_header and category_spec(row.tag) is not None
-    }
+    CATEGORY_TOOLTIPS: Final[dict[str, str]] = _build_category_tooltips()
 
     def changeEvent(self, event) -> None:
         """Rebuild the row delegate when the application font changes.
@@ -347,14 +363,16 @@ class CategorySidebar(QListWidget):
         painting rows at the font it was built with and the text clips.
         """
         super().changeEvent(event)
-        if event.type() != QEvent.Type.FontChange:
+        if event is None or event.type() != QEvent.Type.FontChange:
             return
         delegate = getattr(self, "sidebar_delegate", None)
         refresh = getattr(delegate, "refresh_fonts", None)
         if callable(refresh):
             refresh()
             self.scheduleDelayedItemsLayout()
-            self.viewport().update()
+            vp = self.viewport()
+            if vp is not None:
+                vp.update()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -363,7 +381,9 @@ class CategorySidebar(QListWidget):
         self.setMinimumWidth(180)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.verticalScrollBar().setSingleStep(20)
+        vbar = self.verticalScrollBar()
+        if vbar is not None:
+            vbar.setSingleStep(20)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
 
         self.sidebar_delegate = SidebarItemDelegate(self)
@@ -384,7 +404,9 @@ class CategorySidebar(QListWidget):
     def set_theme(self, theme_choice: str):
         """Notify the delegate when the active theme changes."""
         self.sidebar_delegate.set_theme(theme_choice)
-        self.viewport().update()
+        vp = self.viewport()
+        if vp is not None:
+            vp.update()
 
     @staticmethod
     def _get_category_icon(tag: str) -> QIcon:
@@ -460,16 +482,19 @@ class CategorySidebar(QListWidget):
         # position within that subsequence, in registry order, so no extra
         # per-item state is needed.
         headers = [
-            self.item(index)
+            item
             for index in range(self.count())
-            if not (self.item(index).flags() & Qt.ItemFlag.ItemIsSelectable)
+            if (item := self.item(index)) is not None
+            and not (item.flags() & Qt.ItemFlag.ItemIsSelectable)
         ]
         for item, section in zip(headers, SIDEBAR_SECTIONS, strict=False):
             item.setText(section.label_text)
 
         if self._host_environment is not None:
             self.configure_host_environment(self._host_environment)
-        self.viewport().update()
+        vp = self.viewport()
+        if vp is not None:
+            vp.update()
 
     def configure_host_environment(self, environment: HostEnvironment) -> None:
         """Tailor maintenance tooltips to the active host capability policy."""
@@ -508,7 +533,9 @@ class CategorySidebar(QListWidget):
         self._counts.update(counts)
         for tag, item in self._category_items.items():
             item.setData(SidebarRoles.CountRole, self._counts.get(tag, 0))
-        self.viewport().update()
+        vp = self.viewport()
+        if vp is not None:
+            vp.update()
 
     def select_category(self, tag: str, *, emit: bool = False) -> bool:
         """Select ``tag`` programmatically without duplicate signal emission."""

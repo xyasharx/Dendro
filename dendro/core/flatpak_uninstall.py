@@ -207,7 +207,7 @@ class FlatpakUserActionWorker(ShutdownSafeRunnable):
         *,
         operation: str = "uninstall",
         delete_data: bool = False,
-        action: Callable[[], None] | None = None,
+        action: Callable[[], Any] | None = None,
         cancellable: Any | None = None,
     ):
         super().__init__()

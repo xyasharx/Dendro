@@ -25,6 +25,7 @@ than by an earlier registration, so there is no registration to forget.
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 from PyQt6 import sip
 from PyQt6.QtCore import QLocale, QObject, QTimer
@@ -116,7 +117,7 @@ class LocaleManager:
 
         if self._sweep_queued:
             return
-        app = QApplication.instance()
+        app: Any = QApplication.instance()
         if app is None or app.closingDown():
             return
         self._sweep_queued = True
@@ -139,7 +140,7 @@ class LocaleManager:
 
     def _run_queued_sweep(self) -> None:
         self._sweep_queued = False
-        app = QApplication.instance()
+        app: Any = QApplication.instance()
         if app is None or app.closingDown():
             return
         self.retranslate_all()
@@ -201,7 +202,7 @@ class LocaleManager:
         rather than trusting the list.
         """
 
-        application = QApplication.instance()
+        application: Any = QApplication.instance()
         if application is None:
             return []
         return list(application.allWidgets())

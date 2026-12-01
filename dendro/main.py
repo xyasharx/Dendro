@@ -19,6 +19,7 @@ from datetime import datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 if __package__ in (None, ""):
@@ -212,7 +213,7 @@ def _configure_qt_logging_environment(
     return merged
 
 
-def _log_startup_diagnostics(app: object, window: object) -> None:
+def _log_startup_diagnostics(app: object, window: Any) -> None:
     """Emit platform, Wayland decoration, screen, and window-constraint diagnostics."""
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     platform = getattr(app, "platformName", lambda: "unknown")()
@@ -238,7 +239,7 @@ def _log_startup_diagnostics(app: object, window: object) -> None:
         f"state={state_label}",
         file=sys.stderr,
     )
-    screens = getattr(app, "screens", list)()
+    screens: list[Any] = getattr(app, "screens", list)()
     for idx, screen in enumerate(screens):
         geom = screen.geometry()
         avail = screen.availableGeometry()
@@ -256,7 +257,8 @@ def main() -> int:
     # Standard POSIX / Linux CLI argument handling
     import argparse
 
-    parser = argparse.ArgumentParser(**_argument_parser_options())
+    parser_opts: dict[str, Any] = _argument_parser_options()
+    parser = argparse.ArgumentParser(**parser_opts)
     parser.add_argument(
         "-v",
         "--version",
@@ -368,7 +370,7 @@ def main() -> int:
     # Resolve and set global Dendro window/taskbar icon
     package_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(package_dir)
-    app_icon = QIcon.fromTheme("io.github.xyasharx.Dendro")
+    app_icon: QIcon = QIcon.fromTheme("io.github.xyasharx.Dendro")
     if app_icon.isNull() or not app_icon.availableSizes():
         for icon_path in [
             os.path.join(

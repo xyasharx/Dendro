@@ -10,7 +10,7 @@ Models static permissions (``flatpak info --show-permissions`` /
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot
 from PyQt6.QtWidgets import (
@@ -125,7 +125,7 @@ class FlatpakPermissionsWidget(QWidget):
         thread_pool: QThreadPool | None = None,
         worker_scope: WorkerScope | None = None,
     ):
-        super().__init__(parent_dialog)
+        super().__init__(cast(Any, parent_dialog))
         self._load_serial = 0
         self._action_serial = 0
         self._loading = False
@@ -281,8 +281,10 @@ class FlatpakPermissionsWidget(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.env_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.env_table.verticalHeader().setVisible(False)
-        self.env_table.horizontalHeader().setStretchLastSection(True)
+        if (env_vh := self.env_table.verticalHeader()) is not None:
+            env_vh.setVisible(False)
+        if (env_hh := self.env_table.horizontalHeader()) is not None:
+            env_hh.setStretchLastSection(True)
         self.env_table.setMaximumHeight(110)
         self.env_table.itemSelectionChanged.connect(self._update_controls)
         env_layout.addWidget(self.env_table)
@@ -314,8 +316,10 @@ class FlatpakPermissionsWidget(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.bus_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.bus_table.verticalHeader().setVisible(False)
-        self.bus_table.horizontalHeader().setStretchLastSection(True)
+        if (bus_vh := self.bus_table.verticalHeader()) is not None:
+            bus_vh.setVisible(False)
+        if (bus_hh := self.bus_table.horizontalHeader()) is not None:
+            bus_hh.setStretchLastSection(True)
         self.bus_table.setMaximumHeight(120)
         self.bus_table.itemSelectionChanged.connect(self._update_controls)
         bus_layout.addWidget(self.bus_table)
@@ -371,12 +375,14 @@ class FlatpakPermissionsWidget(QWidget):
         self.portal_table.setSelectionMode(
             QAbstractItemView.SelectionMode.SingleSelection
         )
-        self.portal_table.verticalHeader().setVisible(False)
-        self.portal_table.horizontalHeader().setStretchLastSection(True)
+        if (portal_vh := self.portal_table.verticalHeader()) is not None:
+            portal_vh.setVisible(False)
+        if (portal_hh := self.portal_table.horizontalHeader()) is not None:
+            portal_hh.setStretchLastSection(True)
         self.portal_table.setMaximumHeight(120)
         self.portal_table.itemSelectionChanged.connect(self._update_controls)
         self._portal_row_fitter = WholeRowFitter(self.portal_table)
-        self.portal_table.installEventFilter(self._portal_row_fitter)
+        cast(Any, self.portal_table).installEventFilter(self._portal_row_fitter)
         portal_layout.addWidget(self.portal_table)
 
         portal_bar = QHBoxLayout()
@@ -852,7 +858,10 @@ class FlatpakPermissionsWidget(QWidget):
         items = self.env_table.selectedItems()
         if not app_id or not items:
             return
-        key = self.env_table.item(items[0].row(), 0).text()
+        env_item = self.env_table.item(items[0].row(), 0)
+        if env_item is None:
+            return
+        key = env_item.text()
         try:
             cmd = build_override_env_command(app_id, key, None)
         except ValueError as error:

@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Any, cast
 
 from PyQt6.QtCore import QObject, QThreadPool, pyqtSignal, pyqtSlot
 
@@ -124,7 +125,7 @@ class DnfTransactionController(QObject):
         host_operation_gate: HostOperationGate | None = None,
         parent: QObject | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(Any, parent))
         self._client = client
         self._protected_packages_provider = protected_packages_provider
         self._thread_pool = thread_pool or QThreadPool()
@@ -500,9 +501,20 @@ class DnfTransactionController(QObject):
                     "Staging failed and daemon cleanup failed",
                     f"{staging_error.detail}\n\nSession cleanup also failed: {cleanup_error.detail}",
                 ) from cleanup_error
+            if result is None:
+                raise Dnf5DaemonError(
+                    "DNF5 daemon returned an invalid offline execution result",
+                    "The daemon returned no transaction result after staging. "
+                    f"Session cleanup also failed: {cleanup_error.detail}",
+                ) from cleanup_error
             return _ExecutionOutcome(result, cleanup_error.detail)
         if staging_error is not None:
             raise staging_error
+        if result is None:
+            raise Dnf5DaemonError(
+                "DNF5 daemon returned an invalid offline execution result",
+                "The daemon returned no transaction result after staging.",
+            )
         return _ExecutionOutcome(result)
 
     def _execute_and_close(self, plan: TransactionPlan) -> _ExecutionOutcome:
