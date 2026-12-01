@@ -14,6 +14,7 @@ from typing import Any, Final
 
 from PyQt6.QtCore import (
     QEvent,
+    QPoint,
     QRect,
     QSize,
     Qt,
@@ -50,7 +51,6 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QStyle,
     QStyleOptionTabWidgetFrame,
-    QTabWidget,
     QTextBrowser,
     QTextEdit,
     QTreeWidget,
@@ -105,6 +105,7 @@ from dendro.ui.inspector_renderers import (
     scriptlets_error_html,
     scriptlets_html,
 )
+from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
 
 #: Message ids for the metadata card. Declared once so the extraction tool can
@@ -161,7 +162,7 @@ def _box_layout_min_height_for_width(layout: QVBoxLayout, width: int) -> int:
     return total
 
 
-class _InspectorTabWidget(QTabWidget):
+class _InspectorTabWidget(SegmentedTabWidget):
     """Tab widget whose size hint tracks only the active tab page.
 
     Scrollable views inside the tabs report ~192 px default ``sizeHint()``
@@ -173,7 +174,7 @@ class _InspectorTabWidget(QTabWidget):
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(parent, fill_tabs=True)
         self.currentChanged.connect(self._on_current_tab_changed)
 
     def _on_current_tab_changed(self, _index: int) -> None:
@@ -184,6 +185,7 @@ class _InspectorTabWidget(QTabWidget):
             if layout is not None:
                 layout.invalidate()
             parent.updateGeometry()
+        self.sync_tab_bar_geometry()
 
     def _pane_size_for_page(self, content_size: QSize) -> QSize:
         opt = QStyleOptionTabWidgetFrame()
@@ -387,13 +389,15 @@ def _disclosure_chevron_icon(color: QColor, *, expanded: bool, size: int = 14) -
     cy = side / 2.0
     path = QPainterPath()
     if expanded:
-        path.moveTo(cx - 3.8, cy - 1.6)
-        path.lineTo(cx, cy + 2.2)
-        path.lineTo(cx + 3.8, cy - 1.6)
+        # Vertical accordion: up-chevron when expanded (collapse upward).
+        path.moveTo(cx - 3.8, cy + 1.9)
+        path.lineTo(cx, cy - 1.9)
+        path.lineTo(cx + 3.8, cy + 1.9)
     else:
-        path.moveTo(cx - 1.6, cy - 3.8)
-        path.lineTo(cx + 2.2, cy)
-        path.lineTo(cx - 1.6, cy + 3.8)
+        # Vertical accordion: down-chevron when collapsed (expand downward).
+        path.moveTo(cx - 3.8, cy - 1.9)
+        path.lineTo(cx, cy + 1.9)
+        path.lineTo(cx + 3.8, cy - 1.9)
     painter.drawPath(path)
     painter.end()
     return QIcon(pixmap)
@@ -539,7 +543,9 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         # One sweep gives every labelled child the size its object name calls
         # for, so the sizes follow the user's font instead of the stylesheet.
         apply_labelled_fonts(self)
+        self._refresh_stat_name_gutter()
         self._sync_metadata_toggle_ui()
+        self._sync_header_scroll_alignment()
 
     def _apply_host_environment_verify_button(self) -> None:
         if self._host_environment.normalizes_rpm_mtimes:
@@ -573,13 +579,16 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
     _STAT_NAME_GUTTER_PADDING = 4
 
     def eventFilter(self, watched, event) -> bool:
-        """Re-fit the manifest on resize so rows never split mid-line.
-
-        The card changes height when the splitter, the window or the tab strip
-        moves it, and each of those can leave the views holding a fraction of a
-        row. Snapping here means the row is never drawn cut in half.
-        """
+        """Re-fit the manifest and keep header margins aligned with scroll viewport."""
         event_type = event.type()
+        if watched is getattr(self, "_panel_scroll_viewport", None):
+            if event_type in (QEvent.Type.Resize, QEvent.Type.Show):
+                self._sync_header_scroll_alignment()
+            return super().eventFilter(watched, event)
+        if watched is getattr(self, "_panel_scroll_vbar", None):
+            if event_type in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Resize):
+                self._sync_header_scroll_alignment()
+            return super().eventFilter(watched, event)
         if event_type not in (QEvent.Type.Resize, QEvent.Type.Show):
             return super().eventFilter(watched, event)
         if watched is getattr(self, "_files_card", None):
@@ -604,8 +613,6 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
             if event.type() == QEvent.Type.FontChange:
-                if hasattr(self, "_stat_name_labels"):
-                    self._stat_name_width = self._measure_stat_name_width()
                 self._sync_close_button_size()
                 if hasattr(self, "scriptlets_browser"):
                     self.scriptlets_browser.setFont(scaled_fixed_font())
@@ -615,14 +622,23 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
                 # configured identically, so Qt derives the same geometry for both.
                 self._apply_manifest_font()
                 self._snap_manifest_rows()
-                for label in getattr(self, "_stat_names", {}).values():
-                    label.setFixedWidth(self._stat_name_width)
+            self._refresh_stat_name_gutter()
             if hasattr(self, "tabs"):
                 self._apply_tab_font()
             if hasattr(self, "tabs") and hasattr(self, "_panel_scroll"):
                 self._sync_tab_bar_minimum_width()
+                self.tabs.sync_tab_bar_geometry(relayout=True)
             if hasattr(self, "metadata_toggle_btn"):
                 self._sync_metadata_toggle_ui()
+            if hasattr(self, "_panel_scroll"):
+                self._sync_header_scroll_alignment()
+
+    def _refresh_stat_name_gutter(self) -> None:
+        if not hasattr(self, "_stat_name_labels"):
+            return
+        self._stat_name_width = self._measure_stat_name_width()
+        for label in getattr(self, "_stat_names", {}).values():
+            label.setFixedWidth(self._stat_name_width)
 
     def _measure_stat_name_width(self) -> int:
         """Width the fixed field-name gutter needs at the current font.
@@ -654,12 +670,20 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             if label.text()
         ]
         candidates = painted or self._stat_name_labels
+        widths = [metrics.horizontalAdvance(name) for name in candidates]
+        for label in getattr(self, "_stat_names", {}).values():
+            text = label.text()
+            if not text:
+                continue
+            label_font = QFont(label.font())
+            label_font.setLetterSpacing(
+                QFont.SpacingType.AbsoluteSpacing, self.STAT_NAME_TRACKING_PX
+            )
+            widths.append(QFontMetrics(label_font).horizontalAdvance(text))
+            widths.append(label.fontMetrics().horizontalAdvance(text))
         # A couple of pixels of slack: the widest name must not sit flush against
         # the value column, and metrics differ slightly between paint engines.
-        return (
-            max(metrics.horizontalAdvance(name) for name in candidates)
-            + self._STAT_NAME_GUTTER_PADDING
-        )
+        return max(widths) + self._STAT_NAME_GUTTER_PADDING
 
     def _init_ui(self):
         outer_layout = QVBoxLayout(self)
@@ -671,9 +695,9 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         # ---------------------------------------------------------------------
         self._pinned_header = QWidget(self)
         self._pinned_header.setObjectName("InspectorPinnedHeader")
-        pinned_layout = QVBoxLayout(self._pinned_header)
-        pinned_layout.setContentsMargins(14, 6, 14, 4)
-        pinned_layout.setSpacing(5)
+        self._pinned_layout = QVBoxLayout(self._pinned_header)
+        self._pinned_layout.setContentsMargins(14, 6, 14, 4)
+        self._pinned_layout.setSpacing(5)
 
         header_layout = QHBoxLayout()
         header_layout.setSpacing(8)
@@ -723,7 +747,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         header_layout.addWidget(self.pkg_name_label, stretch=1)
         header_layout.addWidget(self.history_btn, alignment=Qt.AlignmentFlag.AlignTop)
         header_layout.addWidget(self.close_btn, alignment=Qt.AlignmentFlag.AlignTop)
-        pinned_layout.addLayout(header_layout)
+        self._pinned_layout.addLayout(header_layout)
 
         action_layout = _WrappingButtonRowLayout(h_spacing=6, v_spacing=6)
 
@@ -749,7 +773,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         action_layout.addWeightedWidget(self.queue_btn, 2)
         action_layout.addWeightedWidget(self.copy_btn, 1)
         action_layout.addWeightedWidget(self.url_btn, 1)
-        pinned_layout.addLayout(action_layout)
+        self._pinned_layout.addLayout(action_layout)
 
         outer_layout.addWidget(self._pinned_header)
 
@@ -766,7 +790,11 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._panel_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
-        self._panel_scroll.viewport().setAutoFillBackground(False)
+        self._panel_scroll_viewport = self._panel_scroll.viewport()
+        self._panel_scroll_viewport.setAutoFillBackground(False)
+        self._panel_scroll_viewport.installEventFilter(self)
+        self._panel_scroll_vbar = self._panel_scroll.verticalScrollBar()
+        self._panel_scroll_vbar.installEventFilter(self)
 
         self._panel_body = QWidget()
         main_layout = QVBoxLayout(self._panel_body)
@@ -1149,6 +1177,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self._sync_description_height()
         if hasattr(self, "_panel_scroll"):
             self._panel_scroll.updateGeometry()
+        self._sync_header_scroll_alignment()
         if emit_signal and changed:
             self.metadata_expanded_changed.emit(expanded)
 
@@ -1254,6 +1283,36 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         tab_font.setWeight(QFont.Weight.DemiBold)
         self.tabs.tabBar().setFont(tab_font)
 
+    def _sync_header_scroll_alignment(self) -> None:
+        """Align ``_pinned_header`` horizontal edges with ``_panel_scroll``'s viewport.
+
+        ``_pinned_header`` sits above ``_panel_scroll`` so its buttons remain
+        pinned while scrolling. Whenever ``_panel_scroll`` displays a vertical
+        scrollbar, its viewport narrows by that bar's width, shifting the right
+        (or left in RTL) edges of ``metadata_toggle_btn``, ``_stats_card``, and
+        ``InspectorTabs`` inward. Mirroring the viewport's horizontal inset in
+        ``_pinned_layout`` keeps all three inspector sections flush.
+        """
+        pinned_layout = getattr(self, "_pinned_layout", None)
+        scroll = getattr(self, "_panel_scroll", None)
+        if pinned_layout is None or scroll is None:
+            return
+        vp = scroll.viewport()
+        scroll_w = scroll.width()
+        left_inset = 0
+        right_inset = 0
+        if scroll_w > 0 and vp.width() > 0:
+            vp_x = vp.mapTo(scroll, QPoint(0, 0)).x()
+            left_inset = max(0, vp_x)
+            right_inset = max(0, scroll_w - (vp_x + vp.width()))
+        target = (14 + left_inset, 6, 14 + right_inset, 4)
+        margins = pinned_layout.contentsMargins()
+        current = (margins.left(), margins.top(), margins.right(), margins.bottom())
+        if current != target:
+            pinned_layout.setContentsMargins(*target)
+            pinned_layout.activate()
+            self._pinned_header.updateGeometry()
+
     def _sync_tab_bar_minimum_width(self) -> None:
         """Keep ``_panel_body`` wide enough for all five tab labels.
 
@@ -1271,6 +1330,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
             self.setMinimumWidth(
                 body_min_w + self._scroll_vbar_extent() + self._chrome_width_overhead()
             )
+        self.tabs.sync_tab_bar_geometry(relayout=True)
 
     def _init_overview_tab(self):
         layout = QVBoxLayout(self.tab_overview)
@@ -1432,6 +1492,8 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         super().resizeEvent(event)
         if hasattr(self, "desc_text"):
             self._sync_description_height()
+        if hasattr(self, "_panel_scroll"):
+            self._sync_header_scroll_alignment()
 
     def retranslate(self) -> None:
         """Repaint the panel in the newly active language.
@@ -1511,12 +1573,12 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         self._apply_host_environment_verify_button()
         self.files_model.set_headers([tr(header) for header in COLUMN_HEADERS])
 
-        self._stat_name_width = self._measure_stat_name_width()
-        for label in self._stat_names.values():
-            label.setFixedWidth(self._stat_name_width)
+        self._refresh_stat_name_gutter()
 
         for index, title in enumerate(self._tab_titles):
             self.tabs.setTabText(index, tr(title))
+        if hasattr(self, "_panel_scroll"):
+            self._sync_tab_bar_minimum_width()
 
         if self._current_package is not None:
             self._populate_package_overview(self._current_package)
@@ -1576,6 +1638,7 @@ class PackageInspectorPanel(PackageManifestMixin, QWidget):
         else:
             self.clear()
         self._sync_metadata_toggle_ui()
+        self._sync_header_scroll_alignment()
 
     def clear(self):
         """Resets the inspector panel to its default empty state."""

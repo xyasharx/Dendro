@@ -31,7 +31,6 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
@@ -60,6 +59,7 @@ from dendro.ui.fonts import (
     style_text,
 )
 from dendro.ui.icons import theme_icon
+from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
 
@@ -250,12 +250,8 @@ class DnfHistoryDialog(QDialog):
         # ---------------------------------------------------------------------
         # 2. Tabbed Surfaces (Transactions | Recently Changed & Advisories)
         # ---------------------------------------------------------------------
-        self.tabs = QTabWidget()
+        self.tabs = SegmentedTabWidget(fill_tabs=False)
         self.tabs.setObjectName("HistoryTabs")
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.tabBar().setExpanding(False)
-        self.tabs.tabBar().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self.transactions_tab = QWidget()
         self._init_transactions_tab()

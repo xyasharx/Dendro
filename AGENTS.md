@@ -108,6 +108,7 @@ change.
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
 │       ├── repo_dialog.py         # DNF5 repository manager & cache controls
 │       ├── restart_banner.py      # Post-update reboot, desktop session & service impact banner
+│       ├── segmented_tabs.py      # Shared full-width segmented-pill QTabBar / QTabWidget
 │       ├── settings_dialog.py     # Application preferences
 │       ├── sidebar.py             # Category tree & package counters
 │       ├── styles.py              # Theme resolution, QSS wiring & delegate palette access

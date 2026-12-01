@@ -2078,8 +2078,7 @@ QTableWidget#FlatpakRemoteAppsTable QHeaderView::section {{
 
 QTabWidget#FlatpakWorkspaceTabs::pane {{
     border: none;
-    border-top: 1px solid {header_bottom};
-    margin-top: 2px;
+    margin-top: 4px;
 }}
 
 QTableWidget::indicator {{
