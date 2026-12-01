@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from types import SimpleNamespace
 from typing import Any
 from urllib.error import URLError
@@ -41,8 +42,11 @@ from dendro.core.fedora_releases import (
     build_local_fallback_targets,
     detect_current_fedora_release,
     discover_fedora_releases,
+    evaluate_current_release_support,
+    parse_bodhi_current_release_support,
     parse_bodhi_releases,
     parse_fedora_releases_json,
+    parse_iso_support_date,
     validate_target_releasever,
 )
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
@@ -901,3 +905,327 @@ def test_mainwindow_real_system_upgrade_shortcut_and_wizard_launch(
     assert resolved_requests[0][1] == "fedora_release_upgrade"
     assert window.current_fedora_releases_worker is None
     window.close()
+
+
+def test_support_end_detection_parsing_and_eol_evaluation() -> None:
+    # os-release SUPPORT_END=YYYY-MM-DD is extracted on traditional and Flatpak hosts.
+    traditional_probe = FakeHostProbe(
+        files={
+            "/etc/os-release": (
+                "ID=fedora\n"
+                "VERSION_ID=45\n"
+                'PRETTY_NAME="Fedora Linux 45 (Workstation Edition)"\n'
+                "SUPPORT_END=2027-12-08\n"
+            ),
+        }
+    )
+    rel = detect_current_fedora_release(traditional_probe, in_flatpak=False)
+    assert rel.support_end == "2027-12-08"
+    assert rel.support_end_source == "os-release"
+    assert rel.support_end_date == date(2027, 12, 8)
+
+    # Flatpak ignores runtime /etc/os-release and uses /run/host fallback paths.
+    flatpak_probe = FakeHostProbe(
+        files={
+            "/run/host/etc/os-release": (
+                "ID=fedora\nVERSION_ID=44\nSUPPORT_END=2027-06-01\n"
+            ),
+            "/etc/os-release": "ID=org.fedoraproject.Platform\nVERSION_ID=42\nSUPPORT_END=2025-01-01\n",
+        }
+    )
+    rel_fp = detect_current_fedora_release(flatpak_probe, in_flatpak=True)
+    assert rel_fp.version_id == "44"
+    assert rel_fp.support_end == "2027-06-01"
+    assert rel_fp.support_end_source == "os-release"
+
+    # Malformed dates are rejected safely without leaking invalid values.
+    assert parse_iso_support_date("2027-02-30") is None
+    assert parse_iso_support_date("20271208") is None
+    assert parse_iso_support_date("TBD") is None
+    bad_probe = FakeHostProbe(
+        files={"/etc/os-release": "ID=fedora\nVERSION_ID=44\nSUPPORT_END=2027-99-99\n"}
+    )
+    rel_bad = detect_current_fedora_release(bad_probe, in_flatpak=False)
+    assert rel_bad.support_end == ""
+    assert rel_bad.support_end_source == ""
+
+    # Per os-release(5), SUPPORT_END is the first day on which support is NOT provided.
+    status_ok = evaluate_current_release_support(rel, today=date(2027, 11, 7))
+    assert status_ok.state == "supported"
+    assert status_ok.tone == "ok"
+    assert status_ok.days_remaining == 31
+
+    status_soon = evaluate_current_release_support(rel, today=date(2027, 11, 8))
+    assert status_soon.state == "ending_soon"
+    assert status_soon.tone == "warn"
+    assert status_soon.days_remaining == 30
+
+    status_last_day_warn = evaluate_current_release_support(
+        rel, today=date(2027, 12, 7)
+    )
+    assert status_last_day_warn.state == "ending_soon"
+    assert status_last_day_warn.days_remaining == 1
+
+    status_exact_eol = evaluate_current_release_support(rel, today=date(2027, 12, 8))
+    assert status_exact_eol.state == "eol"
+    assert status_exact_eol.tone == "error"
+    assert status_exact_eol.days_remaining == 0
+
+    status_past_eol = evaluate_current_release_support(rel, today=date(2027, 12, 20))
+    assert status_past_eol.state == "eol"
+    assert status_past_eol.tone == "error"
+    assert status_past_eol.days_remaining == -12
+
+    # Rawhide & archived/unknown fallbacks
+    assert (
+        evaluate_current_release_support(
+            CurrentFedoraRelease(distro_id="fedora", version_id="rawhide")
+        ).state
+        == "rolling"
+    )
+    archived_no_date = CurrentFedoraRelease(
+        distro_id="fedora", version_id="35", is_archived_upstream=True
+    )
+    assert evaluate_current_release_support(archived_no_date).state == "eol"
+    assert (
+        evaluate_current_release_support(
+            CurrentFedoraRelease(distro_id="fedora", version_id="44")
+        ).state
+        == "unknown"
+    )
+
+
+def test_bodhi_current_release_eol_enrichment_and_single_release_fallback() -> None:
+    # Prefer primary F<version> release over container/flatpak entries.
+    current_41 = CurrentFedoraRelease(distro_id="fedora", version_id="41")
+    bodhi_payload = {
+        "releases": [
+            {
+                "id_prefix": "FEDORA",
+                "name": "F41F",
+                "version": "41",
+                "state": "archived",
+                "eol": "2025-11-01",
+            },
+            {
+                "id_prefix": "FEDORA",
+                "name": "F41",
+                "version": "41",
+                "state": "archived",
+                "eol": "2025-12-15",
+            },
+            {
+                "id_prefix": "FEDORA",
+                "name": "F43",
+                "version": "43",
+                "state": "current",
+                "eol": "2026-12-09",
+            },
+        ]
+    }
+    eol, archived, matched = parse_bodhi_current_release_support(
+        bodhi_payload, current_41
+    )
+    assert (eol, archived, matched) == ("2025-12-15", True, True)
+
+    res = discover_fedora_releases(current_41, json_fetcher=lambda _u: bodhi_payload)
+    assert res.current_support_end == "2025-12-15"
+    assert res.current_release_archived is True
+
+    # Local os-release SUPPORT_END remains primary when present, while Bodhi fills gaps.
+    with_local = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="43",
+        support_end="2026-12-08",
+        support_end_source="os-release",
+    ).with_upstream_support_info(support_end="2026-12-09", is_archived=False)
+    assert with_local.support_end == "2026-12-08"
+    assert with_local.support_end_source == "os-release"
+
+    without_local = current_41.with_upstream_support_info(
+        support_end=res.current_support_end,
+        is_archived=res.current_release_archived,
+    )
+    assert without_local.support_end == "2025-12-15"
+    assert without_local.support_end_source == "bodhi"
+    assert without_local.is_archived_upstream is True
+
+    # Single-release fallback executes when page 1 omits old current release and SUPPORT_END is unset.
+    seen_urls: list[str] = []
+
+    def _paged_fetcher(url: str) -> Any:
+        seen_urls.append(url)
+        if url.endswith("/releases/F40"):
+            return {
+                "id_prefix": "FEDORA",
+                "name": "F40",
+                "version": "40",
+                "state": "archived",
+                "eol": "2025-05-13",
+            }
+        return {
+            "releases": [
+                {
+                    "id_prefix": "FEDORA",
+                    "name": "F44",
+                    "version": "44",
+                    "state": "current",
+                }
+            ]
+        }
+
+    res_old = discover_fedora_releases(
+        CurrentFedoraRelease(distro_id="fedora", version_id="40"),
+        json_fetcher=_paged_fetcher,
+    )
+    assert any(u.endswith("/releases/F40") for u in seen_urls)
+    assert res_old.current_support_end == "2025-05-13"
+    assert res_old.current_release_archived is True
+
+
+@pytest.mark.parametrize("theme_key", ("dark", "light", "dark_hc", "light_hc"))
+def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes(
+    qtbot, qapp, theme_key: str
+) -> None:
+    from dendro.ui.styles import get_theme_stylesheet
+
+    qapp.setStyleSheet(get_theme_stylesheet(theme_key))
+
+    # Supported host OS renders exact date and ok badge immediately before network finishes.
+    supported_os = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="45",
+        pretty_name="Fedora Linux 45 (Workstation Edition)",
+        support_end="2027-12-08",
+        support_end_source="os-release",
+    )
+    dlg = SystemReleaseUpgradeDialog(
+        supported_os,
+        today_provider=lambda: date(2026, 11, 17),
+    )
+    qtbot.addWidget(dlg)
+    assert "2027-12-08" in dlg.current_support_label.text()
+    assert dlg.current_support_badge.text() == "Supported"
+    assert dlg.current_support_badge.property("supportTone") == "ok"
+    assert "386 days" in dlg.current_support_detail_label.text()
+
+    # Ending soon (<= 30 days) transitions to warn badge (both singular & plural).
+    soon_dlg = SystemReleaseUpgradeDialog(
+        supported_os,
+        today_provider=lambda: date(2027, 11, 20),
+    )
+    qtbot.addWidget(soon_dlg)
+    assert soon_dlg.current_support_badge.text() == "Ending soon"
+    assert soon_dlg.current_support_badge.property("supportTone") == "warn"
+    assert "18 days" in soon_dlg.current_support_detail_label.text()
+
+    one_day_dlg = SystemReleaseUpgradeDialog(
+        supported_os,
+        today_provider=lambda: date(2027, 12, 7),
+    )
+    qtbot.addWidget(one_day_dlg)
+    assert one_day_dlg.current_support_badge.text() == "Ending soon"
+    assert "1 day." in one_day_dlg.current_support_detail_label.text()
+
+    # Past or at EOL renders clear 'End of life reached' error state on Step 1 & Step 2.
+    eol_os = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="41",
+        pretty_name="Fedora Linux 41 (Workstation Edition)",
+        support_end="2025-12-15",
+        support_end_source="os-release",
+    )
+    eol_dlg = SystemReleaseUpgradeDialog(
+        eol_os,
+        today_provider=lambda: date(2026, 11, 17),
+    )
+    qtbot.addWidget(eol_dlg)
+    eol_dlg.resize(560, 520)
+    eol_dlg.show()
+    for _ in range(4):
+        qapp.processEvents()
+        if (dlg_layout := eol_dlg.layout()) is not None:
+            dlg_layout.activate()
+        if (card_layout := eol_dlg.current_card.layout()) is not None:
+            card_layout.activate()
+    assert "2025-12-15" in eol_dlg.current_support_label.text()
+    assert eol_dlg.current_support_badge.text() == "End of life reached"
+    assert eol_dlg.current_support_badge.property("supportTone") == "error"
+    assert "end of life" in eol_dlg.current_support_detail_label.text().lower()
+    assert (
+        eol_dlg.current_support_detail_label.height()
+        >= eol_dlg.current_support_detail_label.heightForWidth(
+            eol_dlg.current_support_detail_label.width()
+        )
+    )
+    eol_dlg.next_button.click()
+    assert eol_dlg.current_step() == 1
+    assert eol_dlg.current_support_badge.isVisible() is True
+
+    # Missing local SUPPORT_END updates cleanly once async discovery returns Bodhi EOL.
+    unknown_os = CurrentFedoraRelease(distro_id="fedora", version_id="40")
+    async_dlg = SystemReleaseUpgradeDialog(
+        unknown_os,
+        today_provider=lambda: date(2026, 11, 17),
+    )
+    qtbot.addWidget(async_dlg)
+    assert async_dlg.current_support_badge.text() == "Checking…"
+    async_dlg.set_discovery_result(
+        FedoraReleaseDiscoveryResult(
+            targets=(
+                FedoraTargetRelease(
+                    releasever="41",
+                    label="Fedora Linux 41",
+                    status="stable",
+                    status_badge="Stable",
+                    detail="Supported release.",
+                ),
+            ),
+            source="online",
+            notice="Loaded available Fedora releases from Bodhi metadata.",
+            current_support_end="2025-05-13",
+            current_release_archived=True,
+        )
+    )
+    assert "2025-05-13" in async_dlg.current_support_label.text()
+    assert async_dlg.current_support_badge.text() == "End of life reached"
+    assert async_dlg.current_support_badge.property("supportTone") == "error"
+
+
+def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
+    qtbot, qapp
+) -> None:
+    from dendro.ui.styles import get_theme_stylesheet
+
+    qapp.setStyleSheet(get_theme_stylesheet("dark"))
+    eol_os = CurrentFedoraRelease(
+        distro_id="fedora",
+        version_id="41",
+        pretty_name="Fedora Linux 41",
+        support_end="2025-12-15",
+        support_end_source="os-release",
+    )
+    for locale in ("de", "es", "fr", "hi", "pt_BR", "pt_PT", "ru"):
+        core_i18n.set_active_locale(locale)
+        dlg = SystemReleaseUpgradeDialog(
+            eol_os,
+            today_provider=lambda: date(2026, 11, 17),
+        )
+        qtbot.addWidget(dlg)
+        dlg.resize(560, 520)
+        dlg.show()
+        for _ in range(4):
+            qapp.processEvents()
+            if (dlg_layout := dlg.layout()) is not None:
+                dlg_layout.activate()
+            if (card_layout := dlg.current_card.layout()) is not None:
+                card_layout.activate()
+        assert "2025-12-15" in dlg.current_support_label.text()
+        assert dlg.current_support_badge.text() != "End of life reached"
+        assert (
+            dlg.current_support_detail_label.height()
+            >= dlg.current_support_detail_label.heightForWidth(
+                dlg.current_support_detail_label.width()
+            )
+        )
+        dlg.close()

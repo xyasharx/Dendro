@@ -16,7 +16,8 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -37,8 +38,16 @@ from dendro.core.process_utils import is_running_in_flatpak
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 FLATPAK_HOST_OS_RELEASE_PATH: Final[str] = "/run/host/os-release"
+FLATPAK_HOST_OS_RELEASE_PATHS: Final[tuple[str, ...]] = (
+    FLATPAK_HOST_OS_RELEASE_PATH,
+    "/run/host/etc/os-release",
+    "/run/host/usr/lib/os-release",
+)
 BODHI_RELEASES_URL: Final[str] = (
     "https://bodhi.fedoraproject.org/releases/?rows_per_page=100"
+)
+BODHI_SINGLE_RELEASE_URL_TEMPLATE: Final[str] = (
+    "https://bodhi.fedoraproject.org/releases/F{version}"
 )
 FEDORA_RELEASES_JSON_URL: Final[str] = "https://fedoraproject.org/releases.json"
 
@@ -47,12 +56,25 @@ MAX_REDIRECT_BODY_BYTES: Final[int] = 64 * 1024
 MAX_REDIRECTS: Final[int] = 3
 NETWORK_TIMEOUT_SECONDS: Final[float] = 6.0
 NETWORK_TOTAL_TIMEOUT_SECONDS: Final[float] = 10.0
+SUPPORT_ENDING_SOON_DAYS: Final[int] = 30
 
 _SAFE_RELEASEVER_RE: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$"
 )
 _NUMERIC_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:\b.*)?$")
+_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _monotonic = time.monotonic
+
+
+def parse_iso_support_date(raw_value: str) -> date | None:
+    """Parse a strict ISO 8601 ``YYYY-MM-DD`` date from ``os-release`` or Bodhi."""
+    cleaned = sanitize_display_text(str(raw_value or ""), max_length=32).strip()
+    if not _ISO_DATE_RE.fullmatch(cleaned):
+        return None
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +85,9 @@ class CurrentFedoraRelease:
     version_id: str = ""
     pretty_name: str = ""
     variant_id: str = ""
+    support_end: str = ""
+    support_end_source: str = ""
+    is_archived_upstream: bool = False
 
     @property
     def is_fedora(self) -> bool:
@@ -77,12 +102,116 @@ class CurrentFedoraRelease:
         return int(self.version_id) if self.version_id.isdigit() else None
 
     @property
+    def support_end_date(self) -> date | None:
+        return parse_iso_support_date(self.support_end)
+
+    @property
     def display_label(self) -> str:
         if self.pretty_name:
             return self.pretty_name
         if self.version_id:
             return tr("Fedora Linux {version}").format(version=self.version_id)
         return tr("Fedora Linux (release unknown)")
+
+    def with_upstream_support_info(
+        self,
+        *,
+        support_end: str = "",
+        is_archived: bool = False,
+    ) -> CurrentFedoraRelease:
+        """Return an updated snapshot enriched with upstream Bodhi EOL metadata.
+
+        Local ``SUPPORT_END`` from ``os-release`` remains authoritative when set
+        so the displayed date matches ``hostnamectl`` immediately; upstream
+        Bodhi ``eol`` fills in the date whenever local ``os-release`` omits it.
+        """
+        merged_archived = self.is_archived_upstream or bool(is_archived)
+        parsed_upstream = parse_iso_support_date(support_end)
+        if self.support_end_date is not None or parsed_upstream is None:
+            if merged_archived == self.is_archived_upstream:
+                return self
+            return replace(self, is_archived_upstream=merged_archived)
+        return replace(
+            self,
+            support_end=parsed_upstream.isoformat(),
+            support_end_source="bodhi",
+            is_archived_upstream=merged_archived,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FedoraSupportStatus:
+    """Evaluated support lifecycle state for the currently installed OS."""
+
+    state: str  # "supported", "ending_soon", "eol", "rolling", "unknown"
+    tone: str  # "ok", "warn", "error", "info"
+    support_end: str = ""
+    days_remaining: int | None = None
+    source: str = ""
+    is_archived: bool = False
+
+
+def evaluate_current_release_support(
+    current: CurrentFedoraRelease,
+    *,
+    today: date | None = None,
+) -> FedoraSupportStatus:
+    """Evaluate OS support status using ``os-release(5)`` ``SUPPORT_END`` semantics.
+
+    Per ``os-release(5)``, ``SUPPORT_END`` specifies the first day on which
+    support is *not* provided, so ``today >= support_end`` indicates EOL.
+    """
+    active_today = today if today is not None else date.today()
+    parsed_date = current.support_end_date
+
+    if current.is_rawhide and parsed_date is None and not current.is_archived_upstream:
+        return FedoraSupportStatus(
+            state="rolling",
+            tone="info",
+            source=current.support_end_source,
+        )
+
+    if parsed_date is not None:
+        days = (parsed_date - active_today).days
+        iso_date = parsed_date.isoformat()
+        if days <= 0 or current.is_archived_upstream:
+            return FedoraSupportStatus(
+                state="eol",
+                tone="error",
+                support_end=iso_date,
+                days_remaining=days,
+                source=current.support_end_source,
+                is_archived=current.is_archived_upstream,
+            )
+        if days <= SUPPORT_ENDING_SOON_DAYS:
+            return FedoraSupportStatus(
+                state="ending_soon",
+                tone="warn",
+                support_end=iso_date,
+                days_remaining=days,
+                source=current.support_end_source,
+            )
+        return FedoraSupportStatus(
+            state="supported",
+            tone="ok",
+            support_end=iso_date,
+            days_remaining=days,
+            source=current.support_end_source,
+        )
+
+    if current.is_archived_upstream:
+        return FedoraSupportStatus(
+            state="eol",
+            tone="error",
+            source=current.support_end_source or "bodhi",
+            is_archived=True,
+        )
+
+    return FedoraSupportStatus(
+        state="unknown",
+        tone="info",
+        source=current.support_end_source,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +234,8 @@ class FedoraReleaseDiscoveryResult:
     targets: tuple[FedoraTargetRelease, ...]
     source: str  # "online" or "local"
     notice: str = ""
+    current_support_end: str = ""
+    current_release_archived: bool = False
 
 
 def detect_current_fedora_release(
@@ -116,7 +247,7 @@ def detect_current_fedora_release(
     """Read host ``os-release`` metadata safely without touching capability gates."""
     active_probe = probe if probe is not None else SystemHostEnvironmentProbe()
     sandboxed = is_running_in_flatpak() if in_flatpak is None else bool(in_flatpak)
-    candidate_paths = (FLATPAK_HOST_OS_RELEASE_PATH,) if sandboxed else OS_RELEASE_PATHS
+    candidate_paths = FLATPAK_HOST_OS_RELEASE_PATHS if sandboxed else OS_RELEASE_PATHS
 
     fields: dict[str, str] = {}
     for path in candidate_paths:
@@ -129,6 +260,9 @@ def detect_current_fedora_release(
     version_id = sanitize_display_text(fields.get("VERSION_ID", ""), max_length=32)
     pretty_name = sanitize_display_text(fields.get("PRETTY_NAME", ""), max_length=120)
     variant_id = sanitize_display_text(fields.get("VARIANT_ID", ""), max_length=48)
+    parsed_support_end = parse_iso_support_date(fields.get("SUPPORT_END", ""))
+    support_end = parsed_support_end.isoformat() if parsed_support_end else ""
+    support_end_source = "os-release" if support_end else ""
 
     if (
         not version_id
@@ -146,6 +280,8 @@ def detect_current_fedora_release(
         version_id=version_id,
         pretty_name=pretty_name,
         variant_id=variant_id,
+        support_end=support_end,
+        support_end_source=support_end_source,
     )
 
 
@@ -273,6 +409,69 @@ def _is_valid_candidate_version(version: str, current: CurrentFedoraRelease) -> 
     return not (current.is_rawhide and version.isdigit())
 
 
+def _parse_bodhi_entry_fields(
+    entry: Mapping[str, Any],
+) -> tuple[str, str, str, str, str] | None:
+    """Return ``(version, state, eol_iso, name, long_name)`` for a Fedora entry."""
+    id_prefix = str(entry.get("id_prefix") or "").strip().upper()
+    if id_prefix != "FEDORA":
+        return None
+    raw_version = sanitize_display_text(
+        str(entry.get("version") or ""), max_length=32
+    ).strip()
+    if not raw_version:
+        return None
+    version = (
+        raw_version.lower() if raw_version.casefold() == "rawhide" else raw_version
+    )
+    state = str(entry.get("state") or "").strip().casefold()
+    parsed_eol = parse_iso_support_date(str(entry.get("eol") or ""))
+    eol_iso = parsed_eol.isoformat() if parsed_eol is not None else ""
+    name = sanitize_display_text(str(entry.get("name") or ""), max_length=32).strip()
+    long_name = sanitize_display_text(
+        str(entry.get("long_name") or ""), max_length=80
+    ).strip()
+    return (version, state, eol_iso, name, long_name)
+
+
+def parse_bodhi_current_release_support(
+    payload: Any, current: CurrentFedoraRelease
+) -> tuple[str, bool, bool]:
+    """Extract ``(eol_iso, is_archived, matched)`` for ``current`` from Bodhi JSON."""
+    if not current.version_id or not isinstance(payload, Mapping):
+        return ("", False, False)
+
+    entries: list[Mapping[str, Any]] = []
+    raw_releases = payload.get("releases")
+    if not isinstance(raw_releases, (str, bytes)) and isinstance(
+        raw_releases, Sequence
+    ):
+        entries = [entry for entry in raw_releases if isinstance(entry, Mapping)]
+    elif "version" in payload:
+        entries = [payload]
+
+    target_version = current.version_id.casefold()
+    preferred_name = f"f{target_version}" if target_version != "rawhide" else "rawhide"
+    fallback_match: tuple[str, bool] | None = None
+
+    for entry in entries:
+        parsed = _parse_bodhi_entry_fields(entry)
+        if parsed is None:
+            continue
+        version, state, eol_iso, name, _long_name = parsed
+        if version.casefold() != target_version:
+            continue
+        is_archived = state == "archived"
+        if name.casefold() == preferred_name:
+            return (eol_iso, is_archived, True)
+        if fallback_match is None or (eol_iso and not fallback_match[0]):
+            fallback_match = (eol_iso, is_archived)
+
+    if fallback_match is not None:
+        return (fallback_match[0], fallback_match[1], True)
+    return ("", False, False)
+
+
 def parse_bodhi_releases(
     payload: Any, current: CurrentFedoraRelease
 ) -> tuple[FedoraTargetRelease, ...]:
@@ -287,25 +486,15 @@ def parse_bodhi_releases(
     for entry in raw_releases:
         if not isinstance(entry, Mapping):
             continue
-        id_prefix = str(entry.get("id_prefix") or "").strip().upper()
-        if id_prefix != "FEDORA":
+        parsed = _parse_bodhi_entry_fields(entry)
+        if parsed is None:
             continue
-        raw_version = sanitize_display_text(
-            str(entry.get("version") or ""), max_length=32
-        ).strip()
-        version = (
-            raw_version.lower() if raw_version.casefold() == "rawhide" else raw_version
-        )
+        version, state, eol, _name, long_name = parsed
         if not _is_valid_candidate_version(version, current):
             continue
-        state = str(entry.get("state") or "").strip().casefold()
         if state not in {"current", "frozen", "pending"}:
             continue
 
-        eol = sanitize_display_text(str(entry.get("eol") or ""), max_length=32).strip()
-        long_name = sanitize_display_text(
-            str(entry.get("long_name") or ""), max_length=80
-        ).strip()
         if version == "rawhide":
             label = long_name or tr("Fedora Rawhide")
             status = "rawhide"
@@ -543,16 +732,48 @@ def discover_fedora_releases(
         if json_fetcher is not None
         else (lambda target_url: _fetch_https_json(target_url, cancellation=cancel_ev))
     )
+    current_support_end = ""
+    current_release_archived = False
 
     if not cancel_ev.is_set():
         try:
             bodhi_payload = fetcher(BODHI_RELEASES_URL)
             targets = parse_bodhi_releases(bodhi_payload, current)
+            current_support_end, current_release_archived, matched = (
+                parse_bodhi_current_release_support(bodhi_payload, current)
+            )
+            if (
+                not matched
+                and not current.support_end
+                and current.is_fedora
+                and current.numeric_version is not None
+                and not cancel_ev.is_set()
+            ):
+                try:
+                    single_payload = fetcher(
+                        BODHI_SINGLE_RELEASE_URL_TEMPLATE.format(
+                            version=current.numeric_version
+                        )
+                    )
+                    current_support_end, current_release_archived, _ = (
+                        parse_bodhi_current_release_support(single_payload, current)
+                    )
+                except (
+                    HTTPError,
+                    URLError,
+                    TimeoutError,
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                ):
+                    pass
             if targets:
                 return FedoraReleaseDiscoveryResult(
                     targets=targets,
                     source="online",
                     notice=tr("Loaded available Fedora releases from Bodhi metadata."),
+                    current_support_end=current_support_end,
+                    current_release_archived=current_release_archived,
                 )
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError):
             pass
@@ -568,6 +789,8 @@ def discover_fedora_releases(
                     notice=tr(
                         "Loaded available Fedora releases from Fedora release metadata."
                     ),
+                    current_support_end=current_support_end,
+                    current_release_archived=current_release_archived,
                 )
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError):
             pass
@@ -586,6 +809,8 @@ def discover_fedora_releases(
         targets=fallback,
         source="local",
         notice=notice,
+        current_support_end=current_support_end,
+        current_release_archived=current_release_archived,
     )
 
 
@@ -628,16 +853,24 @@ class FedoraReleasesQueryWorker(ShutdownSafeRunnable):
 
 __all__ = (
     "BODHI_RELEASES_URL",
+    "BODHI_SINGLE_RELEASE_URL_TEMPLATE",
     "FEDORA_RELEASES_JSON_URL",
+    "FLATPAK_HOST_OS_RELEASE_PATH",
+    "FLATPAK_HOST_OS_RELEASE_PATHS",
+    "SUPPORT_ENDING_SOON_DAYS",
     "CurrentFedoraRelease",
     "FedoraReleaseDiscoveryResult",
     "FedoraReleasesQueryWorker",
     "FedoraReleasesSignals",
+    "FedoraSupportStatus",
     "FedoraTargetRelease",
     "build_local_fallback_targets",
     "detect_current_fedora_release",
     "discover_fedora_releases",
+    "evaluate_current_release_support",
+    "parse_bodhi_current_release_support",
     "parse_bodhi_releases",
     "parse_fedora_releases_json",
+    "parse_iso_support_date",
     "validate_target_releasever",
 )
