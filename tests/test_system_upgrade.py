@@ -1270,6 +1270,8 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
         assert support_label.height() >= support_label.heightForWidth(
             support_label.width()
         ), locale
+        for support_widget in (support_label, dlg.current_support_badge):
+            assert support_widget.geometry().right() < dlg.current_card.width(), locale
         assert (
             abs(
                 dlg.current_support_label.geometry().center().y()
