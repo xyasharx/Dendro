@@ -1273,11 +1273,14 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
             )
             <= 1
         )
-        assert (
-            dlg.current_support_detail_label.height()
-            >= dlg.current_support_detail_label.heightForWidth(
-                dlg.current_support_detail_label.width()
-            )
+        detail_label = dlg.current_support_detail_label
+        required_height = detail_label.heightForWidth(detail_label.width())
+        assert detail_label.height() >= required_height, (
+            f"{locale}: detail label is {detail_label.height()}px high, "
+            f"but needs {required_height}px at width {detail_label.width()}; "
+            f"card={dlg.current_card.size()}, "
+            f"card minimum={dlg.current_card.minimumSizeHint()}, "
+            f"dialog={dlg.size()}"
         )
         dlg.close()
 
