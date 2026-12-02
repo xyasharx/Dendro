@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtCore import Qt
 
 import ui.theme_coordinator as theme_coordinator
-from ui import settings_dialog
+from ui import settings_dialog, styles
 from ui.header import HeaderBar
 from ui.main_window import MainWindow
 from ui.settings_dialog import DendroSettingsDialog
@@ -235,6 +235,28 @@ def test_settings_theme_choice_updates_the_main_window_preference() -> None:
     assert applied == ["light"]
 
 
+def test_follow_system_choice_refreshes_cached_gnome_preference(monkeypatch) -> None:
+    preferences = iter(("prefer-dark", "prefer-light"))
+
+    def read_gsettings(_command: list[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout=f"'{next(preferences)}'\n")
+
+    monkeypatch.setattr(styles.subprocess, "run", read_gsettings)
+    styles.invalidate_gnome_color_scheme_cache()
+    assert styles._read_gnome_color_scheme() is True
+
+    applied: list[str] = []
+    window = SimpleNamespace(current_theme="dark", _apply_theme=applied.append)
+    try:
+        MainWindow._set_theme_choice(window, "auto")
+
+        assert window.current_theme == "auto"
+        assert applied == ["auto"]
+        assert styles._read_gnome_color_scheme() is False
+    finally:
+        styles.invalidate_gnome_color_scheme_cache()
+
+
 def test_theme_selector_persists_and_emits_the_selected_choice(
     qtbot, monkeypatch
 ) -> None:
@@ -286,3 +308,33 @@ def test_system_theme_events_are_coalesced_and_keep_the_latest_portal_value(
     # drained: one callback, one applied theme, no leftover state.
     assert window._theme_state.pending_key is None
     assert window._theme_state.queued is False
+
+
+def test_portal_no_preference_refreshes_cached_gnome_fallback(monkeypatch) -> None:
+    preferences = iter(("prefer-dark", "prefer-light"))
+
+    def read_gsettings(_command: list[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(returncode=0, stdout=f"'{next(preferences)}'\n")
+
+    monkeypatch.setattr(styles.subprocess, "run", read_gsettings)
+    styles.invalidate_gnome_color_scheme_cache()
+    assert styles._read_gnome_color_scheme() is True
+
+    queued: list[str | None] = []
+    window = SimpleNamespace(
+        current_theme="auto",
+        _theme_state=ThemeState(applying=False),
+        _queue_system_theme_update=queued.append,
+    )
+    try:
+        MainWindow._on_portal_setting_changed(
+            window,
+            "org.freedesktop.appearance",
+            "color-scheme",
+            0,
+        )
+
+        assert queued == [None]
+        assert styles._read_gnome_color_scheme() is False
+    finally:
+        styles.invalidate_gnome_color_scheme_cache()

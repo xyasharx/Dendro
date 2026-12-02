@@ -14,18 +14,9 @@ import os
 import subprocess
 import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Final
-
-LOGGER = logging.getLogger(__name__)
-
-
-def _debug_log(msg: str):
-    """Prints timestamped diagnostic logs to stderr only when DENDRO_DEBUG is set."""
-    if os.environ.get("DENDRO_DEBUG"):
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        print(f"[{ts}] [Dendro:debug] {msg}", file=sys.stderr)
-
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QGuiApplication
@@ -37,6 +28,16 @@ try:
 except ImportError:
     HAS_QTDBUS = False
 
+LOGGER = logging.getLogger(__name__)
+
+
+def _debug_log(msg: str):
+    """Prints timestamped diagnostic logs to stderr only when DENDRO_DEBUG is set."""
+    if os.environ.get("DENDRO_DEBUG"):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        print(f"[{ts}] [Dendro:debug] {msg}", file=sys.stderr)
+
+
 # This query runs on the GUI thread during theme resolution. Qt's default
 # blocking D-Bus timeout is about 25 seconds, so a portal that accepts but never
 # answers would freeze the window. Each bounded call keeps the worst case short;
@@ -45,6 +46,9 @@ PORTAL_SETTINGS_TIMEOUT_MS = 1000
 PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 PORTAL_SETTINGS_INTERFACE = "org.freedesktop.portal.Settings"
+GNOME_INTERFACE_SCHEMA = "org.gnome.desktop.interface"
+GNOME_COLOR_SCHEME_KEY = "color-scheme"
+GNOME_GTK_THEME_KEY = "gtk-theme"
 
 # =============================================================================
 # Theme Color Palettes (Curated High-Contrast Dark & Light Themes)
@@ -169,12 +173,82 @@ def portal_color_scheme_to_theme_key(value: object) -> str | None:
     return None
 
 
+def _is_gnome_session() -> bool:
+    """Return whether standard session identifiers describe a GNOME desktop."""
+    desktop_ids = [
+        *os.environ.get("XDG_CURRENT_DESKTOP", "").replace(":", ";").split(";"),
+        os.environ.get("XDG_SESSION_DESKTOP", ""),
+        os.environ.get("DESKTOP_SESSION", ""),
+        os.environ.get("GDMSESSION", ""),
+    ]
+    return any(value.strip().lower().startswith("gnome") for value in desktop_ids)
+
+
+def _theme_name_prefers_dark(theme_name: str) -> bool:
+    normalized = theme_name.strip().lower()
+    return "-dark" in normalized or normalized.endswith("dark")
+
+
+@lru_cache(maxsize=1)
+def _read_gnome_color_scheme() -> bool | None:
+    """Read GNOME's preference, recognizing a dark GTK theme for ``default``.
+
+    The bounded result is cached because palette helpers may resolve ``auto``
+    several times while the window is being constructed. Theme-change signals
+    clear the cache before asking for the new system preference.
+    """
+    try:
+        result = subprocess.run(
+            ["gsettings", "get", GNOME_INTERFACE_SCHEMA, GNOME_COLOR_SCHEME_KEY],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=1,
+        )
+        if result.returncode != 0:
+            return None
+
+        value = result.stdout.strip().strip("'\"").lower()
+        if value in {"prefer-dark", "dark"}:
+            return True
+        if value in {"prefer-light", "light"}:
+            return False
+        if value != "default":
+            return None
+
+        # ``default`` expresses no preferred scheme. Use a recognizable dark
+        # legacy GTK theme as positive evidence; otherwise leave the decision to Qt.
+        theme_result = subprocess.run(
+            ["gsettings", "get", GNOME_INTERFACE_SCHEMA, GNOME_GTK_THEME_KEY],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=1,
+        )
+        if theme_result.returncode == 0:
+            theme_name = theme_result.stdout.strip().strip("'\"")
+            if _theme_name_prefers_dark(theme_name):
+                return True
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        LOGGER.debug("Could not query the GNOME color-scheme setting.", exc_info=True)
+
+    return None
+
+
+def invalidate_gnome_color_scheme_cache() -> None:
+    """Refresh the cached GNOME preference after a desktop theme notification."""
+    _read_gnome_color_scheme.cache_clear()
+
+
 def is_system_dark_mode() -> bool:
+    """Resolve the desktop appearance from explicit settings to toolkit hints.
+
+    GNOME's explicit GSettings preference is checked before Qt's platform hint
+    when the portal has no preference. Some Linux platform integrations report
+    a light Qt scheme even while GNOME explicitly requests dark, which can make
+    native decorations and Dendro's custom widget theme disagree.
     """
-    Detects if the desktop environment is currently in dark mode.
-    Prioritises in-process Qt/D-Bus checks without spawning child processes.
-    """
-    # 1. Check explicit GTK_THEME environment variable override
+    # 1. Respect an explicit per-process GTK theme override.
     env_gtk_theme = os.environ.get("GTK_THEME", "").lower()
     if env_gtk_theme:
         if (
@@ -183,16 +257,15 @@ def is_system_dark_mode() -> bool:
             or env_gtk_theme.endswith("dark")
         ):
             return True
-        elif ":light" in env_gtk_theme or "-light" in env_gtk_theme:
+        if ":light" in env_gtk_theme or "-light" in env_gtk_theme:
             return False
 
-    # 2. In-Process FreeDesktop Portal Query via QtDBus (0=default, 1=dark, 2=light)
+    # 2. Read the standardized host preference. ReadOne is the current portal
+    # API; deprecated Read is used only when a version-1 portal rejects it.
     if HAS_QTDBUS:
         try:
             bus = QDBusConnection.sessionBus()
             if bus.isConnected():
-                # Attempt modern ReadOne, then fall back to standard Read. Each
-                # call has an explicit deadline and no introspection round-trip.
                 for method in ("ReadOne", "Read"):
                     message = QDBusMessage.createMethodCall(
                         PORTAL_SERVICE,
@@ -202,67 +275,64 @@ def is_system_dark_mode() -> bool:
                     )
                     message.setArguments(["org.freedesktop.appearance", "color-scheme"])
                     reply = bus.call(message, timeout=PORTAL_SETTINGS_TIMEOUT_MS)
+                    if not reply:
+                        break
+
+                    reply_type = reply.type()
+                    if reply_type == QDBusMessage.MessageType.ReplyMessage:
+                        arguments = reply.arguments()
+                        if arguments:
+                            theme_key = portal_color_scheme_to_theme_key(arguments[0])
+                            if theme_key == "dark":
+                                return True
+                            if theme_key == "light":
+                                return False
+                        # A valid 0/no-preference or unknown value is not a
+                        # reason to make another call to deprecated Read.
+                        break
+
                     if (
-                        reply
-                        and reply.type() == QDBusMessage.MessageType.ReplyMessage
-                        and reply.arguments()
+                        method == "ReadOne"
+                        and reply_type == QDBusMessage.MessageType.ErrorMessage
+                        and reply.errorName()
+                        == "org.freedesktop.DBus.Error.UnknownMethod"
                     ):
-                        theme_key = portal_color_scheme_to_theme_key(
-                            reply.arguments()[0]
-                        )
-                        if theme_key == "dark":
-                            return True
-                        if theme_key == "light":
-                            return False
+                        continue
+                    # A timeout or other portal error cannot be helped by
+                    # another synchronous call; use the local fallbacks.
+                    break
         except (RuntimeError, TypeError, ValueError):
             # Desktop portals are optional and may reject a settings query while
-            # starting. Continue through the deterministic fallback chain, but
-            # retain a diagnostic for support investigations.
+            # starting. Continue through the deterministic fallback chain.
             LOGGER.debug(
                 "Could not read the portal color-scheme setting.", exc_info=True
             )
 
-    # 3. Qt 6 QStyleHints (native Wayland / X11 colorScheme)
+    # 3. On GNOME, its explicit user preference wins over a conflicting Qt
+    # platform hint. This is the primary regression fix for GNOME sessions.
+    gnome_session = _is_gnome_session()
+    if gnome_session:
+        gnome_dark = _read_gnome_color_scheme()
+        if gnome_dark is not None:
+            return gnome_dark
+
+    # 4. Qt 6 QStyleHints is the portable, in-process fallback.
     app = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         scheme = app.styleHints().colorScheme()
         if scheme == Qt.ColorScheme.Dark:
             return True
-        elif scheme == Qt.ColorScheme.Light:
+        if scheme == Qt.ColorScheme.Light:
             return False
 
-    # 4. Synchronous one-shot fallback: GNOME gsettings
-    try:
-        res = subprocess.run(
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=1,
-        )
-        if res.returncode == 0:
-            val = res.stdout.strip().strip("'\"").lower()
-            if "prefer-dark" in val or val == "dark":
-                return True
-            elif val in ("prefer-light", "light"):
-                return False
-            elif val == "default":
-                res_theme = subprocess.run(
-                    ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=1,
-                )
-                if res_theme.returncode == 0:
-                    t_val = res_theme.stdout.strip().strip("'\"").lower()
-                    if "-dark" in t_val or t_val.endswith("dark"):
-                        return True
-                return False
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        LOGGER.debug("Could not query the GNOME color-scheme setting.", exc_info=True)
+    # 5. Retain the GNOME settings fallback for sessions without a GNOME
+    # identifier, but do not let a stale GNOME setting override their Qt hint.
+    if not gnome_session:
+        gnome_dark = _read_gnome_color_scheme()
+        if gnome_dark is not None:
+            return gnome_dark
 
-    # 5. In-process GTK 3 Configuration File Read (~/.config/gtk-3.0/settings.ini)
+    # 6. In-process GTK 3 configuration-file read (~/.config/gtk-3.0/settings.ini)
     gtk3_ini_paths = [
         os.path.expanduser("~/.config/gtk-3.0/settings.ini"),
         "/etc/gtk-3.0/settings.ini",
@@ -294,7 +364,7 @@ def is_system_dark_mode() -> bool:
                     exc_info=True,
                 )
 
-    # 6. In-process KDE Plasma Configuration Read (~/.config/kdeglobals)
+    # 7. In-process KDE Plasma configuration-file read (~/.config/kdeglobals)
     kde_globals = os.path.expanduser("~/.config/kdeglobals")
     if os.path.isfile(kde_globals):
         try:

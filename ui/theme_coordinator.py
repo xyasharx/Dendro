@@ -35,6 +35,7 @@ from ui.styles import (
     get_delegate_palette,
     get_resolved_theme_key,
     get_theme_stylesheet,
+    invalidate_gnome_color_scheme_cache,
     portal_color_scheme_to_theme_key,
 )
 from ui.window_presentation import select_matching_icon_theme
@@ -230,6 +231,7 @@ class ThemeCoordinator:
 
         from ui.styles import _debug_log
 
+        invalidate_gnome_color_scheme_cache()
         theme_key = portal_color_scheme_to_theme_key(value)
         _debug_log(
             f"D-Bus Portal SettingChanged event received: {namespace}.{key} -> {theme_key or 'unknown'}"
@@ -377,6 +379,8 @@ class ThemeCoordinator:
         """Apply one supported persistent appearance preference."""
         if theme_choice not in {"auto", "dark", "light"}:
             return
+        if theme_choice == "auto":
+            invalidate_gnome_color_scheme_cache()
         self.current_theme = theme_choice
         self._apply_theme(theme_choice)
 
@@ -384,6 +388,7 @@ class ThemeCoordinator:
         """Queue an automatic-theme refresh after Qt applies its new palette."""
         from ui.styles import _debug_log
 
+        invalidate_gnome_color_scheme_cache()
         scheme = args[0] if args else Qt.ColorScheme.Unknown
         _debug_log(f"Qt colorSchemeChanged signal received: {scheme}")
         # The portal's SettingChanged value is authoritative when it arrives.
