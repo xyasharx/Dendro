@@ -438,6 +438,8 @@ class SystemReleaseUpgradeDialog(QDialog):
         current_header_row.addWidget(self.refresh_btn)
         current_layout.addLayout(current_header_row)
 
+        # Keep the support date and status badge on one aligned line; only the
+        # explanatory detail below should wrap at narrower dialog sizes.
         support_row = QHBoxLayout()
         support_row.setContentsMargins(0, 0, 0, 0)
         support_row.setSpacing(8)
@@ -445,18 +447,28 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_label = QLabel()
         self.current_support_label.setObjectName("SystemUpgradeSupportLabel")
         self.current_support_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_support_label.setWordWrap(True)
-        support_row.addWidget(self.current_support_label)
+        self.current_support_label.setWordWrap(False)
+        self.current_support_label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
+        support_row.addWidget(
+            self.current_support_label,
+            alignment=Qt.AlignmentFlag.AlignVCenter,
+        )
 
         self.current_support_badge = QLabel()
         self.current_support_badge.setObjectName("SystemUpgradeSupportBadge")
         self.current_support_badge.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_badge.setWordWrap(False)
         self.current_support_badge.setProperty("supportTone", "info")
         self.current_support_badge.setAccessibleName(tr("Installed OS support status"))
         self.current_support_badge.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
         )
-        support_row.addWidget(self.current_support_badge)
+        support_row.addWidget(
+            self.current_support_badge,
+            alignment=Qt.AlignmentFlag.AlignVCenter,
+        )
         support_row.addStretch(1)
         current_layout.addLayout(support_row)
 
