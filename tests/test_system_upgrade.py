@@ -511,16 +511,33 @@ def test_fedora_release_detection_discovery_validation_and_security() -> None:
                 "id_prefix": "FEDORA",
                 "version": "44",
                 "state": "current",
+                "long_name": "Fedora 44",
                 "eol": "2027-06-01",
             },
-            {"id_prefix": "FEDORA", "version": "45", "state": "frozen"},
-            {"id_prefix": "FEDORA", "version": "46", "state": "pending"},
+            {
+                "id_prefix": "FEDORA",
+                "version": "45",
+                "state": "frozen",
+                "long_name": "Fedora 45 Beta",
+            },
+            {
+                "id_prefix": "FEDORA",
+                "version": "46",
+                "state": "pending",
+                "long_name": "Fedora 46 Branched",
+            },
             {"id_prefix": "FEDORA", "version": "rawhide", "state": "pending"},
             {"id_prefix": "FEDORA-EPEL", "version": "10", "state": "current"},
         ]
     }
     parsed_bodhi = parse_bodhi_releases(bodhi_payload, current)
     assert [t.releasever for t in parsed_bodhi] == ["44", "45", "46", "rawhide"]
+    assert [t.label for t in parsed_bodhi] == [
+        "Fedora Linux 44",
+        "Fedora Linux 45",
+        "Fedora Linux 46",
+        "Fedora Rawhide",
+    ]
     assert parsed_bodhi[0].status == "stable" and parsed_bodhi[0].is_prerelease is False
     assert parsed_bodhi[1].status == "beta" and parsed_bodhi[1].is_prerelease is True
     assert (
@@ -540,6 +557,11 @@ def test_fedora_release_detection_discovery_validation_and_security() -> None:
         current,
     )
     assert [t.releasever for t in rel_json] == ["44", "45", "rawhide"]
+    assert [t.label for t in rel_json] == [
+        "Fedora Linux 44",
+        "Fedora Linux 45",
+        "Fedora Rawhide",
+    ]
     assert rel_json[0].is_prerelease is False
     assert rel_json[1].is_prerelease is True
 
@@ -1378,6 +1400,8 @@ def test_system_upgrade_dialog_refresh_keeps_targets_steady_and_preserves_select
 
     # Initial loading view already presents N+1, N+2, and Rawhide.
     assert _listed_releasevers() == ["45", "46", "rawhide"]
+    assert "Fedora Linux 45" in dlg.target_list.item(0).text()
+    assert "N+1 / Next Release" in dlg.target_list.item(0).text()
 
     # Selecting N+2 during loading stays selected when partial online data arrives.
     dlg.target_list.setCurrentRow(1)
@@ -1399,6 +1423,9 @@ def test_system_upgrade_dialog_refresh_keeps_targets_steady_and_preserves_select
     )
     dlg.set_discovery_result(partial_online)
     assert _listed_releasevers() == ["45", "46", "rawhide"]
+    online_n_plus_one_text = dlg.target_list.item(0).text()
+    assert "Fedora Linux 45" in online_n_plus_one_text
+    assert "N+1 / Stable" in online_n_plus_one_text
     assert dlg.target_input.text() == "46"
     assert dlg.target_list.currentRow() == 1
 
