@@ -850,7 +850,7 @@ def test_async_portal_zero_no_preference_and_disconnected_bus_run_gsettings_fall
             _gsettings_theme_worker=None,
             _gsettings_request_serial=0,
             thread_pool=_SyncPool(),
-            _queue_system_theme_update=queued.append,
+            _queue_system_theme_update=lambda key=None: queued.append(key),
         )
         win._query_portal_setting_async = lambda key, method="ReadOne": (
             MainWindow._query_portal_setting_async(win, key, method)
@@ -893,7 +893,7 @@ def test_async_portal_zero_no_preference_and_disconnected_bus_run_gsettings_fall
         MainWindow._start_async_portal_sync(w1)
         for _ in range(6):
             qapp.processEvents()
-        assert q1 == ["dark"]
+        assert q1 == [None, "dark"]
 
         # 2. D-Bus unavailable entirely.
         theme_coordinator._set_portal_color_scheme_cache(None)
