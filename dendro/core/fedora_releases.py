@@ -342,6 +342,11 @@ def validate_target_releasever(
     return normalized, "", warning
 
 
+def _fedora_numbered_release_label(version: str) -> str:
+    """Return the consistent localized display name for a numbered Fedora OS."""
+    return tr("Fedora Linux {version}").format(version=version)
+
+
 def build_local_fallback_targets(
     current: CurrentFedoraRelease,
 ) -> tuple[FedoraTargetRelease, ...]:
@@ -354,7 +359,7 @@ def build_local_fallback_targets(
     return (
         FedoraTargetRelease(
             releasever=str(n + 1),
-            label=tr("Fedora Linux {version}").format(version=n + 1),
+            label=_fedora_numbered_release_label(str(n + 1)),
             status="suggested",
             status_badge=tr("Next Release"),
             detail=tr("Standard next major Fedora release upgrade target (N+1)."),
@@ -362,7 +367,7 @@ def build_local_fallback_targets(
         ),
         FedoraTargetRelease(
             releasever=str(n + 2),
-            label=tr("Fedora Linux {version}").format(version=n + 2),
+            label=_fedora_numbered_release_label(str(n + 2)),
             status="branched",
             status_badge=tr("N+2 / Branched"),
             detail=tr(
@@ -550,7 +555,7 @@ def parse_bodhi_releases(
             )
             is_prerelease = True
         elif state == "current":
-            label = long_name or tr("Fedora Linux {version}").format(version=version)
+            label = _fedora_numbered_release_label(version)
             status = "stable"
             status_badge = tr("Stable")
             detail = (
@@ -560,13 +565,13 @@ def parse_bodhi_releases(
             )
             is_prerelease = False
         elif state == "frozen":
-            label = long_name or tr("Fedora Linux {version}").format(version=version)
+            label = _fedora_numbered_release_label(version)
             status = "beta"
             status_badge = tr("Beta / Freeze")
             detail = tr("Pre-release milestone currently in Fedora release freeze.")
             is_prerelease = True
         else:
-            label = long_name or tr("Fedora Linux {version}").format(version=version)
+            label = _fedora_numbered_release_label(version)
             status = "branched"
             status_badge = tr("Branched")
             detail = tr("Upcoming branched Fedora release prior to final release.")
@@ -628,7 +633,7 @@ def parse_fedora_releases_json(
         elif is_prerelease:
             candidate = FedoraTargetRelease(
                 releasever=version,
-                label=tr("Fedora Linux {version}").format(version=version),
+                label=_fedora_numbered_release_label(version),
                 status="beta",
                 status_badge=tr("Beta / Pre-release"),
                 detail=tr(
@@ -639,7 +644,7 @@ def parse_fedora_releases_json(
         else:
             candidate = FedoraTargetRelease(
                 releasever=version,
-                label=tr("Fedora Linux {version}").format(version=version),
+                label=_fedora_numbered_release_label(version),
                 status="stable",
                 status_badge=tr("Stable"),
                 detail=tr("Official Fedora release listed in Fedora release metadata."),

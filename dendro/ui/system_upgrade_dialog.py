@@ -214,10 +214,18 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._targets = targets
         existing_text = self.target_input.text().strip()
 
+        current_version = self._current_release.numeric_version
         with QSignalBlocker(self.target_list):
             self.target_list.clear()
             for target in targets:
-                text = f"{target.label}  —  {target.status_badge}"
+                status_badge = target.status_badge
+                if (
+                    current_version is not None
+                    and target.releasever.isdigit()
+                    and int(target.releasever) == current_version + 1
+                ):
+                    status_badge = f"N+1 / {status_badge}"
+                text = f"{target.label}  —  {status_badge}"
                 if target.eol:
                     text = f"{text} ({tr('EOL {date}').format(date=target.eol)})"
                 item = QListWidgetItem(text)
