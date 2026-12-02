@@ -58,6 +58,7 @@ from dendro.ui.styles import (
     HAS_QTDBUS,
     PORTAL_SETTINGS_TIMEOUT_MS,
     THEMES_CONFIG,
+    _is_gnome_session,
     _query_gsettings_dark_mode,
     _set_gsettings_dark_mode_cache,
     _set_portal_color_scheme_cache,
@@ -312,6 +313,7 @@ class ThemeCoordinator:
             if (
                 callable(color_scheme_fn)
                 and color_scheme_fn() != Qt.ColorScheme.Unknown
+                and not _is_gnome_session()
             ):
                 needs_color_scheme = False
 
@@ -482,7 +484,10 @@ class ThemeCoordinator:
                 self._trigger_gsettings_fallback_if_available()
             return
         if reply_msg.type() == QDBusMessage.MessageType.ErrorMessage:
-            if method == "ReadOne":
+            if (
+                method == "ReadOne"
+                and reply_msg.errorName() == "org.freedesktop.DBus.Error.UnknownMethod"
+            ):
                 self._query_portal_setting_async(key, method="Read")
                 return
             if key == "color-scheme":
@@ -502,14 +507,18 @@ class ThemeCoordinator:
         """Update theme or motion state when an async portal startup read finishes."""
         if key == "color-scheme":
             theme_key = portal_color_scheme_to_theme_key(raw_value)
-            if theme_key is None:
-                self._trigger_gsettings_fallback_if_available()
-                return
             cancel_fallback = getattr(self, "_cancel_async_gsettings_fallback", None)
             if callable(cancel_fallback):
                 cancel_fallback()
-            _set_portal_color_scheme_cache(theme_key == "dark")
+            _set_portal_color_scheme_cache(
+                theme_key == "dark" if theme_key is not None else None
+            )
             _set_gsettings_dark_mode_cache(None)
+            if theme_key is None:
+                if self.current_theme == "auto" and not self._theme_state.applying:
+                    self._queue_system_theme_update()
+                self._trigger_gsettings_fallback_if_available()
+                return
             if self.current_theme == "auto" and not self._theme_state.applying:
                 hc = is_system_high_contrast(allow_blocking=False)
                 full_key = f"{theme_key}_hc" if hc else theme_key
@@ -616,15 +625,20 @@ class ThemeCoordinator:
 
         if key == "color-scheme":
             theme_key = portal_color_scheme_to_theme_key(value)
-            if theme_key:
-                cancel_fallback = getattr(
-                    self, "_cancel_async_gsettings_fallback", None
+            cancel_fallback = getattr(self, "_cancel_async_gsettings_fallback", None)
+            if callable(cancel_fallback):
+                cancel_fallback()
+            _set_portal_color_scheme_cache(
+                theme_key == "dark" if theme_key is not None else None
+            )
+            _set_gsettings_dark_mode_cache(None)
+            if theme_key is None:
+                trigger_fallback = getattr(
+                    self, "_trigger_gsettings_fallback_if_available", None
                 )
-                if callable(cancel_fallback):
-                    cancel_fallback()
-                _set_portal_color_scheme_cache(theme_key == "dark")
-                _set_gsettings_dark_mode_cache(None)
-            if theme_key and is_system_high_contrast(allow_blocking=False):
+                if callable(trigger_fallback):
+                    trigger_fallback()
+            elif is_system_high_contrast(allow_blocking=False):
                 theme_key = f"{theme_key}_hc"
             _debug_log(
                 f"D-Bus Portal SettingChanged event received: {namespace}.{key} -> {theme_key or 'unknown'}"
@@ -1007,3 +1021,9 @@ class ThemeCoordinator:
         # This fallback deliberately re-resolves after the event loop rather
         # than letting a potentially stale Qt signal overwrite that value.
         self._queue_system_theme_update()
+        if _is_gnome_session():
+            # Some GNOME sessions do not emit a matching portal signal. Refresh
+            # the portal/GSettings sources asynchronously after Qt's hint changes.
+            refresh = getattr(self, "_start_async_portal_sync", None)
+            if callable(refresh):
+                refresh()

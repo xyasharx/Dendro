@@ -427,6 +427,21 @@ def _read_kde_reduced_motion() -> bool | None:
     return None
 
 
+def _is_gnome_session() -> bool:
+    """Return whether the standard session identifiers include GNOME."""
+    desktop_ids = (
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+        "GDMSESSION",
+    )
+    return any(
+        token.strip().lower().startswith("gnome")
+        for variable in desktop_ids
+        for token in os.environ.get(variable, "").replace(":", ";").split(";")
+    )
+
+
 def _should_query_gsettings() -> bool:
     """Gate the synchronous ``gsettings`` fallback to live GNOME/GTK desktop sessions."""
     if is_running_in_flatpak():
@@ -479,6 +494,10 @@ def _query_gsettings_dark_mode() -> bool | None:
                     t_val = res_theme.stdout.strip().strip("'\"").lower()
                     if "-dark" in t_val or t_val.endswith("dark"):
                         return True
+                # GNOME's "default" means no explicit color-scheme preference;
+                # leave the final choice to Qt instead of forcing light.
+                if _is_gnome_session():
+                    return None
                 return False
     except (OSError, subprocess.SubprocessError, UnicodeError):
         LOGGER.debug("Could not query the GNOME color-scheme setting.", exc_info=True)
@@ -502,12 +521,25 @@ def _query_portal_appearance_setting(key: str) -> object | None:
             )
             message.setArguments(["org.freedesktop.appearance", key])
             reply = bus.call(message, timeout=PORTAL_SETTINGS_TIMEOUT_MS)
+            if not reply:
+                break
+
+            reply_type = reply.type()
+            if reply_type == QDBusMessage.MessageType.ReplyMessage:
+                arguments = reply.arguments()
+                if arguments:
+                    return arguments[0]
+                break
+
             if (
-                reply
-                and reply.type() == QDBusMessage.MessageType.ReplyMessage
-                and reply.arguments()
+                method == "ReadOne"
+                and reply_type == QDBusMessage.MessageType.ErrorMessage
+                and reply.errorName() == "org.freedesktop.DBus.Error.UnknownMethod"
             ):
-                return reply.arguments()[0]
+                continue
+            # A timeout or other portal error cannot be helped by another
+            # synchronous request; fall through to the local preference sources.
+            break
     except (RuntimeError, TypeError, ValueError):
         LOGGER.debug("Could not read portal appearance key %r.", key, exc_info=True)
     return None
@@ -532,6 +564,14 @@ def has_non_gsettings_color_scheme() -> bool:
     """Return True if a higher-priority non-``gsettings`` source resolved the theme."""
     if _env_gtk_theme_dark_mode() is not None:
         return True
+
+    cached_portal = _read_portal_cache(_portal_color_scheme_cache)
+    if _is_gnome_session():
+        # GNOME's Qt platform hint can disagree with the explicit preference.
+        # Let the async GNOME fallback run unless a stronger explicit override
+        # (GTK_THEME or the appearance portal) is already available.
+        return cached_portal is not None
+
     app: Any = QGuiApplication.instance()
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
@@ -541,7 +581,7 @@ def has_non_gsettings_color_scheme() -> bool:
             Qt.ColorScheme.Light,
         ):
             return True
-    if _read_portal_cache(_portal_color_scheme_cache) is not None:
+    if cached_portal is not None:
         return True
     if _read_gtk3_dark_mode() is not None:
         return True
@@ -553,30 +593,83 @@ def has_non_gsettings_color_scheme() -> bool:
 def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
     """Detect whether the desktop environment is currently using a dark appearance.
 
-    Prioritises non-blocking in-process checks (``GTK_THEME``, Qt 6.5+
-    ``QStyleHints.colorScheme()``, cached portal results, and desktop INI/XML
-    configs). When ``allow_blocking`` is true and Qt reports
-    ``Qt.ColorScheme.Unknown``, falls back to bounded FreeDesktop portal D-Bus
-    and tightly gated GNOME/GTK ``gsettings`` queries.
+    In GNOME sessions, cached portal or GSettings preferences outrank Qt's
+    platform hint because some Qt integrations report a stale or conflicting
+    scheme. Startup refreshes those GNOME sources asynchronously; blocking
+    fallbacks are used only when Qt has no usable scheme. Other desktops retain
+    Qt's fast in-process result as their first fallback.
     """
-    # 1. Explicit GTK_THEME environment variable override
     env_result = _env_gtk_theme_dark_mode()
     if env_result is not None:
         return env_result
 
-    # 2. Qt 6.5+/6.8+ QStyleHints (in-process native Wayland / X11 colorScheme)
+    gnome_session = _is_gnome_session()
     app: Any = QGuiApplication.instance()
+    scheme: object | None = None
     if app and hasattr(app, "styleHints"):
         style_hints = app.styleHints()
         color_scheme_fn = getattr(style_hints, "colorScheme", None)
         if callable(color_scheme_fn):
             scheme = color_scheme_fn()
-            if scheme == Qt.ColorScheme.Dark:
-                return True
-            if scheme == Qt.ColorScheme.Light:
-                return False
 
-    # 3. Cached or bounded FreeDesktop Portal Query via QtDBus (1=dark, 2=light)
+    if gnome_session:
+        # The standardized portal preference is authoritative when present.
+        cached_portal = _read_portal_cache(_portal_color_scheme_cache)
+        if cached_portal is not None:
+            return cached_portal
+
+        should_query_gsettings = _should_query_gsettings()
+        if should_query_gsettings:
+            cached_gsettings = _read_gsettings_dark_mode_cache()
+            if cached_gsettings is not None:
+                return cached_gsettings
+
+        # Startup uses the asynchronous coordinator for GNOME even when Qt has
+        # a known scheme. Keep incidental palette lookups non-blocking; the
+        # bounded synchronous fallback is only needed when Qt cannot decide.
+        scheme_known = scheme in (Qt.ColorScheme.Dark, Qt.ColorScheme.Light)
+        if allow_blocking and not scheme_known and HAS_QTDBUS:
+            raw_value = _query_portal_appearance_setting("color-scheme")
+            if raw_value is not None:
+                theme_key = portal_color_scheme_to_theme_key(raw_value)
+                if theme_key == "dark":
+                    _set_portal_color_scheme_cache(True)
+                    return True
+                if theme_key == "light":
+                    _set_portal_color_scheme_cache(False)
+                    return False
+
+        if allow_blocking and not scheme_known and should_query_gsettings:
+            gsettings_result = _query_gsettings_dark_mode()
+            if gsettings_result is not None:
+                _set_gsettings_dark_mode_cache(gsettings_result)
+                return gsettings_result
+
+        # Local GTK preferences remain useful when GNOME's color-scheme is
+        # "default" or unavailable, but an explicit GNOME preference above wins.
+        gtk3_result = _read_gtk3_dark_mode()
+        if gtk3_result is not None:
+            return gtk3_result
+
+        if scheme == Qt.ColorScheme.Dark:
+            return True
+        if scheme == Qt.ColorScheme.Light:
+            return False
+
+        xfce_result = _read_xfce_dark_mode()
+        if xfce_result is not None:
+            return xfce_result
+        kde_result = _read_kde_dark_mode()
+        if kde_result is not None:
+            return kde_result
+        return False
+
+    # Qt's native hint remains the preferred fast path outside GNOME.
+    if scheme == Qt.ColorScheme.Dark:
+        return True
+    if scheme == Qt.ColorScheme.Light:
+        return False
+
     cached_dark = _read_portal_cache(_portal_color_scheme_cache)
     if cached_dark is not None:
         return cached_dark
@@ -592,22 +685,18 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
                 _set_portal_color_scheme_cache(False)
                 return False
 
-    # 4. In-process GTK 3/4 Configuration File Read
     gtk3_result = _read_gtk3_dark_mode()
     if gtk3_result is not None:
         return gtk3_result
 
-    # 5. In-process XFCE Configuration File Read (xfconf xsettings.xml)
     xfce_result = _read_xfce_dark_mode()
     if xfce_result is not None:
         return xfce_result
 
-    # 6. In-process KDE Plasma Configuration Read (~/.config/kdeglobals)
     kde_result = _read_kde_dark_mode()
     if kde_result is not None:
         return kde_result
 
-    # 7. Cached or synchronous fallback: gsettings only in live GNOME/GTK sessions
     if _should_query_gsettings():
         cached_gsettings = _read_gsettings_dark_mode_cache()
         if cached_gsettings is not None:
@@ -615,6 +704,7 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
         if allow_blocking:
             gsettings_result = _query_gsettings_dark_mode()
             if gsettings_result is not None:
+                _set_gsettings_dark_mode_cache(gsettings_result)
                 return gsettings_result
 
     return False
