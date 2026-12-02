@@ -12,6 +12,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtDBus import QDBus, QDBusMessage
 
 from dendro.ui import styles
@@ -60,6 +61,18 @@ class _Bus:
 def isolated_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remove environment and process fallbacks so only the portal answers."""
     monkeypatch.delenv("GTK_THEME", raising=False)
+    for variable in (
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+        "GDMSESSION",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(
+        styles,
+        "QGuiApplication",
+        SimpleNamespace(instance=lambda: None),
+    )
     monkeypatch.setattr(
         styles.subprocess,
         "run",
@@ -109,10 +122,10 @@ def test_light_answer_falls_back_to_read_after_a_read_one_error(
     assert all(call[3] == styles.PORTAL_SETTINGS_TIMEOUT_MS for call in bus.calls)
 
 
-def test_unanswered_portal_is_bounded_and_returns_the_deterministic_fallback(
+def test_unanswered_portal_does_not_retry_a_deprecated_call_after_timeout(
     monkeypatch: pytest.MonkeyPatch, isolated_fallbacks: None
 ) -> None:
-    """A portal that never replies must not block for Qt's default 25 s."""
+    """A portal timeout must not trigger a second synchronous D-Bus request."""
     bus = _Bus(
         lambda _method: _Reply(
             error_name="org.freedesktop.DBus.Error.NoReply",
@@ -121,8 +134,18 @@ def test_unanswered_portal_is_bounded_and_returns_the_deterministic_fallback(
     _install_bus(monkeypatch, bus)
 
     assert styles.is_system_dark_mode() is False
-    assert [call[1] for call in bus.calls] == ["ReadOne", "Read"]
+    assert [call[1] for call in bus.calls] == ["ReadOne"]
     assert all(call[3] == styles.PORTAL_SETTINGS_TIMEOUT_MS for call in bus.calls)
+
+
+def test_no_preference_reply_does_not_retry_the_legacy_portal_method(
+    monkeypatch: pytest.MonkeyPatch, isolated_fallbacks: None
+) -> None:
+    bus = _Bus(lambda _method: _Reply(values=[0]))
+    _install_bus(monkeypatch, bus)
+
+    assert styles.is_system_dark_mode() is False
+    assert [call[1] for call in bus.calls] == ["ReadOne"]
 
 
 def test_in_process_ini_theme_detection_avoids_gsettings_subprocess(
@@ -133,6 +156,9 @@ def test_in_process_ini_theme_detection_avoids_gsettings_subprocess(
         styles, "QGuiApplication", SimpleNamespace(instance=lambda: None)
     )
     monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr(
         styles.subprocess,
@@ -342,6 +368,9 @@ def test_style_hints_color_scheme_is_checked_before_dbus_and_gsettings(
     from PyQt6.QtCore import Qt
 
     monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
     styles._set_portal_color_scheme_cache(None)
     monkeypatch.setattr(
         styles,
@@ -373,6 +402,148 @@ def test_style_hints_color_scheme_is_checked_before_dbus_and_gsettings(
             SimpleNamespace(instance=lambda app=fake_app: app),
         )
         assert styles.is_system_dark_mode() is expected
+
+
+@pytest.mark.parametrize(
+    ("preference", "expected"),
+    [("prefer-dark", True), ("prefer-light", False)],
+)
+def test_gnome_explicit_preference_resolves_when_qt_has_no_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    preference: str,
+    expected: bool,
+) -> None:
+    """A portal no-preference reply lets GNOME's explicit setting resolve."""
+    monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    styles._set_portal_color_scheme_cache(None)
+    styles._set_gsettings_dark_mode_cache(None)
+    monkeypatch.setattr(styles, "HAS_QTDBUS", True)
+    monkeypatch.setattr(styles, "_query_portal_appearance_setting", lambda _key: 0)
+    monkeypatch.setattr(styles, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(
+        styles.shutil,
+        "which",
+        lambda name: "/usr/bin/gsettings" if name == "gsettings" else None,
+    )
+
+    commands: list[list[str]] = []
+
+    def read_gsettings(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=f"'{preference}'\n")
+
+    monkeypatch.setattr(styles.subprocess, "run", read_gsettings)
+    fake_app = SimpleNamespace(
+        styleHints=lambda: SimpleNamespace(colorScheme=lambda: Qt.ColorScheme.Unknown)
+    )
+    monkeypatch.setattr(
+        styles, "QGuiApplication", SimpleNamespace(instance=lambda: fake_app)
+    )
+
+    try:
+        assert styles.is_system_dark_mode() is expected
+        assert commands == [
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]
+        ]
+    finally:
+        styles._set_gsettings_dark_mode_cache(None)
+        styles._set_portal_color_scheme_cache(None)
+
+
+def test_gnome_default_color_scheme_leaves_qt_as_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """GNOME's default preference is not an implicit light override."""
+    from PyQt6.QtCore import Qt
+
+    monkeypatch.delenv("GTK_THEME", raising=False)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    styles._set_portal_color_scheme_cache(None)
+    styles._set_gsettings_dark_mode_cache(None)
+    monkeypatch.setattr(styles, "_read_gtk3_dark_mode", lambda: None)
+
+    commands: list[list[str]] = []
+
+    def read_gsettings(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        value = "default" if command[-1] == "color-scheme" else "Adwaita"
+        return SimpleNamespace(returncode=0, stdout=f"'{value}'\n")
+
+    monkeypatch.setattr(styles.subprocess, "run", read_gsettings)
+    fake_app = SimpleNamespace(
+        styleHints=lambda: SimpleNamespace(colorScheme=lambda: Qt.ColorScheme.Dark)
+    )
+    monkeypatch.setattr(
+        styles, "QGuiApplication", SimpleNamespace(instance=lambda: fake_app)
+    )
+
+    try:
+        assert styles._query_gsettings_dark_mode() is None
+        assert [command[-1] for command in commands] == ["color-scheme", "gtk-theme"]
+        assert styles.is_system_dark_mode(allow_blocking=False) is True
+    finally:
+        styles._set_gsettings_dark_mode_cache(None)
+        styles._set_portal_color_scheme_cache(None)
+
+
+def test_cached_gnome_preference_beats_a_conflicting_qt_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PyQt6.QtCore import Qt
+
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(styles, "HAS_QTDBUS", False)
+    monkeypatch.setattr(styles, "_should_query_gsettings", lambda: True)
+    monkeypatch.setattr(styles, "_read_gtk3_dark_mode", lambda: None)
+    styles._set_portal_color_scheme_cache(None)
+    styles._set_gsettings_dark_mode_cache(True)
+    fake_app = SimpleNamespace(
+        styleHints=lambda: SimpleNamespace(colorScheme=lambda: Qt.ColorScheme.Light)
+    )
+    monkeypatch.setattr(
+        styles, "QGuiApplication", SimpleNamespace(instance=lambda: fake_app)
+    )
+    monkeypatch.setattr(
+        styles.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail(
+            "A cached GNOME result must not launch another gsettings process"
+        ),
+    )
+
+    try:
+        assert styles.is_system_dark_mode(allow_blocking=False) is True
+    finally:
+        styles._set_gsettings_dark_mode_cache(None)
+
+
+def test_conflicting_qt_hint_does_not_suppress_gnome_async_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PyQt6.QtCore import Qt
+
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    fake_app = SimpleNamespace(
+        styleHints=lambda: SimpleNamespace(colorScheme=lambda: Qt.ColorScheme.Light)
+    )
+    monkeypatch.setattr(
+        styles, "QGuiApplication", SimpleNamespace(instance=lambda: fake_app)
+    )
+    styles._set_portal_color_scheme_cache(None)
+
+    assert styles.has_non_gsettings_color_scheme() is False
 
 
 def test_non_blocking_startup_skips_dbus_and_gsettings_fallbacks(

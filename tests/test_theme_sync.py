@@ -140,6 +140,42 @@ def test_portal_signal_uses_its_new_value_for_auto_mode() -> None:
     assert queued == ["light"]
 
 
+def test_portal_no_preference_invalidates_gsettings_cache_and_restarts_fallback(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        styles,
+        "_gsettings_cache_identity",
+        lambda: ("unix:path=/tmp/theme-test", "GNOME", "gnome"),
+    )
+    styles._set_gsettings_dark_mode_cache(True)
+    queued: list[str | None] = []
+    cancelled: list[bool] = []
+    fallback: list[bool] = []
+    window = SimpleNamespace(
+        current_theme="auto",
+        _theme_state=ThemeState(applying=False),
+        _queue_system_theme_update=queued.append,
+        _cancel_async_gsettings_fallback=lambda: cancelled.append(True),
+        _trigger_gsettings_fallback_if_available=lambda: fallback.append(True),
+    )
+
+    try:
+        MainWindow._on_portal_setting_changed(
+            window,
+            "org.freedesktop.appearance",
+            "color-scheme",
+            0,
+        )
+
+        assert styles._read_gsettings_dark_mode_cache() is None
+        assert cancelled == [True]
+        assert fallback == [True]
+        assert queued == [None]
+    finally:
+        styles._set_gsettings_dark_mode_cache(None)
+
+
 def test_portal_signal_leaves_pinned_theme_untouched() -> None:
     queued: list[str | None] = []
     window = SimpleNamespace(
@@ -169,6 +205,92 @@ def test_qt_signal_queues_a_deferred_system_reresolution() -> None:
     MainWindow._on_system_color_scheme_changed(window, Qt.ColorScheme.Dark)
 
     assert queued == [None]
+
+
+def test_gnome_startup_queries_portal_even_when_qt_scheme_is_known(monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "GNOME")
+    for variable in ("XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "GDMSESSION"):
+        monkeypatch.delenv(variable, raising=False)
+    fake_app = SimpleNamespace(
+        styleHints=lambda: SimpleNamespace(colorScheme=lambda: Qt.ColorScheme.Light)
+    )
+    monkeypatch.setattr(
+        theme_coordinator, "QGuiApplication", SimpleNamespace(instance=lambda: fake_app)
+    )
+
+    class _Bus:
+        def isConnected(self) -> bool:
+            return True
+
+        def asyncCall(self, *_args, **_kwargs):
+            return object()
+
+    monkeypatch.setattr(theme_coordinator, "HAS_QTDBUS", True)
+    monkeypatch.setattr(
+        theme_coordinator,
+        "QDBusConnection",
+        SimpleNamespace(sessionBus=lambda: _Bus()),
+    )
+    queried: list[str] = []
+    window = SimpleNamespace(
+        current_theme="auto",
+        _query_portal_setting_async=lambda key: queried.append(key),
+    )
+
+    MainWindow._start_async_portal_sync(window)
+
+    assert queried == ["color-scheme", "contrast", "reduced-motion"]
+
+
+def test_gnome_qt_color_change_restarts_async_portal_resolution(monkeypatch) -> None:
+    monkeypatch.setattr(theme_coordinator, "_is_gnome_session", lambda: True)
+    queued: list[str | None] = []
+    refreshed: list[bool] = []
+    window = SimpleNamespace(
+        current_theme="auto",
+        _theme_state=ThemeState(applying=False),
+        _queue_system_theme_update=lambda key=None: queued.append(key),
+        _start_async_portal_sync=lambda: refreshed.append(True),
+    )
+
+    MainWindow._on_system_color_scheme_changed(window, Qt.ColorScheme.Light)
+
+    assert queued == [None]
+    assert refreshed == [True]
+
+
+def test_async_portal_timeout_does_not_retry_legacy_read(monkeypatch) -> None:
+    from PyQt6.QtDBus import QDBusMessage
+
+    reply = QDBusMessage.createError(
+        "org.freedesktop.DBus.Error.NoReply", "portal did not answer"
+    )
+
+    class _Watcher:
+        def deleteLater(self) -> None:
+            return None
+
+    watcher = _Watcher()
+    portal_calls: list[tuple[str, str]] = []
+    fallback: list[bool] = []
+    monkeypatch.setattr(
+        theme_coordinator,
+        "QDBusPendingReply",
+        lambda _watcher: SimpleNamespace(reply=lambda: reply),
+    )
+    window = SimpleNamespace(
+        _portal_watchers={watcher},
+        _query_portal_setting_async=lambda key, method="ReadOne": portal_calls.append(
+            (key, method)
+        ),
+        _trigger_gsettings_fallback_if_available=lambda: fallback.append(True),
+    )
+
+    MainWindow._on_async_portal_reply(window, watcher, "color-scheme", "ReadOne")
+
+    assert portal_calls == []
+    assert fallback == [True]
+    assert window._portal_watchers == set()
 
 
 def test_auto_theme_does_not_reset_an_already_automatic_native_scheme(
@@ -238,6 +360,34 @@ def test_settings_theme_choice_updates_the_main_window_preference() -> None:
 
     assert window.current_theme == "light"
     assert applied == ["light"]
+
+
+def test_follow_system_choice_refreshes_cached_gsettings_preference(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        styles,
+        "_gsettings_cache_identity",
+        lambda: ("unix:path=/tmp/theme-test", "GNOME", "gnome"),
+    )
+    styles._set_gsettings_dark_mode_cache(True)
+    applied: list[str] = []
+    refreshed: list[bool] = []
+    window = SimpleNamespace(
+        current_theme="dark",
+        _apply_theme=applied.append,
+        _start_async_portal_sync=lambda: refreshed.append(True),
+    )
+
+    try:
+        MainWindow._set_theme_choice(window, "auto")
+
+        assert window.current_theme == "auto"
+        assert applied == ["auto"]
+        assert refreshed == [True]
+        assert styles._read_gsettings_dark_mode_cache() is None
+    finally:
+        styles._set_gsettings_dark_mode_cache(None)
 
 
 def test_theme_selector_persists_and_emits_the_selected_choice(
