@@ -1137,7 +1137,7 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
             dlg_layout.activate()
         if (card_layout := dlg.current_card.layout()) is not None:
             card_layout.activate()
-    assert dlg.current_support_label.wordWrap() is False
+    assert dlg.current_support_label.wordWrap() is True
     assert dlg.current_support_badge.wordWrap() is False
     assert (
         abs(
@@ -1264,8 +1264,12 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
                 card_layout.activate()
         assert "2025-12-15" in dlg.current_support_label.text()
         assert dlg.current_support_badge.text() != "End of life reached"
-        assert dlg.current_support_label.wordWrap() is False
+        assert dlg.current_support_label.wordWrap() is True
         assert dlg.current_support_badge.wordWrap() is False
+        support_label = dlg.current_support_label
+        assert support_label.height() >= support_label.heightForWidth(
+            support_label.width()
+        ), locale
         assert (
             abs(
                 dlg.current_support_label.geometry().center().y()

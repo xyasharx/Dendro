@@ -438,8 +438,8 @@ class SystemReleaseUpgradeDialog(QDialog):
         current_header_row.addWidget(self.refresh_btn)
         current_layout.addLayout(current_header_row)
 
-        # Keep the support date and status badge on one aligned line; only the
-        # explanatory detail below should wrap at narrower dialog sizes.
+        # Keep the support date and status badge inline when they fit, while
+        # letting long translations wrap instead of forcing the card wider.
         support_row = QHBoxLayout()
         support_row.setContentsMargins(0, 0, 0, 0)
         support_row.setSpacing(8)
@@ -447,8 +447,11 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_label = QLabel()
         self.current_support_label.setObjectName("SystemUpgradeSupportLabel")
         self.current_support_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_support_label.setWordWrap(False)
-        support_row.addWidget(self.current_support_label)
+        self.current_support_label.setWordWrap(True)
+        support_row.addWidget(
+            self.current_support_label,
+            alignment=Qt.AlignmentFlag.AlignVCenter,
+        )
 
         self.current_support_badge = QLabel()
         self.current_support_badge.setObjectName("SystemUpgradeSupportBadge")
@@ -459,7 +462,10 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_badge.setSizePolicy(
             QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
         )
-        support_row.addWidget(self.current_support_badge)
+        support_row.addWidget(
+            self.current_support_badge,
+            alignment=Qt.AlignmentFlag.AlignVCenter,
+        )
         support_row.addStretch(1)
         current_layout.addLayout(support_row)
 
