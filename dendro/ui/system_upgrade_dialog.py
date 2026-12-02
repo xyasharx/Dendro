@@ -448,9 +448,6 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_label.setObjectName("SystemUpgradeSupportLabel")
         self.current_support_label.setTextFormat(Qt.TextFormat.PlainText)
         self.current_support_label.setWordWrap(False)
-        self.current_support_label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
-        )
         support_row.addWidget(
             self.current_support_label,
             alignment=Qt.AlignmentFlag.AlignVCenter,
@@ -463,7 +460,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_badge.setProperty("supportTone", "info")
         self.current_support_badge.setAccessibleName(tr("Installed OS support status"))
         self.current_support_badge.setSizePolicy(
-            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
         )
         support_row.addWidget(
             self.current_support_badge,
