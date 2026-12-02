@@ -1129,6 +1129,23 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
         today_provider=lambda: date(2026, 11, 17),
     )
     qtbot.addWidget(dlg)
+    dlg.resize(560, 520)
+    dlg.show()
+    for _ in range(2):
+        qapp.processEvents()
+        if (dlg_layout := dlg.layout()) is not None:
+            dlg_layout.activate()
+        if (card_layout := dlg.current_card.layout()) is not None:
+            card_layout.activate()
+    assert dlg.current_support_label.wordWrap() is True
+    assert dlg.current_support_badge.wordWrap() is False
+    assert (
+        abs(
+            dlg.current_support_label.geometry().center().y()
+            - dlg.current_support_badge.geometry().center().y()
+        )
+        <= 1
+    )
     assert "2027-12-08" in dlg.current_support_label.text()
     assert dlg.current_support_badge.text() == "Supported"
     assert dlg.current_support_badge.property("supportTone") == "ok"
@@ -1247,11 +1264,29 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
                 card_layout.activate()
         assert "2025-12-15" in dlg.current_support_label.text()
         assert dlg.current_support_badge.text() != "End of life reached"
+        assert dlg.current_support_label.wordWrap() is True
+        assert dlg.current_support_badge.wordWrap() is False
+        support_label = dlg.current_support_label
+        assert support_label.height() >= support_label.heightForWidth(
+            support_label.width()
+        ), locale
+        for support_widget in (support_label, dlg.current_support_badge):
+            assert support_widget.geometry().right() < dlg.current_card.width(), locale
         assert (
-            dlg.current_support_detail_label.height()
-            >= dlg.current_support_detail_label.heightForWidth(
-                dlg.current_support_detail_label.width()
+            abs(
+                dlg.current_support_label.geometry().center().y()
+                - dlg.current_support_badge.geometry().center().y()
             )
+            <= 1
+        )
+        detail_label = dlg.current_support_detail_label
+        required_height = detail_label.heightForWidth(detail_label.width())
+        assert detail_label.height() >= required_height, (
+            f"{locale}: detail label is {detail_label.height()}px high, "
+            f"but needs {required_height}px at width {detail_label.width()}; "
+            f"card={dlg.current_card.size()}, "
+            f"card minimum={dlg.current_card.minimumSizeHint()}, "
+            f"dialog={dlg.size()}"
         )
         dlg.close()
 
