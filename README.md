@@ -12,7 +12,7 @@ the full DNF5 transaction plan before anything changes.
 [**Project site**](https://xyasharx.github.io/Dendro/) &mdash; the same information
 as a page, if you would rather read it in a browser.
 
-[![Fedora](https://img.shields.io/badge/Platform-Fedora%2043%2B%20%7C%20Rawhide-3c6eb4?logo=fedora&logoColor=white)](https://getfedora.org)
+[![Fedora](https://img.shields.io/badge/Platform-Fedora%2044%2B%20%7C%20Rawhide-3c6eb4?logo=fedora&logoColor=white)](https://getfedora.org)
 [![Fedora COPR](https://copr.fedorainfracloud.org/coprs/xyasharx/dendro/package/dendro/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/xyasharx/dendro/)
 [![CI & QA](https://github.com/xyasharx/Dendro/actions/workflows/ci.yml/badge.svg)](https://github.com/xyasharx/Dendro/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/xyasharx/Dendro?logo=github&color=blue)](https://github.com/xyasharx/Dendro/releases/latest)
@@ -58,7 +58,7 @@ the RPM tree. See [Flatpak](#flatpak-apps-and-runtimes).
 
 ## Installation
 
-Dendro needs Fedora 43 or newer with `dnf5daemon-server` 5.2.17 or newer.
+Dendro needs Fedora 44 or newer with `dnf5daemon-server` 5.2.17 or newer.
 
 ### COPR repository (recommended)
 
@@ -555,7 +555,7 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 
 ## Development
 
-Fedora 43, 44, and 45 ship everything below except Bandit, which is test-only:
+Fedora 44 and 45 ship everything below except Bandit, which is test-only:
 
 ```bash
 sudo dnf install -y appstream desktop-file-utils flatpak-builder \

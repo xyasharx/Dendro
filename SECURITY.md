@@ -12,7 +12,7 @@ Security fixes are backported only to the active release line and supported Fedo
 | --- | --- | --- |
 | Latest `2.x` release (`2.23.0`, `main`) | Supported | Receives security fixes and GitHub Security Advisories |
 | Earlier `2.x` / `1.x` releases | Unsupported | Upgrade to the latest release; no backports |
-| Fedora 43+ (`dnf5daemon-server >= 5.2.17`) | Supported | Requires supported `dnf5daemon-server` and `polkit` |
+| Fedora 44+ (`dnf5daemon-server >= 5.2.17`) | Supported | Requires supported `dnf5daemon-server` and `polkit` |
 | End-of-life Fedora releases | Unsupported | Upstream platform packages no longer receive fixes |
 
 **Distribution scope:**
