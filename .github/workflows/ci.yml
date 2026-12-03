@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       # Test every release the project claims to support (README/SECURITY.md
-      # state Fedora 43+). When a release reaches end-of-life, move the floor,
+      # state Fedora 44+). When a release reaches end-of-life, move the floor,
       # this matrix, and the COPR chroots together in one change. Do not drift:
-      # COPR (`xyasharx/dendro`) publishes to fedora-43/44/45/rawhide, so a
+      # COPR (`xyasharx/dendro`) publishes to fedora-44/45/rawhide, so a
       # release users can install must be one CI actually exercises.
       matrix:
-        fedora: ['43', '44', '45']
+        fedora: ['44', '45']
     container:
       image: fedora:${{ matrix.fedora }}
 

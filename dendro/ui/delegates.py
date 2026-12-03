@@ -26,7 +26,6 @@ from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFontMetrics,
-    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -174,8 +173,6 @@ class DendroTreeView(QTreeView):
         ):
             if hasattr(event, "position"):
                 pos = cast(Any, event).position().toPoint()
-            elif isinstance(event, QMouseEvent):
-                pos = event.pos()
             else:
                 pos = None
             if pos is not None:
