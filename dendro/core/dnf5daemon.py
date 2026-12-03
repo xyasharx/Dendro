@@ -15,9 +15,12 @@ import logging
 import os
 import secrets
 import threading
+import time
+import weakref
+from collections import deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from PyQt6.QtCore import QSettings
 
@@ -174,6 +177,56 @@ def _is_protected_transaction_item(item: TransactionItem, protected: set[str]) -
     return False
 
 
+LOGGER = logging.getLogger(__name__)
+
+# dnf5daemon-server 5.2.17-5.4.3 enforces MAX_SESSIONS = 3 globally across all
+# D-Bus senders (raised to 10 in 5.4.4.0). Capping live-daemon concurrency at 3
+# keeps concurrent startup/background queries from tripping open_session limits
+# on any supported Fedora release while leaving headroom on newer daemons.
+MAX_CONCURRENT_DAEMON_SESSIONS: Final[int] = 3
+_DEFAULT_SESSION_SEMAPHORE: Final[threading.BoundedSemaphore] = (
+    threading.BoundedSemaphore(MAX_CONCURRENT_DAEMON_SESSIONS)
+)
+_SESSION_LIMIT_RETRY_DELAYS: Final[tuple[float, ...]] = (0.25, 0.5, 1.0)
+_SESSION_LIMIT_ERROR_MARKER: Final[str] = (
+    "maximal number of simultaneously opened sessions"
+)
+
+
+class _SessionPermit:
+    """Single-use, idempotent permit guarding one ``BoundedSemaphore`` slot."""
+
+    __slots__ = ("_lock", "_released", "_semaphore")
+
+    def __init__(self, semaphore: threading.BoundedSemaphore) -> None:
+        self._semaphore = semaphore
+        self._released = False
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._semaphore.release()
+
+
+def _release_remaining_permits(
+    permits_by_session: dict[str, deque[_SessionPermit]],
+    lock: threading.RLock,
+) -> None:
+    """Release all still-held session permits when a client closes or is collected."""
+    with lock:
+        pending = [
+            permit
+            for queue in permits_by_session.values()
+            for permit in queue
+        ]
+        permits_by_session.clear()
+    for permit in pending:
+        permit.release()
+
+
 class Dnf5DaemonClient(
     _Dnf5DaemonProgressMixin,
     _Dnf5DaemonOfflineMixin,
@@ -189,6 +242,8 @@ class Dnf5DaemonClient(
         environment_detector: Callable[[], HostEnvironment] | None = None,
         key_import_policy: Callable[[], bool] | None = None,
         key_import_prompt: Callable[[RepositoryKeyPrompt], bool | None] | None = None,
+        session_semaphore: threading.BoundedSemaphore | None = None,
+        session_limit_retry_delays: Sequence[float] | None = None,
     ) -> None:
         self._transport: DbusTransport | None = transport
         self._key_import_policy = key_import_policy
@@ -211,6 +266,28 @@ class Dnf5DaemonClient(
         self._key_responders: dict[str, _RepositoryKeyResponder] = {}
         self._declined_keys: list[str] = []
         self._lock = threading.RLock()
+        if session_semaphore is not None:
+            self._session_semaphore = session_semaphore
+        elif transport is None:
+            self._session_semaphore = _DEFAULT_SESSION_SEMAPHORE
+        else:
+            # Test doubles often keep resolved TransactionPlan objects open
+            # across assertions without calling discard(); isolate their pool.
+            self._session_semaphore = threading.BoundedSemaphore(
+                MAX_CONCURRENT_DAEMON_SESSIONS
+            )
+        self._session_limit_retry_delays = (
+            _SESSION_LIMIT_RETRY_DELAYS
+            if session_limit_retry_delays is None
+            else tuple(float(delay) for delay in session_limit_retry_delays)
+        )
+        self._session_permits: dict[str, deque[_SessionPermit]] = {}
+        self._permit_finalizer = weakref.finalize(
+            self,
+            _release_remaining_permits,
+            self._session_permits,
+            self._lock,
+        )
 
     def _current_environment(self) -> HostEnvironment:
         if self._environment_detector is not None:
@@ -253,10 +330,26 @@ class Dnf5DaemonClient(
         with self._lock:
             transport = self._transport
             self._transport = None
+            key_responders = list(self._key_responders.values())
+            self._key_responders.clear()
+            for plan in self._plans.values():
+                plan._closed = True
+            self._plans.clear()
+            self._subscriptions.clear()
+            self._progress.clear()
+        for responder in key_responders:
+            try:
+                responder.stop()
+            except Exception:
+                LOGGER.debug(
+                    "Ignoring key-responder shutdown error while closing client.",
+                    exc_info=True,
+                )
         if transport is not None:
             close_fn = getattr(transport, "close", None)
             if callable(close_fn):
                 close_fn()
+        _release_remaining_permits(self._session_permits, self._lock)
 
     def _clean_cache(
         self,
@@ -609,23 +702,52 @@ class Dnf5DaemonClient(
         )
         if normalized_metadata_types:
             session_config["optional_metadata_types"] = normalized_metadata_types
-        response = self._call(
-            ROOT_PATH,
-            SESSION_MANAGER_INTERFACE,
-            "open_session",
-            ("a{sv}",),
-            (session_config,),
-        )
-        if (
-            len(response) != 1
-            or not isinstance(response[0], str)
-            or not response[0].startswith(ROOT_PATH + "/")
-        ):
-            raise Dnf5DaemonCallError(
-                "DNF5 daemon returned an invalid session",
-                "SessionManager.open_session did not return a valid session object path.",
-            )
-        return response[0]
+
+        self._session_semaphore.acquire()
+        permit = _SessionPermit(self._session_semaphore)
+        try:
+            attempt = 0
+            while True:
+                try:
+                    response = self._call(
+                        ROOT_PATH,
+                        SESSION_MANAGER_INTERFACE,
+                        "open_session",
+                        ("a{sv}",),
+                        (session_config,),
+                    )
+                    break
+                except Dnf5DaemonCallError as exc:
+                    is_session_limit = (
+                        _SESSION_LIMIT_ERROR_MARKER in exc.detail.casefold()
+                        or _SESSION_LIMIT_ERROR_MARKER in str(exc).casefold()
+                    )
+                    if (
+                        not is_session_limit
+                        or attempt >= len(self._session_limit_retry_delays)
+                    ):
+                        raise
+                    delay = self._session_limit_retry_delays[attempt]
+                    attempt += 1
+                    if delay > 0:
+                        time.sleep(delay)
+
+            if (
+                len(response) != 1
+                or not isinstance(response[0], str)
+                or not response[0].startswith(ROOT_PATH + "/")
+            ):
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon returned an invalid session",
+                    "SessionManager.open_session did not return a valid session object path.",
+                )
+            session_path = response[0]
+            with self._lock:
+                self._session_permits.setdefault(session_path, deque()).append(permit)
+            return session_path
+        except Exception:
+            permit.release()
+            raise
 
     def _with_session(
         self,
@@ -725,19 +847,36 @@ class Dnf5DaemonClient(
             key_responder.stop()
         self._close_session_path(plan.session_path)
 
+    def _release_session_permit(self, session_path: str) -> None:
+        with self._lock:
+            queue = self._session_permits.get(session_path)
+            if not queue:
+                return
+            permit = queue.popleft()
+            if not queue:
+                self._session_permits.pop(session_path, None)
+        permit.release()
+
     def _close_session_path(self, session_path: str) -> None:
-        response = self._call(
-            ROOT_PATH,
-            SESSION_MANAGER_INTERFACE,
-            "close_session",
-            ("o",),
-            (session_path,),
-        )
-        if len(response) != 1 or not isinstance(response[0], bool) or not response[0]:
-            raise Dnf5DaemonCallError(
-                "DNF5 daemon cleanup failed",
-                f"SessionManager.close_session refused to close {session_path}.",
+        try:
+            response = self._call(
+                ROOT_PATH,
+                SESSION_MANAGER_INTERFACE,
+                "close_session",
+                ("o",),
+                (session_path,),
             )
+            if (
+                len(response) != 1
+                or not isinstance(response[0], bool)
+                or not response[0]
+            ):
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon cleanup failed",
+                    f"SessionManager.close_session refused to close {session_path}.",
+                )
+        finally:
+            self._release_session_permit(session_path)
 
     def _get_transport(self) -> DbusTransport:
         """Create the system-bus transport only when a daemon feature is used."""
@@ -790,6 +929,7 @@ __all__ = (
     "KEY_IMPORTED_SIGNAL",
     "KEY_IMPORT_REQUEST_SIGNAL",
     "LEGACY_COMPS_GROUP_ATTRIBUTES",
+    "MAX_CONCURRENT_DAEMON_SESSIONS",
     "MINIMAL_COMPS_GROUP_ATTRIBUTES",
     "NO_CLIENT_SIDE_TIMEOUT_MS",
     "OFFLINE_INTERFACE",

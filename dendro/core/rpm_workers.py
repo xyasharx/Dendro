@@ -18,7 +18,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from PyQt6.QtCore import pyqtSlot
@@ -315,7 +315,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             packages.sort(key=lambda p: p.name.lower())
 
             if os.environ.get("DENDRO_DEBUG"):
-                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                ts = datetime.now(UTC).isoformat(sep=" ", timespec="milliseconds")
                 print(
                     f"[{ts}] [Dendro:debug] Startup timings -> AppStream: {t_appstream:.2f}s | Comps: {t_comps:.2f}s | RPM DB: {t_rpm:.2f}s | Total: {time.time() - t_start:.2f}s ({len(packages)} pkgs)",
                     file=sys.stderr,

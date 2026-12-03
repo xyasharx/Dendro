@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from defusedxml import ElementTree as ET
@@ -47,7 +47,7 @@ LOGGER = logging.getLogger(__name__)
 def _debug_log(msg: str) -> None:
     """Print timestamped diagnostic logs to stderr only when DENDRO_DEBUG is set."""
     if os.environ.get("DENDRO_DEBUG"):
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        ts = datetime.now(UTC).isoformat(sep=" ", timespec="milliseconds")
         print(f"[{ts}] [Dendro:debug] {msg}", file=sys.stderr)
 
 
