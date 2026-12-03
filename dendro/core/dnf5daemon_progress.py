@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -515,7 +516,19 @@ class _Dnf5DaemonProgressMixin:
             imported=self._report_imported_key,
             declined=self._report_declined_key,
         )
-        responder.watch(self._get_transport(), session_path)
+        try:
+            responder.watch(self._get_transport(), session_path)
+        except Exception as watch_error:
+            with suppress(Exception):
+                responder.stop()
+            try:
+                self._close_session_path(session_path)
+            except Exception as cleanup_error:
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon cleanup failed",
+                    f"{watch_error}; additionally, closing the daemon session failed: {cleanup_error}",
+                ) from cleanup_error
+            raise
         return session_path, responder
 
     def _key_import_is_automatic(self: _Dnf5ClientProtocol) -> bool:

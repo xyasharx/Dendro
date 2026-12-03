@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 import threading
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -40,6 +42,78 @@ from dendro.core.rpm_inspection import (
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 LOGGER = logging.getLogger(__name__)
+
+_RPMDB_BATCH_THRESHOLD: Final[int] = 8
+_DEP_CONSTRAINT_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"([<>=]+)")
+_SONAME_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\.so(\.[0-9]+)*(\([^\)]*\))?$")
+
+
+@dataclass(slots=True)
+class _RpmCapabilityIndex:
+    """Single-pass installed RPM database index for batched dependency resolution."""
+
+    installed_versions: dict[str, str]
+    provides_to_provider: dict[str, str]
+
+
+def _read_header_tag(hdr: Any, tag: Any) -> Any:
+    """Safely read an RPM tag from either a native header or a dict test double."""
+    if isinstance(hdr, Mapping):
+        return hdr.get(tag)
+    try:
+        return hdr[tag]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _build_rpm_capability_index(ts: object, rpm_mod: Any) -> _RpmCapabilityIndex | None:
+    """Index installed package names, versions, and provides in one rpmdb scan."""
+    matches = None
+    try:
+        with RPM_GLOBAL_LOCK:
+            try:
+                matches = ts.dbMatch()  # type: ignore[attr-defined]
+            except TypeError:
+                return None
+
+            installed_versions: dict[str, str] = {}
+            provides_to_provider: dict[str, str] = {}
+            name_tag = getattr(rpm_mod, "RPMTAG_NAME", None)
+            version_tag = getattr(rpm_mod, "RPMTAG_VERSION", None)
+            release_tag = getattr(rpm_mod, "RPMTAG_RELEASE", None)
+            provide_tag = getattr(rpm_mod, "RPMTAG_PROVIDENAME", None)
+
+            for hdr in matches:
+                name = _decode_rpm_str(_read_header_tag(hdr, name_tag)).strip()
+                if not name:
+                    continue
+                if name not in installed_versions:
+                    version = (
+                        _decode_rpm_str(_read_header_tag(hdr, version_tag)).strip()
+                        if version_tag is not None
+                        else ""
+                    )
+                    release = (
+                        _decode_rpm_str(_read_header_tag(hdr, release_tag)).strip()
+                        if release_tag is not None
+                        else ""
+                    )
+                    installed_versions[name] = (
+                        f"{version}-{release}" if release else version
+                    )
+                if provide_tag is not None:
+                    provides = _read_header_tag(hdr, provide_tag) or ()
+                    for raw_prov in provides:
+                        prov = _decode_rpm_str(raw_prov)
+                        if prov and prov not in provides_to_provider:
+                            provides_to_provider[prov] = name
+            return _RpmCapabilityIndex(
+                installed_versions=installed_versions,
+                provides_to_provider=provides_to_provider,
+            )
+    finally:
+        if matches is not None:
+            del matches
 
 
 def _backend_hook(name: str, default: Any) -> Any:
@@ -111,6 +185,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
         self._is_cancelled = threading.Event()
         cache_cls = _backend_hook("SQLiteCapabilityCache", SQLiteCapabilityCache)
         self.cache = cache_cls.get_instance()
+        self._db_index: _RpmCapabilityIndex | None = None
 
     def cancel(self) -> None:
         self._is_cancelled.set()
@@ -164,6 +239,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 tr("Dependency error: {detail}").format(detail=str(ex)),
             )
         finally:
+            self._db_index = None
             if ts is not None:
                 del ts
 
@@ -200,7 +276,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                     ("rpmlib(", "config(", "/", "rtld(", "(")
                 ):
                     continue
-                tokens = re.split(r"([<>=]+)", clean_req, maxsplit=1)
+                tokens = _DEP_CONSTRAINT_SPLIT_RE.split(clean_req, maxsplit=1)
                 cap_name = tokens[0].strip()
                 constraint = (tokens[1] + tokens[2]).strip() if len(tokens) == 3 else ""
                 if cap_name:
@@ -223,6 +299,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 if caps_to_query and not self._is_cancelled.is_set():
                     self._resolve_capabilities_batch(caps_to_query, ts)
             finally:
+                self._db_index = None
                 if ts is not None:
                     del ts
 
@@ -291,21 +368,44 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
             self._resolve_capabilities_batch(caps_to_query, ts)
 
         if ts is not None:
-            with RPM_GLOBAL_LOCK:
-                for _, cap_name, _ in parsed_reqs:
-                    cached = self.cache.get(cap_name)
-                    p_name = cached[1] if cached else cap_name
-                    if p_name and p_name not in provider_versions:
-                        match = None
-                        try:
-                            match = ts.dbMatch("name", p_name)  # type: ignore[attr-defined]
-                            for hdr in match:
-                                v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
-                                r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
-                                provider_versions[p_name] = f"{v}-{r}" if r else v
-                                break
-                        finally:
-                            del match
+            missing_providers: list[str] = []
+            seen_missing: set[str] = set()
+            for _, cap_name, _ in parsed_reqs:
+                cached = self.cache.get(cap_name)
+                p_name = cached[1] if cached else cap_name
+                if (
+                    p_name
+                    and p_name not in provider_versions
+                    and p_name not in seen_missing
+                ):
+                    seen_missing.add(p_name)
+                    missing_providers.append(p_name)
+
+            if missing_providers:
+                if (
+                    self._db_index is None
+                    and len(missing_providers) >= _RPMDB_BATCH_THRESHOLD
+                ):
+                    self._db_index = _build_rpm_capability_index(ts, rpm_mod)
+                if self._db_index is not None:
+                    for p_name in missing_providers:
+                        if p_name in self._db_index.installed_versions:
+                            provider_versions[p_name] = (
+                                self._db_index.installed_versions[p_name]
+                            )
+                else:
+                    with RPM_GLOBAL_LOCK:
+                        for p_name in missing_providers:
+                            match = None
+                            try:
+                                match = ts.dbMatch("name", p_name)  # type: ignore[attr-defined]
+                                for hdr in match:
+                                    v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
+                                    r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
+                                    provider_versions[p_name] = f"{v}-{r}" if r else v
+                                    break
+                            finally:
+                                del match
 
         resolved_nodes: list[DependencyNode] = []
         seen_clean_names: set[str] = {pkg_name}
@@ -456,9 +556,9 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 if not req or req.startswith(("rpmlib(", "config(", "/", "rtld(", "(")):
                     continue
 
-                tokens = re.split(r"([<>=]+)", req, maxsplit=1)
+                tokens = _DEP_CONSTRAINT_SPLIT_RE.split(req, maxsplit=1)
                 cap_name = tokens[0].strip()
-                constraint = (tokens[1] + tokens[2]) if len(tokens) == 3 else ""
+                constraint = (tokens[1] + tokens[2]).strip() if len(tokens) == 3 else ""
                 parsed_reqs.append((req, cap_name, constraint))
 
         return raw_reqs, parsed_reqs
@@ -466,39 +566,55 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
     def _resolve_capabilities_batch(
         self, capabilities: list[str], ts: object | None
     ) -> None:
+        unique_caps = list(dict.fromkeys(capabilities))
         batch_results: list[tuple[str, bool, str]] = []
         rpm_mod = _backend_hook("rpm", rpm)
 
         if ts is not None:
-            with RPM_GLOBAL_LOCK:
-                for cap in capabilities:
-                    match_name = None
-                    try:
-                        match_name = ts.dbMatch("name", cap)  # type: ignore[attr-defined]
-                        if match_name.count() > 0:
-                            batch_results.append((cap, True, cap))
-                            continue
-                    finally:
-                        del match_name
+            if self._db_index is None and len(unique_caps) >= _RPMDB_BATCH_THRESHOLD:
+                self._db_index = _build_rpm_capability_index(ts, rpm_mod)
 
-                    matches = None
-                    provider = None
-                    try:
-                        matches = ts.dbMatch("providename", cap)  # type: ignore[attr-defined]
-                        for hdr in matches:
-                            provider = _decode_rpm_str(hdr[rpm_mod.RPMTAG_NAME])
-                            break
-                    finally:
-                        del matches
-
-                    if provider:
-                        batch_results.append((cap, True, provider))
+            if self._db_index is not None:
+                for cap in unique_caps:
+                    if cap in self._db_index.installed_versions:
+                        batch_results.append((cap, True, cap))
                     else:
-                        clean_name = re.sub(r"\.so(\.[0-9]+)*(\([^\)]*\))?$", "", cap)
-                        batch_results.append((cap, False, clean_name))
+                        provider = self._db_index.provides_to_provider.get(cap)
+                        if provider:
+                            batch_results.append((cap, True, provider))
+                        else:
+                            clean_name = _SONAME_SUFFIX_RE.sub("", cap)
+                            batch_results.append((cap, False, clean_name))
+            else:
+                with RPM_GLOBAL_LOCK:
+                    for cap in unique_caps:
+                        match_name = None
+                        try:
+                            match_name = ts.dbMatch("name", cap)  # type: ignore[attr-defined]
+                            if next(iter(match_name), None) is not None:
+                                batch_results.append((cap, True, cap))
+                                continue
+                        finally:
+                            del match_name
+
+                        matches = None
+                        provider = None
+                        try:
+                            matches = ts.dbMatch("providename", cap)  # type: ignore[attr-defined]
+                            for hdr in matches:
+                                provider = _decode_rpm_str(hdr[rpm_mod.RPMTAG_NAME])
+                                break
+                        finally:
+                            del matches
+
+                        if provider:
+                            batch_results.append((cap, True, provider))
+                        else:
+                            clean_name = _SONAME_SUFFIX_RE.sub("", cap)
+                            batch_results.append((cap, False, clean_name))
         else:
             clean_env = get_clean_env()
-            for cap in capabilities:
+            for cap in unique_caps:
                 if self._is_cancelled.is_set():
                     return
                 cmd = [
@@ -529,7 +645,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                         )
                     batch_results.append((cap, True, first_line.strip()))
                 elif proc.returncode == 1:
-                    clean_name = re.sub(r"\.so(\.[0-9]+)*(\([^\)]*\))?$", "", cap)
+                    clean_name = _SONAME_SUFFIX_RE.sub("", cap)
                     batch_results.append((cap, False, clean_name))
                 else:
                     detail = (
@@ -580,64 +696,114 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
             seen: set[str] = set()
 
             if ts is not None:
-                with RPM_GLOBAL_LOCK:
-                    capabilities: list[str] = [self.target_package]
-                    target_found = False
-                    target_match = None
-                    try:
-                        target_match = ts.dbMatch("name", self.target_package)
-                        for hdr in target_match:
-                            if not _header_matches_package(hdr, self.package_info):
-                                continue
-                            target_found = True
-                            raw_provs = hdr[rpm_mod.RPMTAG_PROVIDENAME] or []
-                            for p in raw_provs:
-                                p_str = _decode_rpm_str(p)
-                                if p_str and not p_str.startswith(
-                                    ("rpmlib(", "config(")
-                                ):
-                                    capabilities.append(p_str)
-                            break
-                    finally:
-                        del target_match
-                    if not target_found:
-                        raise LookupError(
-                            f"Package '{self.target_package}' is not installed."
-                        )
-
-                    for cap in set(capabilities):
-                        if self._is_cancelled.is_set():
-                            del ts
-                            return
-
-                        matches = None
+                try:
+                    with RPM_GLOBAL_LOCK:
+                        capabilities: list[str] = [self.target_package]
+                        target_found = False
+                        target_match = None
                         try:
-                            matches = ts.dbMatch("requirename", cap)
-                            for hdr in matches:
-                                if self._is_cancelled.is_set():
-                                    break
-
-                                pkg_name = _decode_rpm_str(hdr[rpm_mod.RPMTAG_NAME])
-                                if (
-                                    pkg_name
-                                    and pkg_name != self.target_package
-                                    and pkg_name not in seen
-                                ):
-                                    seen.add(pkg_name)
-                                    reverse_nodes.append(
-                                        DependencyNode(
-                                            raw_requirement=cap,
-                                            resolved_package_name=pkg_name,
-                                            is_satisfied=True,
-                                            is_reverse=True,
-                                        )
-                                    )
+                            target_match = ts.dbMatch("name", self.target_package)  # type: ignore[attr-defined]
+                            for hdr in target_match:
+                                if not _header_matches_package(hdr, self.package_info):
+                                    continue
+                                target_found = True
+                                raw_provs = (
+                                    _read_header_tag(hdr, rpm_mod.RPMTAG_PROVIDENAME)
+                                    or []
+                                )
+                                for p in raw_provs:
+                                    p_str = _decode_rpm_str(p)
+                                    if p_str and not p_str.startswith(
+                                        ("rpmlib(", "config(")
+                                    ):
+                                        capabilities.append(p_str)
+                                break
                         finally:
-                            del matches
+                            del target_match
+                        if not target_found:
+                            raise LookupError(
+                                f"Package '{self.target_package}' is not installed."
+                            )
 
-                        if self._is_cancelled.is_set():
-                            del ts
-                            return
+                        unique_caps = set(capabilities)
+                        batched_scan_used = False
+                        if len(unique_caps) >= _RPMDB_BATCH_THRESHOLD:
+                            all_matches = None
+                            try:
+                                all_matches = ts.dbMatch()  # type: ignore[attr-defined]
+                                batched_scan_used = True
+                                req_tag = getattr(rpm_mod, "RPMTAG_REQUIRENAME", None)
+                                for hdr in all_matches:
+                                    if self._is_cancelled.is_set():
+                                        return
+                                    pkg_name = _decode_rpm_str(
+                                        _read_header_tag(hdr, rpm_mod.RPMTAG_NAME)
+                                    )
+                                    if (
+                                        not pkg_name
+                                        or pkg_name == self.target_package
+                                        or pkg_name in seen
+                                    ):
+                                        continue
+                                    raw_reqs = (
+                                        _read_header_tag(hdr, req_tag) or ()
+                                        if req_tag is not None
+                                        else ()
+                                    )
+                                    for raw_req in raw_reqs:
+                                        req_name = _decode_rpm_str(raw_req)
+                                        if req_name in unique_caps:
+                                            seen.add(pkg_name)
+                                            reverse_nodes.append(
+                                                DependencyNode(
+                                                    raw_requirement=req_name,
+                                                    resolved_package_name=pkg_name,
+                                                    is_satisfied=True,
+                                                    is_reverse=True,
+                                                )
+                                            )
+                                            break
+                            except TypeError:
+                                batched_scan_used = False
+                            finally:
+                                if all_matches is not None:
+                                    del all_matches
+
+                        if not batched_scan_used:
+                            for cap in unique_caps:
+                                if self._is_cancelled.is_set():
+                                    return
+
+                                matches = None
+                                try:
+                                    matches = ts.dbMatch("requirename", cap)  # type: ignore[attr-defined]
+                                    for hdr in matches:
+                                        if self._is_cancelled.is_set():
+                                            break
+
+                                        pkg_name = _decode_rpm_str(
+                                            hdr[rpm_mod.RPMTAG_NAME]
+                                        )
+                                        if (
+                                            pkg_name
+                                            and pkg_name != self.target_package
+                                            and pkg_name not in seen
+                                        ):
+                                            seen.add(pkg_name)
+                                            reverse_nodes.append(
+                                                DependencyNode(
+                                                    raw_requirement=cap,
+                                                    resolved_package_name=pkg_name,
+                                                    is_satisfied=True,
+                                                    is_reverse=True,
+                                                )
+                                            )
+                                finally:
+                                    del matches
+
+                                if self._is_cancelled.is_set():
+                                    return
+                finally:
                     del ts
             else:
                 caps_cmd = [

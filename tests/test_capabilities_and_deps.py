@@ -517,3 +517,183 @@ def test_main_window_multihop_expand_copy_chain_and_inspector_filter_routing(
     assert dispatched == []
     window.close()
     assert Qt.Key.Key_Return is not None
+
+
+def test_dependency_tree_worker_batches_large_dbmatch_lookups(
+    monkeypatch,
+) -> None:
+    from dendro.core import backend
+
+    reqs = [f"cap-{idx}" for idx in range(10)]
+    fake_rpm = SimpleNamespace(
+        RPMTAG_NAME="name",
+        RPMTAG_VERSION="version",
+        RPMTAG_RELEASE="release",
+        RPMTAG_REQUIRENAME="requires",
+        RPMTAG_REQUIREFLAGS="requireflags",
+        RPMTAG_REQUIREVERSION="requireversion",
+        RPMTAG_PROVIDENAME="provides",
+        RPMSENSE_LESS=2,
+        RPMSENSE_GREATER=4,
+        RPMSENSE_EQUAL=8,
+    )
+    headers = [
+        {
+            "name": "root-pkg",
+            "version": "1.0",
+            "release": "1.fc44",
+            "requires": reqs,
+            "requireflags": [0] * len(reqs),
+            "requireversion": [""] * len(reqs),
+            "provides": ["root-pkg"],
+        },
+        *[
+            {
+                "name": f"provider-{idx}",
+                "version": f"{idx}.0",
+                "release": "1.fc44",
+                "requires": [],
+                "requireflags": [],
+                "requireversion": [],
+                "provides": [f"cap-{idx}"],
+            }
+            for idx in range(10)
+        ],
+    ]
+    db_calls: list[tuple[object, ...]] = []
+
+    class _BatchTs:
+        def dbMatch(self, *args: object) -> list[dict[str, object]]:
+            db_calls.append(args)
+            if not args:
+                return list(headers)
+            key, val = args
+            if key == "name":
+                return [h for h in headers if h["name"] == val]
+            if key == "providename":
+                return [h for h in headers if val in h["provides"]]
+            return []
+
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
+    monkeypatch.setattr(backend, "create_rpm_transaction_set", _BatchTs)
+
+    worker = backend.DependencyTreeWorker("root-pkg")
+    # Use a real in-memory cache dict so _resolve_installed_hop reads resolved providers
+    mem_cache: dict[str, tuple[bool, str]] = {}
+    worker.cache = SimpleNamespace(
+        get=mem_cache.get,
+        set_batch=lambda items: mem_cache.update({k: (sat, p) for k, sat, p in items}),
+    )
+    resolved: list[list[DependencyNode]] = []
+    worker.signals.dependencies_resolved.connect(
+        lambda _pkg, nodes, _idx: resolved.append(nodes)
+    )
+
+    worker.run()
+
+    assert len(resolved) == 1
+    assert len(resolved[0]) == 10
+    assert resolved[0][0].resolved_package_name == "provider-0"
+    assert resolved[0][0].installed_version == "0.0-1.fc44"
+    # 1 targeted lookup for root-pkg + 1 single-pass dbMatch() scan (not 20+ queries)
+    assert db_calls == [("name", "root-pkg"), ()]
+
+    # 2-arg dbMatch fallback works without calling deprecated .count()
+    two_arg_calls: list[tuple[str, str]] = []
+
+    class _TwoArgTs:
+        def dbMatch(self, key: str, val: str) -> list[dict[str, object]]:
+            two_arg_calls.append((key, val))
+            if key == "name":
+                return [h for h in headers if h["name"] == val]
+            if key == "providename":
+                return [h for h in headers if val in h["provides"]]
+            return []
+
+    monkeypatch.setattr(backend, "create_rpm_transaction_set", _TwoArgTs)
+    mem_cache.clear()
+    resolved.clear()
+    fallback_worker = backend.DependencyTreeWorker("root-pkg")
+    fallback_worker.cache = SimpleNamespace(
+        get=mem_cache.get,
+        set_batch=lambda items: mem_cache.update({k: (sat, p) for k, sat, p in items}),
+    )
+    fallback_worker.signals.dependencies_resolved.connect(
+        lambda _pkg, nodes, _idx: resolved.append(nodes)
+    )
+    fallback_worker.run()
+    assert len(resolved) == 1
+    assert len(resolved[0]) == 10
+    assert len(two_arg_calls) > 2
+
+
+def test_reverse_dependency_worker_batches_large_provide_sets(
+    monkeypatch,
+) -> None:
+    from dendro.core import backend
+
+    fake_rpm = SimpleNamespace(
+        RPMTAG_NAME="name",
+        RPMTAG_PROVIDENAME="provides",
+        RPMTAG_REQUIRENAME="requires",
+    )
+    provides = [f"sym-{idx}" for idx in range(10)]
+    headers = [
+        {"name": "libfoo", "provides": provides, "requires": []},
+        {"name": "app-one", "provides": [], "requires": ["sym-3"]},
+        {"name": "app-two", "provides": [], "requires": ["libfoo"]},
+    ]
+    db_calls: list[tuple[object, ...]] = []
+
+    class _BatchTs:
+        def dbMatch(self, *args: object) -> list[dict[str, object]]:
+            db_calls.append(args)
+            if not args:
+                return list(headers)
+            key, val = args
+            if key == "name":
+                return [h for h in headers if h["name"] == val]
+            if key == "requirename":
+                return [h for h in headers if val in h["requires"]]
+            return []
+
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
+    monkeypatch.setattr(backend, "create_rpm_transaction_set", _BatchTs)
+
+    worker = backend.ReverseDependencyWorker("libfoo")
+    found: list[list[DependencyNode]] = []
+    worker.signals.reverse_dependencies_resolved.connect(
+        lambda _pkg, nodes: found.append(nodes)
+    )
+    worker.run()
+
+    assert len(found) == 1
+    assert {node.resolved_package_name for node in found[0]} == {"app-one", "app-two"}
+    assert db_calls == [("name", "libfoo"), ()]
+
+
+def test_debug_log_helpers_emit_utc_timestamps(
+    monkeypatch,
+    capsys,
+) -> None:
+    from dendro import main as main_mod
+    from dendro.ui import styles as styles_mod
+
+    monkeypatch.setenv("DENDRO_DEBUG", "1")
+    styles_mod._debug_log("hello-utc")
+    err = capsys.readouterr().err
+    assert "+00:00] [Dendro:debug] hello-utc" in err
+
+    fake_window = SimpleNamespace(
+        minimumSize=lambda: SimpleNamespace(width=lambda: 800, height=lambda: 600),
+        size=lambda: SimpleNamespace(width=lambda: 1000, height=lambda: 700),
+        header=None,
+        windowState=lambda: SimpleNamespace(name="WindowNoState"),
+    )
+    main_mod._log_startup_diagnostics(
+        SimpleNamespace(platformName=lambda: "wayland", screens=list), fake_window
+    )
+    startup_err = capsys.readouterr().err
+    assert "+00:00] [Dendro:debug] Qt platform=" in startup_err

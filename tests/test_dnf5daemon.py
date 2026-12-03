@@ -3458,3 +3458,215 @@ def test_main_window_resolution_failed_skips_allow_erasing_when_not_actionable(
     )
     assert len(question_calls) == 1
     assert restarted_with_erasing == [("install", True)]
+
+
+def test_session_concurrency_guard_bounds_parallel_sessions() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dendro.core.dnf5daemon import MAX_CONCURRENT_DAEMON_SESSIONS
+
+    assert MAX_CONCURRENT_DAEMON_SESSIONS == 3
+    shared_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_DAEMON_SESSIONS)
+    active_lock = threading.Lock()
+    active_sessions = 0
+    peak_sessions = 0
+    next_id = 0
+
+    class _ConcurrentTransport:
+        def call(
+            self,
+            _path: str,
+            interface: str,
+            method: str,
+            _signatures: tuple[str, ...],
+            _arguments: tuple[Any, ...],
+        ) -> tuple[Any, ...]:
+            nonlocal active_sessions, peak_sessions, next_id
+            if interface == SESSION_MANAGER_INTERFACE and method == "open_session":
+                with active_lock:
+                    active_sessions += 1
+                    peak_sessions = max(peak_sessions, active_sessions)
+                    assert active_sessions <= MAX_CONCURRENT_DAEMON_SESSIONS
+                    next_id += 1
+                    sid = next_id
+                return (f"{ROOT_PATH}/session/{sid}",)
+            if interface == SESSION_MANAGER_INTERFACE and method == "close_session":
+                with active_lock:
+                    active_sessions -= 1
+                return (True,)
+            if interface == REPOSITORY_INTERFACE and method == "list":
+                import time
+
+                time.sleep(0.03)
+                return ([],)
+            raise AssertionError(f"Unexpected call: {interface}.{method}")
+
+        def subscribe(self, *_args: Any) -> object:
+            return object()
+
+        def unsubscribe(self, _token: object) -> None:
+            return None
+
+    transport = _ConcurrentTransport()
+
+    def _run_query() -> tuple[Any, ...]:
+        client = Dnf5DaemonClient(
+            transport=transport,
+            flatpak_detector=lambda: False,
+            environment_detector=HostEnvironment.traditional,
+            session_semaphore=shared_semaphore,
+        )
+        return client.list_repositories()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _i: _run_query(), range(6)))
+
+    assert len(results) == 6
+    assert peak_sessions <= MAX_CONCURRENT_DAEMON_SESSIONS
+    assert active_sessions == 0
+
+
+def test_session_concurrency_guard_releases_permits_on_all_error_and_close_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from dendro.core.dnf5daemon_progress import _RepositoryKeyResponder
+
+    semaphore = threading.BoundedSemaphore(1)
+    fail_watch = False
+    original_watch = _RepositoryKeyResponder.watch
+
+    def _patched_watch(
+        responder: _RepositoryKeyResponder,
+        watch_transport: Any,
+        session_path: str,
+    ) -> None:
+        if fail_watch:
+            raise RuntimeError("signal watch failed")
+        original_watch(responder, watch_transport, session_path)
+
+    monkeypatch.setattr(_RepositoryKeyResponder, "watch", _patched_watch)
+
+    class _ErrorTransport(RecordingTransport):
+        fail_open: bool = False
+        fail_close: bool = False
+
+        def call(
+            self,
+            path: str,
+            interface: str,
+            method: str,
+            signatures: tuple[str, ...],
+            arguments: tuple[Any, ...],
+        ) -> tuple[Any, ...]:
+            if (
+                self.fail_open
+                and interface == SESSION_MANAGER_INTERFACE
+                and method == "open_session"
+            ):
+                raise Dnf5DaemonCallError("Failed", "generic open failure")
+            if (
+                self.fail_close
+                and interface == SESSION_MANAGER_INTERFACE
+                and method == "close_session"
+            ):
+                raise Dnf5DaemonCallError("Failed", "close_session refused")
+            return super().call(path, interface, method, signatures, arguments)
+
+    transport = _ErrorTransport()
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        session_semaphore=semaphore,
+        session_limit_retry_delays=(),
+    )
+
+    # 1. open_session failure releases permit
+    transport.fail_open = True
+    with pytest.raises(Dnf5DaemonCallError):
+        client.list_repositories()
+    assert semaphore._value == 1  # type: ignore[attr-defined]
+    transport.fail_open = False
+
+    # 2. responder.watch failure closes the opened session and releases permit
+    fail_watch = True
+    with pytest.raises(RuntimeError, match="signal watch failed"):
+        client.resolve(TransactionRequest.from_values(installs=["htop"]), set())
+    assert _methods(transport)[-1] == "close_session"
+    assert semaphore._value == 1  # type: ignore[attr-defined]
+    fail_watch = False
+
+    # 3. close_session failure still releases permit
+    transport.fail_close = True
+    with pytest.raises(Dnf5DaemonCallError, match="close_session refused"):
+        client.list_repositories()
+    assert semaphore._value == 1  # type: ignore[attr-defined]
+    transport.fail_close = False
+
+    # 4. client.close() releases permits held by un-discarded plans
+    plan = client.resolve(TransactionRequest.from_values(installs=["htop"]), set())
+    assert semaphore._value == 0  # type: ignore[attr-defined]
+    client.close()
+    assert plan._closed is True
+    assert semaphore._value == 1  # type: ignore[attr-defined]
+
+
+def test_open_session_retries_on_daemon_session_limit() -> None:
+    import threading
+
+    semaphore = threading.BoundedSemaphore(1)
+
+    class _SessionLimitTransport(RecordingTransport):
+        def __init__(self, failures_before_success: int) -> None:
+            super().__init__()
+            self.remaining_failures = failures_before_success
+
+        def call(
+            self,
+            path: str,
+            interface: str,
+            method: str,
+            signatures: tuple[str, ...],
+            arguments: tuple[Any, ...],
+        ) -> tuple[Any, ...]:
+            if (
+                interface == SESSION_MANAGER_INTERFACE
+                and method == "open_session"
+                and self.remaining_failures > 0
+            ):
+                self.remaining_failures -= 1
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon call failed",
+                    "Cannot open new session - maximal number of simultaneously opened sessions achieved.",
+                )
+            return super().call(path, interface, method, signatures, arguments)
+
+    # Succeeds once an external session frees up within retry budget
+    transient = _SessionLimitTransport(failures_before_success=2)
+    client = Dnf5DaemonClient(
+        transport=transient,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        session_semaphore=semaphore,
+        session_limit_retry_delays=(0.0, 0.0),
+    )
+    repos = client.list_repositories()
+    assert len(repos) == 2
+    assert transient.remaining_failures == 0
+    assert semaphore._value == 1  # type: ignore[attr-defined]
+
+    # Exhausting retry budget raises cleanly and releases semaphore
+    exhausted = _SessionLimitTransport(failures_before_success=5)
+    exhausted_client = Dnf5DaemonClient(
+        transport=exhausted,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+        session_semaphore=semaphore,
+        session_limit_retry_delays=(0.0, 0.0),
+    )
+    with pytest.raises(Dnf5DaemonCallError, match="maximal number"):
+        exhausted_client.list_repositories()
+    assert semaphore._value == 1  # type: ignore[attr-defined]

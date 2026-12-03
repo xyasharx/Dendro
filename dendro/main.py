@@ -9,13 +9,15 @@ Zero emoji glyphs and zero color emoji font chains to prevent Fontconfig crashes
 from __future__ import annotations
 
 import faulthandler
+import io
 import os
 import signal
 import sys
 import tomllib
 import traceback
 from collections.abc import MutableMapping
-from datetime import datetime
+from contextlib import suppress
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
@@ -75,8 +77,9 @@ def _application_identity() -> str:
 
 APPLICATION_IDENTITY = _application_identity()
 
-# Enable C-level signal crash handler immediately
-faulthandler.enable()
+# Enable C-level signal crash handler immediately when stderr has a real fd
+with suppress(AttributeError, io.UnsupportedOperation, OSError):
+    faulthandler.enable()
 
 
 def handle_uncaught_exception(exc_type, exc_value, exc_traceback):
@@ -215,7 +218,7 @@ def _configure_qt_logging_environment(
 
 def _log_startup_diagnostics(app: object, window: Any) -> None:
     """Emit platform, Wayland decoration, screen, and window-constraint diagnostics."""
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    ts = datetime.now(UTC).isoformat(sep=" ", timespec="milliseconds")
     platform = getattr(app, "platformName", lambda: "unknown")()
     session_type = os.environ.get("XDG_SESSION_TYPE", "")
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
@@ -294,7 +297,7 @@ def main() -> int:
 
     _configure_qt_logging_environment(os.environ, debug_flag=args.debug)
     if args.debug:
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        ts = datetime.now(UTC).isoformat(sep=" ", timespec="milliseconds")
         print(
             f"[{ts}] [Dendro {APPLICATION_IDENTITY}] Debug logging enabled on {sys.platform}",
             file=sys.stderr,
