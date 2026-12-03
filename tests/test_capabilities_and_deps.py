@@ -522,7 +522,7 @@ def test_main_window_multihop_expand_copy_chain_and_inspector_filter_routing(
 def test_dependency_tree_worker_batches_large_dbmatch_lookups(
     monkeypatch,
 ) -> None:
-    from dendro.core import backend, rpm_dep_workers
+    from dendro.core import backend
 
     reqs = [f"cap-{idx}" for idx in range(10)]
     fake_rpm = SimpleNamespace(
@@ -576,11 +576,9 @@ def test_dependency_tree_worker_batches_large_dbmatch_lookups(
 
     monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
     monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
-    monkeypatch.setattr(rpm_dep_workers, "rpm", fake_rpm, raising=False)
     monkeypatch.setattr(backend, "create_rpm_transaction_set", _BatchTs)
 
     worker = backend.DependencyTreeWorker("root-pkg")
-    worker.cache = SimpleNamespace(get=lambda _cap: None, set_batch=lambda _items: None)
     # Use a real in-memory cache dict so _resolve_installed_hop reads resolved providers
     mem_cache: dict[str, tuple[bool, str]] = {}
     worker.cache = SimpleNamespace(
@@ -633,7 +631,7 @@ def test_dependency_tree_worker_batches_large_dbmatch_lookups(
 def test_reverse_dependency_worker_batches_large_provide_sets(
     monkeypatch,
 ) -> None:
-    from dendro.core import backend, rpm_dep_workers
+    from dendro.core import backend
 
     fake_rpm = SimpleNamespace(
         RPMTAG_NAME="name",
@@ -662,7 +660,6 @@ def test_reverse_dependency_worker_batches_large_provide_sets(
 
     monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
     monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
-    monkeypatch.setattr(rpm_dep_workers, "rpm", fake_rpm, raising=False)
     monkeypatch.setattr(backend, "create_rpm_transaction_set", _BatchTs)
 
     worker = backend.ReverseDependencyWorker("libfoo")

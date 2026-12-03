@@ -9,12 +9,14 @@ Zero emoji glyphs and zero color emoji font chains to prevent Fontconfig crashes
 from __future__ import annotations
 
 import faulthandler
+import io
 import os
 import signal
 import sys
 import tomllib
 import traceback
 from collections.abc import MutableMapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
@@ -75,8 +77,9 @@ def _application_identity() -> str:
 
 APPLICATION_IDENTITY = _application_identity()
 
-# Enable C-level signal crash handler immediately
-faulthandler.enable()
+# Enable C-level signal crash handler immediately when stderr has a real fd
+with suppress(AttributeError, io.UnsupportedOperation, OSError):
+    faulthandler.enable()
 
 
 def handle_uncaught_exception(exc_type, exc_value, exc_traceback):

@@ -3527,16 +3527,30 @@ def test_session_concurrency_guard_bounds_parallel_sessions() -> None:
     assert active_sessions == 0
 
 
-def test_session_concurrency_guard_releases_permits_on_all_error_and_close_paths() -> (
-    None
-):
+def test_session_concurrency_guard_releases_permits_on_all_error_and_close_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import threading
 
+    from dendro.core.dnf5daemon_progress import _RepositoryKeyResponder
+
     semaphore = threading.BoundedSemaphore(1)
+    fail_watch = False
+    original_watch = _RepositoryKeyResponder.watch
+
+    def _patched_watch(
+        responder: _RepositoryKeyResponder,
+        watch_transport: Any,
+        session_path: str,
+    ) -> None:
+        if fail_watch:
+            raise RuntimeError("signal watch failed")
+        original_watch(responder, watch_transport, session_path)
+
+    monkeypatch.setattr(_RepositoryKeyResponder, "watch", _patched_watch)
 
     class _ErrorTransport(RecordingTransport):
         fail_open: bool = False
-        fail_watch: bool = False
         fail_close: bool = False
 
         def call(
@@ -3561,17 +3575,6 @@ def test_session_concurrency_guard_releases_permits_on_all_error_and_close_paths
                 raise Dnf5DaemonCallError("Failed", "close_session refused")
             return super().call(path, interface, method, signatures, arguments)
 
-        def subscribe_background(
-            self,
-            path: str,
-            interface: str,
-            signal: str,
-            callback: Callable[[tuple[Any, ...]], None],
-        ) -> object:
-            if self.fail_watch:
-                raise RuntimeError("signal watch failed")
-            return super().subscribe(path, interface, signal, callback)
-
     transport = _ErrorTransport()
     client = Dnf5DaemonClient(
         transport=transport,
@@ -3589,12 +3592,12 @@ def test_session_concurrency_guard_releases_permits_on_all_error_and_close_paths
     transport.fail_open = False
 
     # 2. responder.watch failure closes the opened session and releases permit
-    transport.fail_watch = True
+    fail_watch = True
     with pytest.raises(RuntimeError, match="signal watch failed"):
         client.resolve(TransactionRequest.from_values(installs=["htop"]), set())
     assert _methods(transport)[-1] == "close_session"
     assert semaphore._value == 1  # type: ignore[attr-defined]
-    transport.fail_watch = False
+    fail_watch = False
 
     # 3. close_session failure still releases permit
     transport.fail_close = True
