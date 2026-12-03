@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog
+from PyQt6.QtWidgets import QDialog, QFormLayout
 
 import dendro.core.fedora_releases as fedora_releases_mod
 import dendro.core.i18n as core_i18n
@@ -1137,18 +1137,22 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
             dlg_layout.activate()
         if (card_layout := dlg.current_card.layout()) is not None:
             card_layout.activate()
-    assert dlg.current_support_label.wordWrap() is True
-    assert dlg.current_support_badge.wordWrap() is False
+    assert dlg.current_support_heading_label.text() == "OS support end date"
+    assert dlg.current_support_date_label.wordWrap() is True
+    assert dlg.current_support_badge.wordWrap() is True
     assert (
-        abs(
-            dlg.current_support_label.geometry().center().y()
-            - dlg.current_support_badge.geometry().center().y()
-        )
-        <= 1
+        dlg.current_support_summary_layout.rowWrapPolicy()
+        == QFormLayout.RowWrapPolicy.WrapLongRows
     )
-    assert "2027-12-08" in dlg.current_support_label.text()
+    assert "2027-12-08" in dlg.current_support_date_label.text()
     assert dlg.current_support_badge.text() == "Supported"
+    assert dlg.current_support_badge.accessibleName() == "Supported"
+    assert (
+        dlg.current_support_badge.accessibleDescription()
+        == "Installed OS support status"
+    )
     assert dlg.current_support_badge.property("supportTone") == "ok"
+    assert dlg.current_support_panel.property("supportTone") == "ok"
     assert "386 days" in dlg.current_support_detail_label.text()
 
     # Ending soon (<= 30 days) transitions to warn badge (both singular & plural).
@@ -1159,6 +1163,7 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
     qtbot.addWidget(soon_dlg)
     assert soon_dlg.current_support_badge.text() == "Ending soon"
     assert soon_dlg.current_support_badge.property("supportTone") == "warn"
+    assert soon_dlg.current_support_panel.property("supportTone") == "warn"
     assert "18 days" in soon_dlg.current_support_detail_label.text()
 
     one_day_dlg = SystemReleaseUpgradeDialog(
@@ -1190,9 +1195,11 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
             dlg_layout.activate()
         if (card_layout := eol_dlg.current_card.layout()) is not None:
             card_layout.activate()
-    assert "2025-12-15" in eol_dlg.current_support_label.text()
+    assert "2025-12-15" in eol_dlg.current_support_date_label.text()
     assert eol_dlg.current_support_badge.text() == "End of life reached"
+    assert eol_dlg.current_support_badge.accessibleName() == "End of life reached"
     assert eol_dlg.current_support_badge.property("supportTone") == "error"
+    assert eol_dlg.current_support_panel.property("supportTone") == "error"
     assert "end of life" in eol_dlg.current_support_detail_label.text().lower()
     assert (
         eol_dlg.current_support_detail_label.height()
@@ -1229,9 +1236,29 @@ def test_system_upgrade_dialog_displays_support_end_and_eol_status_across_themes
             current_release_archived=True,
         )
     )
-    assert "2025-05-13" in async_dlg.current_support_label.text()
+    assert "2025-05-13" in async_dlg.current_support_date_label.text()
     assert async_dlg.current_support_badge.text() == "End of life reached"
     assert async_dlg.current_support_badge.property("supportTone") == "error"
+
+    rawhide_dlg = SystemReleaseUpgradeDialog(
+        CurrentFedoraRelease(distro_id="fedora", version_id="rawhide"),
+        today_provider=lambda: date(2026, 11, 17),
+    )
+    qtbot.addWidget(rawhide_dlg)
+    assert rawhide_dlg.current_support_date_label.text() == "No fixed end date"
+    assert rawhide_dlg.current_support_badge.text() == "Rolling release"
+
+    unknown_dlg = SystemReleaseUpgradeDialog(
+        CurrentFedoraRelease(distro_id="fedora", version_id="42"),
+        today_provider=lambda: date(2026, 11, 17),
+    )
+    qtbot.addWidget(unknown_dlg)
+    assert unknown_dlg.current_support_date_label.text() == "Checking…"
+    unknown_dlg.set_discovery_result(
+        FedoraReleaseDiscoveryResult(targets=(), source="local")
+    )
+    assert unknown_dlg.current_support_date_label.text() == "Unavailable"
+    assert unknown_dlg.current_support_badge.text() == "Unknown"
 
 
 def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
@@ -1262,23 +1289,23 @@ def test_system_upgrade_dialog_localizes_support_status_in_all_shipped_locales(
                 dlg_layout.activate()
             if (card_layout := dlg.current_card.layout()) is not None:
                 card_layout.activate()
-        assert "2025-12-15" in dlg.current_support_label.text()
+        assert dlg.current_support_heading_label.text() != "OS support end date", locale
+        assert "2025-12-15" in dlg.current_support_date_label.text()
         assert dlg.current_support_badge.text() != "End of life reached"
-        assert dlg.current_support_label.wordWrap() is True
-        assert dlg.current_support_badge.wordWrap() is False
-        support_label = dlg.current_support_label
+        assert dlg.current_support_date_label.wordWrap() is True
+        assert dlg.current_support_badge.wordWrap() is True
+        support_label = dlg.current_support_date_label
         assert support_label.height() >= support_label.heightForWidth(
             support_label.width()
         ), locale
         for support_widget in (support_label, dlg.current_support_badge):
-            assert support_widget.geometry().right() < dlg.current_card.width(), locale
-        assert (
-            abs(
-                dlg.current_support_label.geometry().center().y()
-                - dlg.current_support_badge.geometry().center().y()
-            )
-            <= 1
-        )
+            support_rect = support_widget.geometry()
+            assert support_rect.left() >= 0, locale
+            assert support_rect.right() < dlg.current_support_panel.width(), locale
+            assert support_rect.bottom() < dlg.current_support_panel.height(), locale
+        assert not support_label.geometry().intersects(
+            dlg.current_support_badge.geometry()
+        ), locale
         detail_label = dlg.current_support_detail_label
         required_height = detail_label.heightForWidth(detail_label.width())
         assert detail_label.height() >= required_height, (

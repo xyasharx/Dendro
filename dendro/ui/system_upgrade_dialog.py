@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -146,13 +147,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         """Render the current OS end-of-support date and lifecycle status."""
         status = self.current_support_status()
         tone = status.tone
+        support_date = status.support_end or tr("Unavailable")
 
         if status.state == "eol":
-            support_line = (
-                tr("OS Support End: {date}").format(date=status.support_end)
-                if status.support_end
-                else tr("OS Support End: Unavailable")
-            )
             badge_text = tr("End of life reached")
             detail_text = tr(
                 "This OS version has reached end of life and no longer receives updates "
@@ -160,7 +157,6 @@ class SystemReleaseUpgradeDialog(QDialog):
             )
         elif status.state == "ending_soon":
             remaining = max(1, status.days_remaining or 1)
-            support_line = tr("OS Support End: {date}").format(date=status.support_end)
             badge_text = tr("Ending soon")
             detail_text = tr_plural(
                 "Support ends in {count} day. Plan an upgrade soon to keep receiving security updates.",
@@ -169,7 +165,6 @@ class SystemReleaseUpgradeDialog(QDialog):
             ).format(count=format_number(remaining))
         elif status.state == "supported":
             remaining = max(1, status.days_remaining or 1)
-            support_line = tr("OS Support End: {date}").format(date=status.support_end)
             badge_text = tr("Supported")
             detail_text = tr_plural(
                 "{count} day of support remaining.",
@@ -177,32 +172,34 @@ class SystemReleaseUpgradeDialog(QDialog):
                 remaining,
             ).format(count=format_number(remaining))
         elif status.state == "rolling":
-            support_line = tr("OS Support End: None")
+            support_date = tr("No fixed end date")
             badge_text = tr("Rolling release")
             detail_text = tr(
                 "Fedora Rawhide is a rolling development branch with no fixed end-of-support date."
             )
         elif self._discovery_pending:
-            support_line = tr("OS Support End: Checking…")
+            support_date = tr("Checking…")
             badge_text = tr("Checking…")
             detail_text = tr(
                 "Checking local and online Fedora metadata for the support end date."
             )
         else:
-            support_line = tr("OS Support End: Unavailable")
             badge_text = tr("Unknown")
             detail_text = tr(
                 "End-of-support date is not listed in local system metadata or Fedora release feeds."
             )
 
-        self.current_support_label.setText(support_line)
+        self.current_support_date_label.setText(support_date)
         self.current_support_badge.setText(badge_text)
         self.current_support_badge.setToolTip(detail_text)
+        self.current_support_badge.setAccessibleName(badge_text)
         self.current_support_detail_label.setText(detail_text)
+        _set_dynamic_tone(self.current_support_panel, "supportTone", tone)
         _set_dynamic_tone(self.current_support_badge, "supportTone", tone)
         _set_dynamic_tone(self.current_support_detail_label, "supportTone", tone)
-        self.current_support_label.updateGeometry()
+        self.current_support_date_label.updateGeometry()
         self.current_support_detail_label.updateGeometry()
+        self.current_support_panel.updateGeometry()
         self.current_card.updateGeometry()
 
     def _populate_targets(
@@ -409,8 +406,8 @@ class SystemReleaseUpgradeDialog(QDialog):
         card_policy.setVerticalPolicy(QSizePolicy.Policy.Minimum)
         self.current_card.setSizePolicy(card_policy)
         current_layout = QVBoxLayout(self.current_card)
-        current_layout.setContentsMargins(14, 10, 14, 10)
-        current_layout.setSpacing(6)
+        current_layout.setContentsMargins(14, 12, 14, 12)
+        current_layout.setSpacing(10)
 
         current_header_row = QHBoxLayout()
         current_header_row.setContentsMargins(0, 0, 0, 0)
@@ -438,36 +435,66 @@ class SystemReleaseUpgradeDialog(QDialog):
         current_header_row.addWidget(self.refresh_btn)
         current_layout.addLayout(current_header_row)
 
-        # Keep the support date and status badge inline when they fit, while
-        # letting long translations wrap instead of forcing the card wider.
-        support_row = QHBoxLayout()
-        support_row.setContentsMargins(0, 0, 0, 0)
-        support_row.setSpacing(8)
+        support_divider = QFrame()
+        support_divider.setObjectName("SystemUpgradeSupportDivider")
+        support_divider.setFixedHeight(1)
+        current_layout.addWidget(support_divider)
 
-        self.current_support_label = QLabel()
-        self.current_support_label.setObjectName("SystemUpgradeSupportLabel")
-        self.current_support_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_support_label.setWordWrap(True)
-        support_row.addWidget(
-            self.current_support_label,
-            alignment=Qt.AlignmentFlag.AlignVCenter,
+        self.current_support_panel = QFrame()
+        self.current_support_panel.setObjectName("SystemUpgradeSupportPanel")
+        self.current_support_panel.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
         )
+        self.current_support_panel.setProperty("supportTone", "info")
+        support_panel_policy = self.current_support_panel.sizePolicy()
+        support_panel_policy.setHeightForWidth(True)
+        support_panel_policy.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+        self.current_support_panel.setSizePolicy(support_panel_policy)
+        support_layout = QVBoxLayout(self.current_support_panel)
+        support_layout.setContentsMargins(12, 10, 12, 10)
+        support_layout.setSpacing(4)
+
+        self.current_support_heading_label = QLabel(tr("OS support end date"))
+        self.current_support_heading_label.setObjectName("SystemUpgradeSupportHeading")
+        self.current_support_heading_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_heading_label.setWordWrap(True)
+        support_layout.addWidget(self.current_support_heading_label)
+
+        self.current_support_date_label = QLabel()
+        self.current_support_date_label.setObjectName("SystemUpgradeSupportLabel")
+        self.current_support_date_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.current_support_date_label.setWordWrap(True)
 
         self.current_support_badge = QLabel()
         self.current_support_badge.setObjectName("SystemUpgradeSupportBadge")
         self.current_support_badge.setTextFormat(Qt.TextFormat.PlainText)
-        self.current_support_badge.setWordWrap(False)
+        self.current_support_badge.setWordWrap(True)
+        self.current_support_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.current_support_badge.setProperty("supportTone", "info")
-        self.current_support_badge.setAccessibleName(tr("Installed OS support status"))
+        self.current_support_badge.setAccessibleDescription(
+            tr("Installed OS support status")
+        )
         self.current_support_badge.setSizePolicy(
             QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred
         )
-        support_row.addWidget(
-            self.current_support_badge,
-            alignment=Qt.AlignmentFlag.AlignVCenter,
+
+        self.current_support_summary_layout = QFormLayout()
+        self.current_support_summary_layout.setContentsMargins(0, 0, 0, 0)
+        self.current_support_summary_layout.setHorizontalSpacing(10)
+        self.current_support_summary_layout.setVerticalSpacing(4)
+        self.current_support_summary_layout.setRowWrapPolicy(
+            QFormLayout.RowWrapPolicy.WrapLongRows
         )
-        support_row.addStretch(1)
-        current_layout.addLayout(support_row)
+        self.current_support_summary_layout.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.current_support_summary_layout.setFormAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.current_support_summary_layout.addRow(
+            self.current_support_date_label, self.current_support_badge
+        )
+        support_layout.addLayout(self.current_support_summary_layout)
 
         self.current_support_detail_label = QLabel()
         self.current_support_detail_label.setObjectName("SystemUpgradeSupportDetail")
@@ -477,7 +504,8 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.current_support_detail_label.setSizePolicy(
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
         )
-        current_layout.addWidget(self.current_support_detail_label)
+        support_layout.addWidget(self.current_support_detail_label)
+        current_layout.addWidget(self.current_support_panel)
 
         self.discovery_status_label = QLabel()
         self.discovery_status_label.setObjectName("SubtleHelpLabel")
