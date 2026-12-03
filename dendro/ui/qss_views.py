@@ -861,18 +861,44 @@ QLabel#SystemUpgradeCurrentTitle {{
     font-weight: 700;
 }}
 
+QFrame#SystemUpgradeSupportDivider {{
+    border: none;
+    background-color: {t["header_bottom"]};
+}}
+
+QFrame#SystemUpgradeSupportPanel {{
+    background-color: {c["bg_surface"]};
+    border: {t["card_border"]};
+    border-left: 4px solid {c["accent"]};
+    border-radius: 8px;
+}}
+
+QFrame#SystemUpgradeSupportPanel[supportTone="ok"] {{
+    border-left: 4px solid {c["badge_fg_installed"]};
+}}
+
+QFrame#SystemUpgradeSupportPanel[supportTone="warn"] {{
+    border-left: 4px solid {c["badge_fg_queued_in"]};
+}}
+
+QFrame#SystemUpgradeSupportPanel[supportTone="error"] {{
+    border-left: 4px solid {c["badge_fg_missing"]};
+}}
+
+QLabel#SystemUpgradeSupportHeading {{
+    color: {c["text_dim"]};
+}}
+
 QLabel#SystemUpgradeSupportLabel {{
     color: {c["text_primary"]};
-    font-weight: 600;
 }}
 
 QLabel#SystemUpgradeSupportBadge {{
     background-color: {c["badge_bg_update"]};
     border: {t["pill_border_scope"]};
-    border-radius: 6px;
+    border-radius: 999px;
     color: {c["badge_fg_update"]};
-    font-weight: 700;
-    padding: 2px 9px;
+    padding: 3px 10px;
 }}
 
 QLabel#SystemUpgradeSupportBadge[supportTone="ok"] {{
@@ -895,7 +921,6 @@ QLabel#SystemUpgradeSupportBadge[supportTone="error"] {{
 
 QLabel#SystemUpgradeSupportDetail {{
     color: {c["text_secondary"]};
-    font-weight: 600;
 }}
 
 QLabel#SystemUpgradeSupportDetail[supportTone="warn"] {{
