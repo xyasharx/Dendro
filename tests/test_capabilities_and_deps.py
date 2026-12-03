@@ -694,6 +694,8 @@ def test_debug_log_helpers_emit_utc_timestamps(
         size=lambda: SimpleNamespace(width=lambda: 1000, height=lambda: 700),
         header=None,
     )
-    main_mod._log_startup_diagnostics(SimpleNamespace(platformName=lambda: "wayland"), fake_window)
+    main_mod._log_startup_diagnostics(
+        SimpleNamespace(platformName=lambda: "wayland"), fake_window
+    )
     startup_err = capsys.readouterr().err
     assert "+00:00] [Dendro:debug] Qt platform=" in startup_err

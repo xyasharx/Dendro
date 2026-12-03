@@ -217,11 +217,7 @@ def _release_remaining_permits(
 ) -> None:
     """Release all still-held session permits when a client closes or is collected."""
     with lock:
-        pending = [
-            permit
-            for queue in permits_by_session.values()
-            for permit in queue
-        ]
+        pending = [permit for queue in permits_by_session.values() for permit in queue]
         permits_by_session.clear()
     for permit in pending:
         permit.release()
@@ -722,9 +718,8 @@ class Dnf5DaemonClient(
                         _SESSION_LIMIT_ERROR_MARKER in exc.detail.casefold()
                         or _SESSION_LIMIT_ERROR_MARKER in str(exc).casefold()
                     )
-                    if (
-                        not is_session_limit
-                        or attempt >= len(self._session_limit_retry_delays)
+                    if not is_session_limit or attempt >= len(
+                        self._session_limit_retry_delays
                     ):
                         raise
                     delay = self._session_limit_retry_delays[attempt]

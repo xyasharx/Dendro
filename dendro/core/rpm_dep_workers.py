@@ -45,9 +45,7 @@ LOGGER = logging.getLogger(__name__)
 
 _RPMDB_BATCH_THRESHOLD: Final[int] = 8
 _DEP_CONSTRAINT_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"([<>=]+)")
-_SONAME_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
-    r"\.so(\.[0-9]+)*(\([^\)]*\))?$"
-)
+_SONAME_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\.so(\.[0-9]+)*(\([^\)]*\))?$")
 
 
 @dataclass(slots=True)
@@ -68,9 +66,7 @@ def _read_header_tag(hdr: Any, tag: Any) -> Any:
         return None
 
 
-def _build_rpm_capability_index(
-    ts: object, rpm_mod: Any
-) -> _RpmCapabilityIndex | None:
+def _build_rpm_capability_index(ts: object, rpm_mod: Any) -> _RpmCapabilityIndex | None:
     """Index installed package names, versions, and provides in one rpmdb scan."""
     matches = None
     try:
@@ -406,9 +402,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                                 for hdr in match:
                                     v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
                                     r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
-                                    provider_versions[p_name] = (
-                                        f"{v}-{r}" if r else v
-                                    )
+                                    provider_versions[p_name] = f"{v}-{r}" if r else v
                                     break
                             finally:
                                 del match
@@ -577,10 +571,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
         rpm_mod = _backend_hook("rpm", rpm)
 
         if ts is not None:
-            if (
-                self._db_index is None
-                and len(unique_caps) >= _RPMDB_BATCH_THRESHOLD
-            ):
+            if self._db_index is None and len(unique_caps) >= _RPMDB_BATCH_THRESHOLD:
                 self._db_index = _build_rpm_capability_index(ts, rpm_mod)
 
             if self._db_index is not None:
