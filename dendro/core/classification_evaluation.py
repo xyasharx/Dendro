@@ -202,13 +202,13 @@ def _parse_case(raw: object, status: str) -> EvaluationCase:
         ),
         sources=refs,
     )
-    if case.expected_primary not in (None, ABSTAIN):
+    if case.expected_primary is not None and case.expected_primary != ABSTAIN:
         primary_spec = category_spec(case.expected_primary)
         # The sidebar's subcategory flag is a presentation property, not a
         # primary-role constraint: hardware and security roles can use such IDs
         # as both primary and leaf. Do not reject those valid labels.
         assert primary_spec is not None  # _expected already validates the ID
-        if case.expected_leaf not in (None, ABSTAIN):
+        if case.expected_leaf is not None and case.expected_leaf != ABSTAIN:
             leaf_spec = category_spec(case.expected_leaf)
             if leaf_spec is None or leaf_spec.pillar != primary_spec.pillar:
                 raise ClassificationAuditInputError(
