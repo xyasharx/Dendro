@@ -106,8 +106,8 @@ def test_namespace_fallback_is_conservative_and_case_normalized() -> None:
 
 def test_generic_cli_module_keeps_cli_primary_and_ecosystem_facet() -> None:
     appstream, comps = _empty_catalogs()
-    anatomy = PackagePhysicalAnatomy.from_manifest_data(
-        ["/usr/bin"], ["perl(Example::Module)"]
+    anatomy = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/example-tool"], ["perl(Example::Module)"], file_modes=[0o100755]
     )
 
     decision = ProductionTaxonomyEngine.classify(
@@ -286,8 +286,8 @@ def test_rpm_macros_and_bundled_ecosystems_behave_as_expected() -> None:
     ripgrep_provides = ["bundled(crate(ripgrep))"]
     ripgrep_decision = ProductionTaxonomyEngine.classify(
         "ripgrep",
-        anatomy=PackagePhysicalAnatomy.from_manifest_data(
-            ["/usr/bin"], ripgrep_provides
+        anatomy=PackagePhysicalAnatomy.from_file_paths(
+            ["/usr/bin/rg"], ripgrep_provides, file_modes=[0o100755]
         ),
         provides=ripgrep_provides,
         appstream=appstream,
@@ -426,8 +426,8 @@ def test_classifier_computes_ecosystem_matches_once_per_classify(
         staticmethod(spy_compute),
     )
 
-    c_binary_anatomy = PackagePhysicalAnatomy.from_manifest_data(
-        ["/usr/bin"], ["libc.so.6()(64bit)"]
+    c_binary_anatomy = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/grep"], ["libc.so.6()(64bit)"], file_modes=[0o100755]
     )
     decision_cli = ProductionTaxonomyEngine.classify(
         "grep",
@@ -442,8 +442,10 @@ def test_classifier_computes_ecosystem_matches_once_per_classify(
     assert calls == 1
 
     calls = 0
-    rust_cli_anatomy = PackagePhysicalAnatomy.from_manifest_data(
-        ["/usr/bin"], ["bundled(crate(ripgrep))", "crate(foo)"]
+    rust_cli_anatomy = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/rg"],
+        ["bundled(crate(ripgrep))", "crate(foo)"],
+        file_modes=[0o100755],
     )
     decision_rust = ProductionTaxonomyEngine.classify(
         "ripgrep",

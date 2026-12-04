@@ -18,6 +18,7 @@ from dendro.core.backend_parsers import (
     RPM_PACKAGE_NAME_PATTERN,
     _classify_local_rpm_manifest,
 )
+from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
 from dendro.core.package_classifier import DEFAULT_SYSTEM_ROOT_PILLARS
 from dendro.core.package_metadata import PackagePhysicalAnatomy
 from dendro.core.package_types import (
@@ -646,6 +647,7 @@ def inspect_local_rpm_file(
         raw_dirs: list[str] = []
         raw_basenames: list[str] = []
         mapped_file_paths: list[str] = []
+        mapped_file_modes: list[int | None] = []
         is_installed = False
         installed_ver = ""
         native_caps: PackageCapabilities | None = None
@@ -708,13 +710,22 @@ def inspect_local_rpm_file(
                         if hasattr(rpm_mod, "RPMTAG_DIRINDEXES")
                         else []
                     )
+                    mode_tag = getattr(rpm_mod, "RPMTAG_FILEMODES", None)
+                    try:
+                        raw_modes = (
+                            [int(mode) for mode in (hdr[mode_tag] or [])]
+                            if mode_tag is not None
+                            else []
+                        )
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        raw_modes = []
                     if (
                         raw_dirs
                         and raw_basenames
                         and len(raw_dirindexes) == len(raw_basenames)
                     ):
-                        for basename, dir_idx in zip(
-                            raw_basenames, raw_dirindexes, strict=True
+                        for index, (basename, dir_idx) in enumerate(
+                            zip(raw_basenames, raw_dirindexes, strict=True)
                         ):
                             if not basename or not (0 <= dir_idx < len(raw_dirs)):
                                 continue
@@ -724,13 +735,25 @@ def inspect_local_rpm_file(
                                 if not directory
                                 else f"{directory}/{basename}"
                             )
+                            mapped_file_modes.append(
+                                raw_modes[index]
+                                if len(raw_modes) == len(raw_basenames)
+                                else None
+                            )
                     elif hasattr(rpm_mod, "RPMTAG_OLDFILENAMES"):
                         try:
-                            mapped_file_paths = [
+                            old_paths = [
                                 _decode_rpm_str(path)
                                 for path in (hdr[rpm_mod.RPMTAG_OLDFILENAMES] or [])
-                                if _decode_rpm_str(path)
                             ]
+                            for index, path in enumerate(old_paths):
+                                if path:
+                                    mapped_file_paths.append(path)
+                                    mapped_file_modes.append(
+                                        raw_modes[index]
+                                        if len(raw_modes) == len(old_paths)
+                                        else None
+                                    )
                         except (KeyError, IndexError, TypeError):
                             mapped_file_paths = []
                     src_tag = getattr(rpm_mod, "RPMTAG_SOURCERPM", None)
@@ -771,7 +794,10 @@ def inspect_local_rpm_file(
         if not native_failed:
             if mapped_file_paths:
                 anatomy = PackagePhysicalAnatomy.from_file_paths(
-                    mapped_file_paths, raw_provs, dirnames=raw_dirs
+                    mapped_file_paths,
+                    raw_provs,
+                    dirnames=raw_dirs,
+                    file_modes=mapped_file_modes,
                 )
             else:
                 anatomy = PackagePhysicalAnatomy.from_manifest_data(
@@ -831,7 +857,8 @@ def inspect_local_rpm_file(
         f"[%{{DIRNAMES}}{list_separator}]{field_separator}"
         f"[%{{BASENAMES}}{list_separator}]{field_separator}"
         f"[%{{REQUIRENAME}}{list_separator}]{field_separator}"
-        f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{record_separator}"
+        f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{field_separator}"
+        f"[%{{FILEMODES}}{list_separator}]{record_separator}"
     )
     try:
         proc = subprocess.run(
@@ -879,7 +906,7 @@ def inspect_local_rpm_file(
                 "rpm package-header query returned an unexpected number of records."
             )
     parts = raw_header.split(field_separator)
-    if len(parts) != 14:
+    if len(parts) not in (14, 15):
         records = [line for line in proc.stdout.splitlines() if line.strip()]
         if len(records) > 1 and record_separator not in proc.stdout:
             return fail(
@@ -901,7 +928,8 @@ def inspect_local_rpm_file(
         raw_basenames_field,
         raw_reqs_field,
         raw_files_field,
-    ) = parts
+    ) = parts[:14]
+    raw_modes_field = parts[14] if len(parts) == 15 else ""
     summary = " ".join(summary.split())
     desc = desc.strip()
     lic = " ".join(lic.split())
@@ -928,7 +956,7 @@ def inspect_local_rpm_file(
     raw_dirs = [item for item in raw_dirs_field.split(list_separator) if item]
     raw_basenames = [item for item in raw_basenames_field.split(list_separator) if item]
     raw_reqs = [item for item in raw_reqs_field.split(list_separator) if item]
-    raw_file_paths = [item for item in raw_files_field.split(list_separator) if item]
+    raw_file_paths = split_rpm_file_paths(raw_files_field, list_separator)
 
     try:
         provides_proc = subprocess.run(
@@ -962,6 +990,7 @@ def inspect_local_rpm_file(
             raw_provs,
             raw_basenames,
             file_paths=raw_file_paths or None,
+            file_modes=parse_rpm_file_modes(raw_modes_field, list_separator),
             source_rpm=source_rpm,
             requires=raw_reqs,
         )

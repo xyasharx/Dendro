@@ -181,7 +181,9 @@ def test_representative_manifest_golden_categories_do_not_guess_unknown_data_as_
         ),
         (
             "example-daemon",
-            PackagePhysicalAnatomy(has_systemd_system=True),
+            PackagePhysicalAnatomy(
+                verified_service_unit_paths={"/usr/lib/systemd/system/example.service"}
+            ),
             "systemd_services",
             ClassificationEvidence.RPM_MANIFEST,
         ),

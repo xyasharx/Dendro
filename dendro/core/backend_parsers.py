@@ -299,6 +299,7 @@ def _classify_local_rpm_manifest(
     basenames: Sequence[str],
     *,
     file_paths: Sequence[str] | None = None,
+    file_modes: Sequence[int | None] | None = None,
     anatomy: PackagePhysicalAnatomy | None = None,
     source_rpm: str = "",
     requires: Sequence[str] = (),
@@ -310,6 +311,7 @@ def _classify_local_rpm_manifest(
                 file_paths if file_paths is not None else basenames,
                 provides,
                 dirnames=directories,
+                file_modes=file_modes,
             )
         else:
             anatomy = PackagePhysicalAnatomy.from_manifest_data(

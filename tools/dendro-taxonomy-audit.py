@@ -35,6 +35,7 @@ from dendro.core.classification_audit import (
     PackageClassificationRecord,
     audit_taxonomy_records,
 )
+from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
 from dendro.core.package_metadata import AppStreamCatalog, FedoraCompsCatalog
 from dendro.core.taxonomy import TaxonomyInputScope
 
@@ -174,7 +175,8 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
         f"[%{{BASENAMES}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
         f"[%{{PROVIDENAME}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
         f"[%{{REQUIRENAME}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
-        f"%|FILENAMES?{{[%{{FILENAMES}}{_LIST_SEPARATOR}]}}:{{[%{{OLDFILENAMES}}{_LIST_SEPARATOR}]}}|{_RECORD_SEPARATOR}"
+        f"%|FILENAMES?{{[%{{FILENAMES}}{_LIST_SEPARATOR}]}}:{{[%{{OLDFILENAMES}}{_LIST_SEPARATOR}]}}|{_FIELD_SEPARATOR}"
+        f"[%{{FILEMODES}}{_LIST_SEPARATOR}]{_RECORD_SEPARATOR}"
     )
     try:
         completed = subprocess.run(
@@ -202,7 +204,7 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
         if not raw_record.strip():
             continue
         fields = raw_record.split(_FIELD_SEPARATOR)
-        if len(fields) != 12:
+        if len(fields) not in (12, 13):
             raise RuntimeError(
                 "rpm returned a malformed installed-package record at "
                 f"record {line_number}: expected 12 fields, found {len(fields)}"
@@ -220,7 +222,12 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
             provides,
             requires,
             file_paths,
-        ) = fields
+        ) = fields[:12]
+        file_modes = fields[12] if len(fields) == 13 else ""
+        paths = split_rpm_file_paths(file_paths, _LIST_SEPARATOR)
+        modes = parse_rpm_file_modes(file_modes, _LIST_SEPARATOR)
+        if any(not path.strip() for path in paths):
+            modes = ()
         yield PackageClassificationRecord(
             name=name,
             summary=_clean_rpm_text(summary),
@@ -228,6 +235,7 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
             directories=_split_rpm_list(directories),
             basenames=_split_rpm_list(basenames),
             file_paths=_split_rpm_list(file_paths),
+            file_modes=modes,
             provides=_split_rpm_list(provides),
             requires=_split_rpm_list(requires),
             architecture=architecture,
