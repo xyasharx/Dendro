@@ -11,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from dendro.core.appstream_catalog import AppStreamComponent
 from dendro.core.classification_audit import (
     ClassificationAuditInputError,
     PackageClassificationRecord,
@@ -224,7 +225,11 @@ def test_audit_tool_reads_jsonl_and_writes_a_stable_report(tmp_path: Path) -> No
 
 def test_audit_forwards_source_rpm_requires_and_remote_desktop_signals() -> None:
     appstream, comps = _empty_catalogs()
-    appstream.desktop_packages.add("blender")
+    appstream._register_component(
+        AppStreamComponent(
+            "org.example.Blender", "desktop-application", pkgnames=("blender",)
+        )
+    )
 
     blender_data = PackageClassificationRecord(
         name="blender-data",

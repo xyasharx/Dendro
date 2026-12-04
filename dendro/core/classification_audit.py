@@ -231,6 +231,10 @@ class PackageClassificationRecord:
             source_rpm=self.source_rpm,
             requires=self.requires,
             input_scope=self.input_scope,
+            repository=self.repository
+            if self.input_scope == TaxonomyInputScope.REMOTE_METADATA
+            else None,
+            architecture=self.architecture,
         )
 
 

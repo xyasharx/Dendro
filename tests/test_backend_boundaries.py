@@ -2495,3 +2495,89 @@ def test_remote_daemon_filelists_are_only_hints(monkeypatch, path):
     assert len(completed) == 1
     assert completed[0].primary_category == "unclassified"
     assert "hint" in " ".join(completed[0].classification_rationale).lower()
+
+
+def test_remote_worker_classifies_with_candidate_repository_identity(monkeypatch):
+    from dendro.core.appstream_catalog import AppStreamComponent
+
+    catalog = backend.AppStreamCatalog(load_catalog=False)
+    catalog._register_component(
+        AppStreamComponent(
+            "org.example.App",
+            "desktop-application",
+            pkgnames=("opaque-example",),
+            catalog_origin="repo-a",
+        )
+    )
+    catalog._register_component(
+        AppStreamComponent(
+            "org.example.App",
+            "service",
+            pkgnames=("opaque-example",),
+            catalog_origin="repo-b",
+        )
+    )
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(
+        backend.AppStreamCatalog, "get_instance", classmethod(lambda cls: catalog)
+    )
+    monkeypatch.setattr(
+        backend.FedoraCompsCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_comps=False)),
+    )
+    captured = []
+    real_classify = backend.ProductionTaxonomyEngine.classify
+
+    def spy_classify(**kwargs):
+        captured.append(
+            {
+                key: kwargs[key]
+                for key in ("repository", "architecture", "epoch", "version", "release")
+            }
+        )
+        return real_classify(**kwargs)
+
+    monkeypatch.setattr(backend.ProductionTaxonomyEngine, "classify", spy_classify)
+
+    class Daemon:
+        def __init__(self, repo):
+            self.repo = repo
+
+        def list_packages_fd(self, **kwargs):
+            return (
+                {
+                    "name": "opaque-example",
+                    "epoch": "2",
+                    "version": "3",
+                    "release": "4",
+                    "arch": "noarch",
+                    "repo_id": self.repo,
+                },
+            )
+
+        def close(self):
+            pass
+
+    for repo, expected in (
+        ("repo-a", "user_apps"),
+        ("repo-b", "systemd_services"),
+        ("repo-c", "unclassified"),
+    ):
+        worker = backend.RemotePackageSearchWorker(
+            "opaque-example", client_factory=lambda repo=repo: Daemon(repo)
+        )
+        completed = []
+        worker.signals.remote_search_finished.connect(
+            lambda query, packages, completed=completed: completed.extend(packages)
+        )
+        worker.run()
+        assert len(completed) == 1
+        assert completed[0].primary_category == expected
+        assert captured[-1] == {
+            "repository": repo,
+            "architecture": "noarch",
+            "epoch": "2",
+            "version": "3",
+            "release": "4",
+        }

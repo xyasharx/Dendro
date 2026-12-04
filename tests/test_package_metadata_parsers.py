@@ -281,7 +281,8 @@ def test_appstream_metainfo_join_and_all_appstream_1_0_kinds(tmp_path) -> None:
     )
     assert pkg.is_desktop_app is True
 
-    # 2. Web application without categories routes cleanly to desktop_internet
+    # 2. Remote RPM metadata cannot establish that the host MetaInfo belongs
+    # to this candidate; installed scope may use the owned MetaInfo hint.
     webapp_anatomy = PackagePhysicalAnatomy.from_manifest_data(
         [], ["metainfo(org.example.WebApp.metainfo.xml)"]
     )
@@ -292,9 +293,17 @@ def test_appstream_metainfo_join_and_all_appstream_1_0_kinds(tmp_path) -> None:
         comps=comps,
         input_scope=TaxonomyInputScope.REMOTE_METADATA,
     )
-    assert webapp_decision.primary_category == "user_apps"
-    assert webapp_decision.sub_category == "desktop_internet"
-    assert webapp_decision.evidence == ClassificationEvidence.APPSTREAM
+    assert webapp_decision.primary_category == "unclassified"
+    installed_webapp = ProductionTaxonomyEngine.classify(
+        "example-webapp",
+        anatomy=webapp_anatomy,
+        appstream=catalog,
+        comps=comps,
+        input_scope=TaxonomyInputScope.INSTALLED_MANIFEST,
+    )
+    assert installed_webapp.primary_category == "user_apps"
+    assert installed_webapp.sub_category == "desktop_internet"
+    assert installed_webapp.evidence == ClassificationEvidence.APPSTREAM
 
     # 3. Repository & Operating-System kinds classify accurately
     repo_decision = ProductionTaxonomyEngine.classify(
@@ -655,6 +664,9 @@ def test_appstream_gi_pool_integration_and_box_lifetime(tmp_path, monkeypatch) -
         def get_source_pkgname(self):
             return "gi-webapp-src"
 
+        def get_origin(self):
+            return "gi-repository"
+
         def get_categories(self):
             return ["Network"]
 
@@ -739,6 +751,10 @@ def test_appstream_gi_pool_integration_and_box_lifetime(tmp_path, monkeypatch) -
     assert comps[0].launchable_desktop_ids == ("org.example.GiApp.desktop",)
     assert comps[0].provided_binaries == ("gi-webapp",)
     assert comps[0].provided_dbus_user == ("org.example.GiApp",)
+    assert comps[0].catalog_origin == "gi-repository"
+    assert (
+        comps[0].catalog_architecture == ""
+    )  # GI pool exposes no catalog architecture here.
 
 
 def test_package_physical_anatomy_from_rpm_header_verifies_metainfo_dir(
@@ -1601,7 +1617,7 @@ def test_appstream_default_python_cache_roundtrip_and_invalidation(
 
     catalog_file = cat_dir / "fedora.xml.gz"
     catalog_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
-    <components version="0.16">
+    <components version="0.16" origin="fedora" architecture="x86_64">
       <component type="desktop-application">
         <id>org.example.CachedApp.desktop</id>
         <pkgname>cached-app</pkgname>
@@ -1659,6 +1675,8 @@ def test_appstream_default_python_cache_roundtrip_and_invalidation(
     warm = AppStreamCatalog(use_native_pool=False)
     assert "cached-app" in warm.desktop_packages
     assert warm.pkg_components["cached-app"][0].provided_binaries == ("cached-app",)
+    assert warm.pkg_components["cached-app"][0].catalog_origin == "fedora"
+    assert warm.pkg_components["cached-app"][0].catalog_architecture == "x86_64"
     assert warm.pkg_components["cached-addon"][0].metainfo_filename == (
         "org.example.Addon.metainfo.xml"
     )
