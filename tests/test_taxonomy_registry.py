@@ -542,7 +542,7 @@ def test_registry_owns_category_removal_risk_semantics() -> None:
     )
     assert (
         ProductionTaxonomyEngine.assess_removal_safety(font_package).level
-        == RemovalRiskLevel.LOW
+        == RemovalRiskLevel.REVIEW
     )
 
 

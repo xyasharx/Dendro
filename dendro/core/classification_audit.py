@@ -256,7 +256,7 @@ class AuditCluster:
 
 @dataclass(frozen=True, slots=True)
 class TaxonomyAuditReport:
-    """Aggregate, reproducible classification-coverage result for one corpus."""
+    """Aggregate coverage only; classification counts are not accuracy scores."""
 
     total_records: int
     automatically_classified: int
@@ -274,6 +274,7 @@ class TaxonomyAuditReport:
         """Return a stable JSON report suitable for comparisons in CI."""
         return {
             "schema_version": AUDIT_SCHEMA_VERSION,
+            "measurement": "coverage_only_not_accuracy",
             "total_records": self.total_records,
             "automatically_classified": self.automatically_classified,
             "unresolved": self.unresolved,

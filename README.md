@@ -416,10 +416,12 @@ memberships cannot alone establish a domain without a known target base
 architecture; daemon group repository IDs are group-level provenance, not a
 per-package repository attribution.
 
-DNF reporting a package as unneeded does not prove that it is safe to remove: it
-may still be useful to a workflow or configuration outside RPM dependencies.
-Dendro labels such packages for review and retains the protected-package checks
-and DNF-resolved transaction plan.
+[DNF's unneeded-package result](https://dnf5.readthedocs.io/en/latest/commands/autoremove.8.html)
+does not prove that a package is safe to remove: it may still be useful to a
+workflow or configuration outside RPM dependencies.
+Likewise, an empty reverse-dependency query and a package's inferred category do
+not prove removal safety. Dendro labels these cases for review and retains the
+protected-package checks and DNF-resolved transaction plan.
 
 ### How the interface stays responsive
 
@@ -671,9 +673,81 @@ python3 tools/dendro-taxonomy-audit.py \
 
 The audit reads RPM metadata only and never runs package payloads. Its
 unresolved clusters are an evidence-discovery aid, not automatic category
-assignments. The report also counts associated XDG categories and conflicts
-among the bounded set of evaluated role candidates; these counts are not a
-complete conflict audit. Saved JSONL corpora can be audited with `--input corpus.jsonl`.
+assignments. `automatically_classified` counts decisions whose evidence is not
+`insufficient_metadata`; it does not measure correctness, and an incorrect
+decision increases it too. The report also counts
+associated XDG categories and conflicts among a bounded set of evaluated role
+candidates; these counts are not a complete conflict audit. Saved JSONL corpora
+can be audited with `--input corpus.jsonl`.
+
+#### Evaluating labelled examples
+
+`tools/dendro-taxonomy-evaluate.py corpus.json` evaluates independently supplied,
+versioned labels rather than deriving expected values from the classifier. **No
+reviewed Fedora gold corpus is shipped yet**: the evaluator and synthetic tests
+are infrastructure, not an accuracy claim. Before interpreting scores, domain
+reviewers must collect and document representative cases across Fedora releases,
+architectures, repositories (including third-party), scopes, mixed roles and
+ambiguities, with review independent of the classification decisions. Preserve
+input and provenance snapshots, split development and held-out cases, and review
+and version label changes rather than silently updating them to pass a gate.
+`review_status` and reviewer fields record assertions supplied by the corpus;
+the tool cannot verify the reviewer, independence, source authenticity, sampling
+representativeness or correctness of labels. For example, this is a synthetic
+**draft**, not a reviewed Fedora package or a benchmark:
+
+```json
+{
+  "schema_version": 1,
+  "corpus_version": "synthetic-example-1",
+  "review_status": "draft",
+  "cases": [{
+    "case_id": "unknown-remote-example",
+    "record": {"name": "opaque-example", "input_scope": "remote_metadata"},
+    "expected_primary": "__abstain__",
+    "expected_leaf": null
+  }]
+}
+```
+
+The corpus is a JSON object with `schema_version: 1`, `corpus_version`,
+`review_status` (`draft` or `reviewed`) and `cases`. Each case contains a unique
+`case_id`, `record` in the `PackageClassificationRecord` schema (including an
+explicit `input_scope`), and `expected_primary` and `expected_leaf`. Each
+expectation is a registered category ID, `"__abstain__"` when the reviewer expects
+no specific decision, or `null` when it is not scored. The desktop parent
+`user_apps` is a primary category, but at leaf level it counts as abstention.
+Reviewed cases require `distribution`, `reviewer`, `justification`, nonempty
+`sources` references and at least one scored expectation. Optional `epoch`,
+`version`, `release` and `comparison_group` identify cross-scope comparisons;
+a group requires identical nonempty name, epoch, version, release, architecture,
+repository and distribution, with at most one case per scope. Such a match is
+still a corpus assertion, not independently verified RPM identity. A difference
+between scopes is shown, not automatically considered an error.
+
+For each dimension the report includes counts, accuracy, abstention rate,
+accuracy given a non-abstaining decision, per-label precision and recall, and a
+confusion matrix whose rows are expected labels and columns are predictions.
+Unscored `null` labels are excluded; expected abstention is a scored outcome.
+Precision and recall use the standard TP/(TP+FP) and TP/(TP+FN) definitions;
+confusion-matrix orientation follows the
+[scikit-learn documentation](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.confusion_matrix.html).
+Undefined ratios are JSON `null`, not zero. Results are also sliced by scope,
+distribution, architecture, repository and **primary-role** evidence, with
+per-case predictions and bounded role candidates for inspection. These are
+unweighted descriptive results for the submitted sample, not population
+estimates or confidence intervals.
+
+The CLI uses only the supplied RPM facts, with empty AppStream/Comps catalogs
+and no host desktop lookup, and records that evidence context and the SHA-256 of
+the corpus bytes. It does not yet replay catalog snapshots, so it cannot measure
+full production AppStream/Comps classification or established real-world
+accuracy. Capture the same classifier revision and environment for comparisons.
+Optional `--min-primary-accuracy`, `--min-leaf-accuracy`,
+`--max-primary-abstention-rate` and `--max-leaf-abstention-rate` gates fail closed
+for draft corpora, undefined metrics or fewer than `--min-scored` examples.
+Choose thresholds and sample sizes through review; an abstention ceiling alone
+can reward unsupported guesses. No accuracy gate is enabled by default.
 
 ### Translating Dendro
 

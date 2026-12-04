@@ -809,9 +809,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 if self._current_reverse_deps is not None:
                     self._render_reverse_dependencies_status(self._current_reverse_deps)
                     self.reverse_empty_label.setText(
-                        tr("No other packages depend on this package.")
+                        tr("No reverse dependencies were reported.")
                         + "\n"
-                        + tr("Safe to remove.")
+                        + tr(
+                            "This does not establish removal safety. Review the transaction plan and package purpose."
+                        )
                     )
                 elif self._reverse_deps_requested:
                     self.rev_status_label.setText(

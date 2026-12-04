@@ -1994,8 +1994,15 @@ def test_reverse_dependency_states_replace_each_other(qapp) -> None:
             qapp.processEvents()
         assert panel.reverse_list.count() == 0
         assert panel.reverse_empty_label.isVisibleTo(panel.tab_reverse)
-        assert "safe to remove" in panel.rev_status_label.text().lower()
-        assert "safe to remove" in panel.reverse_empty_label.text().lower()
+        assert (
+            "no reverse dependencies were reported"
+            in panel.rev_status_label.text().lower()
+        )
+        assert (
+            "does not establish removal safety"
+            in panel.reverse_empty_label.text().lower()
+        )
+        assert "safe to remove" not in panel.rev_status_label.text().lower()
 
         # A failure is a sentinel row, not a safe-removal claim.
         panel.set_reverse_dependencies_error("gnome-shell", "rpm database is locked")

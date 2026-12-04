@@ -706,9 +706,7 @@ class _InspectorTabsMixin:
                 ).format(count=format_number(count))
             )
         else:
-            self.rev_status_label.setText(
-                tr("No other packages depend on this package (Safe to remove).")
-            )
+            self.rev_status_label.setText(tr("No reverse dependencies were reported."))
 
     @pyqtSlot(str, list)
     def set_reverse_dependencies(
@@ -723,9 +721,11 @@ class _InspectorTabsMixin:
         self.rev_status_label.setStyleSheet("")
         self.rev_status_label.setToolTip("")
         self.reverse_empty_label.setText(
-            tr("No other packages depend on this package.")
+            tr("No reverse dependencies were reported.")
             + "\n"
-            + tr("Safe to remove.")
+            + tr(
+                "This does not establish removal safety. Review the transaction plan and package purpose."
+            )
         )
         if reverse_deps:
             for dep in reverse_deps:
