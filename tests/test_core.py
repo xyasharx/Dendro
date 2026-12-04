@@ -1666,8 +1666,10 @@ def test_hardware_security_and_desktop_science_classification_guards() -> None:
     assert (
         ProductionTaxonomyEngine.classify(
             "auditwheel",
-            anatomy=PackagePhysicalAnatomy.from_manifest_data(
-                ["/usr/bin"], ["python3.13dist(auditwheel)"]
+            anatomy=PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/bin/auditwheel"],
+                ["python3.13dist(auditwheel)"],
+                file_modes=[0o100755],
             ),
             appstream=empty_appstream,
             comps=empty_comps,
