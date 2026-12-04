@@ -50,6 +50,17 @@
   </languages>
   
   <releases>
+    <release version="2.24.0" date="2026-12-04">
+      <description>
+        <p>Clearer package classification and removal guidance, improved Fedora upgrade information, and more reliable system integration:</p>
+        <ul>
+          <li>Keep desktop categories searchable, explain classification evidence, and avoid forcing a specific category when metadata is ambiguous.</li>
+          <li>Show more cautious removal guidance when DNF reports an unneeded package or no reverse dependencies.</li>
+          <li>Follow GNOME system appearance preferences more reliably and improve the Fedora upgrade support summary and release labels.</li>
+          <li>Reduce daemon session contention and speed up large dependency lookups; Fedora 44 and newer are supported.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.23.0" date="2026-12-01">
       <description>
         <p>Unified pure-Python system D-Bus transport, structured Goal diagnostics, OS end-of-support lifecycle awareness, and modular architecture:</p>
