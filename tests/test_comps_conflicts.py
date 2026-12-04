@@ -119,7 +119,8 @@ def test_arch_restriction_is_not_assumed_to_apply():
     assert catalog.get_groups_for_package("opaque-example") == ("java",)
 
 
-def test_daemon_preserves_flags_conditions_and_group_level_repos():
+def test_daemon_preserves_flags_conditions_and_group_level_repos(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     catalog = FedoraCompsCatalog(load_comps=False)
     catalog.merge_daemon_groups(
         [
@@ -152,6 +153,14 @@ def test_daemon_preserves_flags_conditions_and_group_level_repos():
         == "optional"
     )
     assert catalog.get_domain_for_package("opaque-example") is None
+    catalog._save_to_json_cache([])
+    reloaded = FedoraCompsCatalog(load_comps=False)
+    assert reloaded._load_from_json_cache([])
+    assert reloaded.get_memberships_for_package("opaque-example") == entries
+    assert reloaded.get_conflicting_domains_for_package("opaque-example") == (
+        "haskell_pkgs",
+        "jvm_pkgs",
+    )
 
 
 def test_invalid_and_legacy_cache_rejected_atomically(tmp_path, monkeypatch):

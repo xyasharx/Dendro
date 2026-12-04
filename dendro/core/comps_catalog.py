@@ -501,7 +501,21 @@ class FedoraCompsCatalog:
                 isinstance(repo, str) for repo in entry[12]
             ):
                 return False
-            membership = CompsMembership(*entry[:12], repositories=tuple(entry[12]))
+            membership = CompsMembership(
+                group_id=entry[0],
+                package_name=entry[1],
+                package_type=entry[2],
+                package_type_flags=entry[3],
+                condition=entry[4],
+                group_arch=entry[5],
+                packagelist_arch=entry[6],
+                comps_arch=entry[7],
+                package_arch=entry[8],
+                basearchonly=entry[9],
+                source_kind=entry[10],
+                source_name=entry[11],
+                repositories=tuple(entry[12]),
+            )
             if not membership.group_id or not membership.package_name:
                 return False
             memberships.append(membership)
