@@ -267,6 +267,8 @@ class TaxonomyAuditReport:
     unresolved_capability_clusters: tuple[AuditCluster, ...]
     unresolved_directory_clusters: tuple[AuditCluster, ...]
     unresolved_name_clusters: tuple[AuditCluster, ...]
+    evaluated_role_conflicts: int = 0
+    by_xdg_category: tuple[tuple[str, int], ...] = ()
 
     def to_json_mapping(self) -> dict[str, object]:
         """Return a stable JSON report suitable for comparisons in CI."""
@@ -278,6 +280,8 @@ class TaxonomyAuditReport:
             "by_scope": _counter_mapping(self.by_scope),
             "by_primary_category": _counter_mapping(self.by_primary_category),
             "by_evidence": _counter_mapping(self.by_evidence),
+            "evaluated_role_conflicts": self.evaluated_role_conflicts,
+            "by_xdg_category": _counter_mapping(self.by_xdg_category),
             "unresolved_clusters": {
                 "capability": [
                     cluster.to_json_mapping()
@@ -320,6 +324,8 @@ def audit_taxonomy_records(
     by_scope: Counter[str] = Counter()
     by_category: Counter[str] = Counter()
     by_evidence: Counter[str] = Counter()
+    by_xdg_category: Counter[str] = Counter()
+    evaluated_role_conflicts = 0
     capability_clusters: dict[str, _ClusterAccumulator] = {}
     directory_clusters: dict[str, _ClusterAccumulator] = {}
     name_clusters: dict[str, _ClusterAccumulator] = {}
@@ -338,6 +344,10 @@ def audit_taxonomy_records(
         by_scope[record.input_scope.value] += 1
         by_category[decision.primary_category] += 1
         by_evidence[decision.evidence.value] += 1
+        by_xdg_category.update(
+            category for category, _ in decision.functional_categories
+        )
+        evaluated_role_conflicts += int(len(decision.role_candidates) > 1)
         if decision.evidence != ClassificationEvidence.INSUFFICIENT_METADATA:
             continue
 
@@ -357,6 +367,8 @@ def audit_taxonomy_records(
         by_scope=_sorted_counts(by_scope),
         by_primary_category=_sorted_counts(by_category),
         by_evidence=_sorted_counts(by_evidence),
+        evaluated_role_conflicts=evaluated_role_conflicts,
+        by_xdg_category=_sorted_counts(by_xdg_category),
         unresolved_capability_clusters=_sorted_clusters(
             capability_clusters, cluster_limit
         ),

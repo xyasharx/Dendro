@@ -85,6 +85,9 @@ FEDORA_SYSTEM_ROOT_PILLARS: Final[set[str]] = DEFAULT_SYSTEM_ROOT_PILLARS
 PACKAGE_TAXONOMY_OVERRIDES: Final[
     dict[str, tuple[PackageArchetype, str, str, str, str]]
 ] = {
+    # Legacy exact-name policies apply across repositories and architectures;
+    # they are not proof of RPM identity. Review new entries against package
+    # ownership, repository and version evidence before extending this list.
     # Format: package_name_lower: (archetype, parent_pillar, primary_category, sub_category, rationale)
     # Hardware & Audio Architecture
     "pipewire": (

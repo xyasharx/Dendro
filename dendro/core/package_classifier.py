@@ -30,7 +30,9 @@ from dendro.core.package_subcategories import (
     MIME_DOMAIN_CONFLICT_RATIONALE,
     assess_package_removal_safety,
     cli_subcategory,
+    desktop_mime_domains,
     desktop_subcategory,
+    desktop_summary_domains,
 )
 from dendro.core.package_taxonomy_policies import (
     DEFAULT_FEDORA_CORE_PACKAGES,
@@ -49,6 +51,7 @@ from dendro.core.taxonomy import (
     TaxonomyInputScope,
     validate_classification_path,
 )
+from dendro.core.taxonomy_schema import RoleCandidate
 
 if TYPE_CHECKING:
     from dendro.core.backend import PackageInfo
@@ -257,6 +260,8 @@ class _DesktopEvidence:
     is_input_method: bool
     source: ClassificationEvidence
     is_web_app: bool = False
+    appstream_categories: frozenset[str] = frozenset()
+    desktop_entry_categories: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +320,7 @@ class _ArchetypeResolution:
     # Explicit package policy may intentionally choose a narrower leaf than a
     # generic archetype rule could infer from the package name alone.
     sub_category: str | None = None
+    rule: str = ""
 
 
 class ProductionTaxonomyEngine:
@@ -467,9 +473,57 @@ class ProductionTaxonomyEngine:
             (MIME_DOMAIN_CONFLICT_RATIONALE,)
             if resolution.archetype == PackageArchetype.DESKTOP_APP
             and resolution.sub_category is None
-            and subcategory == "user_apps"
+            and not context.desktop.xdg_categories
+            and len(desktop_mime_domains(context.anatomy.provided_mimehandlers)) > 1
             else ()
         )
+        functional_categories = tuple(
+            (
+                category,
+                tuple(
+                    source
+                    for source, values in (
+                        ("appstream", context.desktop.appstream_categories),
+                        ("desktop_entry", context.desktop.desktop_entry_categories),
+                    )
+                    if category in values
+                ),
+            )
+            for category in sorted(context.desktop.xdg_categories)
+        )
+        secondary_tags.extend(
+            f"XDG:{category}" for category, _ in functional_categories
+        )
+        leaf_rationale = cls._leaf_rationale(resolution, context, subcategory)
+        # These two independently evaluated rules are intentionally a bounded
+        # first slice: they are not a complete enumeration of all rule matches.
+        role_candidates = [
+            RoleCandidate(
+                resolution.rule,
+                resolution.archetype.name.lower(),
+                resolution.primary_category,
+                resolution.evidence.value,
+                resolution.rationale,
+            )
+        ]
+        for rule_name, rule in (
+            ("desktop", cls._desktop_rule),
+            ("service_and_security_manifest", cls._service_and_security_manifest_rule),
+        ):
+            candidate = rule(context)
+            if candidate is not None and (
+                candidate.archetype,
+                candidate.primary_category,
+            ) != (resolution.archetype, resolution.primary_category):
+                role_candidates.append(
+                    RoleCandidate(
+                        rule_name,
+                        candidate.archetype.name.lower(),
+                        candidate.primary_category,
+                        candidate.evidence.value,
+                        candidate.rationale,
+                    )
+                )
         return ClassificationDecision(
             primary_category=resolution.primary_category,
             sub_category=subcategory,
@@ -500,6 +554,9 @@ class ProductionTaxonomyEngine:
             ),
             secondary_tags=tuple(secondary_tags),
             flags=flags,
+            functional_categories=functional_categories,
+            leaf_rationale=leaf_rationale,
+            role_candidates=tuple(role_candidates),
         )
 
     @staticmethod
@@ -529,6 +586,7 @@ class ProductionTaxonomyEngine:
         pkg = package_name.lower()
         categories: set[str] = set(appstream.pkg_xdg_categories.get(pkg, set()))
         component_types: set[str] = set()
+        desktop_entry_categories: set[str] = set()
         lookup_desktop_ids = list(desktop_entry_files) if allow_host_lookup else []
         seen_lookup = set(lookup_desktop_ids)
         for comp in appstream_components:
@@ -539,6 +597,8 @@ class ProductionTaxonomyEngine:
                     if desktop_id not in seen_lookup:
                         seen_lookup.add(desktop_id)
                         lookup_desktop_ids.append(desktop_id)
+
+        appstream_categories = frozenset(categories)
 
         # A host launcher cannot verify a remote or local-RPM candidate: the
         # same desktop ID may belong to a different installed package/version.
@@ -583,6 +643,7 @@ class ProductionTaxonomyEngine:
             if metadata.is_hidden:
                 continue
             categories.update(metadata.categories)
+            desktop_entry_categories.update(metadata.categories)
             is_window_manager = is_window_manager or metadata.is_wm
             is_input_method = is_input_method or metadata.is_im
             is_settings_panel = is_settings_panel or metadata.is_settings
@@ -634,6 +695,8 @@ class ProductionTaxonomyEngine:
             is_input_method=is_input_method,
             source=source,
             is_web_app=is_web_app,
+            appstream_categories=appstream_categories,
+            desktop_entry_categories=frozenset(desktop_entry_categories),
         )
 
     @classmethod
@@ -650,6 +713,7 @@ class ProductionTaxonomyEngine:
                 ClassificationEvidence.MANUAL_OVERRIDE,
                 rationale,
                 sub_category,
+                "manual_override",
             )
 
         for resolver in (
@@ -675,7 +739,10 @@ class ProductionTaxonomyEngine:
         ):
             result = resolver(context)
             if result is not None:
-                return result
+                return replace(
+                    result,
+                    rule=resolver.__name__.removeprefix("_").removesuffix("_rule"),
+                )
 
         return _ArchetypeResolution(
             PackageArchetype.UNCLASSIFIED,
@@ -683,6 +750,7 @@ class ProductionTaxonomyEngine:
             "unclassified",
             ClassificationEvidence.INSUFFICIENT_METADATA,
             cls._unclassified_rationale(context),
+            rule="unclassified",
         )
 
     @staticmethod
@@ -1906,8 +1974,10 @@ class ProductionTaxonomyEngine:
             )
             if (
                 context.desktop.is_web_app
-                and subcat == "desktop_utilities"
-                and "utility" not in context.desktop.xdg_categories
+                and subcat == "user_apps"
+                and not desktop_mime_domains(context.anatomy.provided_mimehandlers)
+                and not context.desktop.xdg_categories
+                and not desktop_summary_domains(context.summary, context.description)
             ):
                 return "desktop_internet"
             return subcat
@@ -1918,6 +1988,31 @@ class ProductionTaxonomyEngine:
                 summary=context.summary,
             )
         return resolution.primary_category
+
+    @staticmethod
+    def _leaf_rationale(
+        resolution: _ArchetypeResolution,
+        context: _ClassificationContext,
+        subcategory: str,
+    ) -> str:
+        if resolution.sub_category is not None:
+            return "Explicit package policy selected the functional leaf"
+        if resolution.archetype != PackageArchetype.DESKTOP_APP:
+            return "The functional leaf follows the selected package role"
+        if context.desktop.is_settings_panel:
+            return "Desktop metadata identifies a settings panel"
+        if context.desktop.xdg_categories:
+            if subcategory == "user_apps":
+                return "Desktop categories do not establish a unique functional leaf"
+            return "Functional leaf uses desktop categories and existing classification precedence; other categories remain searchable"
+        domains = desktop_mime_domains(context.anatomy.provided_mimehandlers)
+        if len(domains) > 1:
+            return MIME_DOMAIN_CONFLICT_RATIONALE
+        if len(domains) == 1:
+            return "Functional leaf uses a supported MIME type as a hint, not proof of primary purpose"
+        if subcategory == "user_apps":
+            return "Available metadata does not establish a functional leaf"
+        return "Functional leaf uses a description or application-type hint"
 
     @staticmethod
     def _desktop_subcategory(

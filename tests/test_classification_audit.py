@@ -333,7 +333,7 @@ def test_audit_with_system_catalogs_enables_system_desktop_index_parity(
         assert with_desktop.primary_category == "user_apps"
         assert with_desktop.sub_category == "desktop_graphics"
         assert portable.sub_category != "desktop_graphics"
-        assert portable.sub_category == "desktop_utilities"
+        assert portable.sub_category == "user_apps"
 
         tool = _load_audit_tool()
         corpus = tmp_path / "corpus.jsonl"

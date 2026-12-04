@@ -1154,11 +1154,39 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         )
 
         if pkg.classification_rationale:
-            bullets = "\n".join(
+            lines = [
                 f"- {classification_rationale_text(reason)}"
-                for reason in pkg.classification_rationale[:3]
-            )
-            self.rationale_label.setText(bullets)
+                for reason in pkg.classification_rationale
+            ]
+            if pkg.classification_leaf_rationale:
+                lines.append(
+                    tr("Functional leaf: {reason}").format(
+                        reason=classification_rationale_text(
+                            pkg.classification_leaf_rationale
+                        )
+                    )
+                )
+            if pkg.functional_categories:
+                lines.append(
+                    tr("XDG categories (metadata sources): {categories}").format(
+                        categories=", ".join(
+                            f"{category} ({', '.join(sources)})"
+                            for category, sources in pkg.functional_categories.items()
+                        )
+                    )
+                )
+            if len(pkg.classification_role_candidates) > 1:
+                lines.append(
+                    tr(
+                        "Other evaluated role candidates (not an exhaustive rule audit): {candidates}"
+                    ).format(
+                        candidates="; ".join(
+                            f"{c['primary_category']} [{c['evidence']}]: {c['rationale']}"
+                            for c in pkg.classification_role_candidates[1:]
+                        )
+                    )
+                )
+            self.rationale_label.setText("\n".join(lines))
         else:
             self.rationale_label.setText(
                 tr("Classified via FHS structural manifest and FreeDesktop standards.")

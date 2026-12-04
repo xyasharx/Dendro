@@ -1555,8 +1555,8 @@ def test_section3_anatomy_sonames_icon_themes_and_subcategory_guards() -> None:
     assert desktop_subcategory({"science", "astronomy"}, False) == "desktop_science"
     assert desktop_subcategory({"education"}, False) == "desktop_science"
     assert desktop_subcategory({"healthfitness"}, False) == "desktop_science"
-    assert desktop_subcategory({"science", "office"}, False) == "desktop_office"
-    assert desktop_subcategory({"graphics", "science"}, False) == "desktop_graphics"
+    assert desktop_subcategory({"science", "office"}, False) == "user_apps"
+    assert desktop_subcategory({"graphics", "science"}, False) == "user_apps"
     assert (
         desktop_subcategory(set(), False, mimehandlers=("application/pdf",))
         == "desktop_office"

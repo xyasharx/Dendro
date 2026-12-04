@@ -396,8 +396,8 @@ def test_explicit_package_policy_preserves_its_leaf_category() -> None:
     assert decision.evidence == ClassificationEvidence.MANUAL_OVERRIDE
 
 
-def test_game_category_wins_over_steam_network_and_file_transfer_metadata() -> None:
-    """Steam advertises Network and FileTransfer alongside its Game identity."""
+def test_multiple_main_categories_do_not_rank_steam_function() -> None:
+    """Steam advertises multiple main categories without declaring priority."""
     appstream, comps = _empty_catalogs()
     appstream.desktop_packages.add("steam")
     appstream.pkg_xdg_categories["steam"] = {"network", "filetransfer", "game"}
@@ -412,7 +412,7 @@ def test_game_category_wins_over_steam_network_and_file_transfer_metadata() -> N
 
     assert decision.parent_pillar == "pillar_apps"
     assert decision.primary_category == "user_apps"
-    assert decision.sub_category == "desktop_games"
+    assert decision.sub_category == "user_apps"
     assert decision.evidence == ClassificationEvidence.APPSTREAM
     assert decision.flags["is_desktop_app"] is True
 
@@ -934,3 +934,34 @@ def test_ecosystem_facets_do_not_duplicate_flag_attributes_and_policies_do_not_c
     assert "flatpak" not in DEFAULT_SYSTEM_ROOT_PILLARS
     assert "desktop-file-utils" not in DEFAULT_SYSTEM_ROOT_PILLARS
     assert package_role_policy_integrity_errors() == ()
+
+
+def test_xdg_facet_search_and_inspector_provenance(qtbot) -> None:
+    from dendro.core.backend_parsers import classification_package_fields
+
+    appstream, comps = _empty_catalogs()
+    appstream.desktop_packages.add("opaque-facet-app")
+    appstream.pkg_xdg_categories["opaque-facet-app"] = {"development", "database"}
+    decision = ProductionTaxonomyEngine.classify(
+        "opaque-facet-app", appstream=appstream, comps=comps
+    )
+    pkg = PackageInfo(
+        name="opaque-facet-app", **classification_package_fields(decision)
+    )
+    model = DependencyTreeModel()
+    proxy = PackageFilterProxyModel()
+    proxy.setSourceModel(model)
+    model.set_packages([pkg, PackageInfo(name="other")])
+    proxy.set_category_filter("all")
+    for query in ("tag:database", "tag:xdg:development", "database"):
+        proxy.set_search_query(query)
+        assert proxy.rowCount() == 1
+        assert proxy.index(0, 0).data() == "opaque-facet-app"
+    proxy.set_search_query("tag:graphics")
+    assert proxy.rowCount() == 0
+
+    panel = PackageInspectorPanel()
+    qtbot.addWidget(panel)
+    panel.set_package_info(pkg)
+    assert "Functional leaf:" in panel.rationale_label.text()
+    assert "database (appstream)" in panel.rationale_label.text()

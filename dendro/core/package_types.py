@@ -492,6 +492,9 @@ class PackageInfo:
     classification_input_scope: str = TaxonomyInputScope.UNKNOWN.value
     classification_rationale: list[str] = field(default_factory=list)
     secondary_tags: list[str] = field(default_factory=list)
+    functional_categories: dict[str, list[str]] = field(default_factory=dict)
+    classification_leaf_rationale: str = ""
+    classification_role_candidates: list[dict[str, str]] = field(default_factory=list)
 
     # Core & Application Flags
     is_orphan: bool = False

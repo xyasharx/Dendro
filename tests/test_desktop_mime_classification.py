@@ -85,7 +85,7 @@ def test_desktop_categories_and_settings_keep_precedence_over_mime_hints() -> No
     )
 
 
-def test_unknown_or_missing_mime_types_keep_existing_fallbacks() -> None:
+def test_unknown_or_missing_mime_types_remain_unresolved() -> None:
     assert (
         desktop_subcategory(
             set(),
@@ -96,9 +96,10 @@ def test_unknown_or_missing_mime_types_keep_existing_fallbacks() -> None:
         == "desktop_office"
     )
     assert desktop_subcategory(set(), False, mimehandlers=("unknown/type",)) == (
-        "desktop_utilities"
+        "user_apps"
     )
-    assert desktop_subcategory(set(), False) == "desktop_utilities"
+    assert desktop_subcategory(set(), False) == "user_apps"
+    assert desktop_subcategory({"utility"}, False) == "desktop_utilities"
 
 
 @pytest.mark.parametrize(
