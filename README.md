@@ -379,6 +379,25 @@ RPM's architecture. Neither origin nor AppStream release data establishes the
 candidate's exact RPM version, and classification provenance notes this
 limitation. The search tree still collapses candidates with the same name and
 architecture, so it does not yet offer repository- or version-specific selection.
+Associated XDG categories are retained as searchable tags (for example,
+`tag:database` or `tag:xdg:development`) with AppStream or desktop-entry source
+labels in the inspector. These are metadata memberships, not proof of package
+identity or of a primary function; multiple matched components can contribute.
+The sidebar still uses one selected tree path. Main XDG categories mapped to
+different functional domains, a lone ambiguous `Database` or `Emulator`, and
+unknown desktop function stay under **All Desktop Applications**, rather than inventing a
+utility or ranking main categories. Additional-category and other legacy leaf
+precedence rules remain heuristic; the inspector explains the leaf separately
+from the primary role.
+
+Role conflict tracking is an initial, bounded audit of desktop and service or
+security manifest rules alongside the selected rule. The current selected role
+still follows legacy first-match precedence (including unscoped exact-name
+policies); a conflict is not automatically resolved and candidates are not an
+exhaustive enumeration. Companion/source inheritance and other rule conflicts
+still require review. Do not treat an absence of reported conflicts as proof of
+unambiguous classification.
+
 When a desktop application has no
 XDG categories, recognized MIME handlers can suggest a functional subcategory.
 If those handlers point to multiple domains, Dendro keeps the application under
@@ -562,7 +581,7 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | `cat:graphics_drivers`, `cat:cli_general`, `cat:unclassified` (`category:`) | The same registered category rule the sidebar uses |
 | `evidence:appstream`, `evidence:insufficient_metadata` (`source:`) | Strongest classification evidence source |
 | `scope:remote_metadata`, `scope:installed_manifest` (`metadata:`) | Facts available during classification |
-| `tag:python`, `tag:rust` | Programming language ecosystem |
+| `tag:python`, `tag:rust`, `tag:database` | Ecosystem or associated XDG category |
 | `provides:libssl.so.3`, `whatprovides:/usr/bin/jq`, `whatrequires:openssl-libs` | RPM capability / file / reverse-dependency matching locally and on remote Enter search |
 | `size:>100M`, `size:<50K` | Installed disk size in `B`, `K`, `M`, or `G` |
 | `repo:copr`, `repo:fusion` | Installed from COPR or RPM Fusion |
@@ -652,7 +671,9 @@ python3 tools/dendro-taxonomy-audit.py \
 
 The audit reads RPM metadata only and never runs package payloads. Its
 unresolved clusters are an evidence-discovery aid, not automatic category
-assignments. Saved JSONL corpora can be audited with `--input corpus.jsonl`.
+assignments. The report also counts associated XDG categories and conflicts
+among the bounded set of evaluated role candidates; these counts are not a
+complete conflict audit. Saved JSONL corpora can be audited with `--input corpus.jsonl`.
 
 ### Translating Dendro
 

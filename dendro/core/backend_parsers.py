@@ -286,6 +286,21 @@ def classification_package_fields(decision: ClassificationDecision) -> dict[str,
         "classification_input_scope": decision.input_scope.value,
         "classification_rationale": list(decision.rationale),
         "secondary_tags": list(decision.secondary_tags),
+        "functional_categories": {
+            category: list(sources)
+            for category, sources in decision.functional_categories
+        },
+        "classification_leaf_rationale": decision.leaf_rationale,
+        "classification_role_candidates": [
+            {
+                "rule": c.rule,
+                "archetype": c.archetype,
+                "primary_category": c.primary_category,
+                "evidence": c.evidence,
+                "rationale": c.rationale,
+            }
+            for c in decision.role_candidates
+        ],
         **dict(decision.flags),
     }
 

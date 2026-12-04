@@ -150,6 +150,17 @@ class RemovalSafetyAssessment:
 
 
 @dataclass(frozen=True, slots=True)
+class RoleCandidate:
+    """One evaluated rule result, not a calibrated probability or verdict."""
+
+    rule: str
+    archetype: str
+    primary_category: str
+    evidence: str
+    rationale: str
+
+
+@dataclass(frozen=True, slots=True)
 class ClassificationDecision:
     """Immutable output of package classification.
 
@@ -165,6 +176,9 @@ class ClassificationDecision:
     rationale: tuple[str, ...]
     secondary_tags: tuple[str, ...]
     flags: Mapping[str, bool]
+    functional_categories: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    leaf_rationale: str = ""
+    role_candidates: tuple[RoleCandidate, ...] = ()
 
     @property
     def confidence(self) -> float:

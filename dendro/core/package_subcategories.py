@@ -309,6 +309,50 @@ _CLI_SUMMARY_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 )
 
 
+def desktop_mime_domains(mimehandlers: Collection[str]) -> frozenset[str]:
+    """Return every recognized MIME-domain hint, without ranking domains."""
+    mime_categories: set[str] = set()
+    for raw_mime in mimehandlers:
+        mime = raw_mime.strip().casefold()
+        if mime.startswith(("audio/", "video/")):
+            mime_categories.add("desktop_multimedia")
+        elif mime.startswith("image/"):
+            mime_categories.add("desktop_graphics")
+        elif mime.startswith(
+            ("x-scheme-handler/http", "x-scheme-handler/mailto", "message/rfc822")
+        ):
+            mime_categories.add("desktop_internet")
+        elif mime in {
+            "application/pdf",
+            "text/csv",
+            "application/rtf",
+        } or mime.startswith(
+            (
+                "application/vnd.oasis.opendocument.",
+                "application/vnd.openxmlformats-officedocument.",
+            )
+        ):
+            mime_categories.add("desktop_office")
+        elif mime in {
+            "text/x-python",
+            "text/x-csrc",
+            "text/x-c++src",
+            "application/x-shellscript",
+        }:
+            mime_categories.add("desktop_development")
+    return frozenset(mime_categories)
+
+
+def desktop_summary_domains(summary: str, description: str) -> frozenset[str]:
+    """Return every functional summary hint without ranking matching patterns."""
+    text = f"{summary} {description}".strip()
+    return frozenset(
+        category_id
+        for category_id, pattern in _DESKTOP_SUMMARY_PATTERNS
+        if text and pattern.search(text)
+    )
+
+
 def desktop_subcategory(
     categories: set[str] | frozenset[str],
     is_settings_panel: bool,
@@ -319,9 +363,37 @@ def desktop_subcategory(
 ) -> str:
     if is_settings_panel:
         return "system_settings"
-    # Steam and similar launchers use Network and FileTransfer for their
-    # storefront or download capabilities. A declared Game category is the
-    # stronger user-facing identity and must win over those broad tags.
+    # Main XDG categories are memberships, not ranked claims of primary purpose.
+    main_domains = {
+        domain
+        for category, domain in (
+            ("game", "games"),
+            ("network", "internet"),
+            ("audiovideo", "multimedia"),
+            ("audio", "multimedia"),
+            ("video", "multimedia"),
+            ("graphics", "graphics"),
+            ("office", "office"),
+            ("development", "development"),
+            ("science", "science"),
+            ("education", "science"),
+            ("healthfitness", "science"),
+            ("settings", "settings"),
+            ("utility", "utilities"),
+            ("system", "utilities"),
+        )
+        if category in categories
+    }
+    if len(main_domains) > 1:
+        return "user_apps"
+    # These additional categories can accompany multiple main domains. Do
+    # not let them decide a leaf without the corresponding main category.
+    if "emulator" in categories and "game" not in categories:
+        return "user_apps"
+    if "database" in categories and "office" not in categories:
+        if "development" in categories:
+            return "desktop_development"
+        return "user_apps"
     if categories.intersection(
         {
             "game",
@@ -477,47 +549,21 @@ def desktop_subcategory(
         # application's purpose. Resolve every recognized type before choosing a
         # leaf; conflicting domains stay at the desktop-app parent instead of
         # depending on set iteration order or an arbitrary priority.
-        mime_categories: set[str] = set()
-        for raw_mime in mimehandlers:
-            mime = raw_mime.strip().casefold()
-            if mime.startswith(("audio/", "video/")):
-                mime_categories.add("desktop_multimedia")
-            elif mime.startswith("image/"):
-                mime_categories.add("desktop_graphics")
-            elif mime.startswith(
-                ("x-scheme-handler/http", "x-scheme-handler/mailto", "message/rfc822")
-            ):
-                mime_categories.add("desktop_internet")
-            elif mime in {
-                "application/pdf",
-                "text/csv",
-                "application/rtf",
-            } or mime.startswith(
-                (
-                    "application/vnd.oasis.opendocument.",
-                    "application/vnd.openxmlformats-officedocument.",
-                )
-            ):
-                mime_categories.add("desktop_office")
-            elif mime in {
-                "text/x-python",
-                "text/x-csrc",
-                "text/x-c++src",
-                "application/x-shellscript",
-            }:
-                mime_categories.add("desktop_development")
-
+        mime_categories = desktop_mime_domains(mimehandlers)
         if len(mime_categories) == 1:
             return next(iter(mime_categories))
         if mime_categories:
             return "user_apps"
 
-        text = f"{summary} {description}".strip()
-        if text:
-            for category_id, pattern in _DESKTOP_SUMMARY_PATTERNS:
-                if pattern.search(text):
-                    return category_id
-    return "desktop_utilities"
+        summary_domains = desktop_summary_domains(summary, description)
+        if len(summary_domains) == 1:
+            return next(iter(summary_domains))
+    if categories.intersection(
+        {"utility", "system", "filetools", "archiving", "compression", "calculator"}
+    ):
+        return "desktop_utilities"
+    # The desktop-app parent is the catch-all when no functional role is known.
+    return "user_apps"
 
 
 def cli_subcategory(
