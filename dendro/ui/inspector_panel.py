@@ -808,13 +808,6 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                     self.lbl_verify_status.setText(tr("Audit: Not run"))
                 if self._current_reverse_deps is not None:
                     self._render_reverse_dependencies_status(self._current_reverse_deps)
-                    self.reverse_empty_label.setText(
-                        tr("No reverse dependencies were reported.")
-                        + "\n"
-                        + tr(
-                            "This does not establish removal safety. Review the transaction plan and package purpose."
-                        )
-                    )
                 elif self._reverse_deps_requested:
                     self.rev_status_label.setText(
                         tr("Querying reverse dependencies...")

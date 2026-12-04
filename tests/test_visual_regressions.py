@@ -1972,6 +1972,8 @@ def test_reverse_dependencies_are_visible_after_a_successful_scan(qapp) -> None:
         assert "no reverse dependencies" not in (
             panel.reverse_empty_label.text().lower()
         )
+        panel.retranslate()
+        assert panel.reverse_empty_label.text() == ""
 
         shown = [
             panel.reverse_list.item(row).text().strip()
