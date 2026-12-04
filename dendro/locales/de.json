@@ -1546,7 +1546,7 @@
     "Windows-targeted MinGW runtimes, headers, import libraries, and toolchain components.": "MinGW-Laufzeitumgebungen, Header, Importbibliotheken und Toolchain-Komponenten für Windows-Ziele.",
     "Word processors, spreadsheets, presentation software, PDF readers, and finance tools.": "Textverarbeitung, Tabellenkalkulation, Präsentationssoftware, PDF-Leser und Finanzwerkzeuge.",
     "X11 windowing system": "X11-Fenstersystem",
-    "XDG categories (metadata sources): {categories}": "XDG-Kategorien (Metadatenquellen): {categories}",
+    "XDG categories (metadata sources): {categories}": "XDG-Kategorien (Quellen der Metadaten): {categories}",
     "Your system is already up to date.": "Ihr System ist bereits aktuell.",
     "Your system is completely up to date.": "Ihr System ist vollständig aktuell.",
     "advisories": "Hinweise",
