@@ -10,6 +10,7 @@ import re
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import astuple, dataclass
 from typing import Any, Final
 
 from defusedxml import ElementTree as ET
@@ -44,6 +45,40 @@ _COMPS_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     ValueError,
     *_ZSTD_ERROR_TYPES,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CompsMembership:
+    """One observed group membership, retaining only facts the source supplied.
+
+    Daemon repository IDs describe the merged group, not necessarily the
+    individual package entry. Missing daemon architecture data is unknown.
+    XML architecture attributes refer to the system base architecture.
+    """
+
+    group_id: str
+    package_name: str
+    package_type: str = ""
+    package_type_flags: int = 0
+    condition: str = ""
+    group_arch: str = ""
+    packagelist_arch: str = ""
+    comps_arch: str = ""
+    package_arch: str = ""
+    basearchonly: str = ""
+    source_kind: str = ""
+    source_name: str = ""
+    repositories: tuple[str, ...] = ()
+
+    @property
+    def has_unverified_arch_restriction(self) -> bool:
+        return bool(
+            self.group_arch
+            or self.packagelist_arch
+            or self.comps_arch
+            or self.package_arch
+            or self.basearchonly.casefold() not in {"", "false", "0", "no"}
+        )
 
 
 class FedoraCompsCatalog:
@@ -148,6 +183,7 @@ class FedoraCompsCatalog:
     ) -> None:
         self.package_to_comps: dict[str, str] = {}
         self._package_groups: dict[str, set[str]] = {}
+        self._package_memberships: dict[str, set[CompsMembership]] = {}
         self._instance_lock = threading.RLock()
         self._daemon_fetch_lock = threading.Lock()
         self._loaded = False
@@ -161,14 +197,15 @@ class FedoraCompsCatalog:
         with self._instance_lock:
             return self._daemon_groups_loaded
 
-    _CACHE_VERSION: Final[int] = 1
+    # Version 1 discarded membership details and cannot safely be upgraded.
+    _CACHE_VERSION: Final[int] = 2
     _COMPS_STREAM_KEEP_TAGS: Final[frozenset[str]] = frozenset(
         {"comps", "group", "id", "packagelist", "packagereq"}
     )
 
     @staticmethod
     def _cache_file_path() -> str:
-        return os.path.join(_xdg_cache_home(), "dendro", "comps-index-v1.json")
+        return os.path.join(_xdg_cache_home(), "dendro", "comps-index-v2.json")
 
     @classmethod
     def get_instance(cls) -> FedoraCompsCatalog:
@@ -412,7 +449,7 @@ class FedoraCompsCatalog:
         for file_path in files:
             try:
                 with open_compressed_xml_metadata(file_path) as stream:
-                    self._index_comps_stream(stream)
+                    self._index_comps_stream(stream, source_name=file_path)
             except UnsupportedMetadataCompression as exc:
                 reason = str(exc)
                 if reason not in reported_unsupported_codecs:
@@ -447,55 +484,83 @@ class FedoraCompsCatalog:
         )
         if cached is None:
             return False
-        raw_groups = cached.get("groups")
-        if not isinstance(raw_groups, list):
+        raw_memberships = cached.get("memberships")
+        if not isinstance(raw_memberships, list):
             return False
-        parsed_groups: list[tuple[str, list[str]]] = []
-        for entry in raw_groups:
-            if not isinstance(entry, list) or len(entry) != 2:
+        memberships: list[CompsMembership] = []
+        for entry in raw_memberships:
+            if not isinstance(entry, list) or len(entry) != 13:
                 return False
-            group_id, pkgs = entry
-            if not isinstance(group_id, str) or not isinstance(pkgs, list):
+            if not all(
+                isinstance(entry[i], str) for i in (0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11)
+            ):
                 return False
-            if not all(isinstance(pkg, str) for pkg in pkgs):
+            if not isinstance(entry[3], int) or isinstance(entry[3], bool):
                 return False
-            parsed_groups.append((group_id, pkgs))
+            if not isinstance(entry[12], list) or not all(
+                isinstance(repo, str) for repo in entry[12]
+            ):
+                return False
+            membership = CompsMembership(*entry[:12], repositories=tuple(entry[12]))
+            if not membership.group_id or not membership.package_name:
+                return False
+            memberships.append(membership)
         with self._instance_lock:
-            for group_id, pkgs in parsed_groups:
-                for pkg in pkgs:
-                    self._record_group_package_unlocked(group_id, pkg)
+            for membership in memberships:
+                self._record_membership_unlocked(membership)
         return True
 
     def _save_to_json_cache(self, fingerprint: list[list[Any]]) -> None:
-        grouped: dict[str, list[str]] = {}
         with self._instance_lock:
-            for pkg, groups in self._package_groups.items():
-                for group_id in groups:
-                    grouped.setdefault(group_id, []).append(pkg)
+            memberships = [
+                astuple(membership)
+                for entries in self._package_memberships.values()
+                for membership in entries
+            ]
         payload = {
             "version": self._CACHE_VERSION,
             "fingerprint": fingerprint,
-            "groups": [
-                [group_id, sorted(pkgs)] for group_id, pkgs in sorted(grouped.items())
-            ],
+            "memberships": sorted(memberships),
         }
         _write_json_cache_atomically(self._cache_file_path(), payload)
 
-    def _record_group_package_unlocked(self, group_id: str, package_name: str) -> None:
-        clean_group = group_id.strip().lower()
-        clean_pkg = package_name.strip().lower()
+    def _record_membership_unlocked(self, membership: CompsMembership) -> None:
+        clean_group = membership.group_id
+        clean_pkg = membership.package_name
         if not clean_group or not clean_pkg:
             return
-        self._package_groups.setdefault(clean_pkg, set()).add(clean_group)
-        domain = self.COMPS_GROUP_MAP.get(clean_group)
-        if not domain:
+        entries = self._package_memberships.setdefault(clean_pkg, set())
+        if membership in entries:
             return
-        existing = self.package_to_comps.get(clean_pkg)
-        if existing is None or (
-            self._DOMAIN_PRIORITY.get(domain, 0)
-            > self._DOMAIN_PRIORITY.get(existing, -1)
-        ):
-            self.package_to_comps[clean_pkg] = domain
+        entries.add(membership)
+        self._package_groups.setdefault(clean_pkg, set()).add(clean_group)
+        domains = {
+            domain
+            for entry in entries
+            if (domain := self.COMPS_GROUP_MAP.get(entry.group_id))
+        }
+        if domains:
+            highest = max(self._DOMAIN_PRIORITY.get(domain, 0) for domain in domains)
+            strongest = {
+                domain
+                for domain in domains
+                if self._DOMAIN_PRIORITY.get(domain, 0) == highest
+            }
+            if len(strongest) == 1:
+                domain = next(iter(strongest))
+                if any(
+                    not entry.has_unverified_arch_restriction
+                    and self.COMPS_GROUP_MAP.get(entry.group_id) == domain
+                    for entry in entries
+                ):
+                    self.package_to_comps[clean_pkg] = domain
+                    return
+        self.package_to_comps.pop(clean_pkg, None)
+
+    def _record_group_package_unlocked(self, group_id: str, package_name: str) -> None:
+        self._record_membership_unlocked(
+            CompsMembership(group_id.strip().lower(), package_name.strip().lower())
+        )
 
     def _record_group_package(self, group_id: str, package_name: str) -> None:
         with self._instance_lock:
@@ -520,6 +585,14 @@ class FedoraCompsCatalog:
                     else getattr(group, "packages", ())
                 )
                 count += 1
+                repos = (
+                    group.get("repos", ())
+                    if isinstance(group, Mapping)
+                    else getattr(group, "repos", ())
+                )
+                repositories = tuple(
+                    sorted({str(repo) for repo in (repos or ()) if repo})
+                )
                 for pkg in packages or ():
                     pkg_name = (
                         pkg
@@ -531,7 +604,34 @@ class FedoraCompsCatalog:
                         )
                     )
                     if pkg_name:
-                        self._record_group_package_unlocked(clean_group, str(pkg_name))
+
+                        def field(
+                            name: str, default: Any = "", *, item: Any = pkg
+                        ) -> Any:
+                            if isinstance(item, Mapping):
+                                return item.get(name, default)
+                            return getattr(item, name, default)
+
+                        raw_type = field("package_type", field("type", 0))
+                        flags = raw_type if isinstance(raw_type, int) else 0
+                        type_name = (
+                            raw_type.strip().lower()
+                            if isinstance(raw_type, str)
+                            else ""
+                        )
+                        self._record_membership_unlocked(
+                            CompsMembership(
+                                clean_group,
+                                str(pkg_name).strip().lower(),
+                                package_type=type_name,
+                                package_type_flags=flags,
+                                condition=str(
+                                    field("condition", field("requires")) or ""
+                                ),
+                                source_kind="daemon",
+                                repositories=repositories,
+                            )
+                        )
             self._daemon_groups_loaded = True
         return count
 
@@ -579,7 +679,7 @@ class FedoraCompsCatalog:
                 groups = list_groups_fn(
                     scope=scope,
                     with_hidden=True,
-                    attributes=("groupid", "packages"),
+                    attributes=("groupid", "packages", "repos"),
                     load_system_repo=load_system_repo,
                     load_available_repos=load_available_repos,
                 )
@@ -607,28 +707,95 @@ class FedoraCompsCatalog:
                                 exc_info=True,
                             )
 
-    def _index_comps_stream(self, stream: Any) -> None:
-        current_group_id = ""
+    def _index_comps_stream(self, stream: Any, *, source_name: str = "") -> None:
+        group_id = ""
+        group_arch = ""
+        list_arch = ""
+        comps_arch = ""
+        pending: list[tuple[str, dict[str, str], str]] = []
         element_stack: list[str] = []
         with self._instance_lock:
             for event, element in ET.iterparse(stream, events=("start", "end")):
                 tag = _local_name(element.tag)
                 if event == "start":
                     element_stack.append(tag)
+                    if tag == "comps" and len(element_stack) == 1:
+                        comps_arch = (element.attrib.get("arch") or "").strip()
+                    elif tag == "packagelist" and len(element_stack) == 3:
+                        list_arch = (element.attrib.get("arch") or "").strip()
+                    elif tag == "group" and len(element_stack) == 2:
+                        group_id = ""
+                        group_arch = (element.attrib.get("arch") or "").strip()
+                        pending = []
                     continue
 
                 parent_tag = element_stack[-2] if len(element_stack) > 1 else ""
                 if tag == "id" and parent_tag == "group" and element.text:
-                    current_group_id = element.text.strip().lower()
-                elif tag == "packagereq" and element.text and current_group_id:
-                    self._record_group_package_unlocked(current_group_id, element.text)
+                    group_id = element.text.strip().lower()
+                elif (
+                    tag == "packagereq" and parent_tag == "packagelist" and element.text
+                ):
+                    pending.append(
+                        (element.text.strip().lower(), dict(element.attrib), list_arch)
+                    )
                     element.clear()
-                elif tag == "group":
-                    current_group_id = ""
+                elif tag == "group" and parent_tag == "comps":
+                    if group_id:
+                        for package, attrs, package_list_arch in pending:
+                            self._record_membership_unlocked(
+                                CompsMembership(
+                                    group_id,
+                                    package,
+                                    package_type=(attrs.get("type") or "")
+                                    .strip()
+                                    .lower(),
+                                    condition=(attrs.get("requires") or "").strip(),
+                                    group_arch=group_arch,
+                                    packagelist_arch=package_list_arch,
+                                    comps_arch=comps_arch,
+                                    package_arch=(attrs.get("arch") or "").strip(),
+                                    basearchonly=(
+                                        attrs.get("basearchonly") or ""
+                                    ).strip(),
+                                    source_kind="xml",
+                                    source_name=source_name,
+                                )
+                            )
+                    pending = []
+                    group_id = ""
                     element.clear()
                 elif tag not in self._COMPS_STREAM_KEEP_TAGS:
                     element.clear()
                 element_stack.pop()
+
+    def get_memberships_for_package(
+        self, package_name: str
+    ) -> tuple[CompsMembership, ...]:
+        """Return source records without assuming their install conditions apply."""
+        with self._instance_lock:
+            entries = self._package_memberships.get(package_name.lower(), set())
+            return tuple(sorted(entries, key=astuple))
+
+    def get_conflicting_domains_for_package(self, package_name: str) -> tuple[str, ...]:
+        """Return equally strongest possible domains, if they conflict."""
+        with self._instance_lock:
+            entries = self._package_memberships.get(package_name.lower(), set())
+            domains = {
+                domain
+                for entry in entries
+                if (domain := self.COMPS_GROUP_MAP.get(entry.group_id))
+            }
+            if not domains:
+                return ()
+            highest = max(self._DOMAIN_PRIORITY.get(domain, 0) for domain in domains)
+            strongest = tuple(
+                sorted(
+                    domain
+                    for domain in domains
+                    if self._DOMAIN_PRIORITY.get(domain, 0) == highest
+                )
+            )
+            return strongest if len(strongest) > 1 else ()
 
     def get_groups_for_package(self, package_name: str) -> tuple[str, ...]:
         with self._instance_lock:

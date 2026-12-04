@@ -367,6 +367,17 @@ If those handlers point to multiple domains, Dendro keeps the application under
 **All Desktop Applications** without choosing a specific subcategory; the
 inspector explains the ambiguity. MIME types are not ranked by their order, and
 summary text does not break this tie.
+A MIME handler capability by itself does not establish a visible desktop
+application: it is only a subcategory hint after independent desktop evidence.
+
+Comps is auxiliary installation-group evidence, not an exclusive package
+ontology. Equally strong conflicting mapped domains do not choose a winner by
+metadata order; other evidence may resolve the role, otherwise it remains
+unclassified. The index retains membership type, conditions, architecture
+restrictions and source information when supplied. XML architecture-restricted
+memberships cannot alone establish a domain without a known target base
+architecture; daemon group repository IDs are group-level provenance, not a
+per-package repository attribution.
 
 ### How the interface stays responsive
 

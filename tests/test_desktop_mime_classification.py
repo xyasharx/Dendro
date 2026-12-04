@@ -218,3 +218,119 @@ print(json.dumps([decision.primary_category, decision.sub_category, decision.evi
     primary, subcategory, evidence, rationale = json.loads(result.stdout)
     assert (primary, subcategory, evidence) == ("user_apps", "user_apps", "appstream")
     assert rationale[1] == MIME_DOMAIN_CONFLICT_RATIONALE
+
+
+@pytest.mark.parametrize("scope", tuple(TaxonomyInputScope))
+def test_mime_capability_alone_is_not_desktop_evidence(scope):
+    provides = ["mimehandler(image/png)"]
+    decision = ProductionTaxonomyEngine.classify(
+        "opaque-mime-handler",
+        anatomy=PackagePhysicalAnatomy.from_file_paths([], provides),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+        input_scope=scope,
+    )
+    assert decision.primary_category == "unclassified"
+    assert decision.evidence == ClassificationEvidence.INSUFFICIENT_METADATA
+    assert not any("verified desktop metadata" in part for part in decision.rationale)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    (
+        TaxonomyInputScope.INSTALLED_MANIFEST,
+        TaxonomyInputScope.LOCAL_RPM_MANIFEST,
+        TaxonomyInputScope.REMOTE_METADATA,
+    ),
+)
+def test_mime_remains_hint_for_a_desktop_capability(scope, monkeypatch):
+    from dendro.core.package_metadata import SystemDesktopIndex
+
+    monkeypatch.setattr(
+        SystemDesktopIndex, "get_instance", lambda: SimpleNamespace(desktop_map={})
+    )
+    provides = ["application(org.example.Demo.desktop)", "mimehandler(image/png)"]
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-desktop",
+        anatomy=PackagePhysicalAnatomy.from_file_paths([], provides),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+        input_scope=scope,
+    )
+    assert (result.primary_category, result.sub_category) == (
+        "user_apps",
+        "desktop_graphics",
+    )
+    assert result.evidence == ClassificationEvidence.RPM_MANIFEST
+
+
+@pytest.mark.parametrize("visibility", ("Hidden=true", "NoDisplay=true"))
+def test_hidden_desktop_entry_plus_mime_is_not_a_visible_launcher(
+    tmp_path, monkeypatch, visibility
+):
+    from dendro.core.package_metadata import DesktopEntryMetadata, SystemDesktopIndex
+
+    desktop = tmp_path / "demo.desktop"
+    desktop.write_text(
+        f"[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\n{visibility}\n",
+        encoding="utf-8",
+    )
+    metadata = DesktopEntryMetadata(str(desktop))
+    monkeypatch.setattr(
+        SystemDesktopIndex,
+        "get_instance",
+        lambda: SimpleNamespace(desktop_map={"demo.desktop": metadata}),
+    )
+    provides = ["application(demo.desktop)", "mimehandler(image/png)"]
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-mime-handler",
+        anatomy=PackagePhysicalAnatomy.from_file_paths([], provides),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert result.primary_category != "user_apps"
+
+
+def test_mime_does_not_override_independent_command_line_evidence():
+    provides = ["mimehandler(image/png)"]
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-mime-handler",
+        anatomy=PackagePhysicalAnatomy.from_file_paths(
+            ["/usr/bin/opaque-tool"], provides
+        ),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert result.primary_category == "cli_tools"
+
+
+def test_visible_desktop_entry_with_mime_is_still_an_application(tmp_path, monkeypatch):
+    from dendro.core.package_metadata import DesktopEntryMetadata, SystemDesktopIndex
+
+    desktop = tmp_path / "demo.desktop"
+    desktop.write_text(
+        "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\n", encoding="utf-8"
+    )
+    metadata = DesktopEntryMetadata(str(desktop))
+    monkeypatch.setattr(
+        SystemDesktopIndex,
+        "get_instance",
+        lambda: SimpleNamespace(desktop_map={"demo.desktop": metadata}),
+    )
+    provides = ["application(demo.desktop)", "mimehandler(image/png)"]
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-desktop",
+        anatomy=PackagePhysicalAnatomy.from_file_paths([], provides),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert (result.primary_category, result.sub_category) == (
+        "user_apps",
+        "desktop_graphics",
+    )
+    assert result.evidence == ClassificationEvidence.DESKTOP_ENTRY
