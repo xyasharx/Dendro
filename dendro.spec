@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.23.0
+Version:        2.24.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -159,6 +159,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
 
 %changelog
+* Fri Dec 04 2026 Dendro maintainers <yashar@duck.com> - 2.24.0-1
+- Improve package taxonomy evidence and provenance, preserve searchable desktop categories, handle ambiguous classifications conservatively, and add labelled-corpus evaluation tools without claiming a reviewed accuracy benchmark.
+- Clarify removal review guidance, improve GNOME system theme detection and Fedora upgrade support presentation, and limit daemon sessions while batching RPM dependency lookups.
+- Move the supported Fedora baseline to 44 and align CI, documentation, packaging metadata, and static-check diagnostics.
+
 * Tue Dec 01 2026 Dendro maintainers <yashar@duck.com> - 2.23.0-1
 - Migrate system D-Bus transports (dnf5daemon, rpm-ostree, and systemd-logind) to unified pure-Python jeepney wire communication and consume structured Goal.get_transaction_problems() solver diagnostics to prevent non-erasable or protected-package recovery prompts.
 - Display the currently installed Fedora OS end-of-support date and lifecycle status (os-release SUPPORT_END with Bodhi eol/archived fallback) inside the OS Upgrade wizard, filter and paginate Bodhi releases cleanly, keep N+2 and Rawhide upgrade targets steady across discovery and Refresh, and preserve user selection.
