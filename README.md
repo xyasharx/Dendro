@@ -361,7 +361,12 @@ packages can be classified from different amounts of evidence. The DNF5 search
 adapter frames newline-valued `Provides:` records safely; the legacy DNF4 adapter
 stays scalar-only until an equally safe contract exists. A package seen through
 different scopes can therefore land in a different category, and Dendro says so
-rather than pretending the answer is uniform.
+rather than pretending the answer is uniform. When a desktop application has no
+XDG categories, recognized MIME handlers can suggest a functional subcategory.
+If those handlers point to multiple domains, Dendro keeps the application under
+**All Desktop Applications** without choosing a specific subcategory; the
+inspector explains the ambiguity. MIME types are not ranked by their order, and
+summary text does not break this tie.
 
 ### How the interface stays responsive
 

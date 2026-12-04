@@ -27,6 +27,7 @@ from dendro.core.package_metadata import (
     SystemDesktopIndex,
 )
 from dendro.core.package_subcategories import (
+    MIME_DOMAIN_CONFLICT_RATIONALE,
     assess_package_removal_safety,
     cli_subcategory,
     desktop_subcategory,
@@ -425,6 +426,13 @@ class ProductionTaxonomyEngine:
         appstream_rationales = cls._appstream_rationales(context)
         ecosystem_rationales = cls._ecosystem_rationales(context)
         origin_rationales = cls._origin_rationales(context)
+        subcategory_rationale = (
+            (MIME_DOMAIN_CONFLICT_RATIONALE,)
+            if resolution.archetype == PackageArchetype.DESKTOP_APP
+            and resolution.sub_category is None
+            and subcategory == "user_apps"
+            else ()
+        )
         return ClassificationDecision(
             primary_category=resolution.primary_category,
             sub_category=subcategory,
@@ -433,6 +441,7 @@ class ProductionTaxonomyEngine:
             input_scope=scope,
             rationale=(
                 resolution.rationale,
+                *subcategory_rationale,
                 *appstream_rationales,
                 *ecosystem_rationales,
                 *origin_rationales,

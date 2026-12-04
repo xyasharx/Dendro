@@ -48,6 +48,7 @@ from dendro.core.backend import (
 )
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_number, tr
+from dendro.core.package_subcategories import classification_rationale_text
 from dendro.core.rpmostree_status import RpmOstreeOriginKind
 from dendro.core.taxonomy import (
     category_label,
@@ -1154,7 +1155,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
 
         if pkg.classification_rationale:
             bullets = "\n".join(
-                f"- {reason}" for reason in pkg.classification_rationale[:3]
+                f"- {classification_rationale_text(reason)}"
+                for reason in pkg.classification_rationale[:3]
             )
             self.rationale_label.setText(bullets)
         else:

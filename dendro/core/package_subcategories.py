@@ -7,6 +7,7 @@ import re
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Final
 
+from dendro.core.i18n import tr
 from dendro.core.taxonomy import (
     ClassificationEvidence,
     RemovalRiskLevel,
@@ -16,6 +17,20 @@ from dendro.core.taxonomy import (
 
 if TYPE_CHECKING:
     from dendro.core.backend import PackageInfo
+
+MIME_DOMAIN_CONFLICT_RATIONALE: Final[str] = (
+    "MIME handlers indicate multiple desktop domains; no specific desktop subcategory was selected"
+)
+
+
+def classification_rationale_text(reason: str) -> str:
+    """Translate stored rationale at display time, so locale changes take effect."""
+    if reason == MIME_DOMAIN_CONFLICT_RATIONALE:
+        return tr(
+            "MIME handlers indicate multiple desktop domains; no specific desktop subcategory was selected"
+        )
+    return reason
+
 
 _CLI_EDITOR_TOKENS: Final[frozenset[str]] = frozenset(
     {
@@ -458,17 +473,22 @@ def desktop_subcategory(
         return "desktop_science"
 
     if not categories:
+        # MIME types describe supported formats, not a ranked statement of the
+        # application's purpose. Resolve every recognized type before choosing a
+        # leaf; conflicting domains stay at the desktop-app parent instead of
+        # depending on set iteration order or an arbitrary priority.
+        mime_categories: set[str] = set()
         for raw_mime in mimehandlers:
             mime = raw_mime.strip().casefold()
             if mime.startswith(("audio/", "video/")):
-                return "desktop_multimedia"
-            if mime.startswith("image/"):
-                return "desktop_graphics"
-            if mime.startswith(
+                mime_categories.add("desktop_multimedia")
+            elif mime.startswith("image/"):
+                mime_categories.add("desktop_graphics")
+            elif mime.startswith(
                 ("x-scheme-handler/http", "x-scheme-handler/mailto", "message/rfc822")
             ):
-                return "desktop_internet"
-            if mime in {
+                mime_categories.add("desktop_internet")
+            elif mime in {
                 "application/pdf",
                 "text/csv",
                 "application/rtf",
@@ -478,14 +498,19 @@ def desktop_subcategory(
                     "application/vnd.openxmlformats-officedocument.",
                 )
             ):
-                return "desktop_office"
-            if mime in {
+                mime_categories.add("desktop_office")
+            elif mime in {
                 "text/x-python",
                 "text/x-csrc",
                 "text/x-c++src",
                 "application/x-shellscript",
             }:
-                return "desktop_development"
+                mime_categories.add("desktop_development")
+
+        if len(mime_categories) == 1:
+            return next(iter(mime_categories))
+        if mime_categories:
+            return "user_apps"
 
         text = f"{summary} {description}".strip()
         if text:
