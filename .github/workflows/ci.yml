@@ -82,15 +82,35 @@ jobs:
 
       - name: Compile, lint, type-check, and security-check source
         run: |
-          python3 -m compileall -q dendro tools setup.py
-          ruff check .
-          ruff format --check .
-          python3 tools/dendro-i18n.py check
-          python3 -m mypy
+          # Preserve the check's exit status and surface bounded diagnostics in
+          # annotations, including when a runner's full logs are unavailable.
+          run_check() {
+            local log status details
+            log="$(mktemp)"
+            if "$@" >"$log" 2>&1; then
+              cat "$log"
+              rm -f "$log"
+            else
+              status=$?
+              cat "$log"
+              details="$(tail -30 "$log")"
+              details="${details//'%'/'%25'}"
+              details="${details//$'\r'/'%0D'}"
+              details="${details//$'\n'/'%0A'}"
+              printf '::error title=Static check failed::%s\n' "$details"
+              rm -f "$log"
+              return "$status"
+            fi
+          }
+          run_check python3 -m compileall -q dendro tools setup.py
+          run_check ruff check .
+          run_check ruff format --check .
+          run_check python3 tools/dendro-i18n.py check
+          run_check python3 -m mypy
           # Scan all application modules, CLI tools, and packaging entry points
           # (including privileged helpers, D-Bus clients, Flatpak runners, RPM
           # inspection/workers, and XML parsers) with Bandit high-severity rules.
-          python3 -m bandit -q -c pyproject.toml -r dendro tools setup.py -lll
+          run_check python3 -m bandit -q -c pyproject.toml -r dendro tools setup.py -lll
 
       - name: Run isolated Qt tests
         env:

@@ -697,6 +697,7 @@ class _InspectorTabsMixin:
         self: _InspectorTabsHost, reverse_deps: list[DependencyNode]
     ) -> None:
         if reverse_deps:
+            self.reverse_empty_label.setText("")
             count = len(reverse_deps)
             self.rev_status_label.setText(
                 tr_plural(
@@ -706,8 +707,13 @@ class _InspectorTabsMixin:
                 ).format(count=format_number(count))
             )
         else:
-            self.rev_status_label.setText(
-                tr("No other packages depend on this package (Safe to remove).")
+            self.rev_status_label.setText(tr("No reverse dependencies were reported."))
+            self.reverse_empty_label.setText(
+                tr("No reverse dependencies were reported.")
+                + "\n"
+                + tr(
+                    "This does not establish removal safety. Review the transaction plan and package purpose."
+                )
             )
 
     @pyqtSlot(str, list)
@@ -722,11 +728,6 @@ class _InspectorTabsMixin:
         self.reverse_list.clear()
         self.rev_status_label.setStyleSheet("")
         self.rev_status_label.setToolTip("")
-        self.reverse_empty_label.setText(
-            tr("No other packages depend on this package.")
-            + "\n"
-            + tr("Safe to remove.")
-        )
         if reverse_deps:
             for dep in reverse_deps:
                 item = QListWidgetItem(f" {dep.resolved_package_name}")

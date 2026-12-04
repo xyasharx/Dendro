@@ -78,6 +78,7 @@ def test_audit_reports_perl_evidence_and_retains_truly_opaque_records() -> None:
     assert report.unresolved_directory_clusters == ()
     assert report.unresolved_name_clusters[0].key == "opaque"
     assert report.to_json_mapping()["schema_version"] == 1
+    assert report.to_json_mapping()["measurement"] == "coverage_only_not_accuracy"
 
 
 def test_audit_record_validates_json_schema_without_silently_dropping_facts() -> None:
@@ -391,3 +392,25 @@ def test_unneeded_status_does_not_override_protection_or_system_warnings(flags):
         PackageInfo(name="example", is_orphan=True, **flags)
     )
     assert result.level in (RemovalRiskLevel.CRITICAL, RemovalRiskLevel.HIGH)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"primary_category": "user_apps", "is_desktop_app": True},
+        {"primary_category": "cli_tools", "is_cli_tool": True},
+        {"primary_category": "fonts", "is_font": True},
+    ),
+)
+def test_inferred_low_risk_role_does_not_prove_removal_safety(kwargs):
+    from dendro.core.package_subcategories import assess_package_removal_safety
+    from dendro.core.package_types import PackageInfo
+    from dendro.core.taxonomy import RemovalRiskLevel
+
+    result = assess_package_removal_safety(
+        PackageInfo(name="example", classification_evidence="appstream", **kwargs)
+    )
+    assert result.level == RemovalRiskLevel.REVIEW
+    assert "LOW" not in result.title
+    assert "does not establish removal safety" in result.description
+    assert "transaction plan" in result.description

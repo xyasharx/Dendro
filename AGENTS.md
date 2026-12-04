@@ -38,6 +38,7 @@ change.
 │   │   ├── build_provenance.py    # Git commit/tree ID stamping into _build_info.py
 │   │   ├── capability_cache.py    # Thread-safe L1/SQLite WAL capability cache
 │   │   ├── classification_audit.py# Corpus coverage & evidence-gap audit engine
+│   │   ├── classification_evaluation.py # Labelled corpus accuracy & abstention evaluation
 │   │   ├── comps_catalog.py       # Streaming defusedxml Fedora Comps group/category catalog
 │   │   ├── daemon_locale.py       # Which D-Bus strings are data and which are prose
 │   │   ├── dbus_transport.py      # Pure-Python jeepney system D-Bus transport & FD codec
@@ -162,6 +163,7 @@ change.
 │   ├── dendro-i18n.py             # Translation extractor & catalog coverage check
 │   ├── dendro-repo-helper.py      # Root helper for /etc/yum.repos.d/ add/delete
 │   ├── dendro-taxonomy-audit.py   # Read-only metadata corpus audit CLI
+│   ├── dendro-taxonomy-evaluate.py# Versioned labelled-corpus evaluation CLI
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
 └── tests/                         # 74 test files; unit & headless Qt (fake D-Bus)

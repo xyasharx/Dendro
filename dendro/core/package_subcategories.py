@@ -690,9 +690,9 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
         or getattr(pkg, "is_user_installed", False)
     ):
         return RemovalSafetyAssessment(
-            RemovalRiskLevel.LOW,
-            "Removal Risk: LOW (Standard User Software)",
-            "Standard user software. Still review the DNF plan because dependencies can change the final transaction.",
+            RemovalRiskLevel.REVIEW,
+            "Removal Risk: REVIEW (User Software)",
+            "The inferred role does not establish removal safety. Review the package purpose, configuration, and DNF-resolved transaction plan.",
         )
     if any(
         getattr(pkg, attribute, False)
@@ -722,9 +722,9 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
             "Dendro does not have enough metadata to infer this package's role. Review the DNF-resolved plan and dependency details before removal.",
         )
     return RemovalSafetyAssessment(
-        RemovalRiskLevel.LOW,
-        "Removal Risk: LOW (Standard Package)",
-        "Non-critical package classification. Review the DNF plan before removal.",
+        RemovalRiskLevel.REVIEW,
+        "Removal Risk: REVIEW (Package Role)",
+        "The inferred category does not establish removal safety. Review the package purpose, configuration, and DNF-resolved transaction plan.",
     )
 
 

@@ -1336,13 +1336,13 @@ def test_removal_safety_assessment():
         == RemovalRiskLevel.MEDIUM
     )
 
-    # 4. Standard User Desktop Software (e.g. kate, firefox) -> LOW (Safe to remove)
+    # 4. A user-facing role does not establish removal safety.
     kate_pkg = PackageInfo(
         name="kate", is_desktop_app=True, parent_pillar="pillar_apps"
     )
     assessment_kate = ProductionTaxonomyEngine.assess_removal_safety(kate_pkg)
-    assert assessment_kate.level == RemovalRiskLevel.LOW
-    assert "LOW" in assessment_kate.title
+    assert assessment_kate.level == RemovalRiskLevel.REVIEW
+    assert "REVIEW" in assessment_kate.title
 
     # 5. DNF reports an unneeded leaf, but removal still requires review.
     orphan_pkg = PackageInfo(name="orphan-lib", is_orphan=True)
