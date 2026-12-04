@@ -485,6 +485,34 @@ def test_inspector_shows_registry_label_and_classification_provenance(qtbot) -> 
     assert "Classification Incomplete" in panel.safety_status_badge.text()
 
 
+def test_inspector_explains_mime_ambiguity_and_retranslates(qtbot) -> None:
+    from dendro.core.i18n import active_locale, set_active_locale
+    from dendro.core.package_subcategories import MIME_DOMAIN_CONFLICT_RATIONALE
+
+    panel = PackageInspectorPanel()
+    qtbot.addWidget(panel)
+    original_locale = active_locale()
+    try:
+        set_active_locale("en")
+        panel.set_package_info(
+            PackageInfo(
+                name="mime-test-app",
+                parent_pillar="pillar_apps",
+                primary_category="user_apps",
+                sub_category="user_apps",
+                is_desktop_app=True,
+                classification_rationale=[MIME_DOMAIN_CONFLICT_RATIONALE],
+            )
+        )
+        assert "All Desktop Applications" in panel.taxonomy_badge.text()
+        assert MIME_DOMAIN_CONFLICT_RATIONALE in panel.rationale_label.text()
+        set_active_locale("es")
+        panel.retranslate()
+        assert "Los manejadores MIME indican" in panel.rationale_label.text()
+    finally:
+        set_active_locale(original_locale)
+
+
 def test_registry_has_complete_sidebar_and_classifier_presentation_parity() -> None:
     assert registry_integrity_errors() == ()
     for identifier in sidebar_category_ids():

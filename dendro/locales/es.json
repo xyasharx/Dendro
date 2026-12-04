@@ -749,6 +749,7 @@
     "Low": "Baja",
     "Lua & LuaRocks": "Lua y LuaRocks",
     "Lua runtimes, modules, LuaRocks packages, and compatible language components.": "Entornos de ejecución de Lua, módulos, paquetes de LuaRocks y componentes lingüísticos compatibles.",
+    "MIME handlers indicate multiple desktop domains; no specific desktop subcategory was selected": "Los manejadores MIME indican varios ámbitos de escritorio; no se seleccionó ninguna subcategoría de escritorio específica",
     "MISSING": "FALTA",
     "Machine-readable transaction diffs require 'dnf5'.": "Las diferencias de transacciones legibles por máquina requieren 'dnf5'.",
     "Maintenance & Sources": "Mantenimiento y orígenes",
