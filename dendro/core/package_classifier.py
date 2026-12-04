@@ -270,6 +270,11 @@ class _ClassificationContext:
     comps: FedoraCompsCatalog
     desktop: _DesktopEvidence
     input_scope: TaxonomyInputScope
+    repository: str = ""
+    architecture: str = ""
+    epoch: str = ""
+    version: str = ""
+    release: str = ""
     appstream_components: tuple[AppStreamComponent, ...] = ()
     compulsory_desktops: tuple[str, ...] = ()
     vendor: str = ""
@@ -339,6 +344,11 @@ class ProductionTaxonomyEngine:
         source_rpm: str = "",
         requires: Sequence[str] = (),
         input_scope: TaxonomyInputScope | str | None = None,
+        repository: str | None = None,
+        architecture: str = "",
+        epoch: str = "",
+        version: str = "",
+        release: str = "",
     ) -> ClassificationDecision:
         """Return a deterministic category and transparent evidence source.
 
@@ -358,6 +368,21 @@ class ProductionTaxonomyEngine:
             if desktop_entry_files is not None
             else list(anatomy.provided_desktop_ids)
         )
+        if scope == TaxonomyInputScope.REMOTE_METADATA and hasattr(
+            appstream, "scoped_for_remote_package"
+        ):
+            related_names = [_extract_source_package_name(source_rpm)]
+            for suffix in _COMPANION_SUBPACKAGE_SUFFIXES:
+                if name.lower().endswith(suffix):
+                    related_names.append(name.lower()[: -len(suffix)])
+                    break
+            appstream = appstream.scoped_for_remote_package(
+                name,
+                repository=(repository or "").strip(),
+                metainfo_files=anatomy.provided_metainfo_files,
+                desktop_ids=desktop_files,
+                related_names=related_names,
+            )
         appstream_components = (
             appstream.components_for_package(
                 name,
@@ -400,6 +425,11 @@ class ProductionTaxonomyEngine:
             comps=comps,
             desktop=desktop,
             input_scope=scope,
+            repository=(repository or "").strip(),
+            architecture=architecture.strip(),
+            epoch=epoch.strip(),
+            version=version.strip(),
+            release=release.strip(),
             appstream_components=appstream_components,
             compulsory_desktops=compulsory_desktops,
             vendor=vendor.strip(),
@@ -451,6 +481,20 @@ class ProductionTaxonomyEngine:
                 *subcategory_rationale,
                 *appstream_rationales,
                 *appstream_identity_rationale,
+                *(
+                    (
+                        "AppStream association is weaker because the catalog origin or candidate repository is unknown or generic",
+                    )
+                    if getattr(context.appstream, "weak_remote_origin_count", 0)
+                    else ()
+                ),
+                *(
+                    (
+                        "AppStream records with a different catalog origin were excluded from the remote package match",
+                    )
+                    if getattr(context.appstream, "excluded_remote_origin_count", 0)
+                    else ()
+                ),
                 *ecosystem_rationales,
                 *origin_rationales,
             ),

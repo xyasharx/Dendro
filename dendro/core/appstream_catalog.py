@@ -69,6 +69,9 @@ class AppStreamComponent:
     provided_python3: tuple[str, ...] = ()
     provided_ids: tuple[str, ...] = ()
     metainfo_filename: str = ""
+    catalog_origin: str = ""
+    catalog_architecture: str = ""
+    from_installed_metainfo: bool = False
 
 
 def _build_component(
@@ -82,6 +85,9 @@ def _build_component(
     compulsory_for_desktops: tuple[str, ...],
     provided: Mapping[str, tuple[str, ...]],
     metainfo_filename: str = "",
+    catalog_origin: str = "",
+    catalog_architecture: str = "",
+    from_installed_metainfo: bool = False,
 ) -> AppStreamComponent:
     return AppStreamComponent(
         component_id=component_id,
@@ -103,6 +109,9 @@ def _build_component(
         provided_python3=provided.get("provided_python3", ()),
         provided_ids=provided.get("provided_ids", ()),
         metainfo_filename=metainfo_filename,
+        catalog_origin=catalog_origin,
+        catalog_architecture=catalog_architecture,
+        from_installed_metainfo=from_installed_metainfo or bool(metainfo_filename),
     )
 
 
@@ -242,6 +251,8 @@ class AppStreamCatalog:
         self.desktop_id_components: dict[str, list[AppStreamComponent]] = {}
         self.source_pkg_components: dict[str, list[AppStreamComponent]] = {}
         self.backend_used = "none"
+        self.excluded_remote_origin_count = 0
+        self.weak_remote_origin_count = 0
         self._catalog_dirs = tuple(catalog_dirs) if catalog_dirs is not None else None
         self._metainfo_dirs = (
             tuple(metainfo_dirs) if metainfo_dirs is not None else None
@@ -252,7 +263,7 @@ class AppStreamCatalog:
         if load_catalog:
             self._load_catalog()
 
-    _CACHE_VERSION: Final[int] = 1
+    _CACHE_VERSION: Final[int] = 2
     _IGNORED_COMPONENT_CHILDREN: Final[frozenset[str]] = frozenset(
         {
             "agreement",
@@ -531,6 +542,8 @@ class AppStreamCatalog:
             "component_type",
             "source_pkgname",
             "metainfo_filename",
+            "catalog_origin",
+            "catalog_architecture",
         )
         for item in raw_components:
             if not isinstance(item, dict):
@@ -549,6 +562,9 @@ class AppStreamCatalog:
                 ):
                     return False
                 tuple_vals[key] = tuple(raw_list)
+            from_metainfo = item.get("from_installed_metainfo", False)
+            if not isinstance(from_metainfo, bool):
+                return False
             parsed.append(
                 _build_component(
                     component_id=str_vals["component_id"],
@@ -560,6 +576,9 @@ class AppStreamCatalog:
                     compulsory_for_desktops=tuple_vals["compulsory_for_desktops"],
                     provided=tuple_vals,
                     metainfo_filename=str_vals["metainfo_filename"],
+                    catalog_origin=str_vals["catalog_origin"],
+                    catalog_architecture=str_vals["catalog_architecture"],
+                    from_installed_metainfo=from_metainfo,
                 )
             )
         for component in parsed:
@@ -595,10 +614,17 @@ class AppStreamCatalog:
             "component_id": comp.component_id,
             "component_type": comp.component_type,
         }
-        for key in ("source_pkgname", "metainfo_filename"):
+        for key in (
+            "source_pkgname",
+            "metainfo_filename",
+            "catalog_origin",
+            "catalog_architecture",
+        ):
             value = getattr(comp, key)
             if value:
                 record[key] = value
+        if comp.from_installed_metainfo:
+            record["from_installed_metainfo"] = True
         for key in cls._PROVIDED_TUPLE_FIELDS:
             value = getattr(comp, key)
             if value:
@@ -629,6 +655,25 @@ class AppStreamCatalog:
             compulsory = _unique_clean_strings(cpt.get_compulsory_for_desktops() or ())
             desktop_ids = self._gi_launchable_desktop_ids(appstream_mod, cpt)
             provided = self._gi_provided_values(appstream_mod, cpt)
+            get_origin = getattr(cpt, "get_origin", None)
+            try:
+                origin = str(get_origin() or "").strip() if callable(get_origin) else ""
+            except Exception:
+                origin = ""
+            is_metainfo = False
+            try:
+                get_context = getattr(cpt, "get_context", None)
+                context = get_context() if callable(get_context) else None
+                metainfo_style = getattr(
+                    getattr(appstream_mod, "FormatStyle", None), "METAINFO", None
+                )
+                is_metainfo = (
+                    context is not None
+                    and metainfo_style is not None
+                    and context.get_style() == metainfo_style
+                )
+            except Exception:
+                pass  # A missing GI context does not establish the source style.
             record = _build_component(
                 component_id=component_id,
                 component_type=component_type,
@@ -638,6 +683,8 @@ class AppStreamCatalog:
                 launchable_desktop_ids=desktop_ids,
                 compulsory_for_desktops=compulsory,
                 provided=provided,
+                catalog_origin=origin,
+                from_installed_metainfo=is_metainfo,
             )
             self._register_component(record)
         except Exception:
@@ -719,6 +766,14 @@ class AppStreamCatalog:
                 _event, root = next(context)
                 root_tag = _local_name(root.tag)
                 is_single_metainfo = root_tag in {"component", "application"}
+                origin = (
+                    (root.get("origin") or "").strip() if not is_single_metainfo else ""
+                )
+                architecture = (
+                    (root.get("architecture") or "").strip()
+                    if not is_single_metainfo
+                    else ""
+                )
                 element_stack: list[str] = [root_tag]
                 for event, element in context:
                     tag = _local_name(element.tag)
@@ -742,6 +797,8 @@ class AppStreamCatalog:
                         metainfo_filename=metainfo_filename
                         if is_single_metainfo
                         else "",
+                        catalog_origin=origin,
+                        catalog_architecture=architecture,
                     )
                     element.clear()
                     if not is_single_metainfo:
@@ -770,11 +827,24 @@ class AppStreamCatalog:
         if str(header.get("File") or "").strip().lower() != "dep-11":
             LOGGER.debug("Skipping non-DEP-11 YAML file %s.", file_path)
             return
+        origin = header.get("Origin")
+        architecture = header.get("Architecture")
         for doc in documents[1:]:
-            self._index_yaml_component(doc)
+            self._index_yaml_component(
+                doc,
+                catalog_origin=origin.strip() if isinstance(origin, str) else "",
+                catalog_architecture=architecture.strip()
+                if isinstance(architecture, str)
+                else "",
+            )
 
     def _index_xml_component(
-        self, component: Any, *, metainfo_filename: str = ""
+        self,
+        component: Any,
+        *,
+        metainfo_filename: str = "",
+        catalog_origin: str = "",
+        catalog_architecture: str = "",
     ) -> None:
         raw_type = (component.get("type") or "").strip().lower()
         component_type = self._canonical_type(raw_type)
@@ -832,6 +902,8 @@ class AppStreamCatalog:
             compulsory_for_desktops=compulsory,
             provided=provided,
             metainfo_filename=metainfo_filename,
+            catalog_origin=catalog_origin,
+            catalog_architecture=catalog_architecture,
         )
         self._register_component(record, merge=merge_kind)
 
@@ -879,7 +951,13 @@ class AppStreamCatalog:
                     buckets.setdefault(field_name, []).append(text)
         return {key: _unique_clean_strings(values) for key, values in buckets.items()}
 
-    def _index_yaml_component(self, doc: Mapping[str, Any]) -> None:
+    def _index_yaml_component(
+        self,
+        doc: Mapping[str, Any],
+        *,
+        catalog_origin: str = "",
+        catalog_architecture: str = "",
+    ) -> None:
         raw_type = str(doc.get("Type") or "").strip().lower()
         component_type = self._canonical_type(raw_type)
         merge_kind = str(doc.get("Merge") or "").strip().lower()
@@ -951,6 +1029,8 @@ class AppStreamCatalog:
             launchable_desktop_ids=launchable_desktop_ids,
             compulsory_for_desktops=compulsory,
             provided=provided,
+            catalog_origin=catalog_origin,
+            catalog_architecture=catalog_architecture,
         )
         self._register_component(record, merge=merge_kind)
 
@@ -1151,6 +1231,51 @@ class AppStreamCatalog:
                 return desktop_matches[0]
         return None
 
+    def scoped_for_remote_package(
+        self,
+        package_name: str,
+        *,
+        repository: str,
+        metainfo_files: Iterable[str] = (),
+        desktop_ids: Iterable[str] = (),
+        related_names: Iterable[str] = (),
+    ) -> AppStreamCatalog:
+        """Build a bounded view excluding catalog records from other known origins.
+
+        Unknown or generic origins remain weaker evidence. AppStream origin is
+        not an RPM version, and a catalog's architecture is not necessarily the
+        architecture of every RPM it describes (for example, noarch packages).
+        Installed MetaInfo files cannot verify a remote package's metadata.
+        """
+        view = AppStreamCatalog(load_catalog=False)
+        candidates = list(
+            self.components_for_package(
+                package_name, metainfo_files=metainfo_files, desktop_ids=desktop_ids
+            )
+        )
+        for raw_name in related_names:
+            name = raw_name.strip().lower()
+            if name:
+                candidates.extend(self.pkg_components.get(name, ()))
+                candidates.extend(self.source_pkg_components.get(name, ()))
+        seen: set[int] = set()
+        for component in candidates:
+            if (
+                id(component) in seen
+                or component.from_installed_metainfo
+                or component.metainfo_filename
+            ):
+                continue
+            origin = component.catalog_origin.strip()
+            if repository and origin and origin != "os" and origin != repository:
+                view.excluded_remote_origin_count += 1
+                continue
+            if not repository or not origin or origin == "os":
+                view.weak_remote_origin_count += 1
+            seen.add(id(component))
+            view._register_component(component)
+        return view
+
     def components_for_package(
         self,
         package_name: str,
@@ -1181,11 +1306,26 @@ class AppStreamCatalog:
             _add_if_new(comp)
 
         for raw_metainfo in metainfo_files:
-            metainfo_comp = self.component_for_metainfo(raw_metainfo)
-            if metainfo_comp is not None and (
-                not metainfo_comp.pkgnames or pkg in metainfo_comp.pkgnames
-            ):
-                _add_if_new(metainfo_comp)
+            basename = os.path.basename(raw_metainfo.strip()).lower()
+            if not basename:
+                continue
+            candidates: list[AppStreamComponent] = []
+            direct = self.metainfo_components.get(basename)
+            if direct is not None:
+                candidates.append(direct)
+            component_id = basename
+            for suffix in (".metainfo.xml", ".appdata.xml"):
+                if component_id.endswith(suffix):
+                    component_id = component_id[: -len(suffix)]
+                    break
+            candidates.extend(self.component_id_components.get(component_id, ()))
+            if not component_id.endswith(".desktop"):
+                candidates.extend(
+                    self.component_id_components.get(f"{component_id}.desktop", ())
+                )
+            for metainfo_comp in candidates:
+                if not metainfo_comp.pkgnames or pkg in metainfo_comp.pkgnames:
+                    _add_if_new(metainfo_comp)
 
         for raw_desktop_id in desktop_ids:
             did = raw_desktop_id.strip().lower()

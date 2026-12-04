@@ -371,9 +371,15 @@ so they cannot establish these facts. Saved taxonomy-audit JSONL may include
 aligned integer `file_modes` alongside `file_paths`; older records without modes
 remain valid but provide only path hints. A local RPM or remote candidate's
 desktop ID is not verified against a launcher installed on the host; visibility
-may be unknown. AppStream catalog joins are not yet verified against a specific
-repository and package version, and classification provenance notes this
-limitation. When a desktop application has no
+may be unknown. Remote classification carries the candidate's repository and
+RPM identity and excludes AppStream records with a different known catalog
+origin. Catalog records with an absent or generic origin remain weaker evidence;
+a catalog architecture identifies the catalog's target, not necessarily every
+RPM's architecture. Neither origin nor AppStream release data establishes the
+candidate's exact RPM version, and classification provenance notes this
+limitation. The search tree still collapses candidates with the same name and
+architecture, so it does not yet offer repository- or version-specific selection.
+When a desktop application has no
 XDG categories, recognized MIME handlers can suggest a functional subcategory.
 If those handlers point to multiple domains, Dendro keeps the application under
 **All Desktop Applications** without choosing a specific subcategory; the

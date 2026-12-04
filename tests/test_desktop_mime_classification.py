@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from dendro.core.appstream_catalog import AppStreamComponent
 from dendro.core.i18n import active_locale, set_active_locale
 from dendro.core.package_classifier import ProductionTaxonomyEngine
 from dendro.core.package_metadata import (
@@ -112,7 +113,11 @@ def test_production_decision_exposes_ambiguous_mime_subcategory(
     scope: TaxonomyInputScope,
 ) -> None:
     appstream = AppStreamCatalog(load_catalog=False)
-    appstream.desktop_packages.add("mime-test-app")
+    appstream._register_component(
+        AppStreamComponent(
+            "org.example.MimeTest", "desktop-application", pkgnames=("mime-test-app",)
+        )
+    )
     comps = FedoraCompsCatalog(load_comps=False)
     provides = ["mimehandler(audio/mpeg)", "mimehandler(image/png)"]
     anatomy = PackagePhysicalAnatomy.from_manifest_data([], provides)
@@ -365,7 +370,13 @@ def test_noninstalled_candidate_does_not_read_matching_host_desktop_file(
 
 def test_appstream_identity_limit_is_visible_in_decision():
     appstream = AppStreamCatalog(load_catalog=False)
-    appstream.desktop_packages.add("opaque-candidate")
+    appstream._register_component(
+        AppStreamComponent(
+            "org.example.Candidate",
+            "desktop-application",
+            pkgnames=("opaque-candidate",),
+        )
+    )
     result = ProductionTaxonomyEngine.classify(
         "opaque-candidate",
         appstream=appstream,

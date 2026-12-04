@@ -1091,6 +1091,11 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                 source_rpm=record.source_rpm,
                 requires=record.requires,
                 input_scope=TaxonomyInputScope.REMOTE_METADATA,
+                repository=record.repository,
+                architecture=record.arch,
+                epoch=record.epoch,
+                version=record.version,
+                release=record.release,
             )
 
             results.append(
