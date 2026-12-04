@@ -28,6 +28,7 @@ from dendro.core.backend_parsers import (
     classification_package_fields,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
 from dendro.core.package_classifier import (
     FEDORA_SYSTEM_ROOT_PILLARS,
     ProductionTaxonomyEngine,
@@ -563,7 +564,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             f"%{{SOURCERPM}}{field_separator}[%{{DIRNAMES}}{list_separator}]{field_separator}"
             f"[%{{PROVIDENAME}}{list_separator}]{field_separator}"
             f"[%{{REQUIRENAME}}{list_separator}]{field_separator}"
-            f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{record_separator}"
+            f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{field_separator}"
+            f"[%{{FILEMODES}}{list_separator}]{record_separator}"
         )
         cmd = ["rpm", "-qa", "--queryformat", query_format]
 
@@ -588,7 +590,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                 continue
 
             parts = raw_record.split(field_separator)
-            if len(parts) != 20:
+            if len(parts) not in (20, 21):
                 raise RuntimeError(
                     "RPM query returned a malformed package record; refusing to display a partial inventory."
                 )
@@ -614,7 +616,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                 raw_provs_field,
                 raw_reqs_field,
                 raw_base_field,
-            ) = parts
+            ) = parts[:20]
+            raw_modes_field = parts[20] if len(parts) == 21 else ""
             if name in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
                 continue
             if not all((name, ver, rel, arch)):
@@ -646,13 +649,14 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             raw_dirs = [d for d in raw_dirs_field.split(list_separator) if d]
             raw_provs = [p for p in raw_provs_field.split(list_separator) if p]
             raw_reqs = [r for r in raw_reqs_field.split(list_separator) if r]
-            raw_files = [f for f in raw_base_field.split(list_separator) if f]
+            raw_files = split_rpm_file_paths(raw_base_field, list_separator)
 
             if any(file_path.startswith("/") for file_path in raw_files):
                 anatomy = PackagePhysicalAnatomy.from_file_paths(
                     raw_files,
                     raw_provs,
                     dirnames=raw_dirs,
+                    file_modes=parse_rpm_file_modes(raw_modes_field, list_separator),
                 )
                 owned_desktop_files = sorted(anatomy.provided_desktop_ids)
             else:

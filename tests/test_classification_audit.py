@@ -131,6 +131,7 @@ def test_audit_tool_reads_installed_rpm_records_without_executing_payloads(
                 f"perl(Example::Module){tool._LIST_SEPARATOR}",
                 f"perl(:MODULE_COMPAT_5.40.0){tool._LIST_SEPARATOR}",
                 f"/usr/share/perl5/vendor_perl/Module.pm{tool._LIST_SEPARATOR}",
+                f"33188{tool._LIST_SEPARATOR}",
             )
         )
         + tool._RECORD_SEPARATOR
@@ -153,6 +154,8 @@ def test_audit_tool_reads_installed_rpm_records_without_executing_payloads(
     assert record.description == "Full Perl module description"
     assert record.directories == ("/usr/share/perl5/vendor_perl",)
     assert record.file_paths == ("/usr/share/perl5/vendor_perl/Module.pm",)
+    assert record.file_modes == (0o100644,)
+    assert "%{FILEMODES}" in captured["command"][3]  # type: ignore[index]
     assert record.provides == ("perl(Example::Module)",)
     assert record.requires == ("perl(:MODULE_COMPAT_5.40.0)",)
     assert record.input_scope == TaxonomyInputScope.INSTALLED_MANIFEST
@@ -352,3 +355,34 @@ def test_audit_with_system_catalogs_enables_system_desktop_index_parity(
         assert payload["by_primary_category"] == {"user_apps": 1}
     finally:
         SystemDesktopIndex.reset_instance()
+
+
+@pytest.mark.parametrize("primary_category", ("unclassified", "user_apps", "c_libs"))
+def test_unneeded_package_requires_review_not_safe(primary_category):
+    from dendro.core.package_subcategories import assess_package_removal_safety
+    from dendro.core.package_types import PackageInfo
+    from dendro.core.taxonomy import RemovalRiskLevel
+
+    result = assess_package_removal_safety(
+        PackageInfo(name="example", primary_category=primary_category, is_orphan=True)
+    )
+    assert result.level == RemovalRiskLevel.REVIEW
+    assert "SAFE" not in result.title
+    assert "DNF" in result.title
+    assert "workflows or configuration" in result.description
+    assert "plan" in result.description
+
+
+@pytest.mark.parametrize(
+    "flags",
+    ({"is_protected": True}, {"is_fedora_core": True}, {"is_kernel_module": True}),
+)
+def test_unneeded_status_does_not_override_protection_or_system_warnings(flags):
+    from dendro.core.package_subcategories import assess_package_removal_safety
+    from dendro.core.package_types import PackageInfo
+    from dendro.core.taxonomy import RemovalRiskLevel
+
+    result = assess_package_removal_safety(
+        PackageInfo(name="example", is_orphan=True, **flags)
+    )
+    assert result.level in (RemovalRiskLevel.CRITICAL, RemovalRiskLevel.HIGH)

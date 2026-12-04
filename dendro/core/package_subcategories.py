@@ -605,12 +605,12 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
         )
     # A leaf package still needs a warning when its affirmative role is a
     # driver, service, desktop shell component, or security package. For an
-    # ordinary leaf, DNF's orphan result remains useful positive evidence.
+    # ordinary leaf, the DNF result is a review hint, never proof of safety.
     if getattr(pkg, "is_orphan", False):
         return RemovalSafetyAssessment(
-            RemovalRiskLevel.SAFE,
-            "Removal Risk: SAFE (Unneeded Leaf Package)",
-            "No installed package depends on this component. Review the DNF plan before applying changes.",
+            RemovalRiskLevel.REVIEW,
+            "Removal Risk: REVIEW (DNF Reports Unneeded)",
+            "DNF reports this package as unneeded, but it may still be useful for your workflows or configuration. Review the DNF-resolved plan and package purpose before removal.",
         )
     metadata_limited = (
         getattr(pkg, "primary_category", "") == "unclassified"

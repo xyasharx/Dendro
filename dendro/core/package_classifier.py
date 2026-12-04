@@ -384,8 +384,8 @@ class ProductionTaxonomyEngine:
             desktop_files,
             appstream,
             appstream_components,
-            allow_launchable_lookup=(
-                manifest_was_supplied and scope != TaxonomyInputScope.REMOTE_METADATA
+            allow_host_lookup=(
+                manifest_was_supplied and scope == TaxonomyInputScope.INSTALLED_MANIFEST
             ),
             has_manifest_desktop=has_manifest_desktop,
         )
@@ -422,6 +422,15 @@ class ProductionTaxonomyEngine:
         secondary_tags = cls._secondary_tags(resolution.archetype, context)
         flags = cls._flags_for(resolution, subcategory, secondary_tags)
         appstream_rationales = cls._appstream_rationales(context)
+        appstream_identity_rationale = (
+            (
+                "AppStream metadata was not verified against a specific repository or package version",
+            )
+            if resolution.evidence == ClassificationEvidence.APPSTREAM
+            or context.appstream_components
+            or context.name in context.appstream.pkg_xdg_categories
+            else ()
+        )
         ecosystem_rationales = cls._ecosystem_rationales(context)
         origin_rationales = cls._origin_rationales(context)
         subcategory_rationale = (
@@ -441,6 +450,7 @@ class ProductionTaxonomyEngine:
                 resolution.rationale,
                 *subcategory_rationale,
                 *appstream_rationales,
+                *appstream_identity_rationale,
                 *ecosystem_rationales,
                 *origin_rationales,
             ),
@@ -469,26 +479,26 @@ class ProductionTaxonomyEngine:
         appstream: AppStreamCatalog,
         appstream_components: tuple[AppStreamComponent, ...] = (),
         *,
-        allow_launchable_lookup: bool = False,
+        allow_host_lookup: bool = False,
         has_manifest_desktop: bool = False,
     ) -> _DesktopEvidence:
         pkg = package_name.lower()
         categories: set[str] = set(appstream.pkg_xdg_categories.get(pkg, set()))
         component_types: set[str] = set()
-        lookup_desktop_ids = list(desktop_entry_files)
+        lookup_desktop_ids = list(desktop_entry_files) if allow_host_lookup else []
         seen_lookup = set(lookup_desktop_ids)
         for comp in appstream_components:
             categories.update(comp.categories)
             component_types.add(comp.component_type)
-            if allow_launchable_lookup or desktop_entry_files:
+            if allow_host_lookup:
                 for desktop_id in comp.launchable_desktop_ids:
                     if desktop_id not in seen_lookup:
                         seen_lookup.add(desktop_id)
                         lookup_desktop_ids.append(desktop_id)
 
-        # The system desktop index walks the XDG applications tree.  Avoid that
-        # one-time I/O cost for remote/no-manifest classification where there is
-        # no package-owned desktop ID to resolve.
+        # A host launcher cannot verify a remote or local-RPM candidate: the
+        # same desktop ID may belong to a different installed package/version.
+        # Only installed-manifest classification can consult the host index.
         desktop_index = (
             SystemDesktopIndex.get_instance() if lookup_desktop_ids else None
         )
@@ -821,7 +831,11 @@ class ProductionTaxonomyEngine:
                 "pillar_apps",
                 primary,
                 desktop.source,
-                "Interactive graphical application with verified desktop metadata",
+                (
+                    "RPM metadata indicates a desktop launcher; visibility was not verified"
+                    if desktop.source == ClassificationEvidence.RPM_MANIFEST
+                    else "Interactive graphical application with desktop metadata"
+                ),
             )
         return None
 
@@ -830,13 +844,13 @@ class ProductionTaxonomyEngine:
         cls, context: _ClassificationContext
     ) -> _ArchetypeResolution | None:
         anatomy, name, appstream = context.anatomy, context.name, context.appstream
-        if anatomy.has_systemd_system or anatomy.has_systemd_user:
+        if anatomy.verified_service_unit_paths:
             return cls._resolution(
                 PackageArchetype.SYSTEM_DAEMON,
                 "pillar_system",
                 "systemd_services",
                 ClassificationEvidence.RPM_MANIFEST,
-                "RPM manifest includes a systemd unit",
+                "RPM manifest contains a regular systemd service unit file",
             )
         if (
             anatomy.provides_sysuser_user
@@ -1522,7 +1536,7 @@ class ProductionTaxonomyEngine:
                 "pillar_cli",
                 "cli_tools",
                 ClassificationEvidence.RPM_MANIFEST,
-                "RPM manifest installs an executable in system PATH",
+                "RPM file mode indicates an executable regular file in a system command directory",
             )
         if context.desktop.is_terminal_launcher:
             evidence = (
@@ -1807,6 +1821,16 @@ class ProductionTaxonomyEngine:
             return (
                 "RPM metadata identifies multiple ecosystems "
                 f"({labels}) but does not establish a trustworthy primary role"
+            )
+        if context.anatomy.has_command_dir_hint:
+            return (
+                "A command-directory path is only a hint; available RPM metadata "
+                "does not establish an executable regular file"
+            )
+        if context.anatomy.has_systemd_system or context.anatomy.has_systemd_user:
+            return (
+                "A systemd directory or unit-related path is only a hint; "
+                "available RPM metadata does not establish a regular service unit file"
             )
         if context.input_scope == TaxonomyInputScope.REMOTE_METADATA:
             return "Remote metadata did not include enough package-manifest evidence for a trustworthy category"

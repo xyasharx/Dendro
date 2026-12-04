@@ -299,7 +299,7 @@ def test_mime_does_not_override_independent_command_line_evidence():
     result = ProductionTaxonomyEngine.classify(
         "opaque-mime-handler",
         anatomy=PackagePhysicalAnatomy.from_file_paths(
-            ["/usr/bin/opaque-tool"], provides
+            ["/usr/bin/opaque-tool"], provides, file_modes=[0o100755]
         ),
         provides=provides,
         appstream=AppStreamCatalog(load_catalog=False),
@@ -334,3 +334,46 @@ def test_visible_desktop_entry_with_mime_is_still_an_application(tmp_path, monke
         "desktop_graphics",
     )
     assert result.evidence == ClassificationEvidence.DESKTOP_ENTRY
+
+
+@pytest.mark.parametrize(
+    "scope",
+    (TaxonomyInputScope.REMOTE_METADATA, TaxonomyInputScope.LOCAL_RPM_MANIFEST),
+)
+def test_noninstalled_candidate_does_not_read_matching_host_desktop_file(
+    scope, monkeypatch
+):
+    from dendro.core.package_metadata import SystemDesktopIndex
+
+    def unexpected_host_lookup():
+        pytest.fail("noninstalled candidate must not read the host desktop index")
+
+    monkeypatch.setattr(SystemDesktopIndex, "get_instance", unexpected_host_lookup)
+    provides = ["application(org.example.Demo.desktop)", "mimehandler(image/png)"]
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-candidate",
+        anatomy=PackagePhysicalAnatomy.from_file_paths([], provides),
+        provides=provides,
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+        input_scope=scope,
+    )
+    assert result.evidence == ClassificationEvidence.RPM_MANIFEST
+    assert result.sub_category == "desktop_graphics"
+    assert "visibility was not verified" in result.rationale[0]
+
+
+def test_appstream_identity_limit_is_visible_in_decision():
+    appstream = AppStreamCatalog(load_catalog=False)
+    appstream.desktop_packages.add("opaque-candidate")
+    result = ProductionTaxonomyEngine.classify(
+        "opaque-candidate",
+        appstream=appstream,
+        comps=FedoraCompsCatalog(load_comps=False),
+        input_scope=TaxonomyInputScope.REMOTE_METADATA,
+    )
+    assert result.evidence == ClassificationEvidence.APPSTREAM
+    assert any(
+        "not verified against a specific repository or package version" in item
+        for item in result.rationale
+    )

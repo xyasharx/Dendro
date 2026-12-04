@@ -6,6 +6,7 @@ import logging
 import os
 import posixpath
 import re
+import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -112,10 +113,69 @@ _PYTHON_RUNTIME_DIR_RE: Final[re.Pattern[str]] = re.compile(
 _ELF_SONAME_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:lib|ld(?:64)?[.-])[A-Za-z0-9_+.-]*\.so(?:\.\d[0-9A-Za-z_+.-]*)?(?:\([^)]*\))?(?:\((?:64|32)bit\))?$"
 )
+_SYSTEMD_UNIT_DIRS: Final[frozenset[str]] = frozenset(
+    {
+        "/usr/lib/systemd/system",
+        "/lib/systemd/system",
+        "/etc/systemd/system",
+        "/run/systemd/system",
+        "/usr/local/lib/systemd/system",
+        "/usr/lib/systemd/user",
+        "/lib/systemd/user",
+        "/etc/systemd/user",
+        "/run/systemd/user",
+        "/usr/local/lib/systemd/user",
+        "/usr/local/share/systemd/user",
+        "/usr/share/systemd/user",
+    }
+)
+_SYSTEMD_UNIT_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {
+        "service",
+        "socket",
+        "device",
+        "mount",
+        "automount",
+        "swap",
+        "target",
+        "path",
+        "timer",
+        "slice",
+        "scope",
+    }
+)
+_SYSTEMD_UNIT_NAME: Final[re.Pattern[str]] = re.compile(
+    r"(?:[A-Za-z0-9:_.@-]|\\x[0-9A-Fa-f]{2})+"
+)
+
 XORG_DRIVER_DIRS: Final[tuple[str, ...]] = (
     "/usr/lib/xorg/modules/drivers",
     "/usr/lib64/xorg/modules/drivers",
 )
+
+
+def split_rpm_file_paths(value: str, separator: str) -> list[str]:
+    """Preserve empty entries so malformed file lists cannot shift mode alignment."""
+    if not value:
+        return []
+    paths = value.split(separator)
+    if paths[-1] == "":
+        paths.pop()
+    return paths
+
+
+def parse_rpm_file_modes(value: str, separator: str) -> tuple[int, ...]:
+    """Decode a framed RPM FILEMODES array; malformed data remains unknown."""
+    if not value:
+        return ()
+    parts = value.split(separator)
+    if parts[-1] == "":
+        parts.pop()
+    try:
+        modes = tuple(int(part, 10) for part in parts)
+    except ValueError:
+        return ()
+    return modes if all(0 <= mode <= 0xFFFF for mode in modes) else ()
 
 
 def _matches_directory_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
@@ -160,6 +220,17 @@ class PackagePhysicalAnatomy:
     has_man3: bool = False
     has_python_runtime: bool = False
     has_sysusers_dir: bool = False
+    has_command_dir_hint: bool = False
+
+    # Exact package paths and aligned RPM modes. None means the type and
+    # permissions were not supplied, not that the file is non-executable.
+    file_paths: tuple[str, ...] = ()
+    file_modes: tuple[int | None, ...] = ()
+    executable_paths: set[str] = field(default_factory=set)
+    service_unit_paths: set[str] = field(default_factory=set)
+    other_unit_paths: set[str] = field(default_factory=set)
+    systemd_dropin_paths: set[str] = field(default_factory=set)
+    verified_service_unit_paths: set[str] = field(default_factory=set)
 
     # Declarative language/platform evidence.  These IDs retain every positive
     # source so the classifier can use one as a primary role and expose the
@@ -275,13 +346,8 @@ class PackagePhysicalAnatomy:
         self._inspect_runtime_directory(path, normalized)
 
     def _inspect_executable_directory(self, path: str) -> bool:
-        if path in {"/usr/bin", "/bin"}:
-            self.has_binaries = True
-            self.has_user_bin = True
-            return True
-        if path in {"/usr/sbin", "/sbin"}:
-            self.has_binaries = True
-            self.has_admin_sbin = True
+        if path in {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}:
+            self.has_command_dir_hint = True
             return True
         if _matches_directory_prefix(path, ("/usr/libexec",)):
             self.has_libexec = True
@@ -296,12 +362,28 @@ class PackagePhysicalAnatomy:
             self.has_desktop_file = True
             return True
         if _matches_directory_prefix(
-            norm, ("/usr/lib/systemd/system", "/lib/systemd/system")
+            norm,
+            (
+                "/usr/lib/systemd/system",
+                "/lib/systemd/system",
+                "/etc/systemd/system",
+                "/run/systemd/system",
+                "/usr/local/lib/systemd/system",
+            ),
         ):
             self.has_systemd_system = True
             return True
         if _matches_directory_prefix(
-            norm, ("/usr/lib/systemd/user", "/lib/systemd/user")
+            norm,
+            (
+                "/usr/lib/systemd/user",
+                "/lib/systemd/user",
+                "/etc/systemd/user",
+                "/run/systemd/user",
+                "/usr/local/lib/systemd/user",
+                "/usr/local/share/systemd/user",
+                "/usr/share/systemd/user",
+            ),
         ):
             self.has_systemd_user = True
             return True
@@ -519,6 +601,50 @@ class PackagePhysicalAnatomy:
                     self.has_desktop_file = True
         return exact_appdata_metainfo, has_bare_application_provide
 
+    def _inspect_file_role(self, path: str, mode: int | None) -> None:
+        """Record exact unit paths and only mode-verified executable/service facts."""
+        parent, name = posixpath.dirname(path), posixpath.basename(path)
+        regular = mode is not None and stat.S_ISREG(mode)
+        if (
+            parent in {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+            and regular
+            and mode is not None
+            and mode & 0o111
+        ):
+            self.executable_paths.add(path)
+            self.has_binaries = True
+            self.has_user_bin |= parent in {"/usr/bin", "/bin"}
+            self.has_admin_sbin |= parent in {"/usr/sbin", "/sbin"}
+
+        if mode is not None and not (regular or stat.S_ISLNK(mode)):
+            return
+        if parent in _SYSTEMD_UNIT_DIRS:
+            prefix, separator, suffix = name.rpartition(".")
+            if (
+                separator
+                and prefix
+                and suffix in _SYSTEMD_UNIT_SUFFIXES
+                and len(name.encode("utf-8")) <= 255
+                and _SYSTEMD_UNIT_NAME.fullmatch(name)
+            ):
+                if suffix == "service":
+                    self.service_unit_paths.add(path)
+                    if regular:
+                        self.verified_service_unit_paths.add(path)
+                else:
+                    self.other_unit_paths.add(path)
+        elif (
+            posixpath.dirname(parent) in _SYSTEMD_UNIT_DIRS
+            and parent.endswith(".d")
+            and name.endswith(".conf")
+        ):
+            dropin_base = posixpath.basename(parent)[:-2]
+            unit_type = dropin_base.rsplit(".", 1)[-1]
+            if unit_type in _SYSTEMD_UNIT_SUFFIXES and _SYSTEMD_UNIT_NAME.fullmatch(
+                dropin_base
+            ):
+                self.systemd_dropin_paths.add(path)
+
     @classmethod
     def from_file_paths(
         cls,
@@ -526,8 +652,13 @@ class PackagePhysicalAnatomy:
         provides: Sequence[str],
         *,
         dirnames: Sequence[str] | None = None,
+        file_modes: Sequence[int | None] | None = None,
     ) -> PackagePhysicalAnatomy:
-        """Build anatomy using exact full file paths for directory ownership checks."""
+        """Build anatomy from exact paths and, when available, aligned RPM modes.
+
+        Missing or mismatched modes remain unknown; they are never inferred from
+        the host filesystem or silently paired with the wrong path.
+        """
         derived_dirs: list[str] = []
         seen_dirs: set[str] = set()
         for raw_dir in dirnames or ():
@@ -538,22 +669,41 @@ class PackagePhysicalAnatomy:
 
         basenames: list[str] = []
         clean_paths: list[str] = []
-        for raw_path in file_paths:
+        clean_modes: list[int | None] = []
+        path_has_trailing_slash: list[bool] = []
+        modes_are_aligned = file_modes is not None and len(file_modes) == len(
+            file_paths
+        )
+        input_modes: list[int | None] = []
+        for index, raw_path in enumerate(file_paths):
+            mode = (
+                file_modes[index]
+                if modes_are_aligned and file_modes is not None
+                else None
+            )
+            input_modes.append(
+                mode
+                if isinstance(mode, int)
+                and not isinstance(mode, bool)
+                and 0 <= mode <= 0xFFFF
+                else None
+            )
             cleaned_path = raw_path.strip()
             if not cleaned_path:
                 continue
             if (
                 ".." in cleaned_path
                 or "//" in cleaned_path
-                or "\\" in cleaned_path
                 or "/./" in cleaned_path
                 or cleaned_path.endswith("/.")
                 or not cleaned_path.startswith("/")
             ):
-                normalized = posixpath.normpath(cleaned_path.replace("\\", "/"))
+                normalized = posixpath.normpath(cleaned_path)
             else:
                 normalized = cleaned_path.rstrip("/") or "/"
             clean_paths.append(normalized)
+            path_has_trailing_slash.append(cleaned_path.endswith("/"))
+            clean_modes.append(input_modes[index])
             parent = posixpath.dirname(normalized)
             if parent and parent not in seen_dirs:
                 seen_dirs.add(parent)
@@ -568,6 +718,13 @@ class PackagePhysicalAnatomy:
                 derived_dirs, provides, basenames, check_icon_themes=False
             )
         )
+        anatomy.file_paths = tuple(file_paths)
+        anatomy.file_modes = tuple(input_modes)
+        for path, mode, trailing_slash in zip(
+            clean_paths, clean_modes, path_has_trailing_slash, strict=True
+        ):
+            if not trailing_slash:
+                anatomy._inspect_file_role(path, mode)
         has_non_icon_theme = anatomy.has_themes_dir
         exact_desktop_ids = set(anatomy.provided_desktop_ids)
         has_icon_index_theme = False
@@ -658,30 +815,34 @@ class PackagePhysicalAnatomy:
             raw_dirs = read_strings("RPMTAG_DIRNAMES")
             raw_basenames = read_strings("RPMTAG_BASENAMES")
             directory_indexes = read_ints("RPMTAG_DIRINDEXES")
+            try:
+                raw_modes = read_ints("RPMTAG_FILEMODES")
+            except (TypeError, ValueError, OverflowError):
+                raw_modes = []
 
             if (
                 raw_dirs
                 and raw_basenames
                 and len(directory_indexes) == len(raw_basenames)
             ):
-                file_paths = [
-                    (
-                        f"/{basename}"
-                        if raw_dirs[directory_index].rstrip("/") == ""
-                        else f"{raw_dirs[directory_index].rstrip('/')}/{basename}"
-                    )
-                    for basename, directory_index in zip(
-                        raw_basenames, directory_indexes, strict=True
-                    )
-                    if 0 <= directory_index < len(raw_dirs) and basename
-                ]
-                return cls.from_file_paths(file_paths, provs, dirnames=raw_dirs)
+                file_paths = []
+                aligned_modes: list[int | None] = []
+                modes_valid = len(raw_modes) == len(raw_basenames)
+                for index, (basename, directory_index) in enumerate(
+                    zip(raw_basenames, directory_indexes, strict=True)
+                ):
+                    if not basename or not 0 <= directory_index < len(raw_dirs):
+                        continue
+                    directory = raw_dirs[directory_index].rstrip("/")
+                    file_paths.append(f"{directory}/{basename}")
+                    aligned_modes.append(raw_modes[index] if modes_valid else None)
+                return cls.from_file_paths(
+                    file_paths, provs, dirnames=raw_dirs, file_modes=aligned_modes
+                )
 
-            old_filenames = [
-                path for path in read_strings("RPMTAG_OLDFILENAMES") if path.strip()
-            ]
+            old_filenames = read_strings("RPMTAG_OLDFILENAMES")
             if old_filenames:
-                return cls.from_file_paths(old_filenames, provs)
+                return cls.from_file_paths(old_filenames, provs, file_modes=raw_modes)
 
             anatomy = cls.from_manifest_data(raw_dirs, provs, raw_basenames)
             has_apps_dir = any(

@@ -1426,7 +1426,7 @@ def test_native_package_scan_uses_from_rpm_header_for_desktop_verification(
     )
 
     by_name = {pkg.name: pkg for pkg in packages}
-    assert by_name["helper-daemon"].primary_category == "cli_tools"
+    assert by_name["helper-daemon"].primary_category == "unclassified"
     assert by_name["kwrite-sub"].primary_category == "user_apps"
     assert by_name["kwrite-sub"].sub_category == "desktop_development"
     assert by_name["legacyapp"].primary_category == "user_apps"
@@ -1517,7 +1517,7 @@ def test_cli_package_scan_verifies_full_desktop_file_ids(
     )
 
     by_name = {pkg.name: pkg for pkg in packages}
-    assert by_name["helper-daemon"].primary_category == "cli_tools"
+    assert by_name["helper-daemon"].primary_category == "unclassified"
     assert by_name["kwrite-sub"].primary_category == "user_apps"
     assert by_name["kwrite-sub"].sub_category == "desktop_development"
     assert "%{FILENAMES}" in commands[0][3]
@@ -1692,6 +1692,7 @@ def test_native_package_scan_releases_rpm_lock_before_classification(
         RPMTAG_DIRNAMES="dirnames",
         RPMTAG_BASENAMES="basenames",
         RPMTAG_DIRINDEXES="dirindexes",
+        RPMTAG_FILEMODES="filemodes",
         RPMTAG_SOURCERPM="sourcerpm",
     )
     header = {
@@ -1714,6 +1715,7 @@ def test_native_package_scan_releases_rpm_lock_before_classification(
         "dirnames": ["/usr/bin/"],
         "basenames": ["rg"],
         "dirindexes": [0],
+        "filemodes": [0o100755],
         "provides": ["bundled(crate(ripgrep))"],
         "requires": ["libc.so.6()(64bit)"],
         "sourcerpm": "rust-ripgrep-14.1.0-1.fc44.src.rpm",
@@ -1782,6 +1784,7 @@ def test_cli_package_scan_parity_with_native_64bit_semicolons_and_iso_timestamps
             "python3.13dist(ansible)\x07special(a;b)\x07",
             "python(abi) = 3.13\x07",
             "/usr/bin/ansible\x07/usr/share/doc/semi;colon/README;1.txt\x07",
+            "33261\x0733188\x07",
         ]
     )
     commands: list[list[str]] = []
@@ -1860,7 +1863,7 @@ def test_local_rpm_cli_fallback_achieves_classification_parity_with_native(
     assert "Source package: custom" in result.classification.rationale
 
 
-def test_remote_search_daemon_and_cli_classify_ansible_and_ripgrep_equally_with_local(
+def test_remote_search_daemon_uses_capabilities_when_file_modes_are_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Remote DNF5 search forwards files, description, sourcerpm, requires, and vendor."""
@@ -1943,10 +1946,10 @@ def test_remote_search_daemon_and_cli_classify_ansible_and_ripgrep_equally_with_
     assert "vendor" in captured_kwargs["package_attrs"]
     assert "group" in captured_kwargs["package_attrs"]
     by_name = {pkg.name: pkg for pkg in completed[0][1]}
-    assert by_name["ansible"].primary_category == "cli_tools"
+    assert by_name["ansible"].primary_category == "python_pkgs"
     assert "Python" in by_name["ansible"].secondary_tags
     assert by_name["ansible"].description == "Automates provisioning"
-    assert by_name["ripgrep"].primary_category == "cli_tools"
+    assert by_name["ripgrep"].primary_category == "rust_pkgs"
     assert "Rust" in by_name["ripgrep"].secondary_tags
 
 
@@ -2282,3 +2285,213 @@ def test_system_updates_check_worker_falls_back_when_daemon_stub_lacks_combined_
     assert len(emitted) == 1
     assert emitted[0]["bash.x86_64"].is_security is False
     assert emitted[0]["bash.x86_64"].full_version == "5.2.38-1.fc44"
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize(
+    ("path", "mode", "expected"),
+    [
+        ("/usr/bin/tool", 0o100755, "cli_tools"),
+        ("/usr/bin/README", 0o100644, "unclassified"),
+        ("/usr/lib/systemd/system/x.service", 0o100644, "systemd_services"),
+        ("/usr/lib/systemd/system/x.target", 0o100644, "unclassified"),
+        ("/usr/lib/systemd/system/x.service", 0o120777, "unclassified"),
+    ],
+)
+def test_local_rpm_file_modes_flow_to_classification(
+    monkeypatch, tmp_path, native, path, mode, expected
+):
+    rpm_file = tmp_path / "package.rpm"
+    rpm_file.write_bytes(b"header fixture")
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(backend, "HAS_NATIVE_RPM", native)
+    monkeypatch.setattr(
+        backend.AppStreamCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_catalog=False)),
+    )
+    monkeypatch.setattr(
+        backend.FedoraCompsCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_comps=False)),
+    )
+    directory, name = path.rsplit("/", 1)
+    if native:
+        tag_names = (
+            "NAME",
+            "VERSION",
+            "RELEASE",
+            "ARCH",
+            "SUMMARY",
+            "DESCRIPTION",
+            "LICENSE",
+            "URL",
+            "SIZE",
+            "REQUIRENAME",
+            "PROVIDENAME",
+            "DIRNAMES",
+            "BASENAMES",
+            "DIRINDEXES",
+            "FILEMODES",
+        )
+        tags = {f"RPMTAG_{name}": name for name in tag_names}
+        header = {
+            "NAME": "opaque-example",
+            "VERSION": "1",
+            "RELEASE": "1",
+            "ARCH": "noarch",
+            "SUMMARY": "",
+            "DESCRIPTION": "",
+            "LICENSE": "MIT",
+            "URL": "",
+            "SIZE": 42,
+            "REQUIRENAME": [],
+            "PROVIDENAME": [],
+            "DIRNAMES": [directory + "/"],
+            "BASENAMES": [name],
+            "DIRINDEXES": [0],
+            "FILEMODES": [mode],
+        }
+        ts = SimpleNamespace(hdrFromFdno=lambda fd: header, dbMatch=lambda *args: [])
+        monkeypatch.setattr(
+            backend,
+            "rpm",
+            SimpleNamespace(TransactionSet=lambda: ts, **tags),
+            raising=False,
+        )
+    else:
+        record = "\x1f".join(
+            [
+                "opaque-example",
+                "1",
+                "1",
+                "noarch",
+                "",
+                "",
+                "MIT",
+                "",
+                "42",
+                "",
+                directory + "/\x07",
+                name + "\x07",
+                "",
+                path + "\x07",
+                str(mode) + "\x07",
+            ]
+        )
+        responses = iter(
+            [
+                SimpleNamespace(returncode=0, stdout=record + "\x1e", stderr=""),
+                SimpleNamespace(returncode=0, stdout="", stderr=""),
+                SimpleNamespace(returncode=1, stdout="", stderr=""),
+            ]
+        )
+        monkeypatch.setattr(
+            backend.subprocess, "run", lambda *args, **kwargs: next(responses)
+        )
+    result = backend.inspect_local_rpm_file(str(rpm_file), raise_on_failure=True)
+    assert result is not None and result.classification is not None
+    assert result.classification.primary_category == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "mode", "expected"),
+    [
+        ("/usr/bin/tool", "33261", "cli_tools"),
+        ("/usr/bin/README", "33188", "unclassified"),
+        ("/usr/lib/systemd/system/x.service", "33188", "systemd_services"),
+        ("/usr/lib/systemd/system/x.target", "33188", "unclassified"),
+        ("/usr/lib/systemd/system/x.service", "", "unclassified"),
+    ],
+)
+def test_installed_cli_query_modes_flow_to_classification(
+    monkeypatch, path, mode, expected
+):
+    directory = path.rsplit("/", 1)[0] + "/"
+    fields = [
+        "opaque-example",
+        "0",
+        "1",
+        "1",
+        "noarch",
+        "",
+        "42",
+        "",
+        "",
+        "",
+        "",
+        "0",
+        "0",
+        "",
+        "",
+        "",
+        directory + "\x07",
+        "",
+        "",
+        path + "\x07",
+        mode + ("\x07" if mode else ""),
+    ]
+    row = "\x1f".join(fields) + "\x1e"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=row, stderr="")
+
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    worker = backend.PackageQueryWorker()
+    packages = worker._query_cli_subprocess(
+        backend.AppStreamCatalog(load_catalog=False),
+        backend.FedoraCompsCatalog(load_comps=False),
+    )
+    assert packages[0].primary_category == expected
+    assert "%{FILEMODES}" in calls[0][3]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/usr/bin/README",
+        "/usr/lib/systemd/system/x.service",
+        "/usr/lib/systemd/system/x.target",
+        "/usr/lib/systemd/system/x.service.d/override.conf",
+    ],
+)
+def test_remote_daemon_filelists_are_only_hints(monkeypatch, path):
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(
+        backend.AppStreamCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_catalog=False)),
+    )
+    monkeypatch.setattr(
+        backend.FedoraCompsCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_comps=False)),
+    )
+
+    class Daemon:
+        def list_packages_fd(self, **kwargs):
+            return (
+                {
+                    "name": "opaque-example",
+                    "version": "1",
+                    "release": "1",
+                    "arch": "noarch",
+                    "repo_id": "example",
+                    "files": [path],
+                },
+            )
+
+        def close(self):
+            pass
+
+    worker = backend.RemotePackageSearchWorker("opaque-example", client_factory=Daemon)
+    completed = []
+    worker.signals.remote_search_finished.connect(
+        lambda query, packages: completed.extend(packages)
+    )
+    worker.run()
+    assert len(completed) == 1
+    assert completed[0].primary_category == "unclassified"
+    assert "hint" in " ".join(completed[0].classification_rationale).lower()

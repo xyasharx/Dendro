@@ -49,6 +49,7 @@ class PackageClassificationRecord:
     directories: tuple[str, ...] = ()
     basenames: tuple[str, ...] = ()
     file_paths: tuple[str, ...] = ()
+    file_modes: tuple[int | None, ...] = ()
     provides: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     architecture: str = ""
@@ -75,6 +76,16 @@ class PackageClassificationRecord:
                 field_name,
                 _normalise_optional_text(getattr(self, field_name), field_name),
             )
+        if self.file_modes and (
+            not isinstance(self.file_paths, (list, tuple))
+            or any(
+                not isinstance(path, str) or not path.strip()
+                for path in self.file_paths
+            )
+        ):
+            raise ClassificationAuditInputError(
+                "file_paths must not contain empty entries when file_modes are supplied"
+            )
         for field_name in (
             "directories",
             "basenames",
@@ -87,6 +98,19 @@ class PackageClassificationRecord:
                 field_name,
                 _normalise_text_sequence(getattr(self, field_name), field_name),
             )
+        if not isinstance(self.file_modes, (list, tuple)) or any(
+            mode is not None
+            and (
+                isinstance(mode, bool)
+                or not isinstance(mode, int)
+                or not 0 <= mode <= 0xFFFF
+            )
+            for mode in self.file_modes
+        ):
+            raise ClassificationAuditInputError(
+                "file_modes must be an array of RPM modes or null"
+            )
+        object.__setattr__(self, "file_modes", tuple(self.file_modes))
         try:
             scope = TaxonomyInputScope(self.input_scope)
         except (TypeError, ValueError) as exc:
@@ -108,6 +132,7 @@ class PackageClassificationRecord:
             "directories",
             "basenames",
             "file_paths",
+            "file_modes",
             "provides",
             "requires",
             "architecture",
@@ -131,6 +156,7 @@ class PackageClassificationRecord:
             directories=raw.get("directories", ()),
             basenames=raw.get("basenames", ()),
             file_paths=raw.get("file_paths", ()),
+            file_modes=raw.get("file_modes", ()),
             provides=raw.get("provides", ()),
             requires=raw.get("requires", ()),
             architecture=raw.get("architecture", ""),
@@ -160,6 +186,8 @@ class PackageClassificationRecord:
         }
         if self.file_paths:
             mapping["file_paths"] = list(self.file_paths)
+        if self.file_modes:
+            mapping["file_modes"] = list(self.file_modes)
         return mapping
 
     def classify(
@@ -175,6 +203,7 @@ class PackageClassificationRecord:
                 self.file_paths,
                 self.provides,
                 dirnames=self.directories,
+                file_modes=self.file_modes,
             )
         else:
             anatomy = PackagePhysicalAnatomy.from_manifest_data(

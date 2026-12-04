@@ -1132,7 +1132,9 @@ def test_production_taxonomy_uses_verified_comps_domains_without_false_core_or_s
     # Stronger physical RPM manifest still overrides Comps fallback.
     dracut_with_bin = ProductionTaxonomyEngine.classify(
         "dracut-config-rescue",
-        anatomy=PackagePhysicalAnatomy.from_manifest_data(["/usr/bin"], []),
+        anatomy=PackagePhysicalAnatomy.from_file_paths(
+            ["/usr/bin/dracut"], [], file_modes=[0o100755]
+        ),
         appstream=appstream,
         comps=comps,
     )
@@ -1867,7 +1869,7 @@ def test_package_physical_anatomy_fast_path_normalization_variants() -> None:
             "libtool.so.1()(64bit)",
         ],
     )
-    assert anatomy.has_user_bin is True
+    assert anatomy.has_user_bin is False  # A path without a mode is only a hint.
     assert anatomy.has_desktop_file is True
     assert anatomy.provided_desktop_ids == {"org.example.Tool.desktop"}
     assert anatomy.provided_metainfo_files == {"org.example.tool.metainfo.xml"}

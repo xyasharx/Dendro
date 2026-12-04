@@ -361,7 +361,19 @@ packages can be classified from different amounts of evidence. The DNF5 search
 adapter frames newline-valued `Provides:` records safely; the legacy DNF4 adapter
 stays scalar-only until an equally safe contract exists. A package seen through
 different scopes can therefore land in a different category, and Dendro says so
-rather than pretending the answer is uniform. When a desktop application has no
+rather than pretending the answer is uniform. Command-directory paths alone are
+hints: an executable classification requires RPM file-mode metadata identifying a
+regular file with an execute bit. Likewise, only a direct regular `.service` unit
+file provides service-unit evidence; other unit types, drop-ins, symlinks and
+directories do not. These modes describe package metadata, not current host file
+contents or whether a service is running. Remote file lists generally lack modes,
+so they cannot establish these facts. Saved taxonomy-audit JSONL may include
+aligned integer `file_modes` alongside `file_paths`; older records without modes
+remain valid but provide only path hints. A local RPM or remote candidate's
+desktop ID is not verified against a launcher installed on the host; visibility
+may be unknown. AppStream catalog joins are not yet verified against a specific
+repository and package version, and classification provenance notes this
+limitation. When a desktop application has no
 XDG categories, recognized MIME handlers can suggest a functional subcategory.
 If those handlers point to multiple domains, Dendro keeps the application under
 **All Desktop Applications** without choosing a specific subcategory; the
@@ -378,6 +390,11 @@ restrictions and source information when supplied. XML architecture-restricted
 memberships cannot alone establish a domain without a known target base
 architecture; daemon group repository IDs are group-level provenance, not a
 per-package repository attribution.
+
+DNF reporting a package as unneeded does not prove that it is safe to remove: it
+may still be useful to a workflow or configuration outside RPM dependencies.
+Dendro labels such packages for review and retains the protected-package checks
+and DNF-resolved transaction plan.
 
 ### How the interface stays responsive
 

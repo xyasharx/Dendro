@@ -313,7 +313,9 @@ def test_deterministic_7zip_is_cli_tool_not_service():
     is cleanly categorized as a CLI Utility, and NOT misclassified as a systemd service.
     """
     raw_dirs = ["/usr/bin", "/usr/libexec/7zip", "/usr/share/doc/7zip"]
-    anatomy = PackagePhysicalAnatomy.from_manifest_data(raw_dirs, [])
+    anatomy = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/7z"], [], dirnames=raw_dirs, file_modes=[0o100755]
+    )
     assert anatomy.has_binaries is True
     assert anatomy.has_libexec is True
 
@@ -1137,6 +1139,7 @@ def test_standards_contract_ibus_daemon():
         has_binaries=True,
         has_libexec=True,
         has_systemd_user=True,
+        verified_service_unit_paths={"/usr/lib/systemd/user/ibus.service"},
     )
     provides = ["ibus", "application(org.freedesktop.IBus.Setup.desktop)"]
 
@@ -1341,11 +1344,11 @@ def test_removal_safety_assessment():
     assert assessment_kate.level == RemovalRiskLevel.LOW
     assert "LOW" in assessment_kate.title
 
-    # 5. Unneeded Leaf Orphan -> SAFE
+    # 5. DNF reports an unneeded leaf, but removal still requires review.
     orphan_pkg = PackageInfo(name="orphan-lib", is_orphan=True)
     assert (
         ProductionTaxonomyEngine.assess_removal_safety(orphan_pkg).level
-        == RemovalRiskLevel.SAFE
+        == RemovalRiskLevel.REVIEW
     )
 
 
@@ -1663,8 +1666,10 @@ def test_hardware_security_and_desktop_science_classification_guards() -> None:
     assert (
         ProductionTaxonomyEngine.classify(
             "auditwheel",
-            anatomy=PackagePhysicalAnatomy.from_manifest_data(
-                ["/usr/bin"], ["python3.13dist(auditwheel)"]
+            anatomy=PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/bin/auditwheel"],
+                ["python3.13dist(auditwheel)"],
+                file_modes=[0o100755],
             ),
             appstream=empty_appstream,
             comps=empty_comps,
