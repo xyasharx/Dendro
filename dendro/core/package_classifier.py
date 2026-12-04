@@ -376,10 +376,8 @@ class ProductionTaxonomyEngine:
             if hasattr(appstream, "compulsory_desktops_for_package")
             else ()
         )
-        has_manifest_desktop = (
-            anatomy.has_desktop_file
-            or bool(anatomy.provided_desktop_ids)
-            or anatomy.provides_mimehandler
+        has_manifest_desktop = anatomy.has_desktop_file or bool(
+            anatomy.provided_desktop_ids
         )
         desktop = cls._collect_desktop_evidence(
             name,
@@ -1789,6 +1787,16 @@ class ProductionTaxonomyEngine:
 
     @classmethod
     def _unclassified_rationale(cls, context: _ClassificationContext) -> str:
+        get_conflicts = getattr(
+            context.comps, "get_conflicting_domains_for_package", None
+        )
+        if callable(get_conflicts):
+            conflicts = get_conflicts(context.name)
+            if conflicts:
+                return (
+                    "Comps groups indicate conflicting domains "
+                    f"({', '.join(conflicts)}) without establishing a primary role"
+                )
         manifest_ecosystems = tuple(
             match
             for match in cls._ecosystem_matches(context)

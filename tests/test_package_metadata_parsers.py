@@ -1817,7 +1817,7 @@ def test_comps_catalog_cache_roundtrip_and_daemon_attributes(
     cold = FedoraCompsCatalog.get_instance()
     assert cold.get_domain_for_package("htop") == "cli_tools"
     assert cold.get_groups_for_package("htop") == ("system-tools",)
-    cache_path = xdg_cache / "dendro" / "comps-index-v1.json"
+    cache_path = xdg_cache / "dendro" / "comps-index-v2.json"
     assert cache_path.is_file()
 
     # Warm run uses the validated JSON cache without streaming XML again.
@@ -1826,7 +1826,7 @@ def test_comps_catalog_cache_roundtrip_and_daemon_attributes(
     monkeypatch.setattr(
         FedoraCompsCatalog,
         "_index_comps_stream",
-        lambda self, _stream: (_ for _ in ()).throw(
+        lambda self, _stream, **_kwargs: (_ for _ in ()).throw(
             AssertionError("warm comps cache must skip XML parsing")
         ),
     )
@@ -1838,7 +1838,7 @@ def test_comps_catalog_cache_roundtrip_and_daemon_attributes(
     FedoraCompsCatalog.reset_instance()
     assert not cache_path.exists()
 
-    # ensure_daemon_groups requests minimal attributes ("groupid", "packages").
+    # ensure_daemon_groups requests group attributes including repository provenance.
     captured_kwargs: dict[str, object] = {}
 
     class _FakeClient:
@@ -1848,7 +1848,7 @@ def test_comps_catalog_cache_roundtrip_and_daemon_attributes(
 
     daemon_comps = FedoraCompsCatalog(load_comps=False)
     assert daemon_comps.ensure_daemon_groups(client=_FakeClient(), scope="all") is True
-    assert captured_kwargs["attributes"] == ("groupid", "packages")
+    assert captured_kwargs["attributes"] == ("groupid", "packages", "repos")
     assert daemon_comps.get_domain_for_package("inter-fonts") == "fonts"
 
 
