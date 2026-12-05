@@ -241,6 +241,9 @@ That is what makes the sidebar trustworthy rather than decorative.
   6 hours; configurable to `1h`, `6h`, `12h`, `24h`, or startup/manual only)
   with optional tray alerts while inspecting Qt `QNetworkInformation` state to
   pause automatic checks on metered connections.
+- **Optional close to tray** can be enabled in Preferences to keep Dendro
+  running when the main window is closed. Choose **Quit** from the tray menu to
+  exit; the option is off by default.
 - **Reproducible system manifest export (`Ctrl+E`)** exports sanitized
   explicitly installed RPMs, active third-party and COPR repos, Fedora Atomic
   `rpm-ostree` layered/overridden state, and Flatpak apps and remotes to

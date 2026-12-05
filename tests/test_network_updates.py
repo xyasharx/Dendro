@@ -26,6 +26,8 @@ from dendro.core.network_updates import (
     should_show_tray_notification,
 )
 from dendro.core.package_types import AvailableUpdateInfo
+from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE
+from dendro.ui import main_window as main_window_module
 from dendro.ui.main_window import MainWindow
 from dendro.ui.settings_dialog import DendroSettingsDialog
 
@@ -261,6 +263,78 @@ def test_settings_dialog_persists_update_schedule_and_metered_options(
         settings.sync()
 
 
+def test_close_to_tray_preference_defaults_off_persists_and_loads(qtbot, monkeypatch):
+    settings = QSettings("FedoraCommunity", "Dendro")
+    had_preference = settings.contains(CLOSE_TO_TRAY_PREFERENCE)
+    previous_preference = settings.value(CLOSE_TO_TRAY_PREFERENCE)
+    settings.remove(CLOSE_TO_TRAY_PREFERENCE)
+    settings.sync()
+
+    window: MainWindow | None = None
+    try:
+        dialog = DendroSettingsDialog(host_environment=HostEnvironment.traditional())
+        qtbot.addWidget(dialog)
+        assert not dialog.chk_close_to_tray.isChecked()
+
+        changes: list[bool] = []
+        dialog.close_to_tray_toggled.connect(changes.append)
+        dialog.chk_close_to_tray.setChecked(True)
+
+        assert settings.value(CLOSE_TO_TRAY_PREFERENCE, type=bool) is True
+        assert changes == [True]
+
+        monkeypatch.setattr(MainWindow, "_load_packages", lambda _self: None)
+        window = MainWindow(host_environment=HostEnvironment.traditional())
+        qtbot.addWidget(window)
+        assert window._close_to_tray_enabled is True
+
+        # The Settings dialog signal updates the live window immediately too.
+        def turn_off_preference(dialog):
+            assert dialog.chk_close_to_tray.isChecked()
+            dialog.chk_close_to_tray.setChecked(False)
+
+        monkeypatch.setattr(DendroSettingsDialog, "exec", turn_off_preference)
+        window._open_settings_dialog()
+        assert window._close_to_tray_enabled is False
+        assert settings.value(CLOSE_TO_TRAY_PREFERENCE, type=bool) is False
+        assert window.close()
+    finally:
+        if window is not None and not window._is_closing:
+            window._on_close_to_tray_toggled(False)
+            window.close()
+        if had_preference:
+            settings.setValue(CLOSE_TO_TRAY_PREFERENCE, previous_preference)
+        else:
+            settings.remove(CLOSE_TO_TRAY_PREFERENCE)
+        settings.sync()
+
+
+def test_close_to_tray_hides_live_main_window_without_stopping_runtime(
+    qtbot, monkeypatch
+):
+    tray_api = SimpleNamespace(isSystemTrayAvailable=lambda: False)
+    monkeypatch.setattr(main_window_module, "QSystemTrayIcon", tray_api)
+    monkeypatch.setattr(MainWindow, "_load_packages", lambda _self: None)
+
+    window = MainWindow(host_environment=HostEnvironment.traditional())
+    qtbot.addWidget(window)
+    window._close_to_tray_enabled = True
+    window.tray_icon = SimpleNamespace(isVisible=lambda: True)
+    tray_api.isSystemTrayAvailable = lambda: True
+
+    try:
+        window.show()
+        assert window.isVisible()
+        assert not window.close()
+        assert not window.isVisible()
+        assert not window._is_closing
+        assert window._background_update_timer.isActive()
+    finally:
+        if not window._is_closing:
+            window._on_close_to_tray_toggled(False)
+            window.close()
+
+
 def test_main_window_scheduled_check_defers_while_metered_and_resumes_when_unmetered(
     qtbot, monkeypatch, tmp_path
 ) -> None:
@@ -332,4 +406,5 @@ def test_main_window_scheduled_check_defers_while_metered_and_resumes_when_unmet
     window._on_update_schedule_changed(12)
     assert window._background_update_timer.isActive()
     assert window._background_update_timer.interval() == 12 * 3_600_000
-    window.close()
+    assert window._close_to_tray_enabled is False
+    assert window.close()
