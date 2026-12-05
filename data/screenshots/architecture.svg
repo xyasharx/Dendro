@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1554" width="100%" height="100%" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1554" width="100%" height="100%" role="img" aria-labelledby="title" aria-describedby="description">
   <title id="title">Dendro evidence-driven RPM and Flatpak architecture</title>
-  <desc id="description">An architecture diagram showing Dendro's PyQt6 presentation layer, RPM/AppStream/Comps/DNF5/OSTree metadata sources, declarative ecosystem registry, classification engine, asynchronous workers and lifecycle automation services, separate Flatpak scope with runtime cleanup, remotes and per-user permissions, host-environment capability guardrails including composefs bootc, and Fedora host boundaries.</desc>
+  <desc id="description">Dendro's PyQt6 interface uses RPM, AppStream, Comps and DNF5 evidence for conservative classification, searchable desktop facets and removal review. Separate tools audit coverage and evaluate supplied labels. Bounded daemon sessions, asynchronous workers, Flatpak services and host capability guardrails connect to Fedora system boundaries.</desc>
 
   <defs>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -68,7 +68,7 @@
     <g transform="translate(295, 29)">
       <rect width="272" height="75" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">Header, Search &amp; Comps Groups</text>
-      <text x="10" y="35" class="card-copy">Wrapping bar, scope chip, F1 filter help,</text>
+      <text x="10" y="35" class="card-copy">Searchable XDG facets, scope chip, F1 help,</text>
       <text x="10" y="49" class="card-copy">segmented pills &amp; Fedora Comps groups</text>
       <text x="10" y="65" class="code">header.py · sidebar · groups_dialog.py</text>
     </g>
@@ -77,7 +77,7 @@
       <rect width="272" height="75" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">Inspector, Diffs &amp; Advisories</text>
       <text x="10" y="35" class="card-copy">Collapsible card, Capabilities, multi-hop</text>
-      <text x="10" y="49" class="card-copy">deps, virtual files, CVEs &amp; undo history</text>
+      <text x="10" y="49" class="card-copy">deps, evidence, CVEs &amp; removal review</text>
       <text x="10" y="65" class="code">inspector_panel · history · advisory</text>
     </g>
 
@@ -102,7 +102,7 @@
     <g transform="translate(14, 29)">
       <rect width="268" height="75" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Installed RPM manifest</text>
-      <text x="10" y="35" class="card-copy">DIRINDEXES / OLDFILENAMES, LONGSIZE,</text>
+      <text x="10" y="35" class="card-copy">RPM files, modes, LONGSIZE &amp; ownership,</text>
       <text x="10" y="49" class="card-copy">Desktop Entry 1.5 and exported sonames</text>
       <text x="10" y="65" class="code-green">installed_manifest</text>
     </g>
@@ -128,7 +128,7 @@
       <text x="10" y="18" class="card-title">Catalogs, OSTree &amp; Net status</text>
       <text x="10" y="35" class="card-copy">AppStream 1.0, DEP-11 YAML, zck/zstd</text>
       <text x="10" y="49" class="card-copy">Comps, OSTree, Bodhi &amp; QNetworkInfo</text>
-      <text x="10" y="65" class="code">catalogs are evidence, not guesses</text>
+      <text x="10" y="65" class="code">catalog origin != verified RPM identity</text>
     </g>
   </g>
 
@@ -144,11 +144,11 @@
     <g transform="translate(14, 30)">
       <rect width="262" height="102" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">PackagePhysicalAnatomy</text>
-      <text x="10" y="35" class="card-copy">Parses AppStream 1.0, DEP-11, zstd Comps,</text>
-      <text x="10" y="49" class="card-copy">RPM dirs, capabilities &amp; payload anatomy</text>
-      <text x="10" y="65" class="code">package_metadata.py</text>
-      <text x="10" y="82" class="code">Provides + FHS + dnf5 reposdir facts</text>
-      <text x="10" y="96" class="code">defusedxml streaming; no guesswork</text>
+      <text x="10" y="35" class="card-copy">Combines RPM file, mode &amp; capability facts</text>
+      <text x="10" y="49" class="card-copy">with scoped desktop &amp; catalog evidence</text>
+      <text x="10" y="65" class="code">package_anatomy.py · package_metadata.py</text>
+      <text x="10" y="82" class="code">AppStream origin and Comps provenance</text>
+      <text x="10" y="96" class="code">Host desktop files: installed manifests only</text>
     </g>
 
     <g transform="translate(290, 30)">
@@ -168,16 +168,16 @@
       <text x="10" y="49" class="card-copy">uses constrained policy only for opaque RPMs</text>
       <text x="10" y="65" class="code">package_classifier.py</text>
       <text x="10" y="82" class="code">manifest evidence wins over package policy</text>
-      <text x="10" y="96" class="code">conflicts remain explicitly unresolved</text>
+      <text x="10" y="96" class="code">ambiguous desktop domains stay at parent</text>
     </g>
 
     <g transform="translate(866, 30)">
       <rect width="260" height="102" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">Shared taxonomy registry</text>
       <text x="10" y="35" class="card-copy">Category labels, sidebars, facet matching,</text>
-      <text x="10" y="49" class="card-copy">filtering and removal-risk guidance</text>
+      <text x="10" y="49" class="card-copy">filtering and removal-review guidance</text>
       <text x="10" y="65" class="code">taxonomy.py · taxonomy_registry.py</text>
-      <text x="10" y="82" class="code">primary role + secondary tags</text>
+      <text x="10" y="82" class="code">primary role + searchable XDG tags</text>
       <text x="10" y="96" class="code">one vocabulary for UI and classifier</text>
     </g>
 
@@ -186,10 +186,17 @@
     <path d="M852 81 L866 81" class="line-blue" marker-end="url(#arrow-blue)"/>
 
     <g transform="translate(14, 146)">
-      <rect width="1112" height="53" rx="4" class="card-amber"/>
-      <text x="12" y="19" class="card-title">Taxonomy coverage audit — separate read-only feedback loop</text>
-      <text x="12" y="36" class="card-copy">Streams installed-RPM or JSONL repository records, reports category coverage and unresolved capability/path/name clusters, and never creates automatic assignments.</text>
-      <text x="1100" y="19" text-anchor="end" class="code-amber">classification_audit.py · dendro-taxonomy-audit.py</text>
+      <rect width="544" height="53" rx="4" class="card-amber"/>
+      <text x="12" y="19" class="card-title">Coverage audit — read-only feedback</text>
+      <text x="12" y="36" class="card-copy">Category coverage and unresolved evidence; not an accuracy score.</text>
+      <text x="532" y="19" text-anchor="end" class="code-amber">classification_audit.py</text>
+    </g>
+
+    <g transform="translate(572, 146)">
+      <rect width="554" height="53" rx="4" class="card-amber"/>
+      <text x="12" y="19" class="card-title">Labelled-corpus evaluator</text>
+      <text x="12" y="36" class="card-copy">Precision / recall / abstention; no reviewed Fedora gold corpus is shipped.</text>
+      <text x="542" y="19" text-anchor="end" class="code-amber">classification_evaluation.py</text>
     </g>
   </g>
 
@@ -214,15 +221,15 @@
     <g transform="translate(238, 29)">
       <rect width="214" height="72" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">PackageFilterProxyModel</text>
-      <text x="10" y="35" class="card-copy">Category, security:, provides:</text>
-      <text x="10" y="49" class="card-copy">&amp; scope-aware tree filtering</text>
+      <text x="10" y="35" class="card-copy">Category, XDG facets, security:</text>
+      <text x="10" y="49" class="card-copy">provides: &amp; scope-aware filtering</text>
       <text x="10" y="64" class="code">package_filter_model.py</text>
     </g>
 
     <g transform="translate(462, 29)">
       <rect width="214" height="72" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">RPM Workers &amp; Cache</text>
-      <text x="10" y="35" class="card-copy">Concurrent load + L1/SQLite</text>
+      <text x="10" y="35" class="card-copy">Batched rpmdb lookups + L1/SQLite</text>
       <text x="10" y="49" class="card-copy">WAL O(1) capability cache</text>
       <text x="10" y="64" class="code">rpm_workers · capabilities_v6.db</text>
     </g>
@@ -231,7 +238,7 @@
       <rect width="214" height="72" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Queries</text>
       <text x="10" y="35" class="card-copy">Rpm.list_fd, History, Offline,</text>
-      <text x="10" y="49" class="card-copy">Advisory, comps &amp; repoquery</text>
+      <text x="10" y="49" class="card-copy">3-session cap, retry &amp; cleanup</text>
       <text x="10" y="64" class="code">dnf_workers · dnf5daemon*.py</text>
     </g>
 
