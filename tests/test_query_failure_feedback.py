@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from PyQt6.QtCore import QPersistentModelIndex
 
 from dendro.core.backend import HistoryEntry, PackageInfo, PackageState
@@ -730,7 +731,18 @@ class _CancellableWorker:
         self.cancelled = True
 
 
-def test_close_cancels_file_owner_and_local_rpm_workers() -> None:
+@pytest.mark.parametrize(
+    ("close_to_tray_enabled", "tray_available"),
+    [(False, True), (True, False)],
+)
+def test_close_cancels_file_owner_and_local_rpm_workers(
+    monkeypatch, close_to_tray_enabled: bool, tray_available: bool
+) -> None:
+    monkeypatch.setattr(
+        main_window_module,
+        "QSystemTrayIcon",
+        SimpleNamespace(isSystemTrayAvailable=lambda: tray_available),
+    )
     file_owner_worker = _CancellableWorker()
     local_rpm_worker = _CancellableWorker()
     accepted: list[bool] = []
@@ -740,6 +752,9 @@ def test_close_cancels_file_owner_and_local_rpm_workers() -> None:
         transaction_controller=SimpleNamespace(is_busy=False, has_ready_plan=False),
         repository_addition_runner=SimpleNamespace(is_running=False),
         repository_deletion_runner=SimpleNamespace(is_running=False),
+        _close_to_tray_enabled=close_to_tray_enabled,
+        _close_after_transaction=False,
+        tray_icon=SimpleNamespace(isVisible=lambda: True, hide=lambda: None),
         settings=SimpleNamespace(setValue=lambda *_args: None),
         saveGeometry=lambda: b"geometry",
         main_splitter=state,
@@ -764,6 +779,29 @@ def test_close_cancels_file_owner_and_local_rpm_workers() -> None:
     assert window._inspector_generation == 1
     assert cleared == [True]
     assert accepted == [True]
+
+
+def test_close_to_tray_hides_without_starting_window_shutdown(monkeypatch) -> None:
+    monkeypatch.setattr(
+        main_window_module,
+        "QSystemTrayIcon",
+        SimpleNamespace(isSystemTrayAvailable=lambda: True),
+    )
+    hidden: list[bool] = []
+    ignored: list[bool] = []
+    window = SimpleNamespace(
+        _close_to_tray_enabled=True,
+        _close_after_transaction=False,
+        tray_icon=SimpleNamespace(isVisible=lambda: True),
+        hide=lambda: hidden.append(True),
+    )
+    event = SimpleNamespace(ignore=lambda: ignored.append(True))
+
+    MainWindow.closeEvent(window, event)
+
+    assert hidden == [True]
+    assert ignored == [True]
+    assert not getattr(window, "_is_closing", False)
 
 
 def test_history_dialog_ignores_stale_refresh_results(qtbot) -> None:

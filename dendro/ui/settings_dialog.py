@@ -47,7 +47,7 @@ from dendro.core.network_updates import (
     normalize_check_interval_hours,
     read_network_check_state,
 )
-from dendro.core.settings import get_app_settings
+from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE, get_app_settings
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
@@ -96,6 +96,10 @@ _PREFERENCES_MESSAGES: tuple[str, ...] = (
     "Scheduled background update checks",
     "Pause automatic update checks on metered networks",
     "Notify in system tray when scheduled updates are available",
+    "System tray behavior",
+    "Keep Dendro running in the system tray when the window is closed",
+    "Closing the main window hides it instead of exiting. Choose Quit from the "
+    "tray menu to exit Dendro.",
     "Dendro inspects desktop network status to defer automatic checks on "
     "metered or tethered links and keeps tray alerts quiet when paused.",
     "System backup and reproducible manifest",
@@ -117,6 +121,7 @@ class DendroSettingsDialog(QDialog):
     update_check_schedule_changed = pyqtSignal(int)
     metered_network_policy_changed = pyqtSignal(bool)
     tray_notifications_toggled = pyqtSignal(bool)
+    close_to_tray_toggled = pyqtSignal(bool)
     export_manifest_requested = pyqtSignal()
 
     def __init__(
@@ -422,6 +427,46 @@ class DendroSettingsDialog(QDialog):
         updates_layout.addWidget(updates_desc)
         prefs_layout.addWidget(updates_group)
 
+        # System Tray Behavior
+        tray_group = QFrame()
+        tray_group.setObjectName("StatsFrame")
+        tray_layout = QVBoxLayout(tray_group)
+        tray_layout.setContentsMargins(12, 12, 12, 12)
+        tray_layout.setSpacing(6)
+
+        self._tray_behavior_title = QLabel()
+        self._translatable_text(
+            self._tray_behavior_title, "setText", "System tray behavior"
+        )
+        self._tray_behavior_title.setObjectName("SectionHeadingLabel")
+
+        self.chk_close_to_tray = QCheckBox()
+        self._translatable_text(
+            self.chk_close_to_tray,
+            "setText",
+            "Keep Dendro running in the system tray when the window is closed",
+        )
+        self.chk_close_to_tray.setObjectName("SettingsCardCheckbox")
+        self.chk_close_to_tray.setChecked(
+            self.settings.value(CLOSE_TO_TRAY_PREFERENCE, False, type=bool)
+        )
+        self.chk_close_to_tray.toggled.connect(self._on_close_to_tray_toggled)
+
+        close_to_tray_desc = QLabel()
+        self._translatable_text(
+            close_to_tray_desc,
+            "setText",
+            "Closing the main window hides it instead of exiting. Choose Quit "
+            "from the tray menu to exit Dendro.",
+        )
+        close_to_tray_desc.setWordWrap(True)
+        close_to_tray_desc.setObjectName("SubtleHelpLabel")
+
+        tray_layout.addWidget(self._tray_behavior_title)
+        tray_layout.addWidget(self.chk_close_to_tray)
+        tray_layout.addWidget(close_to_tray_desc)
+        prefs_layout.addWidget(tray_group)
+
         # System Backup & Reproducible Manifest Export
         manifest_group = QFrame()
         manifest_group.setObjectName("StatsFrame")
@@ -646,7 +691,8 @@ class DendroSettingsDialog(QDialog):
         self.setTabOrder(self.chk_auto_import_keys, self.update_interval_selector)
         self.setTabOrder(self.update_interval_selector, self.chk_skip_metered)
         self.setTabOrder(self.chk_skip_metered, self.chk_tray_notifications)
-        self.setTabOrder(self.chk_tray_notifications, self.btn_export_manifest)
+        self.setTabOrder(self.chk_tray_notifications, self.chk_close_to_tray)
+        self.setTabOrder(self.chk_close_to_tray, self.btn_export_manifest)
         self.setTabOrder(self.btn_export_manifest, self._btn_github)
         self.setTabOrder(self._btn_github, self._btn_issues)
         self.setTabOrder(self._btn_issues, self._btn_close)
@@ -856,6 +902,11 @@ class DendroSettingsDialog(QDialog):
         enabled = bool(checked)
         self.settings.setValue(BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, enabled)
         self.tray_notifications_toggled.emit(enabled)
+
+    def _on_close_to_tray_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        self.settings.setValue(CLOSE_TO_TRAY_PREFERENCE, enabled)
+        self.close_to_tray_toggled.emit(enabled)
 
     def _on_export_manifest_clicked(self) -> None:
         self.accept()

@@ -9,6 +9,7 @@ from PyQt6.QtCore import QSettings
 
 SETTINGS_ORGANIZATION: Final[str] = "FedoraCommunity"
 SETTINGS_APPLICATION: Final[str] = "Dendro"
+CLOSE_TO_TRAY_PREFERENCE: Final[str] = "close_to_tray"
 
 
 def get_app_settings(settings_factory: Any = QSettings) -> QSettings:
@@ -17,6 +18,7 @@ def get_app_settings(settings_factory: Any = QSettings) -> QSettings:
 
 
 __all__ = (
+    "CLOSE_TO_TRAY_PREFERENCE",
     "SETTINGS_APPLICATION",
     "SETTINGS_ORGANIZATION",
     "get_app_settings",

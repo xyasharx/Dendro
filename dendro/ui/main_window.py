@@ -118,6 +118,7 @@ from dendro.core.restart_awareness import (
     RestartImpactWorker,
 )
 from dendro.core.rpmostree_status import RpmOstreeHostStatus, RpmOstreeStatusWorker
+from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE
 from dendro.core.system_reboot import RebootCapability
 from dendro.core.transaction_controller import DnfTransactionController
 from dendro.core.worker_lifecycle import (
@@ -188,6 +189,9 @@ class MainWindow(
         from dendro.core.settings import get_app_settings
 
         self.settings = get_app_settings()
+        self._close_to_tray_enabled: bool = self.settings.value(
+            CLOSE_TO_TRAY_PREFERENCE, False, type=bool
+        )
         self.init_theme_state(self.settings)
 
         saved_geom = self.settings.value("geometry")
@@ -800,6 +804,10 @@ class MainWindow(
     def _on_inspector_metadata_expanded_changed(self, expanded: bool) -> None:
         self.settings.setValue("inspector/metadata_expanded", bool(expanded))
 
+    def _on_close_to_tray_toggled(self, enabled: bool) -> None:
+        """Apply the close-to-tray preference to future window-close events."""
+        self._close_to_tray_enabled = bool(enabled)
+
     # -------------------------------------------------------------------------
     # System Tray Integration & Locale / Drop Handlers
     # -------------------------------------------------------------------------
@@ -1120,6 +1128,24 @@ class MainWindow(
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         if a0 is None:
             return
+
+        # Intercept only window-close requests. The tray menu's Quit action
+        # calls QApplication.quit() directly, so it still exits the app.
+        if getattr(self, "_close_to_tray_enabled", False) and not getattr(
+            self, "_close_after_transaction", False
+        ):
+            tray_icon = getattr(self, "tray_icon", None)
+            if tray_icon is not None and is_qobject_alive(tray_icon):
+                tray_is_visible = getattr(tray_icon, "isVisible", None)
+                if (
+                    callable(tray_is_visible)
+                    and tray_is_visible()
+                    and QSystemTrayIcon.isSystemTrayAvailable()
+                ):
+                    a0.ignore()
+                    self.hide()
+                    return
+
         if (
             self.transaction_controller.is_busy
             or self.transaction_controller.has_ready_plan
