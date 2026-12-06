@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
 from dendro.core.package_types import PackageInfo, PackageState
-from dendro.ui.header import HeaderBar, SearchFilterHelpDialog
+from dendro.ui.header import (
+    FILTER_AUTOCOMPLETE_ITEMS,
+    HeaderBar,
+    SearchFilterHelpDialog,
+)
 from dendro.ui.inspector_panel import PackageInspectorPanel
 
 
@@ -76,7 +80,9 @@ def test_header_bar_accepts_dep_weak_and_group_status_filters(qtbot) -> None:
     header = HeaderBar()
     qtbot.addWidget(header)
 
-    for token in ("status:dep", "status:weak", "status:group"):
-        assert token in SearchFilterHelpDialog.QUICK_FILTER_CHIPS
+    assert "status:dep" in SearchFilterHelpDialog.QUICK_FILTER_CHIPS
+    assert "status:weak" in SearchFilterHelpDialog.QUICK_FILTER_CHIPS
+    for token in ("status:dep", "status:dependency", "status:weak", "status:group"):
+        assert token in FILTER_AUTOCOMPLETE_ITEMS
         header.search_input.setText(token)
         assert header.search_input.property("filterState") == "valid"
