@@ -3670,3 +3670,23 @@ def test_open_session_retries_on_daemon_session_limit() -> None:
     with pytest.raises(Dnf5DaemonCallError, match="maximal number"):
         exhausted_client.list_repositories()
     assert semaphore._value == 1  # type: ignore[attr-defined]
+
+
+def test_comps_catalog_closes_owned_daemon_client_when_list_groups_missing(
+    monkeypatch,
+) -> None:
+    import dendro.core.dnf5daemon as dnf5daemon_mod
+    from dendro.core.comps_catalog import FedoraCompsCatalog
+
+    closed = False
+
+    class _NoListGroupsClient:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(dnf5daemon_mod, "Dnf5DaemonClient", _NoListGroupsClient)
+
+    catalog = FedoraCompsCatalog(load_comps=False)
+    assert catalog.ensure_daemon_groups() is False
+    assert closed is True

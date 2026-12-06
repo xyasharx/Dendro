@@ -935,6 +935,9 @@ class SystemManifestWorker(ShutdownSafeRunnable):
                 self.signals.loaded.emit(manifest)
 
 
+_SAFE_MANIFEST_HOST_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+
+
 def default_manifest_filename(export_format: str) -> str:
     """Return a clean timestamped default filename for Save As dialogs."""
     fmt = export_format.strip().casefold()
@@ -943,5 +946,5 @@ def default_manifest_filename(export_format: str) -> str:
     )
     stamp = datetime.now(UTC).strftime("%Y-%m-%d")
     host = os.uname().nodename.strip() or "fedora"
-    safe_host = re.sub(r"[^A-Za-z0-9._-]+", "-", host).strip("-") or "fedora"
+    safe_host = _SAFE_MANIFEST_HOST_RE.sub("-", host).strip("-") or "fedora"
     return f"dendro-manifest-{safe_host}-{stamp}.{extension}"

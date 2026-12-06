@@ -36,6 +36,8 @@ from dendro.core.process_utils import is_running_in_flatpak
 
 LOGGER = logging.getLogger(__name__)
 
+_CACHE_DIR_HASH_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"-[0-9a-fA-F]{8,}$")
+
 _COMPS_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
     EOFError,
@@ -251,14 +253,14 @@ class FedoraCompsCatalog:
     @staticmethod
     def _repoid_for_cache_dir(cache_dir: str) -> str:
         repoid_file = os.path.join(cache_dir, "attrs", "repoid")
-        try:
-            with open(repoid_file, encoding="utf-8", errors="replace") as handle:
-                value = handle.read().strip()
-                if value:
-                    return value
-        except OSError:
-            pass
-        return re.sub(r"-[0-9a-fA-F]{8,}$", "", os.path.basename(cache_dir))
+        with (
+            suppress(OSError),
+            open(repoid_file, encoding="utf-8", errors="replace") as handle,
+        ):
+            value = handle.read().strip()
+            if value:
+                return value
+        return _CACHE_DIR_HASH_SUFFIX_RE.sub("", os.path.basename(cache_dir))
 
     @staticmethod
     def _parse_repomd_group_file(repomd_path: str, cache_dir: str) -> str | None:
@@ -685,11 +687,10 @@ class FedoraCompsCatalog:
                 except (Dnf5DaemonError, OSError, RuntimeError):
                     return False
 
-            list_groups_fn = getattr(active_client, "list_groups", None)
-            if not callable(list_groups_fn):
-                return False
-
             try:
+                list_groups_fn = getattr(active_client, "list_groups", None)
+                if not callable(list_groups_fn):
+                    return False
                 groups = list_groups_fn(
                     scope=scope,
                     with_hidden=True,

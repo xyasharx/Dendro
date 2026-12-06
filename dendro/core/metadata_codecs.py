@@ -29,12 +29,10 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 _pyyaml: Any = None
-try:
+with suppress(ImportError):
     import yaml as _yaml_mod
 
     _pyyaml = _yaml_mod
-except ImportError:
-    pass
 
 _stdlib_zstd: Any = None
 with suppress(ImportError):
@@ -47,14 +45,12 @@ with suppress(ImportError):
     _backports_zstd = importlib.import_module("backports.zstd")
 
 _third_party_zstd: Any = None
-try:
+with suppress(ImportError):
     # Keep Python 3.12/3.13 installations capable when the optional package is
     # available, without making a native extension mandatory for every install.
     import zstandard as _zstd_mod
 
     _third_party_zstd = _zstd_mod
-except ImportError:
-    pass
 
 LOGGER = logging.getLogger(__name__)
 

@@ -8,6 +8,7 @@ new category cannot silently create a classifier/sidebar/filter mismatch.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
@@ -281,26 +282,22 @@ def sidebar_hierarchy_errors(
     the sidebar visually imply a parent/child relationship that does not exist.
     """
     errors: list[str] = []
-    section_ids_list = [section.identifier for section in sections]
+    section_counts = Counter(section.identifier for section in sections)
     duplicate_sections = sorted(
-        {
-            identifier
-            for identifier in section_ids_list
-            if section_ids_list.count(identifier) > 1
-        }
+        identifier for identifier, count in section_counts.items() if count > 1
     )
     if duplicate_sections:
         errors.append("duplicate sidebar section(s): " + ", ".join(duplicate_sections))
 
-    section_orders = [section.order for section in sections]
+    order_counts = Counter(section.order for section in sections)
     duplicate_orders = sorted(
-        {order for order in section_orders if section_orders.count(order) > 1}
+        order for order, count in order_counts.items() if count > 1
     )
     errors.extend(
         f"duplicate sidebar section order {order}" for order in duplicate_orders
     )
 
-    section_ids = set(section_ids_list)
+    section_ids = set(section_counts)
     visible_specs = [spec for spec in specs if spec.sidebar_section]
     errors.extend(
         f"category {spec.identifier!r} references unknown sidebar section "
@@ -308,17 +305,13 @@ def sidebar_hierarchy_errors(
         for spec in visible_specs
         if spec.sidebar_section not in section_ids
     )
-    sidebar_positions = [
+    position_counts = Counter(
         (spec.sidebar_section, spec.sidebar_order)
         for spec in visible_specs
         if spec.sidebar_section in section_ids
-    ]
+    )
     duplicate_positions = sorted(
-        {
-            position
-            for position in sidebar_positions
-            if sidebar_positions.count(position) > 1
-        }
+        position for position, count in position_counts.items() if count > 1
     )
     errors.extend(
         f"duplicate sidebar position {section}:{order}"
@@ -373,9 +366,9 @@ def sidebar_hierarchy_errors(
 def registry_integrity_errors() -> tuple[str, ...]:
     """Return schema defects for a regression test or developer diagnostic."""
     errors: list[str] = []
-    identifiers = tuple(spec.identifier for spec in _CATEGORY_SPECS)
+    identifier_counts = Counter(spec.identifier for spec in _CATEGORY_SPECS)
     duplicate_identifiers = sorted(
-        {identifier for identifier in identifiers if identifiers.count(identifier) > 1}
+        identifier for identifier, count in identifier_counts.items() if count > 1
     )
     if duplicate_identifiers:
         errors.append(

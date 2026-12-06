@@ -373,11 +373,6 @@ class _PlanProgress:
 class _Dnf5DaemonProgressMixin:
     """Transaction progress subscription, cancellation, and key-prompt mixins."""
 
-    def _default_automatic_key_policy(self) -> bool:
-        from dendro.core.dnf5daemon import repository_key_import_is_automatic
-
-        return repository_key_import_is_automatic()
-
     def request_cancellation(
         self: _Dnf5ClientProtocol, plan: TransactionPlan
     ) -> tuple[bool, str]:
