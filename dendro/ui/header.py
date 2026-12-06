@@ -95,6 +95,8 @@ VALID_FILTER_VALUES = {
         "layered",
         "override",
         "base",
+        "locked",
+        "versionlocked",
     },
     "type": {
         "gui",
@@ -201,6 +203,7 @@ FILTER_AUTOCOMPLETE_ITEMS = [
     "status:base",
     "status:orphan",
     "status:queued",
+    "status:locked",
     "status:remote",
     "security:yes",
     "security:no",
@@ -268,7 +271,7 @@ SEARCH_FILTER_ROWS: tuple[tuple[str, str, bool], ...] = (
     ("Filter names and accepted values", "<b>{}</b>", False),
     (
         "status: accepts {update_aliases}; {user_aliases}; {atomic_aliases}; "
-        "orphan, queued (Transaction Queue); installed; {remote_aliases}.",
+        "{locked_aliases}; orphan, queued (Transaction Queue); installed; {remote_aliases}.",
         "<code>status:</code> {}",
         True,
     ),
@@ -338,6 +341,7 @@ SEARCH_FILTER_VALUES: dict[str, str] = {
     "atomic_aliases": (
         "<code>layered</code>/<code>override</code>/<code>base</code> (Fedora Atomic)"
     ),
+    "locked_aliases": "<code>locked</code>/<code>versionlocked</code>",
     "remote_aliases": "<code>available</code>/<code>remote</code>",
     "security_yes": "<code>security:yes</code> / <code>security:no</code>",
     "severities": (

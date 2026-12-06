@@ -21,6 +21,7 @@ from dendro.core.backend import (
     RemotePackageSearchWorker,
     SystemUpdatesCheckWorker,
     UserInstalledQueryWorker,
+    VersionlockQueryWorker,
     parse_remote_search_query,
 )
 from dendro.core.dnf5daemon import OfflineTransactionStatus
@@ -51,6 +52,8 @@ from dendro.core.rpmostree_status import (
 )
 from dendro.core.system_reboot import RebootCapability
 from dendro.core.taxonomy import matching_sidebar_categories, sidebar_category_ids
+from dendro.core.versionlock import VersionlockSnapshot, summarize_package_versionlocks
+from dendro.core.versionlock_runner import is_versionlock_helper_installed
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.main_window_dialogs import _mw_hook
 from dendro.ui.window_presentation import (
@@ -103,7 +106,9 @@ class MainWindowQueriesMixin:
         current_remote_search_worker: RemotePackageSearchWorker | None
         current_file_owner_worker: FileOwnerLookupWorker | None
         current_restart_impact_worker: RestartImpactWorker | None
+        current_versionlock_worker: VersionlockQueryWorker | None
 
+        _versionlock_snapshot: VersionlockSnapshot
         _rpmostree_status: RpmOstreeHostStatus | None
         _offline_status: OfflineTransactionStatus | None
         _reboot_capability: RebootCapability
@@ -123,6 +128,10 @@ class MainWindowQueriesMixin:
         _catalog_loaded: bool
         _catalog_error: str
         _all_packages_cache: list[PackageInfo]
+        _active_versionlock_dialog: Any
+
+        def _refresh_active_inspector_status(self) -> None: ...
+
         _user_installed_cache: set[str]
         _orphan_cache: set[str]
         _pending_updates_map: dict[str, AvailableUpdateInfo]
@@ -358,6 +367,9 @@ class MainWindowQueriesMixin:
     def _start_auxiliary_queries(self) -> None:
         """Dispatch non-blocking host metadata queries suited to the runtime mode."""
         environment = _window_host_environment(self)
+
+        if environment.supports_local_rpm_inspection:
+            self._start_versionlock_query()
 
         if environment.supports_rpmostree_readonly:
             self._start_rpmostree_status_query()
@@ -628,6 +640,12 @@ class MainWindowQueriesMixin:
                     p.is_security_update = up.is_security
                     p.advisory_id = up.advisory_id
                     p.advisory_severity = up.advisory_severity
+        vl_snapshot = getattr(self, "_versionlock_snapshot", None)
+        if isinstance(vl_snapshot, VersionlockSnapshot) and vl_snapshot.rules:
+            for p in packages:
+                locked, summary = summarize_package_versionlocks(vl_snapshot, p.name)
+                p.is_versionlocked = locked
+                p.versionlock_summary = summary
 
         self.tree_model.set_packages(packages)
         self._update_sidebar_counts(packages)
@@ -705,6 +723,83 @@ class MainWindowQueriesMixin:
             return
         self.current_orphan_worker = None
         self._on_query_error(pkg_name, message)
+
+    def _start_versionlock_query(self) -> None:
+        """Read ``/etc/dnf/versionlock.toml`` off the GUI thread."""
+        if getattr(self, "current_versionlock_worker", None) is not None:
+            prev = self.current_versionlock_worker
+            if prev is not None:
+                prev.cancel()
+        worker_cls = _mw_hook("VersionlockQueryWorker", VersionlockQueryWorker)
+        worker = worker_cls()
+        self.current_versionlock_worker = worker
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            getattr(self, "_on_versionlock_loaded", None)
+            or MainWindowQueriesMixin._on_versionlock_loaded.__get__(self, type(self)),
+            worker,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            getattr(self, "_on_versionlock_failed", None)
+            or MainWindowQueriesMixin._on_versionlock_failed.__get__(self, type(self)),
+            worker,
+            worker=worker,
+        )
+        try:
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            if worker is getattr(self, "current_versionlock_worker", None):
+                self.current_versionlock_worker = None
+                LOGGER.info("Could not start versionlock query: %s", error)
+
+    def _on_versionlock_loaded(
+        self, worker: VersionlockQueryWorker, snapshot: Any
+    ) -> None:
+        if worker is not getattr(self, "current_versionlock_worker", None):
+            return
+        self.current_versionlock_worker = None
+        if not isinstance(snapshot, VersionlockSnapshot):
+            return
+        self._versionlock_snapshot = snapshot
+        self.tree_model.update_versionlocks(snapshot)
+        if self._all_packages_cache:
+            for p in self._all_packages_cache:
+                locked, summary = summarize_package_versionlocks(snapshot, p.name)
+                p.is_versionlocked = locked
+                p.versionlock_summary = summary
+            self._update_sidebar_counts(self._all_packages_cache)
+        else:
+            locked_count = sum(
+                1 for r in snapshot.rules if r.is_valid and r.rule_kind != "exclude"
+            )
+            self.sidebar.update_category_counts({"versionlocked": locked_count})
+        self.proxy_model.refresh_filter()
+        _refresh_window_empty_state(self)
+        helper_ok = is_versionlock_helper_installed()
+        self.inspector_panel.set_versionlock_snapshot(
+            snapshot, helper_installed=helper_ok
+        )
+        self._refresh_active_inspector_status()
+        active_vl_dialog = getattr(self, "_active_versionlock_dialog", None)
+        if active_vl_dialog is not None:
+            active_vl_dialog.set_busy(False)
+            active_vl_dialog.set_snapshot(snapshot)
+
+    def _on_versionlock_failed(
+        self, worker: VersionlockQueryWorker, message: str
+    ) -> None:
+        if worker is not getattr(self, "current_versionlock_worker", None):
+            return
+        self.current_versionlock_worker = None
+        LOGGER.info("Versionlock query failed: %s", message)
+        active_vl_dialog = getattr(self, "_active_versionlock_dialog", None)
+        if active_vl_dialog is not None:
+            active_vl_dialog.set_busy(False)
+            active_vl_dialog.set_operation_status(message, tone="error")
 
     def _start_update_check(
         self,

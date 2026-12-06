@@ -42,7 +42,10 @@ from dendro.ui.inspector_renderers import (
     scriptlets_error_html,
     scriptlets_html,
 )
-from dendro.ui.inspector_widgets import _CAPABILITY_SECTIONS
+from dendro.ui.inspector_widgets import (
+    _CAPABILITY_SECTIONS,
+    _WrappingButtonRowLayout,
+)
 from dendro.ui.styles import get_delegate_palette
 
 
@@ -57,6 +60,10 @@ class _InspectorTabsHost(Protocol):
     _current_changelog_entries: list[PackageChangelogEntry]
     _current_scriptlets: Any
     _current_reverse_deps: list[DependencyNode] | None
+    versionlock_add_requested: Any
+    versionlock_exclude_requested: Any
+    versionlock_delete_requested: Any
+    manage_versionlocks_requested: Any
 
     tab_overview: QWidget
     tab_capabilities: QWidget
@@ -71,6 +78,14 @@ class _InspectorTabsHost(Protocol):
     safety_status_badge: QLabel
     rationale_title_label: QLabel
     rationale_label: QLabel
+    versionlock_card: QFrame
+    versionlock_title_label: QLabel
+    versionlock_status_badge: QLabel
+    versionlock_rules_label: QLabel
+    btn_lock_version: QPushButton
+    btn_exclude_version: QPushButton
+    btn_unlock_version: QPushButton
+    btn_manage_versionlocks: QPushButton
     description_card: QFrame
     description_title_label: QLabel
     desc_text: QTextEdit
@@ -96,6 +111,11 @@ class _InspectorTabsHost(Protocol):
     filter_query_requested: Any
     package_navigate_requested: Any
     reverse_deps_requested: Any
+
+    def _on_lock_version_clicked(self) -> None: ...
+    def _on_exclude_version_clicked(self) -> None: ...
+    def _on_unlock_version_clicked(self) -> None: ...
+
     text_copied: Any
 
     def height(self) -> int: ...
@@ -199,6 +219,66 @@ class _InspectorTabsMixin:
 
         layout.addWidget(self.safety_card)
 
+        self.versionlock_card = QFrame()
+        self.versionlock_card.setObjectName("InspectorSectionCard")
+        vl_layout = QVBoxLayout(self.versionlock_card)
+        vl_layout.setContentsMargins(14, 12, 14, 12)
+        vl_layout.setSpacing(6)
+
+        vl_header_row = QHBoxLayout()
+        vl_header_row.setSpacing(8)
+        self.versionlock_title_label = QLabel(tr("DNF5 Versionlock"))
+        self.versionlock_title_label.setProperty("messageId", "DNF5 Versionlock")
+        self.versionlock_title_label.setObjectName("InspectorSectionTitle")
+        self.versionlock_status_badge = QLabel(tr("Unlocked"))
+        self.versionlock_status_badge.setProperty("messageId", "Unlocked")
+        self.versionlock_status_badge.setObjectName("AIRiskBadge")
+        self.versionlock_status_badge.setWordWrap(True)
+        vl_header_row.addWidget(self.versionlock_title_label, stretch=1)
+        vl_header_row.addWidget(self.versionlock_status_badge)
+        vl_layout.addLayout(vl_header_row)
+
+        self.versionlock_rules_label = QLabel(
+            tr("No active versionlock rules match this package.")
+        )
+        self.versionlock_rules_label.setProperty(
+            "messageId", "No active versionlock rules match this package."
+        )
+        self.versionlock_rules_label.setObjectName("AIRationaleLabel")
+        self.versionlock_rules_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.versionlock_rules_label.setWordWrap(True)
+        vl_layout.addWidget(self.versionlock_rules_label)
+
+        vl_actions = _WrappingButtonRowLayout(h_spacing=6, v_spacing=6)
+        self.btn_lock_version = QPushButton(tr("Lock Version"))
+        self.btn_lock_version.setObjectName("HeaderToolBtn")
+        self.btn_lock_version.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lock_version.clicked.connect(self._on_lock_version_clicked)
+
+        self.btn_exclude_version = QPushButton(tr("Exclude Version"))
+        self.btn_exclude_version.setObjectName("HeaderToolBtn")
+        self.btn_exclude_version.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_exclude_version.clicked.connect(self._on_exclude_version_clicked)
+
+        self.btn_unlock_version = QPushButton(tr("Remove Lock"))
+        self.btn_unlock_version.setObjectName("HeaderDangerBtn")
+        self.btn_unlock_version.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_unlock_version.clicked.connect(self._on_unlock_version_clicked)
+
+        self.btn_manage_versionlocks = QPushButton(tr("Manage Locks…"))
+        self.btn_manage_versionlocks.setObjectName("HeaderToolBtn")
+        self.btn_manage_versionlocks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_manage_versionlocks.clicked.connect(
+            self.manage_versionlocks_requested.emit
+        )
+
+        vl_actions.addWidget(self.btn_lock_version)
+        vl_actions.addWidget(self.btn_exclude_version)
+        vl_actions.addWidget(self.btn_unlock_version)
+        vl_actions.addWidget(self.btn_manage_versionlocks)
+        vl_layout.addLayout(vl_actions)
+        layout.addWidget(self.versionlock_card)
+
         self.description_card = QFrame()
         self.description_card.setObjectName("InspectorSectionCard")
         description_layout = QVBoxLayout(self.description_card)
@@ -237,6 +317,18 @@ class _InspectorTabsMixin:
         self.packager_label.setWordWrap(True)
         layout.addWidget(self.packager_label)
         layout.addStretch(1)
+
+    def _on_lock_version_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.versionlock_add_requested.emit(self._current_package)
+
+    def _on_exclude_version_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.versionlock_exclude_requested.emit(self._current_package)
+
+    def _on_unlock_version_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.versionlock_delete_requested.emit(self._current_package)
 
     def _sync_description_height(self: _InspectorTabsHost, *_args: object) -> None:
         document = self.desc_text.document()

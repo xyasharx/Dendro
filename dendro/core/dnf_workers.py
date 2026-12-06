@@ -66,6 +66,11 @@ from dendro.core.system_reboot import (
     SystemRebootError,
 )
 from dendro.core.taxonomy import TaxonomyInputScope
+from dendro.core.versionlock import (
+    DEFAULT_VERSIONLOCK_PATH,
+    VersionlockSnapshot,
+    load_versionlock_snapshot,
+)
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 LOGGER = logging.getLogger(__name__)
@@ -1924,6 +1929,59 @@ class InstalledKernelsQueryWorker(ShutdownSafeRunnable):
             self.signals.loaded.emit(inventory)
 
 
+class VersionlockSignals(QObject):
+    """Signals emitted by :class:`VersionlockQueryWorker`."""
+
+    loaded = pyqtSignal(object)
+    error_occurred = pyqtSignal(str)
+
+
+class VersionlockQueryWorker(ShutdownSafeRunnable):
+    """Read-only background worker reading ``/etc/dnf/versionlock.toml``."""
+
+    def __init__(self, *, path: str = DEFAULT_VERSIONLOCK_PATH) -> None:
+        super().__init__()
+        self.signals = VersionlockSignals()
+        self.path = path
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+        in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
+        if in_flatpak():
+            if not self._is_cancelled.is_set():
+                self.signals.loaded.emit(
+                    VersionlockSnapshot(
+                        path=self.path,
+                        exists=False,
+                        unreadable=True,
+                        unreadable_reason=flatpak_read_only_unavailable(
+                            "DNF5 versionlock reading"
+                        ),
+                    )
+                )
+            return
+
+        try:
+            snapshot = load_versionlock_snapshot(self.path)
+        except Exception as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    tr("Could not read versionlock configuration: {detail}").format(
+                        detail=str(exc)
+                    )
+                )
+            return
+
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(snapshot)
+
+
 __all__ = (
     "_DEFAULT_GET_DNF_BINARY_PATH",
     "CompsGroupPackageMetadataSignals",
@@ -1948,6 +2006,8 @@ __all__ = (
     "SystemRebootWorker",
     "SystemUpdatesCheckWorker",
     "UserInstalledQueryWorker",
+    "VersionlockQueryWorker",
+    "VersionlockSignals",
     "get_dnf_binary_path",
     "get_host_environment",
 )

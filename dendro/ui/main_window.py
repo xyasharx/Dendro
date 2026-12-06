@@ -57,6 +57,7 @@ from dendro.core.backend import (
     AvailableUpdateInfo,
     CompsGroupPackageMetadataWorker,
     CompsGroupsQueryWorker,
+    ConfigDriftScanWorker,
     DependencyTreeWorker,
     DnfHistoryInfoWorker,
     DnfHistoryWorker,
@@ -83,6 +84,7 @@ from dendro.core.backend import (
     SystemRebootWorker,
     SystemUpdatesCheckWorker,
     UserInstalledQueryWorker,
+    VersionlockQueryWorker,
     detect_current_fedora_release,
     get_system_protected_packages,
     is_running_in_flatpak,
@@ -122,12 +124,15 @@ from dendro.core.rpmostree_status import RpmOstreeHostStatus, RpmOstreeStatusWor
 from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE
 from dendro.core.system_reboot import RebootCapability
 from dendro.core.transaction_controller import DnfTransactionController
+from dendro.core.versionlock import VersionlockSnapshot
+from dendro.core.versionlock_runner import VersionlockRunner
 from dendro.core.worker_lifecycle import (
     WeakBoundSlot,
     WorkerScope,
     is_qobject_alive,
 )
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
+from dendro.ui.config_drift_dialog import ConfigDriftDialog
 from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
 from dendro.ui.downgrade_dialog import DowngradePackageDialog, InstallVersionDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
@@ -153,6 +158,7 @@ from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
 from dendro.ui.theme_coordinator import ThemeCoordinator
 from dendro.ui.transaction_drawer import TransactionDrawer
 from dendro.ui.transaction_plan_dialog import TransactionPlanReviewDialog
+from dendro.ui.versionlock_dialog import VersionlockDialog
 from dendro.ui.window_placement import (
     fit_size_to_available_geometry,
     fit_to_available_geometry,
@@ -243,6 +249,11 @@ class MainWindow(
         self._repository_refresh_after_current_worker = False
         self.current_kernels_worker: InstalledKernelsQueryWorker | None = None
         self._active_kernel_dialog: KernelCleanupDialog | None = None
+        self.current_versionlock_worker: VersionlockQueryWorker | None = None
+        self._versionlock_snapshot: VersionlockSnapshot = VersionlockSnapshot()
+        self._active_versionlock_dialog: VersionlockDialog | None = None
+        self.current_config_drift_worker: ConfigDriftScanWorker | None = None
+        self._active_config_drift_dialog: ConfigDriftDialog | None = None
         self._busy_operations: set[str] = set()
         self._owns_wait_cursor = False
         self._tray_action_open: QAction | None = None
@@ -489,6 +500,12 @@ class MainWindow(
         self.repository_addition_runner.finished.connect(
             self._on_repository_addition_finished
         )
+        self.versionlock_runner = VersionlockRunner(
+            environment_detector=_detect_host_env,
+            host_operation_gate=self.host_operation_gate,
+            parent=self,
+        )
+        self.versionlock_runner.finished.connect(self._on_versionlock_runner_finished)
 
         self.batch_bar = QFrame()
         self.batch_bar.setObjectName("BatchSelectionBar")
@@ -680,6 +697,8 @@ class MainWindow(
         self._bind_shortcut("Ctrl+Shift+U", self._open_system_release_upgrade_dialog)
         self._bind_shortcut("Ctrl+O", self._open_local_rpm_dialog)
         self._bind_shortcut("Ctrl+E", self._open_manifest_export_dialog)
+        self._bind_shortcut("Ctrl+Shift+L", self._open_versionlock_dialog)
+        self._bind_shortcut("Ctrl+Shift+D", self._open_config_drift_dialog)
         self._bind_shortcut("Ctrl+I", self._toggle_inspector_panel)
         space_shortcut = QShortcut(QKeySequence("Space"), self.tree_view)
         space_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -780,6 +799,21 @@ class MainWindow(
         )
         self.inspector_panel.reverse_deps_requested.connect(
             self._on_fetch_reverse_deps_requested
+        )
+        self.inspector_panel.versionlock_add_requested.connect(
+            self._on_versionlock_add_package
+        )
+        self.inspector_panel.versionlock_exclude_requested.connect(
+            self._on_versionlock_exclude_package
+        )
+        self.inspector_panel.versionlock_delete_requested.connect(
+            self._on_versionlock_delete_package
+        )
+        self.inspector_panel.manage_versionlocks_requested.connect(
+            self._open_versionlock_dialog
+        )
+        self.inspector_panel.config_drift_requested.connect(
+            self._open_config_drift_dialog
         )
         self.inspector_panel.text_copied.connect(self._show_clipboard_status)
         self.inspector_panel.metadata_expanded_changed.connect(
@@ -984,6 +1018,7 @@ class MainWindow(
             and not self.transaction_controller.has_ready_plan
             and not self.repository_addition_runner.is_running
             and not self.repository_deletion_runner.is_running
+            and not self.versionlock_runner.is_running
         ):
             self._close_after_transaction = False
             timer = getattr(self, "_close_defer_timer", None)
@@ -1073,6 +1108,12 @@ class MainWindow(
             self._tray_action_manifest.setText(tr("Export System Manifest…"))
         if self._tray_action_quit is not None:
             self._tray_action_quit.setText(tr("Quit"))
+        if (active_vl := getattr(self, "_active_versionlock_dialog", None)) is not None:
+            active_vl.retranslate()
+        if (
+            active_cd := getattr(self, "_active_config_drift_dialog", None)
+        ) is not None:
+            active_cd.retranslate()
         _refresh_window_empty_state(self)
         self._refresh_active_inspector_status()
         self._sync_batch_selection_bar()
@@ -1159,6 +1200,7 @@ class MainWindow(
             or self.transaction_controller.has_ready_plan
             or self.repository_addition_runner.is_running
             or self.repository_deletion_runner.is_running
+            or self.versionlock_runner.is_running
         ):
             if not self._close_after_transaction:
                 reply = QMessageBox.question(
@@ -1222,6 +1264,7 @@ class MainWindow(
             "transaction_controller",
             "repository_addition_runner",
             "repository_deletion_runner",
+            "versionlock_runner",
         ):
             runner = getattr(self, runner_attr, None)
             shutdown_fn = getattr(runner, "shutdown", None)
@@ -1244,6 +1287,8 @@ class MainWindow(
             "current_groups_worker",
             "current_group_metadata_worker",
             "current_restart_impact_worker",
+            "current_versionlock_worker",
+            "current_config_drift_worker",
         ):
             worker = getattr(self, worker_attr, None)
             if worker is not None:

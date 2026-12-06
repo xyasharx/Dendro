@@ -493,9 +493,15 @@ class PackageManifestMixin:
         _current_package: PackageInfo | None
         _current_theme: str
         reinstall_requested: Any
+        config_drift_requested: Any
 
         def _on_verify_clicked(self) -> None: ...
         def _sync_empty_states(self) -> None: ...
+
+    def _on_config_drift_clicked(self) -> None:
+        current_pkg = getattr(self, "_current_package", None)
+        pkg_name = current_pkg.name if current_pkg is not None else ""
+        self.config_drift_requested.emit(pkg_name)
 
     def _init_files_tab(self):
         layout = QVBoxLayout(self.tab_files)
@@ -510,11 +516,20 @@ class PackageManifestMixin:
         self.btn_verify.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_verify.clicked.connect(self._on_verify_clicked)
 
+        self.btn_config_drift = QPushButton(tr("Config Drift…"))
+        self.btn_config_drift.setObjectName("HeaderToolBtn")
+        self.btn_config_drift.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_config_drift.setToolTip(
+            tr("Scan %config files for unmerged .rpmnew and .rpmsave files")
+        )
+        self.btn_config_drift.clicked.connect(self._on_config_drift_clicked)
+
         self.lbl_verify_status = QLabel(tr("Audit: Not run"))
         self.lbl_verify_status.setObjectName("InspectorPackagerLabel")
         self.lbl_verify_status.setWordWrap(True)
 
         verify_bar.addWidget(self.btn_verify)
+        verify_bar.addWidget(self.btn_config_drift)
         verify_bar.addWidget(self.lbl_verify_status, stretch=1)
         layout.addLayout(verify_bar)
 

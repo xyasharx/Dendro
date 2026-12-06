@@ -59,9 +59,10 @@ Dendro is explicitly structured around least privilege. Security reports affecti
 
 ### In-Scope Security Boundaries
 
-1. **Constrained Repository Helper, COPR Shorthand & Polkit Policy**
-   (`tools/dendro-repo-helper.py`, `data/org.dendro.policy`, `dendro/core/repository_addition.py`, `dendro/core/repository_deletion.py`)
-   - Any bypass of the helper's option allowlist, HTTPS source requirement, GPG signature enforcement (`gpgcheck`), or duplicate repository ID checks.
+1. **Constrained Repository & Versionlock Helpers, COPR Shorthand & Polkit Policy**
+   (`tools/dendro-repo-helper.py`, `tools/dendro-versionlock-helper.py`, `data/org.dendro.policy`, `dendro/core/repository_addition.py`, `dendro/core/repository_deletion.py`, `dendro/core/versionlock.py`, `dendro/core/versionlock_runner.py`)
+   - Any bypass of the repo helper's option allowlist, HTTPS source requirement, GPG signature enforcement (`gpgcheck`), or duplicate repository ID checks.
+   - Any bypass of `tools/dendro-versionlock-helper.py` path confinement (/etc/dnf/versionlock.toml), `O_NOFOLLOW` root-ownership checks, immutable-host gating, or DNF5 versionlock TOML schema/condition/comparator validation (`epoch`/`evr`/`arch`).
    - Any bypass in `resolve_copr_shorthand` (`copr:owner/project`, `owner/project`, `@group/project`) allowing non-HTTPS origins, off-host redirects, path traversal (`..`), whitespace, control characters, or arbitrary command/local-path injection.
    - Path traversal, symlink/TOCTOU races, or non-atomic/overwrite bugs affecting `/etc/yum.repos.d/`.
    - Discrepancies between the unprivileged `.repo` content validated in the UI/fetch path and what the root helper actually writes.

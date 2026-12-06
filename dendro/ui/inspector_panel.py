@@ -56,6 +56,7 @@ from dendro.core.taxonomy import (
     pillar_label,
     taxonomy_input_scope_label,
 )
+from dendro.core.versionlock import VersionlockSnapshot
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
@@ -103,6 +104,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     filter_query_requested = pyqtSignal(str)
     reverse_deps_requested = pyqtSignal(str)
     file_inspection_requested = pyqtSignal(str)
+    versionlock_add_requested = pyqtSignal(object)
+    versionlock_exclude_requested = pyqtSignal(object)
+    versionlock_delete_requested = pyqtSignal(object)
+    manage_versionlocks_requested = pyqtSignal()
+    config_drift_requested = pyqtSignal(str)
     file_verification_requested = pyqtSignal(str)
     changelog_requested = pyqtSignal(str)
     scriptlets_requested = pyqtSignal(str)
@@ -137,6 +143,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._last_verification: tuple[list[FileVerificationResult], bool] | None = None
         self._current_reverse_deps: list[DependencyNode] | None = None
         self._host_environment: HostEnvironment = HostEnvironment.traditional()
+        self._versionlock_snapshot: VersionlockSnapshot | None = None
+        self._versionlock_helper_installed: bool = True
 
         self._query_debounce_timer = QTimer(self)
         self._query_debounce_timer.setSingleShot(True)
@@ -178,6 +186,18 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._apply_host_environment_verify_button()
         if self._current_package is not None:
             self._populate_package_overview(self._current_package)
+
+    def set_versionlock_snapshot(
+        self,
+        snapshot: VersionlockSnapshot,
+        *,
+        helper_installed: bool = True,
+    ) -> None:
+        """Update the cached ``/etc/dnf/versionlock.toml`` snapshot and refresh the card."""
+        self._versionlock_snapshot = snapshot
+        self._versionlock_helper_installed = helper_installed
+        if self._current_package is not None:
+            self._render_versionlock_card(self._current_package)
 
     STAT_NAME_TRACKING_PX = 0.3
     _STAT_NAME_GUTTER_PADDING = 4
@@ -722,6 +742,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         for label in (
             self.classification_title_label,
             self.rationale_title_label,
+            self.versionlock_title_label,
             self.description_title_label,
             self.files_empty_label,
             self.reverse_empty_label,
@@ -738,6 +759,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 self.provenance_label,
                 self.safety_status_badge,
                 self.rationale_label,
+                self.versionlock_status_badge,
+                self.versionlock_rules_label,
                 self.packager_label,
             ):
                 message = label.property("messageId")
@@ -781,6 +804,14 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.changelog_browser.setAccessibleName(tr("Package changelog"))
         self.scriptlets_browser.setAccessibleName(tr("RPM maintainer scripts"))
         self.btn_refresh_rev.setText(tr("Re-Scan"))
+        self.btn_lock_version.setText(tr("Lock Version"))
+        self.btn_exclude_version.setText(tr("Exclude Version"))
+        self.btn_unlock_version.setText(tr("Remove Lock"))
+        self.btn_manage_versionlocks.setText(tr("Manage Locks…"))
+        self.btn_config_drift.setText(tr("Config Drift…"))
+        self.btn_config_drift.setToolTip(
+            tr("Scan %config files for unmerged .rpmnew and .rpmsave files")
+        )
         self._apply_host_environment_verify_button()
         self.files_model.set_headers([tr(header) for header in COLUMN_HEADERS])
 
@@ -1158,7 +1189,85 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.versions_btn.setVisible(show_versions_btn)
         self.versions_btn.setEnabled(show_versions_btn)
         self._sync_verify_reinstall_button()
+        self._render_versionlock_card(pkg)
         self._sync_metadata_toggle_ui()
+
+    def _render_versionlock_card(self, pkg: PackageInfo) -> None:
+        pal = get_delegate_palette(self._current_theme)
+        snap = self._versionlock_snapshot
+        matching = snap.matching_rules(pkg.name) if snap is not None else []
+        is_locked = pkg.is_versionlocked or bool(matching)
+
+        if snap is not None and snap.unreadable:
+            self.versionlock_status_badge.setText(tr("[UNREADABLE]"))
+            badge_color = pal["badge_fg_missing"].name()
+            self.versionlock_rules_label.setText(
+                snap.unreadable_reason
+                or tr("Could not read '/etc/dnf/versionlock.toml'.")
+            )
+        elif snap is not None and snap.parse_error:
+            self.versionlock_status_badge.setText(tr("Parse Error"))
+            badge_color = pal["badge_fg_missing"].name()
+            self.versionlock_rules_label.setText(snap.parse_error)
+        elif matching:
+            self.versionlock_status_badge.setText(tr("Versionlocked"))
+            badge_color = pal["badge_fg_queued_in"].name()
+            lines = []
+            for rule in matching:
+                kind_lbl = (
+                    tr("Exclude")
+                    if rule.rule_kind == "exclude"
+                    else (tr("Lock") if rule.rule_kind == "lock" else tr("Rule"))
+                )
+                line = f"• [{kind_lbl}] {rule.name}: {rule.summary_text()}"
+                if rule.comment:
+                    line += f" — {rule.comment}"
+                if not rule.is_valid:
+                    line += f" ({'; '.join(rule.errors)})"
+                lines.append(line)
+            self.versionlock_rules_label.setText("\n".join(lines))
+        elif pkg.is_versionlocked and pkg.versionlock_summary:
+            self.versionlock_status_badge.setText(tr("Versionlocked"))
+            badge_color = pal["badge_fg_queued_in"].name()
+            self.versionlock_rules_label.setText(pkg.versionlock_summary)
+        else:
+            self.versionlock_status_badge.setText(tr("Unlocked"))
+            badge_color = pal["text_dim"].name()
+            self.versionlock_rules_label.setText(
+                tr("No active versionlock rules match this package.")
+            )
+
+        style_text(
+            self.versionlock_status_badge,
+            delta=DETAIL_PT_DELTA,
+            bold=True,
+            color=badge_color,
+            padding="2px 0px",
+        )
+
+        can_mutate = (
+            self._host_environment.supports_versionlock_helper
+            and self._versionlock_helper_installed
+        )
+        has_version = bool(pkg.version.strip())
+        self.btn_lock_version.setEnabled(can_mutate and has_version)
+        self.btn_exclude_version.setEnabled(can_mutate and has_version)
+        self.btn_unlock_version.setEnabled(can_mutate and is_locked)
+        self.btn_unlock_version.setVisible(is_locked)
+        if not self._host_environment.supports_versionlock_helper:
+            _title, tip = self._host_environment.versionlock_helper_unavailable()
+        elif not self._versionlock_helper_installed:
+            tip = tr(
+                "Editing '/etc/dnf/versionlock.toml' requires Dendro's RPM-installed Polkit helper (/usr/libexec/dendro-versionlock-helper)."
+            )
+        else:
+            tip = ""
+        self.btn_lock_version.setToolTip(tip)
+        self.btn_exclude_version.setToolTip(tip)
+        self.btn_unlock_version.setToolTip(tip)
+        self.btn_manage_versionlocks.setEnabled(
+            self._host_environment.supports_local_rpm_inspection
+        )
 
     def _populate_package_overview(self, pkg: PackageInfo) -> None:
         """Render package identity, classification, metadata card, and action state."""

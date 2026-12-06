@@ -526,6 +526,11 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             QColor("#cba6f7"),
             QColor("#573d69"),
         )
+        self.tag_locked_colors = (
+            QColor("#453322"),
+            QColor("#fab387"),
+            QColor("#6e4b2d"),
+        )
         self.tag_cycle_colors = (
             QColor("#453322"),
             QColor("#fab387"),
@@ -614,6 +619,11 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             pal["badge_bg_tag"],
             pal["badge_fg_tag"],
             pal["badge_border_tag"],
+        )
+        self.tag_locked_colors = (
+            pal["badge_bg_queued_in"],
+            pal["badge_fg_queued_in"],
+            pal["badge_border_queued_in"],
         )
         self.tag_cycle_colors = (
             pal["badge_bg_queued_in"],
@@ -929,12 +939,15 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         is_dep = bool(index.data(CustomUserRoles.IsDependencyRole))
         is_rev_dep = bool(index.data(CustomUserRoles.IsReverseDepRole))
         is_orphan = bool(index.data(CustomUserRoles.IsOrphanRole))
+        is_versionlocked = bool(index.data(CustomUserRoles.IsVersionlockedRole))
         is_cycle = bool(index.data(CustomUserRoles.IsCycleRole))
 
         tags: list[tuple[str, tuple[QColor, QColor, QColor]]] = []
         severity_pill = self._security_severity_pill(index)
         if severity_pill is not None:
             tags.append(severity_pill)
+        if is_versionlocked and not is_dep:
+            tags.append((tr("VERSIONLOCKED"), self.tag_locked_colors))
         if is_orphan and not is_dep:
             tags.append((tr("ORPHAN"), self.tag_orphan_colors))
         if is_rev_dep:

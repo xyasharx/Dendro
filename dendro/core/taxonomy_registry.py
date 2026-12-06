@@ -719,6 +719,16 @@ _CATEGORY_SPECS: Final[tuple[CategorySpec, ...]] = (
         section="maintenance",
         order=3,
     ),
+    _category(
+        "versionlocked",
+        "Versionlocked Packages",
+        "Packages pinned or constrained by DNF5 versionlock rules in /etc/dnf/versionlock.toml.",
+        ("changes-prevent", "emblem-readonly", "security-high"),
+        CategoryKind.FACET,
+        pillar=PillarId.MAINTENANCE,
+        section="maintenance",
+        order=4,
+    ),
     # Package sources and full catalog (flat peer views — never nested under queue)
     _category(
         "repository_sources",
