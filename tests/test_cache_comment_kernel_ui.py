@@ -350,9 +350,34 @@ def test_kernel_cleanup_checkbox_visible_on_alternating_dark_and_light_rows(
             f"Unchecked checkbox on odd row in {theme} theme is invisible (delta={best_delta})"
         )
 
-        # Clicking column 0 on Row 1 toggles it to Checked.
+        # Clicking column 0 on Row 1 toggles it to Checked, and clicking again unchecks it.
         qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=rect1.center())
         assert dialog.table.item(1, 0).checkState() == Qt.CheckState.Checked
+        qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=rect1.center())
+        assert dialog.table.item(1, 0).checkState() == Qt.CheckState.Unchecked
+
+        # Clicking "Select Older Kernels" (keep=1) checks Row 2 AND renders the accent fill.
+        dialog.keep_spinbox.setValue(1)
+        dialog.btn_select_older.click()
+        assert dialog.table.item(2, 0).checkState() == Qt.CheckState.Checked
+        for _ in range(4):
+            qapp.processEvents()
+        checked_img = viewport.grab().toImage()
+        rect2 = dialog.table.visualRect(dialog.table.model().index(2, 0))
+        accent = QColor(THEMES_CONFIG[theme]["accent"])
+        accent_pixels = 0
+        for y in range(rect2.top() + 2, rect2.bottom() - 1):
+            for x in range(rect2.left() + 2, rect2.right() - 1):
+                px = checked_img.pixelColor(x, y)
+                if (
+                    abs(px.red() - accent.red()) <= 18
+                    and abs(px.green() - accent.green()) <= 18
+                    and abs(px.blue() - accent.blue()) <= 18
+                ):
+                    accent_pixels += 1
+        assert accent_pixels >= 20, (
+            f"Checked checkbox after Select Older Kernels did not render accent fill in {theme} theme"
+        )
         dialog.close()
 
 
