@@ -50,6 +50,17 @@
   </languages>
   
   <releases>
+    <release version="2.25.0" date="2026-12-06">
+      <description>
+        <p>Power-user DNF5 controls, Flatpak maintenance tools, running-kernel-safe cleanup, and unified HIG design tokens:</p>
+        <ul>
+          <li>Manage DNF5 versionlock rules, inspect read-only .rpmnew and .rpmsave configuration drift diffs, and update package install reasons (user, dependency, or weak).</li>
+          <li>Choose exact package versions and source repositories at install time, attach optional notes to DNF5 transactions, clean DNF caches selectively, and safely remove older unused Linux kernels while protecting the running kernel.</li>
+          <li>Add Flatpak update masks, transaction history, and verification/repair tools, plus an optional close-to-tray preference.</li>
+          <li>Standardize desktop HIG design tokens, dialog sizing, focus outlines, and sidebar taxonomy nesting, and fix temporary comps daemon client cleanup and UTC changelog dates.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.24.0" date="2026-12-04">
       <description>
         <p>Clearer package classification and removal guidance, improved Fedora upgrade information, and more reliable system integration:</p>
