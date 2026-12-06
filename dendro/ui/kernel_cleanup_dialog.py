@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Final, cast
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QMouseEvent, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -16,6 +18,9 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -52,6 +57,124 @@ def _format_install_timestamp(epoch_seconds: int) -> str:
         )
     except (OSError, OverflowError, ValueError):
         return tr("Unknown")
+
+
+class _KernelSelectDelegate(QStyledItemDelegate):
+    """Paint high-contrast centered checkboxes (and a protected dash) in column 0."""
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
+        hint = super().sizeHint(option, index)
+        return QSize(max(36, hint.width()), max(28, hint.height()))
+
+    def paint(
+        self,
+        painter: QPainter | None,
+        option: QStyleOptionViewItem,
+        index,
+    ) -> None:
+        if painter is None:
+            return
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        if style is not None:
+            style.drawControl(
+                QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget
+            )
+
+        settings = get_app_settings()
+        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        check_state = index.data(Qt.ItemDataRole.CheckStateRole)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        try:
+            if check_state is None:
+                painter.setPen(palette["text_dim"])
+                painter.drawText(
+                    opt.rect,
+                    Qt.AlignmentFlag.AlignCenter,
+                    "—",
+                )
+                return
+
+            checked = check_state == Qt.CheckState.Checked
+            enabled = bool(index.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+            hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+            cx = opt.rect.center().x() + 0.5
+            cy = opt.rect.center().y() + 0.5
+            box_rect = QRectF(cx - 8.0, cy - 8.0, 16.0, 16.0)
+
+            if not enabled:
+                fill_color = palette["bg_hover"] if checked else palette["bg_base"]
+                border_color = palette["border_subtle"]
+                border_width = 1.0
+                check_color = palette["text_dim"]
+            elif checked:
+                fill_color = palette["accent"]
+                border_color = palette["accent"]
+                border_width = 1.5
+                check_color = palette["accent_text"]
+            else:
+                fill_color = palette["bg_hover"] if hovered else palette["bg_input"]
+                border_color = (
+                    palette["accent"] if hovered else palette["border_strong"]
+                )
+                border_width = 1.5
+                check_color = palette["accent_text"]
+
+            painter.setBrush(fill_color)
+            painter.setPen(QPen(border_color, border_width))
+            painter.drawRoundedRect(box_rect, 4.0, 4.0)
+
+            if checked:
+                path = QPainterPath()
+                path.moveTo(box_rect.left() + 3.5, box_rect.top() + 8.4)
+                path.lineTo(box_rect.left() + 6.4, box_rect.top() + 11.2)
+                path.lineTo(box_rect.left() + 12.5, box_rect.top() + 4.9)
+                check_pen = QPen(
+                    check_color,
+                    2.1,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(check_pen)
+                painter.drawPath(path)
+        finally:
+            painter.restore()
+
+    def editorEvent(
+        self,
+        event: QEvent | None,
+        model,
+        option: QStyleOptionViewItem,
+        index,
+    ) -> bool:
+        if (
+            event is not None
+            and model is not None
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+            and option.rect.contains(event.position().toPoint())
+            and bool(index.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        ):
+            current = index.data(Qt.ItemDataRole.CheckStateRole)
+            next_state = (
+                Qt.CheckState.Unchecked
+                if current == Qt.CheckState.Checked
+                else Qt.CheckState.Checked
+            )
+            return bool(
+                model.setData(index, next_state, Qt.ItemDataRole.CheckStateRole)
+            )
+        return super().editorEvent(event, model, option, index)
 
 
 class KernelCleanupDialog(QDialog):
@@ -198,6 +321,8 @@ class KernelCleanupDialog(QDialog):
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self._select_delegate = _KernelSelectDelegate(self.table)
+        self.table.setItemDelegateForColumn(0, self._select_delegate)
         self._row_fitter = WholeRowFitter(self.table)
         cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=1)
@@ -229,7 +354,21 @@ class KernelCleanupDialog(QDialog):
     def set_read_only_mode(self, read_only: bool, note: str = "") -> None:
         self._read_only = read_only
         self._read_only_note = note.strip()
+        if self._inventory is not None:
+            checked_ids = {group.release_id for group in self.selected_groups()}
+            self._populate_table(self._inventory)
+            if checked_ids and not read_only:
+                self._populating = True
+                try:
+                    for row, group in enumerate(self._row_groups):
+                        if group.release_id in checked_ids and not group.is_running:
+                            item = self.table.item(row, 0)
+                            if item is not None:
+                                item.setCheckState(Qt.CheckState.Checked)
+                finally:
+                    self._populating = False
         self._sync_warnings()
+        self._update_summary()
         self._update_controls()
 
     def set_loading(self, loading: bool) -> None:
@@ -291,14 +430,15 @@ class KernelCleanupDialog(QDialog):
             for row, group in enumerate(inventory.groups):
                 check_item = QTableWidgetItem()
                 check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if group.is_running or self._read_only:
+                if group.is_running:
                     check_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
-                    check_item.setCheckState(Qt.CheckState.Unchecked)
                     check_item.setToolTip(
                         tr("The running kernel is protected and cannot be removed.")
-                        if group.is_running
-                        else self._read_only_note
                     )
+                elif self._read_only:
+                    check_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                    check_item.setCheckState(Qt.CheckState.Unchecked)
+                    check_item.setToolTip(self._read_only_note)
                 else:
                     check_item.setFlags(
                         Qt.ItemFlag.ItemIsEnabled
@@ -389,7 +529,9 @@ class KernelCleanupDialog(QDialog):
     def _on_clear_selection_clicked(self) -> None:
         self._populating = True
         try:
-            for row in range(len(self._row_groups)):
+            for row, group in enumerate(self._row_groups):
+                if group.is_running:
+                    continue
                 item = self.table.item(row, 0)
                 if item is not None:
                     item.setCheckState(Qt.CheckState.Unchecked)

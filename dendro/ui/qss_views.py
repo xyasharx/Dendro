@@ -1132,35 +1132,69 @@ QTabWidget#FlatpakWorkspaceTabs::pane {{
     margin-top: 4px;
 }}
 
-QTableWidget::indicator {{
+QTableView::indicator,
+QTableWidget::indicator,
+QTreeView::indicator,
+QTreeWidget::indicator {{
     width: 16px;
     height: 16px;
-    border: 1px solid {c["border_strong"]};
+    border: 1.5px solid {c["border_strong"]};
     border-radius: 4px;
     background-color: {c["bg_input"]};
 }}
 
-QTableWidget::indicator:hover {{
+QTableView::indicator:unchecked,
+QTableWidget::indicator:unchecked,
+QTreeView::indicator:unchecked,
+QTreeWidget::indicator:unchecked {{
+    border: 1.5px solid {c["border_strong"]};
+    background-color: {c["bg_input"]};
+}}
+
+QTableView::indicator:hover,
+QTableView::indicator:unchecked:hover,
+QTableWidget::indicator:hover,
+QTableWidget::indicator:unchecked:hover,
+QTreeView::indicator:hover,
+QTreeView::indicator:unchecked:hover,
+QTreeWidget::indicator:hover,
+QTreeWidget::indicator:unchecked:hover {{
     border-color: {c["accent"]};
     background-color: {c["bg_hover"]};
 }}
 
-QTableWidget::indicator:checked {{
+QTableView::indicator:checked,
+QTableWidget::indicator:checked,
+QTreeView::indicator:checked,
+QTreeWidget::indicator:checked {{
     background-color: {c["accent"]};
-    border-color: {c["accent"]};
+    border: 1.5px solid {c["accent"]};
 {t["check_image"]}}}
 
-QTableWidget::indicator:checked:hover {{
+QTableView::indicator:checked:hover,
+QTableWidget::indicator:checked:hover,
+QTreeView::indicator:checked:hover,
+QTreeWidget::indicator:checked:hover {{
     background-color: {c["accent_hover"]};
     border-color: {c["accent_hover"]};
 {t["check_image"]}}}
 
-QTableWidget::indicator:disabled {{
+QTableView::indicator:disabled,
+QTableView::indicator:unchecked:disabled,
+QTableWidget::indicator:disabled,
+QTableWidget::indicator:unchecked:disabled,
+QTreeView::indicator:disabled,
+QTreeView::indicator:unchecked:disabled,
+QTreeWidget::indicator:disabled,
+QTreeWidget::indicator:unchecked:disabled {{
     border-color: {c["border_subtle"]};
     background-color: {c["bg_base"]};
 }}
 
-QTableWidget::indicator:checked:disabled {{
+QTableView::indicator:checked:disabled,
+QTableWidget::indicator:checked:disabled,
+QTreeView::indicator:checked:disabled,
+QTreeWidget::indicator:checked:disabled {{
     background-color: {c["bg_hover"]};
     border-color: {c["border_subtle"]};
 {t["check_muted_image"]}}}
