@@ -14,7 +14,7 @@ from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QTextCursor
+from PyQt6.QtGui import QAction, QColor, QIcon, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -64,7 +65,7 @@ class RepoManagerDialog(QDialog):
     repo_toggle_requested = pyqtSignal(str, bool)
     repo_add_requested = pyqtSignal(str)
     repo_remove_requested = pyqtSignal(str, str)
-    clean_cache_requested = pyqtSignal()
+    clean_cache_requested = pyqtSignal(str)
     refresh_requested = pyqtSignal()
     cancel_operation_requested = pyqtSignal()
 
@@ -253,13 +254,59 @@ class RepoManagerDialog(QDialog):
         layout.addWidget(self.operation_panel)
 
         bottom_bar = QHBoxLayout()
-        self.btn_clean_cache = QPushButton(tr("Clean Cache"))
+        self.btn_clean_cache = QPushButton(tr("Cache & Metadata"))
         self.btn_clean_cache.setIcon(theme_icon("edit-clear", "drive-harddisk"))
         self.btn_clean_cache.setToolTip(
-            tr("Ask the DNF5 daemon to remove cached RPMs and metadata.")
+            tr(
+                "Refresh repository metadata or clean cached downloaded packages through the DNF5 daemon."
+            )
         )
         self.btn_clean_cache.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_clean_cache.clicked.connect(self._on_clean_cache_clicked)
+        self.clean_cache_menu = QMenu(self.btn_clean_cache)
+        self.action_refresh_metadata = QAction(
+            theme_icon("view-refresh", "system-software-update"),
+            tr("Refresh Metadata"),
+            self.clean_cache_menu,
+        )
+        self.action_refresh_metadata.setToolTip(
+            tr(
+                "Expire cached repository metadata so fresh mirror data is fetched on the next check."
+            )
+        )
+        self.action_refresh_metadata.triggered.connect(
+            lambda: self._on_clean_cache_mode_selected("expire-cache")
+        )
+        self.action_clean_packages = QAction(
+            theme_icon("edit-clear", "user-trash"),
+            tr("Clean Downloaded Packages"),
+            self.clean_cache_menu,
+        )
+        self.action_clean_packages.setToolTip(
+            tr(
+                "Delete cached downloaded RPM archives without discarding repository metadata."
+            )
+        )
+        self.action_clean_packages.triggered.connect(
+            lambda: self._on_clean_cache_mode_selected("packages")
+        )
+        self.action_clean_all = QAction(
+            theme_icon("edit-clear-all", "edit-clear"),
+            tr("Clean All Caches"),
+            self.clean_cache_menu,
+        )
+        self.action_clean_all.setToolTip(
+            tr(
+                "Remove all cached downloaded RPM archives, database caches, and repository metadata."
+            )
+        )
+        self.action_clean_all.triggered.connect(
+            lambda: self._on_clean_cache_mode_selected("all")
+        )
+        self.clean_cache_menu.addAction(self.action_refresh_metadata)
+        self.clean_cache_menu.addSeparator()
+        self.clean_cache_menu.addAction(self.action_clean_packages)
+        self.clean_cache_menu.addAction(self.action_clean_all)
+        self.btn_clean_cache.setMenu(self.clean_cache_menu)
 
         self.btn_remove_repo = QPushButton(tr("Remove Repo"))
         self.btn_remove_repo.setIcon(theme_icon("list-remove", "user-trash"))
@@ -369,9 +416,29 @@ class RepoManagerDialog(QDialog):
         self.operation_log.setPlaceholderText(
             tr("Live repository operation log will appear here…")
         )
-        self.btn_clean_cache.setText(tr("Clean Cache"))
+        self.btn_clean_cache.setText(tr("Cache & Metadata"))
         self.btn_clean_cache.setToolTip(
-            tr("Ask the DNF5 daemon to remove cached RPMs and metadata.")
+            tr(
+                "Refresh repository metadata or clean cached downloaded packages through the DNF5 daemon."
+            )
+        )
+        self.action_refresh_metadata.setText(tr("Refresh Metadata"))
+        self.action_refresh_metadata.setToolTip(
+            tr(
+                "Expire cached repository metadata so fresh mirror data is fetched on the next check."
+            )
+        )
+        self.action_clean_packages.setText(tr("Clean Downloaded Packages"))
+        self.action_clean_packages.setToolTip(
+            tr(
+                "Delete cached downloaded RPM archives without discarding repository metadata."
+            )
+        )
+        self.action_clean_all.setText(tr("Clean All Caches"))
+        self.action_clean_all.setToolTip(
+            tr(
+                "Remove all cached downloaded RPM archives, database caches, and repository metadata."
+            )
         )
         self.btn_remove_repo.setText(tr("Remove Repo"))
         self.btn_remove_repo.setToolTip(
@@ -750,16 +817,29 @@ class RepoManagerDialog(QDialog):
         if reply == QMessageBox.StandardButton.Yes:
             self.repo_add_requested.emit(address)
 
-    def _on_clean_cache_clicked(self) -> None:
+    def _on_clean_cache_mode_selected(self, cache_type: str) -> None:
+        if cache_type == "expire-cache":
+            self.clean_cache_requested.emit("expire-cache")
+            return
+        if cache_type == "packages":
+            title = tr("Clean Downloaded DNF Packages")
+            prompt = tr(
+                "Ask the DNF5 daemon to remove cached downloaded RPM archives without discarding repository metadata?"
+            )
+        else:
+            title = tr("Clean All DNF Caches")
+            prompt = tr(
+                "Ask the DNF5 daemon to remove all cached downloaded RPM archives, database caches, and repository metadata?"
+            )
         reply = QMessageBox.question(
             self,
-            tr("Clean DNF Package Cache"),
-            tr("Ask the DNF5 daemon to remove cached RPM archives and metadata?"),
+            title,
+            prompt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.clean_cache_requested.emit()
+            self.clean_cache_requested.emit(cache_type)
 
     def _on_remove_repo_clicked(self) -> None:
         sel_model = self.table.selectionModel()

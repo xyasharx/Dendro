@@ -30,6 +30,7 @@ from dendro.core.backend import (
     FedoraReleasesQueryWorker,
     HistoryEntry,
     HistoryPackageChange,
+    InstalledKernelsQueryWorker,
     LocalRpmInspectionResult,
     LocalRpmInspectionWorker,
     PackageInfo,
@@ -48,6 +49,7 @@ from dendro.core.dnf5daemon import (
     Dnf5DaemonError,
     DnfCompsGroup,
     DnfPackageRecord,
+    InstalledKernelsInventory,
     OfflineTransactionStatus,
     PackageRepoVersions,
     RepositoryKeyPrompt,
@@ -69,6 +71,7 @@ from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refre
 from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.history_dialog import DnfHistoryDialog
 from dendro.ui.host_dialogs import LocalRpmInstallDialog
+from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
 from dendro.ui.repo_dialog import RepoManagerDialog
@@ -1045,13 +1048,24 @@ class MainWindowDialogsMixin:
             else:
                 self._show_transaction_error(error.title, error.detail)
 
-    def _on_clean_cache_requested(self) -> None:
+    def _on_clean_cache_requested(self, cache_type: str = "all") -> None:
+        normalized = (cache_type or "all").strip().casefold() or "all"
+        status_messages = {
+            "expire-cache": tr("Refreshing DNF repository metadata through DNF5…"),
+            "packages": tr("Cleaning downloaded DNF packages through DNF5…"),
+            "metadata": tr("Cleaning DNF repository metadata through DNF5…"),
+            "dbcache": tr("Cleaning DNF database cache through DNF5…"),
+            "all": tr("Cleaning DNF package cache through DNF5…"),
+        }
+        status_text = status_messages.get(
+            normalized, tr("Cleaning DNF package cache through DNF5…")
+        )
         dialog = self._active_repo_dialog
         self._repo_dialog_op_kind = "clean_cache"
         self.transaction_drawer.start_execution_mode()
         if dialog is not None:
             dialog.start_operation(
-                tr("Cleaning DNF package cache through DNF5…"),
+                status_text,
                 cancellable=False,
                 cancel_tooltip=tr(
                     "DNF5 daemon maintenance calls cannot be cancelled mid-flight."
@@ -1060,7 +1074,10 @@ class MainWindowDialogsMixin:
         else:
             self._open_transaction_drawer()
         try:
-            self.transaction_controller.clean_cache()
+            if normalized == "all":
+                self.transaction_controller.clean_cache()
+            else:
+                self.transaction_controller.clean_cache(normalized)
         except Dnf5DaemonError as error:
             self._repo_dialog_op_kind = ""
             self.transaction_drawer.finish_execution_mode(False)
@@ -2048,6 +2065,145 @@ class MainWindowDialogsMixin:
                 ).format(group=group.display_name),
                 6000,
             )
+
+    # -------------------------------------------------------------------------
+    # Installed Linux Kernel Cleanup Dialog
+    # -------------------------------------------------------------------------
+    def _open_kernel_cleanup_dialog(self) -> None:
+        kernel_dialog_cls = _mw_hook("KernelCleanupDialog", KernelCleanupDialog)
+        dialog = kernel_dialog_cls(self)
+        self._active_kernel_dialog = dialog
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        if not environment.supports_dnf5_daemon_queries:
+            title, detail = environment.dnf5_daemon_unavailable(
+                tr("inspect installed Linux kernels")
+            )
+            dialog.set_read_only_mode(True, note=detail)
+            dialog.set_load_error(title, detail)
+            connect_scoped_signal(
+                self,
+                dialog.finished,
+                self._clear_active_kernel_dialog,
+                dialog,
+            )
+            try:
+                dialog.exec()
+            finally:
+                self._clear_active_kernel_dialog(dialog)
+                dialog.deleteLater()
+            return
+
+        if not environment.supports_dnf5_daemon_mutations:
+            _, ro_detail = environment.dnf5_daemon_unavailable(
+                tr("remove old Linux kernels")
+            )
+            dialog.set_read_only_mode(True, note=ro_detail)
+
+        dialog.refresh_requested.connect(self._load_installed_kernels)
+        dialog.remove_kernels_requested.connect(self._on_remove_kernels_requested)
+        connect_scoped_signal(
+            self,
+            dialog.finished,
+            self._clear_active_kernel_dialog,
+            dialog,
+        )
+        self._load_installed_kernels()
+        try:
+            dialog.exec()
+        finally:
+            self._clear_active_kernel_dialog(dialog)
+            dialog.deleteLater()
+
+    def _clear_active_kernel_dialog(
+        self, dialog: KernelCleanupDialog, _result: int = 0
+    ) -> None:
+        if getattr(self, "_active_kernel_dialog", None) is dialog:
+            self._active_kernel_dialog = None
+
+    def _load_installed_kernels(self) -> None:
+        dialog = getattr(self, "_active_kernel_dialog", None)
+        if dialog is None:
+            return
+        if getattr(self, "current_kernels_worker", None) is not None:
+            return
+        try:
+            self.dnf_client.ensure_available()
+        except Dnf5DaemonError as error:
+            dialog.set_load_error(error.title, error.detail)
+            return
+
+        dialog.set_loading(True)
+        worker_cls = _mw_hook(
+            "InstalledKernelsQueryWorker", InstalledKernelsQueryWorker
+        )
+        worker = worker_cls(client=self.dnf_client)
+        self.current_kernels_worker = worker
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_installed_kernels_loaded,
+            worker,
+            dialog,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_installed_kernels_failed,
+            worker,
+            dialog,
+            worker=worker,
+        )
+        try:
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            if worker is getattr(self, "current_kernels_worker", None):
+                self.current_kernels_worker = None
+                active = getattr(self, "_active_kernel_dialog", None)
+                if active is not None and active is dialog:
+                    active.set_load_error(
+                        tr("Could Not Inspect Installed Kernels"),
+                        tr(
+                            "Could not start the kernel query: {error_type}: {error}"
+                        ).format(error_type=type(error).__name__, error=error),
+                    )
+
+    def _on_installed_kernels_loaded(
+        self,
+        worker: InstalledKernelsQueryWorker,
+        dialog: KernelCleanupDialog,
+        inventory: Any,
+    ) -> None:
+        if worker is not getattr(self, "current_kernels_worker", None):
+            return
+        self.current_kernels_worker = None
+        if getattr(self, "_active_kernel_dialog", None) is dialog and isinstance(
+            inventory, InstalledKernelsInventory
+        ):
+            dialog.set_inventory(inventory)
+
+    def _on_installed_kernels_failed(
+        self,
+        worker: InstalledKernelsQueryWorker,
+        dialog: KernelCleanupDialog,
+        title: str,
+        detail: str,
+    ) -> None:
+        if worker is not getattr(self, "current_kernels_worker", None):
+            return
+        self.current_kernels_worker = None
+        if getattr(self, "_active_kernel_dialog", None) is dialog:
+            dialog.set_load_error(title, detail)
+
+    def _on_remove_kernels_requested(self, nevras: Any) -> None:
+        specs = tuple(str(spec).strip() for spec in nevras if str(spec).strip())
+        if not specs:
+            return
+        self._begin_transaction_resolution(
+            TransactionRequest.from_values(removals=specs),
+            "kernel_cleanup",
+        )
 
 
 __all__ = ("MainWindowDialogsMixin",)

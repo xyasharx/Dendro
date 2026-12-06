@@ -1,0 +1,527 @@
+"""Running-kernel-safe dialog for inspecting and removing old Linux kernels."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Final, cast
+
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dendro.core.dnf5daemon import InstalledKernelsInventory, KernelReleaseGroup
+from dendro.core.i18n import format_byte_size, format_number, tr, tr_plural
+from dendro.core.settings import get_app_settings
+from dendro.ui.fonts import apply_labelled_fonts
+from dendro.ui.icons import theme_icon
+from dendro.ui.styles import get_delegate_palette
+from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
+
+COLUMN_HEADERS: Final[tuple[str, ...]] = (
+    "Select",
+    "Kernel Release",
+    "Status",
+    "Packages",
+    "Installed",
+    "Size",
+)
+
+
+def _format_install_timestamp(epoch_seconds: int) -> str:
+    if epoch_seconds <= 0:
+        return tr("Unknown")
+    try:
+        return (
+            datetime.fromtimestamp(epoch_seconds)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+        )
+    except (OSError, OverflowError, ValueError):
+        return tr("Unknown")
+
+
+class KernelCleanupDialog(QDialog):
+    """Inspect installed installonly kernel releases and queue older ones for removal."""
+
+    refresh_requested = pyqtSignal()
+    remove_kernels_requested = pyqtSignal(object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("KernelCleanupDialog")
+        self.setWindowTitle(tr("Installed Linux Kernels"))
+        self.setModal(True)
+        fit_size_to_available_geometry(self, 860, 560, min_width=640, min_height=420)
+
+        self._inventory: InstalledKernelsInventory | None = None
+        self._loading = False
+        self._read_only = False
+        self._read_only_note = ""
+        self._error_text = ""
+        self._populating = False
+        self._row_groups: list[KernelReleaseGroup] = []
+
+        self._init_ui()
+        apply_labelled_fonts(self)
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        self.title_label = QLabel(tr("Installed Linux Kernels"))
+        self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setProperty("fontRole", "dialogTitle")
+        self.title_label.setWordWrap(True)
+        layout.addWidget(self.title_label)
+
+        self.subtitle_label = QLabel(
+            tr(
+                "Inspect installed multi-version kernel releases and queue older unused "
+                "kernels for removal through DNF5. The currently running kernel is always protected."
+            )
+        )
+        self.subtitle_label.setObjectName("SubtleHelpLabel")
+        self.subtitle_label.setWordWrap(True)
+        layout.addWidget(self.subtitle_label)
+
+        self.stats_frame = QFrame()
+        self.stats_frame.setObjectName("StatsFrame")
+        stats_layout = QVBoxLayout(self.stats_frame)
+        stats_layout.setContentsMargins(12, 10, 12, 10)
+        stats_layout.setSpacing(4)
+
+        self.running_kernel_label = QLabel("")
+        self.running_kernel_label.setObjectName("StatFieldValue")
+        self.running_kernel_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.running_kernel_label.setWordWrap(True)
+        stats_layout.addWidget(self.running_kernel_label)
+
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("SubtleHelpLabel")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary_label.setWordWrap(True)
+        stats_layout.addWidget(self.summary_label)
+        layout.addWidget(self.stats_frame)
+
+        self.warning_label = QLabel("")
+        self.warning_label.setObjectName("PlanWarningLabel")
+        self.warning_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.warning_label.setWordWrap(True)
+        self.warning_label.hide()
+        layout.addWidget(self.warning_label)
+
+        controls_row = QHBoxLayout()
+        controls_row.setSpacing(8)
+
+        self.keep_label = QLabel(tr("Keep newest:"))
+        self.keep_label.setTextFormat(Qt.TextFormat.PlainText)
+        controls_row.addWidget(self.keep_label)
+
+        self.keep_spinbox = QSpinBox()
+        self.keep_spinbox.setRange(1, 5)
+        self.keep_spinbox.setValue(2)
+        self.keep_spinbox.setAccessibleName(tr("Number of newest kernels to keep"))
+        self.keep_spinbox.setToolTip(
+            tr(
+                "How many newest kernel releases to preserve when auto-selecting older kernels."
+            )
+        )
+        self.keep_label.setBuddy(self.keep_spinbox)
+        controls_row.addWidget(self.keep_spinbox)
+
+        self.btn_select_older = QPushButton(tr("Select Older Kernels"))
+        self.btn_select_older.setIcon(
+            theme_icon("edit-select-all", "view-list-details")
+        )
+        self.btn_select_older.setToolTip(
+            tr(
+                "Check older non-running kernel releases beyond the newest versions to keep."
+            )
+        )
+        self.btn_select_older.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_select_older.clicked.connect(self._on_select_older_clicked)
+        controls_row.addWidget(self.btn_select_older)
+
+        self.btn_clear_selection = QPushButton(tr("Clear Selection"))
+        self.btn_clear_selection.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_selection.clicked.connect(self._on_clear_selection_clicked)
+        controls_row.addWidget(self.btn_clear_selection)
+
+        controls_row.addStretch(1)
+
+        self.btn_refresh = QPushButton(tr("Refresh"))
+        self.btn_refresh.setIcon(theme_icon("view-refresh"))
+        self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        controls_row.addWidget(self.btn_refresh)
+        layout.addLayout(controls_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setAccessibleName(tr("Installed kernels loading progress"))
+        layout.addWidget(self.progress_bar)
+
+        self.table = QTableWidget(0, len(COLUMN_HEADERS))
+        self.table.setObjectName("KernelCleanupTable")
+        self.table.setAccessibleName(tr("Installed kernel releases table"))
+        self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        if (hh := self.table.horizontalHeader()) is not None:
+            hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        if (vh := self.table.verticalHeader()) is not None:
+            vh.setVisible(False)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        self._row_fitter = WholeRowFitter(self.table)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
+        layout.addWidget(self.table, stretch=1)
+
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(8)
+        self.btn_close = QPushButton(tr("Close"))
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.clicked.connect(self.reject)
+        bottom_bar.addStretch(1)
+        bottom_bar.addWidget(self.btn_close)
+
+        self.btn_remove = QPushButton(tr("Queue Kernel Removal…"))
+        self.btn_remove.setObjectName("DangerButton")
+        self.btn_remove.setIcon(theme_icon("user-trash", "edit-delete"))
+        self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_remove.setEnabled(False)
+        self.btn_remove.clicked.connect(self._on_remove_clicked)
+        bottom_bar.addWidget(self.btn_remove)
+        layout.addLayout(bottom_bar)
+
+        self.setTabOrder(self.keep_spinbox, self.btn_select_older)
+        self.setTabOrder(self.btn_select_older, self.btn_clear_selection)
+        self.setTabOrder(self.btn_clear_selection, self.btn_refresh)
+        self.setTabOrder(self.btn_refresh, self.table)
+        self.setTabOrder(self.table, self.btn_close)
+        self.setTabOrder(self.btn_close, self.btn_remove)
+
+    def set_read_only_mode(self, read_only: bool, note: str = "") -> None:
+        self._read_only = read_only
+        self._read_only_note = note.strip()
+        self._sync_warnings()
+        self._update_controls()
+
+    def set_loading(self, loading: bool) -> None:
+        self._loading = loading
+        self.progress_bar.setVisible(loading)
+        if loading:
+            self._error_text = ""
+            self.running_kernel_label.setText(
+                tr("Querying installed Linux kernels from the DNF5 daemon…")
+            )
+            self.summary_label.setText("")
+        self._update_controls()
+
+    def set_load_error(self, title: str, detail: str) -> None:
+        self._loading = False
+        self.progress_bar.hide()
+        self._error_text = f"{title}: {detail}" if detail else title
+        self.running_kernel_label.setText(title)
+        self.summary_label.setText(detail)
+        self._sync_warnings()
+        self._update_controls()
+
+    def set_inventory(self, inventory: InstalledKernelsInventory) -> None:
+        self._loading = False
+        self._error_text = ""
+        self.progress_bar.hide()
+        self._inventory = inventory
+        self._populate_table(inventory)
+        self._sync_warnings()
+        self._update_summary()
+        self._update_controls()
+
+    def selected_groups(self) -> tuple[KernelReleaseGroup, ...]:
+        selected: list[KernelReleaseGroup] = []
+        for row, group in enumerate(self._row_groups):
+            item = self.table.item(row, 0)
+            if (
+                item is not None
+                and not group.is_running
+                and item.checkState() == Qt.CheckState.Checked
+            ):
+                selected.append(group)
+        return tuple(selected)
+
+    def selected_nevras(self) -> tuple[str, ...]:
+        nevras: list[str] = []
+        for group in self.selected_groups():
+            nevras.extend(group.removal_specs)
+        return tuple(nevras)
+
+    def _populate_table(self, inventory: InstalledKernelsInventory) -> None:
+        settings = get_app_settings()
+        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        self._populating = True
+        try:
+            self._row_groups = list(inventory.groups)
+            self.table.clearContents()
+            self.table.setRowCount(len(inventory.groups))
+            for row, group in enumerate(inventory.groups):
+                check_item = QTableWidgetItem()
+                check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if group.is_running or self._read_only:
+                    check_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                    check_item.setCheckState(Qt.CheckState.Unchecked)
+                    check_item.setToolTip(
+                        tr("The running kernel is protected and cannot be removed.")
+                        if group.is_running
+                        else self._read_only_note
+                    )
+                else:
+                    check_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled
+                        | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    check_item.setCheckState(Qt.CheckState.Unchecked)
+
+                release_item = QTableWidgetItem(group.release_id)
+                if group.is_running:
+                    status_text = tr("Running (Protected)")
+                    status_color = palette["badge_fg_installed"]
+                elif group.is_latest:
+                    status_text = tr("Latest Installed")
+                    status_color = palette["accent"]
+                else:
+                    status_text = tr("Older Release")
+                    status_color = palette["text_dim"]
+                status_item = QTableWidgetItem(status_text)
+                status_item.setForeground(status_color)
+
+                pkg_count = len(group.packages)
+                names_preview = ", ".join(group.package_names)
+                pkg_summary = tr_plural(
+                    "{count} package ({names})",
+                    "{count} packages ({names})",
+                    pkg_count,
+                ).format(count=format_number(pkg_count), names=names_preview)
+                pkg_item = QTableWidgetItem(pkg_summary)
+                pkg_item.setToolTip("\n".join(group.removal_specs))
+
+                installed_item = QTableWidgetItem(
+                    _format_install_timestamp(group.install_time)
+                )
+                size_item = QTableWidgetItem(format_byte_size(group.total_size_bytes))
+                size_item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+
+                self.table.setItem(row, 0, check_item)
+                self.table.setItem(row, 1, release_item)
+                self.table.setItem(row, 2, status_item)
+                self.table.setItem(row, 3, pkg_item)
+                self.table.setItem(row, 4, installed_item)
+                self.table.setItem(row, 5, size_item)
+        finally:
+            self._populating = False
+        self._row_fitter.fit()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._populating or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._row_groups) and self._row_groups[row].is_running:
+            self._populating = True
+            try:
+                item.setCheckState(Qt.CheckState.Unchecked)
+            finally:
+                self._populating = False
+        self._update_summary()
+        self._update_controls()
+
+    def _on_select_older_clicked(self) -> None:
+        if self._inventory is None or self._read_only:
+            return
+        older_ids = {
+            group.release_id
+            for group in self._inventory.older_removable_groups(
+                keep_latest=self.keep_spinbox.value()
+            )
+        }
+        self._populating = True
+        try:
+            for row, group in enumerate(self._row_groups):
+                item = self.table.item(row, 0)
+                if item is None or group.is_running:
+                    continue
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if group.release_id in older_ids
+                    else Qt.CheckState.Unchecked
+                )
+        finally:
+            self._populating = False
+        self._update_summary()
+        self._update_controls()
+
+    def _on_clear_selection_clicked(self) -> None:
+        self._populating = True
+        try:
+            for row in range(len(self._row_groups)):
+                item = self.table.item(row, 0)
+                if item is not None:
+                    item.setCheckState(Qt.CheckState.Unchecked)
+        finally:
+            self._populating = False
+        self._update_summary()
+        self._update_controls()
+
+    def _on_remove_clicked(self) -> None:
+        nevras = self.selected_nevras()
+        if not nevras or self._read_only:
+            return
+        self.remove_kernels_requested.emit(nevras)
+        self.accept()
+
+    def _sync_warnings(self) -> None:
+        warnings: list[str] = []
+        if self._read_only and self._read_only_note:
+            warnings.append(self._read_only_note)
+        if (
+            self._inventory is not None
+            and self._inventory.groups
+            and not self._inventory.running_kernel_matched
+        ):
+            warnings.append(
+                tr(
+                    "Running kernel '{release}' did not match an installed RPM package. "
+                    "Review selections carefully before removing any kernel."
+                ).format(release=self._inventory.running_kernel or tr("unknown"))
+            )
+        if warnings:
+            self.warning_label.setText("\n".join(warnings))
+            self.warning_label.show()
+        else:
+            self.warning_label.hide()
+
+    def _update_summary(self) -> None:
+        inv = self._inventory
+        if inv is None:
+            return
+        running_display = inv.running_kernel or tr("unknown")
+        self.running_kernel_label.setText(
+            tr("Running kernel: {release}").format(release=running_display)
+        )
+        selected = self.selected_groups()
+        selected_pkg_count = sum(len(group.packages) for group in selected)
+        selected_bytes = sum(group.total_size_bytes for group in selected)
+        base_summary = tr_plural(
+            "{count} installed kernel release ({size} total)",
+            "{count} installed kernel releases ({size} total)",
+            len(inv.groups),
+        ).format(
+            count=format_number(len(inv.groups)),
+            size=format_byte_size(inv.total_size_bytes),
+        )
+        if selected:
+            sel_summary = tr_plural(
+                "Selected for removal: {count} release ({packages} packages, {size} freed)",
+                "Selected for removal: {count} releases ({packages} packages, {size} freed)",
+                len(selected),
+            ).format(
+                count=format_number(len(selected)),
+                packages=format_number(selected_pkg_count),
+                size=format_byte_size(selected_bytes),
+            )
+            self.summary_label.setText(f"{base_summary}  |  {sel_summary}")
+        else:
+            self.summary_label.setText(base_summary)
+
+    def _update_controls(self) -> None:
+        interactive = (
+            not self._loading and not self._read_only and self._inventory is not None
+        )
+        has_removable = bool(
+            self._inventory is not None
+            and any(group.is_removable for group in self._inventory.groups)
+        )
+        self.keep_spinbox.setEnabled(interactive and has_removable)
+        self.btn_select_older.setEnabled(interactive and has_removable)
+        self.btn_clear_selection.setEnabled(
+            interactive and bool(self.selected_groups())
+        )
+        self.btn_refresh.setEnabled(not self._loading)
+        self.table.setEnabled(not self._loading)
+        self.btn_remove.setEnabled(interactive and bool(self.selected_groups()))
+
+    def retranslate(self) -> None:
+        self.setWindowTitle(tr("Installed Linux Kernels"))
+        self.title_label.setText(tr("Installed Linux Kernels"))
+        self.subtitle_label.setText(
+            tr(
+                "Inspect installed multi-version kernel releases and queue older unused "
+                "kernels for removal through DNF5. The currently running kernel is always protected."
+            )
+        )
+        self.keep_label.setText(tr("Keep newest:"))
+        self.keep_spinbox.setAccessibleName(tr("Number of newest kernels to keep"))
+        self.keep_spinbox.setToolTip(
+            tr(
+                "How many newest kernel releases to preserve when auto-selecting older kernels."
+            )
+        )
+        self.btn_select_older.setText(tr("Select Older Kernels"))
+        self.btn_select_older.setToolTip(
+            tr(
+                "Check older non-running kernel releases beyond the newest versions to keep."
+            )
+        )
+        self.btn_clear_selection.setText(tr("Clear Selection"))
+        self.btn_refresh.setText(tr("Refresh"))
+        self.progress_bar.setAccessibleName(tr("Installed kernels loading progress"))
+        self.table.setAccessibleName(tr("Installed kernel releases table"))
+        self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
+        self.btn_close.setText(tr("Close"))
+        self.btn_remove.setText(tr("Queue Kernel Removal…"))
+        if self._inventory is not None:
+            checked_ids = {group.release_id for group in self.selected_groups()}
+            self._populate_table(self._inventory)
+            if checked_ids:
+                self._populating = True
+                try:
+                    for row, group in enumerate(self._row_groups):
+                        if group.release_id in checked_ids and not group.is_running:
+                            item = self.table.item(row, 0)
+                            if item is not None:
+                                item.setCheckState(Qt.CheckState.Checked)
+                finally:
+                    self._populating = False
+            self._update_summary()
+            self._sync_warnings()
+        self._update_controls()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "table"):
+            self._row_fitter.fit()

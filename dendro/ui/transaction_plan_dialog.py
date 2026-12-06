@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTextEdit,
     QVBoxLayout,
@@ -70,6 +71,10 @@ class TransactionPlanReviewDialog(QDialog):
         if not self.stage_for_next_boot():
             return "reboot"
         return str(self.finish_action_combo.currentData() or "reboot")
+
+    def transaction_comment(self) -> str:
+        """Return the optional user-entered transaction comment, stripped."""
+        return self.comment_input.text().strip()
 
     def _sync_offline_controls(self) -> None:
         staged = self.stage_checkbox.isChecked()
@@ -285,6 +290,29 @@ class TransactionPlanReviewDialog(QDialog):
         self.plan_text.setPlainText(self._plan.preview_text())
         layout.addWidget(self.plan_text, stretch=1)
 
+        comment_row = QHBoxLayout()
+        comment_row.setContentsMargins(0, 0, 0, 0)
+        comment_row.setSpacing(8)
+        self.comment_label = QLabel(tr("Transaction note (optional):"))
+        self.comment_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.comment_input = QLineEdit()
+        self.comment_input.setObjectName("TransactionCommentInput")
+        self.comment_input.setAccessibleName(tr("Transaction history note"))
+        self.comment_input.setPlaceholderText(
+            tr("Optional note recorded in DNF history (defaults to 'Dendro')")
+        )
+        self.comment_input.setClearButtonEnabled(True)
+        self.comment_input.setMaxLength(500)
+        self.comment_input.setToolTip(
+            tr(
+                "Saved as the DNF5 transaction comment so you can find and identify this change later in History."
+            )
+        )
+        self.comment_label.setBuddy(self.comment_input)
+        comment_row.addWidget(self.comment_label)
+        comment_row.addWidget(self.comment_input, stretch=1)
+        layout.addLayout(comment_row)
+
         # Applying at the next boot is the safer choice for a large update:
         # nothing changes in the running session and the reboot applies the
         # exact plan shown here.
@@ -399,7 +427,8 @@ class TransactionPlanReviewDialog(QDialog):
         self.download_only_checkbox.toggled.connect(self._sync_offline_controls)
         self._sync_offline_controls()
 
-        self.setTabOrder(self.plan_text, self.stage_checkbox)
+        self.setTabOrder(self.plan_text, self.comment_input)
+        self.setTabOrder(self.comment_input, self.stage_checkbox)
         self.setTabOrder(self.stage_checkbox, self.download_only_checkbox)
         self.setTabOrder(self.download_only_checkbox, self.finish_action_combo)
         self.setTabOrder(self.finish_action_combo, cancel_button)

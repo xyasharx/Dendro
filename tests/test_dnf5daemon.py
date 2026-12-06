@@ -357,7 +357,14 @@ def test_progress_unsubscribe_failure_is_retained_for_a_safe_retry() -> None:
     assert transport.callbacks == {}
 
 
-def _plan_item(action: str, name: str, *, arch: str = "x86_64") -> tuple[Any, ...]:
+def _plan_item(
+    action: str,
+    name: str,
+    *,
+    version: str = "1",
+    release: str = "1.fc44",
+    arch: str = "x86_64",
+) -> tuple[Any, ...]:
     return (
         "Package",
         action,
@@ -366,8 +373,8 @@ def _plan_item(action: str, name: str, *, arch: str = "x86_64") -> tuple[Any, ..
         {
             "name": name,
             "epoch": "0",
-            "version": "1",
-            "release": "1.fc44",
+            "version": version,
+            "release": release,
             "arch": arch,
         },
     )
@@ -3810,3 +3817,253 @@ def test_resolve_groups_install_calls_by_repo_ids() -> None:
         "a{sv}",
         {"repo_ids": ("as", ["copr:custom:helix"])},
     )
+
+
+def test_clean_cache_supports_granular_modes_and_rejects_unknown_mode() -> None:
+    transport = RecordingTransport()
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+
+    client.clean_cache("expire-cache")
+    client.clean_cache("packages")
+    client.clean_cache("all")
+
+    clean_calls = [
+        call[4]
+        for call in transport.calls
+        if call[1:3] == (BASE_INTERFACE, "clean_with_options")
+    ]
+    assert clean_calls == [
+        ("expire-cache", {"interactive": True}),
+        ("packages", {"interactive": True}),
+        ("all", {"interactive": True}),
+    ]
+
+    with pytest.raises(Dnf5DaemonValidationError):
+        client.clean_cache("invalid-mode")
+
+
+def test_execute_and_offline_forward_sanitized_transaction_comments() -> None:
+    transport = RecordingTransport()
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+
+    plan_online = client.resolve(
+        TransactionRequest.from_values(installs=["ripgrep"]), set()
+    )
+    client.execute(plan_online, comment="  Before   Mesa\nupgrade  ")
+    client.close_after_execution(plan_online)
+
+    plan_blank = client.resolve(
+        TransactionRequest.from_values(installs=["fd-find"]), set()
+    )
+    client.execute(plan_blank, comment="   ")
+    client.close_after_execution(plan_blank)
+
+    plan_offline = client.resolve(
+        TransactionRequest.from_values(installs=["bat"]), set()
+    )
+    client.execute_offline(plan_offline, comment="Staged security batch")
+    client.close_after_execution(plan_offline)
+
+    do_tx_calls = [
+        call[4][0]
+        for call in transport.calls
+        if call[1:3] == (GOAL_INTERFACE, "do_transaction")
+    ]
+    assert do_tx_calls == [
+        {"interactive": True, "comment": "Before Mesa upgrade"},
+        {"interactive": True, "comment": "Dendro"},
+        {"interactive": True, "offline": True, "comment": "Staged security batch"},
+    ]
+
+    plan_bad = client.resolve(TransactionRequest.from_values(installs=["jq"]), set())
+    with pytest.raises(Dnf5DaemonValidationError):
+        client.execute(plan_bad, comment="bad\x00comment")
+    client.discard(plan_bad)
+
+
+def test_list_installed_kernels_groups_releases_and_protects_running_kernel() -> None:
+    import json
+
+    sample_records = [
+        {
+            "name": "kernel",
+            "epoch": "0",
+            "version": "6.14.2",
+            "release": "300.fc44",
+            "arch": "x86_64",
+            "install_size": 0,
+            "install_time": 1_750_000_200,
+            "from_repo_id": "updates",
+            "reason": "User",
+            "provides": ["installonlypkg(kernel)"],
+        },
+        {
+            "name": "kernel-core",
+            "epoch": "0",
+            "version": "6.14.2",
+            "release": "300.fc44",
+            "arch": "x86_64",
+            "install_size": 72_000_000,
+            "install_time": 1_750_000_200,
+            "from_repo_id": "updates",
+            "reason": "Dependency",
+            "provides": [
+                "installonlypkg(kernel)",
+                "kernel-uname-r = 6.14.2-300.fc44.x86_64",
+            ],
+        },
+        {
+            "name": "kernel-core",
+            "epoch": "0",
+            "version": "6.13.9",
+            "release": "200.fc44",
+            "arch": "x86_64",
+            "install_size": 71_000_000,
+            "install_time": 1_748_000_100,
+            "from_repo_id": "updates",
+            "reason": "Dependency",
+            "provides": [
+                "installonlypkg(kernel)",
+                "kernel-uname-r = 6.13.9-200.fc44.x86_64",
+            ],
+        },
+        {
+            "name": "kernel-core",
+            "epoch": "0",
+            "version": "6.12.4",
+            "release": "200.fc44",
+            "arch": "x86_64",
+            "install_size": 70_000_000,
+            "install_time": 1_745_000_000,
+            "from_repo_id": "fedora",
+            "reason": "Dependency",
+            "provides": [
+                "installonlypkg(kernel)",
+                "kernel-uname-r = 6.12.4-200.fc44.x86_64",
+            ],
+        },
+        {
+            "name": "kernel-debug-core",
+            "epoch": "0",
+            "version": "6.14.2",
+            "release": "300.fc44",
+            "arch": "x86_64",
+            "install_size": 95_000_000,
+            "install_time": 1_750_000_300,
+            "from_repo_id": "updates",
+            "reason": "User",
+            "provides": [
+                "installonlypkg(kernel)",
+                "kernel-uname-r = 6.14.2-300.fc44.x86_64+debug",
+            ],
+        },
+        {
+            "name": "kernel-headers",
+            "epoch": "0",
+            "version": "6.14.2",
+            "release": "300.fc44",
+            "arch": "x86_64",
+            "install_size": 6_000_000,
+            "install_time": 1_750_000_200,
+            "from_repo_id": "updates",
+            "reason": "Dependency",
+            "provides": ["kernel-headers = 6.14.2-300.fc44"],
+        },
+    ]
+
+    payload = ("\n".join(json.dumps(rec) for rec in sample_records) + "\n").encode(
+        "utf-8"
+    )
+    transport = _FdAndHistoryTransport(fd_chunks=[payload])
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+    inventory = client.list_installed_kernels(running_release="6.13.9-200.fc44.x86_64")
+
+    assert inventory.running_kernel == "6.13.9-200.fc44.x86_64"
+    assert inventory.running_kernel_matched is True
+    assert [group.release_id for group in inventory.groups] == [
+        "6.14.2-300.fc44.x86_64+debug",
+        "6.14.2-300.fc44.x86_64",
+        "6.13.9-200.fc44.x86_64",
+        "6.12.4-200.fc44.x86_64",
+    ]
+    # Single-version kernel-headers is excluded.
+    all_names = {pkg.name for group in inventory.groups for pkg in group.packages}
+    assert "kernel-headers" not in all_names
+
+    by_id = {group.release_id: group for group in inventory.groups}
+    assert by_id["6.13.9-200.fc44.x86_64"].is_running is True
+    assert by_id["6.13.9-200.fc44.x86_64"].is_removable is False
+    assert by_id["6.14.2-300.fc44.x86_64"].is_latest is True
+    assert by_id["6.14.2-300.fc44.x86_64+debug"].is_latest is True
+
+    # Keep latest 2 in standard lane (6.14.2 + 6.13.9) -> only 6.12.4 selected.
+    older = inventory.older_removable_groups(keep_latest=2)
+    assert [group.release_id for group in older] == ["6.12.4-200.fc44.x86_64"]
+    assert older[0].removal_specs == ("kernel-core-6.12.4-200.fc44.x86_64",)
+
+    # Keep latest 1 -> 6.13.9 is still protected because it is the running kernel!
+    older_k1 = inventory.older_removable_groups(keep_latest=1)
+    assert [group.release_id for group in older_k1] == ["6.12.4-200.fc44.x86_64"]
+
+
+def test_old_kernel_removal_does_not_trigger_false_critical_alert_when_running_kernel_protected() -> (
+    None
+):
+    transport = RecordingTransport()
+    transport.resolve_items = [
+        _plan_item(
+            "Remove",
+            "kernel-core",
+            version="6.12.4",
+            release="200.fc44",
+            arch="x86_64",
+        )
+    ]
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+    protected = {
+        "kernel",
+        "kernel-core",
+        "kernel-modules",
+        "kernel-core-6.13.9-200.fc44.x86_64",
+        "kernel-modules-6.13.9-200.fc44.x86_64",
+    }
+    old_plan = client.resolve(
+        TransactionRequest.from_values(removals=["kernel-core-6.12.4-200.fc44.x86_64"]),
+        protected,
+    )
+    assert old_plan.has_critical_system_removal is False
+    client.discard(old_plan)
+
+    # Removing the actually running kernel MUST still raise the critical warning.
+    transport.resolve_items = [
+        _plan_item(
+            "Remove",
+            "kernel-core",
+            version="6.13.9",
+            release="200.fc44",
+            arch="x86_64",
+        )
+    ]
+    running_plan = client.resolve(
+        TransactionRequest.from_values(removals=["kernel-core-6.13.9-200.fc44.x86_64"]),
+        protected,
+    )
+    assert running_plan.has_critical_system_removal is True
+    assert running_plan.critical_removals == ("kernel-core",)
+    client.discard(running_plan)

@@ -1845,6 +1845,85 @@ class SystemRebootWorker(ShutdownSafeRunnable):
             self.signals.succeeded.emit()
 
 
+class InstalledKernelsSignals(QObject):
+    """Typed signals for asynchronous installed-kernel inventory queries."""
+
+    loaded = pyqtSignal(object)
+    failed = pyqtSignal(str, str)
+
+
+class InstalledKernelsQueryWorker(ShutdownSafeRunnable):
+    """Fetch installed installonly ``kernel*`` releases via ``dnf5daemon``."""
+
+    def __init__(
+        self,
+        *,
+        client: Dnf5DaemonClient | None = None,
+        client_factory: Callable[[], Dnf5DaemonClient] = _DEFAULT_DNF5_DAEMON_CLIENT,
+    ) -> None:
+        super().__init__()
+        self.signals = InstalledKernelsSignals()
+        self._client = client
+        self._client_factory = client_factory
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+
+        owned_client: Any = None
+        try:
+            if self._client is not None:
+                client: Any = self._client
+            else:
+                if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT:
+                    host_env_fn = _backend_hook(
+                        "get_host_environment", get_host_environment
+                    )
+                    environment = host_env_fn()
+                    if not environment.supports_dnf5_daemon_queries:
+                        if not self._is_cancelled.is_set():
+                            title, detail = environment.dnf5_daemon_unavailable(
+                                tr("inspect installed Linux kernels")
+                            )
+                            self.signals.failed.emit(title, detail)
+                        return
+
+                factory = (
+                    _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
+                    if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT
+                    else self._client_factory
+                )
+                owned_client = factory()
+                client = owned_client
+            inventory = client.list_installed_kernels(
+                cancel_event=self._is_cancelled,
+            )
+        except Dnf5DaemonError as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(exc.title, exc.detail)
+            return
+        except Exception as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.failed.emit(
+                    tr("Could Not Inspect Installed Kernels"),
+                    tr(
+                        "Could not query installed kernel releases: {error_type}: {error}"
+                    ).format(error_type=type(exc).__name__, error=exc),
+                )
+            return
+        finally:
+            if owned_client is not None:
+                _close_client_quietly(owned_client)
+
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(inventory)
+
+
 __all__ = (
     "_DEFAULT_GET_DNF_BINARY_PATH",
     "CompsGroupPackageMetadataSignals",
@@ -1853,6 +1932,8 @@ __all__ = (
     "CompsGroupsSignals",
     "DnfHistoryInfoWorker",
     "DnfHistoryWorker",
+    "InstalledKernelsQueryWorker",
+    "InstalledKernelsSignals",
     "OfflineStatusQueryWorker",
     "OfflineStatusSignals",
     "OfflineTransactionPhase",

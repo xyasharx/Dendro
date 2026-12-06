@@ -188,8 +188,9 @@ That is what makes the sidebar trustworthy rather than decorative.
   `Versions…` backed by `repo_ids`), remove, upgrade, **Reinstall**,
   **Downgrade** (with repository version picker), and **Distro-sync**
   requests—single or multi-selection batch queued—through `dnf5daemon-server`,
-  show the daemon's structured plan, and execute only that retained plan after
-  you confirm it.
+  show the daemon's structured plan with an optional **Transaction note**
+  recorded in DNF5 history (`Goal.do_transaction` `comment`), and execute only
+  that retained plan after you confirm it.
 - **Plan sizes & protected-package warnings** shows download and net disk-size
   impact alongside explicit removal warnings read independently from
   `/etc/dnf/protected.d/`.
@@ -230,12 +231,20 @@ That is what makes the sidebar trustworthy rather than decorative.
 
 ### Manage the system
 
-- **Repositories & COPR shorthand** enables, disables, lists, and cleans
-  repositories through the DNF5 daemon, guides you to disable package-owned
-  configurations under `/etc/distro.repos.d` or `/usr/share/dnf5/repos.d`
-  instead of deleting them, and adds third-party repos from either direct HTTPS
-  `.repo` URLs or COPR shorthands (`copr:owner/project`, `owner/project`,
-  `@group/project`).
+- **Repositories, granular cache control & COPR shorthand** enables, disables,
+  lists, and manages repository caches (`Refresh Metadata` / `expire-cache`,
+  `Clean Downloaded Packages` / `packages`, and `Clean All Caches` / `all` via
+  `Base.clean_with_options`) through the DNF5 daemon, guides you to disable
+  package-owned configurations under `/etc/distro.repos.d` or
+  `/usr/share/dnf5/repos.d` instead of deleting them, and adds third-party repos
+  from either direct HTTPS `.repo` URLs or COPR shorthands
+  (`copr:owner/project`, `owner/project`, `@group/project`).
+- **Running-kernel-safe old kernel cleanup (`Kernels`)** inspects installed
+  multi-version `kernel*` / `installonlypkg` packages via `Rpm.list_fd`,
+  identifies and locks the currently running kernel (`os.uname().release` and
+  `kernel-uname-r`), and queues older selected kernel NEVRAs through
+  `Rpm.remove` + `Goal.resolve` so you review the exact daemon plan before
+  execution.
 - **Repository origin validation** classifies Fedora, COPR, and RPM Fusion origins
   from parsed `baseurl` hostnames, so a matching string in a path, query,
   user-info field, or lookalike hostname is not treated as official.

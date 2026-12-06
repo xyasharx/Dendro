@@ -24,7 +24,9 @@ from dendro.core.dnf5daemon import (
     TransactionExecutionResult,
     TransactionPlan,
     TransactionRequest,
+    _normalise_cache_clean_type,
     _normalise_offline_finish_action,
+    _normalise_transaction_comment,
 )
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.worker_lifecycle import (
@@ -211,7 +213,8 @@ class DnfTransactionController(QObject):
             self._set_state(TransactionState.IDLE)
             raise
 
-    def execute_ready_plan(self) -> None:
+    def execute_ready_plan(self, *, comment: str = "") -> None:
+        normalized_comment = _normalise_transaction_comment(comment)
         if self._state != TransactionState.READY or self._plan is None:
             raise Dnf5DaemonPlanError(
                 "No approved transaction plan",
@@ -261,7 +264,7 @@ class DnfTransactionController(QObject):
         try:
             self._start(
                 _Operation("execute", "execute package transaction", plan),
-                lambda: self._execute_and_close(plan),
+                lambda: self._execute_and_close(plan, comment=normalized_comment),
             )
         except Dnf5DaemonError as error:
             cleanup_detail = ""
@@ -369,12 +372,45 @@ class DnfTransactionController(QObject):
             ),
         )
 
-    def clean_cache(self) -> None:
+    def clean_cache(self, cache_type: str = "all") -> None:
+        normalized = _normalise_cache_clean_type(cache_type)
+        meta = {
+            "expire-cache": (
+                "refresh DNF repository metadata",
+                "refresh metadata cache",
+                "Requesting DNF5 daemon authorization to expire cached repository metadata…\n",
+            ),
+            "packages": (
+                "clean downloaded RPM packages",
+                "clean downloaded packages",
+                "Requesting DNF5 daemon authorization to remove cached RPM packages…\n",
+            ),
+            "metadata": (
+                "clean repository metadata cache",
+                "clean metadata cache",
+                "Requesting DNF5 daemon authorization to clean cached repository metadata…\n",
+            ),
+            "dbcache": (
+                "clean repository database cache",
+                "clean database cache",
+                "Requesting DNF5 daemon authorization to clean repository database caches…\n",
+            ),
+            "all": (
+                "clean the DNF cache",
+                "clean DNF cache",
+                "Requesting DNF5 daemon authorization to clean the package cache…\n",
+            ),
+        }
+        guard_action, operation_label, log_message = meta[normalized]
         self._start_maintenance(
-            guard_action="clean the DNF cache",
-            operation_label="clean DNF cache",
-            log_message="Requesting DNF5 daemon authorization to clean the package cache…\n",
-            callable_operation=self._client.clean_cache,
+            guard_action=guard_action,
+            operation_label=operation_label,
+            log_message=log_message,
+            callable_operation=(
+                self._client.clean_cache
+                if normalized == "all"
+                else (lambda: self._client.clean_cache(normalized))
+            ),
         )
 
     def schedule_offline_transaction(self) -> None:
@@ -430,6 +466,7 @@ class DnfTransactionController(QObject):
         *,
         download_only: bool = False,
         finish_action: str = "reboot",
+        comment: str = "",
     ) -> None:
         """Download the approved plan for next-boot application or pre-staging.
 
@@ -438,6 +475,7 @@ class DnfTransactionController(QObject):
         the staged package set is exactly the plan the user reviewed.
         """
         normalized_finish = _normalise_offline_finish_action(finish_action)
+        normalized_comment = _normalise_transaction_comment(comment)
         if self._state != TransactionState.READY or self._plan is None:
             raise Dnf5DaemonPlanError(
                 "No approved transaction plan",
@@ -467,6 +505,7 @@ class DnfTransactionController(QObject):
                     plan,
                     download_only=bool(download_only),
                     finish_action=normalized_finish,
+                    comment=normalized_comment,
                 ),
             )
         except Dnf5DaemonError:
@@ -479,17 +518,25 @@ class DnfTransactionController(QObject):
         *,
         download_only: bool = False,
         finish_action: str = "reboot",
+        comment: str = "",
     ) -> _ExecutionOutcome:
+        normalized_comment = _normalise_transaction_comment(comment)
         staging_error: Dnf5DaemonError | None = None
         try:
-            if not download_only and finish_action == "reboot":
+            if (
+                not download_only
+                and finish_action == "reboot"
+                and normalized_comment == "Dendro"
+            ):
                 result = self._client.execute_offline(plan)
             else:
-                result = self._client.execute_offline(
-                    plan,
-                    download_only=download_only,
-                    finish_action=finish_action,
-                )
+                kwargs: dict[str, Any] = {
+                    "download_only": download_only,
+                    "finish_action": finish_action,
+                }
+                if normalized_comment != "Dendro":
+                    kwargs["comment"] = normalized_comment
+                result = self._client.execute_offline(plan, **kwargs)
         except Dnf5DaemonError as exc:
             staging_error = exc
             result = None
@@ -517,10 +564,16 @@ class DnfTransactionController(QObject):
             )
         return _ExecutionOutcome(result)
 
-    def _execute_and_close(self, plan: TransactionPlan) -> _ExecutionOutcome:
+    def _execute_and_close(
+        self, plan: TransactionPlan, *, comment: str = ""
+    ) -> _ExecutionOutcome:
+        normalized_comment = _normalise_transaction_comment(comment)
         execution_error: Dnf5DaemonError | None = None
         try:
-            result = self._client.execute(plan)
+            if normalized_comment == "Dendro":
+                result = self._client.execute(plan)
+            else:
+                result = self._client.execute(plan, comment=normalized_comment)
         except Dnf5DaemonError as exc:
             execution_error = exc
             result = None

@@ -63,6 +63,7 @@ from dendro.core.backend import (
     FedoraReleaseDiscoveryResult,
     FedoraReleasesQueryWorker,
     FileOwnerLookupWorker,
+    InstalledKernelsQueryWorker,
     LocalRpmInspectionWorker,
     OfflineStatusQueryWorker,
     OrphanQueryWorker,
@@ -136,6 +137,7 @@ from dendro.ui.header import HeaderBar
 from dendro.ui.host_dialogs import HostModeBanner, LocalRpmInstallDialog, _field_name
 from dendro.ui.i18n import install as install_locale
 from dendro.ui.inspector_panel import PackageInspectorPanel
+from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.main_window_actions import MainWindowActionsMixin
 from dendro.ui.main_window_inspector import MainWindowInspectorMixin
@@ -239,6 +241,8 @@ class MainWindow(
         self._prompt_reboot_after_offline_refresh = False
         self.current_repository_worker: RepositoryListWorker | None = None
         self._repository_refresh_after_current_worker = False
+        self.current_kernels_worker: InstalledKernelsQueryWorker | None = None
+        self._active_kernel_dialog: KernelCleanupDialog | None = None
         self._busy_operations: set[str] = set()
         self._owns_wait_cursor = False
         self._tray_action_open: QAction | None = None
@@ -710,6 +714,7 @@ class MainWindow(
         self.header.flatpak_clicked.connect(self._open_flatpak_dialog)
         self.header.open_rpm_clicked.connect(self._open_local_rpm_dialog)
         self.header.repos_clicked.connect(self._open_repo_dialog)
+        self.header.kernels_clicked.connect(self._open_kernel_cleanup_dialog)
         self.header.settings_clicked.connect(self._open_settings_dialog)
         self.header.updates_clicked.connect(self._toggle_updates_view)
         self.header.upgrade_system_clicked.connect(self._on_system_upgrade_requested)
