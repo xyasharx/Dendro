@@ -38,16 +38,17 @@ def _sample_entry(
 
 
 def test_flatpak_inventory_dialog_keeps_3_tabs_and_marks_masked_entries(qtbot) -> None:
-    dlg = FlatpakInventoryDialog(thread_pool=QThreadPool())
+    dlg = FlatpakInventoryDialog()
     qtbot.addWidget(dlg)
 
-    assert dlg.tabs.count() == 3
+    assert dlg.tab_widget.count() == 3
     assert dlg.table.columnCount() == 9
 
     entry = _sample_entry()
-    dlg._render_entries((entry,))
+    serial = dlg.begin_loading()
+    dlg.show_inventory_if_current(serial, FlatpakInventory(entries=(entry,)))
     dlg._on_masks_loaded(
-        dlg._masks_serial,
+        dlg._mask_serial,
         (FlatpakMaskEntry(pattern="org.mozilla.firefox", scope="user"),),
     )
 

@@ -77,6 +77,6 @@ def test_header_bar_accepts_dep_weak_and_group_status_filters(qtbot) -> None:
     qtbot.addWidget(header)
 
     for token in ("status:dep", "status:weak", "status:group"):
-        assert (token, token) in SearchFilterHelpDialog.QUICK_FILTER_CHIPS
+        assert token in SearchFilterHelpDialog.QUICK_FILTER_CHIPS
         header.search_input.setText(token)
         assert header._invalid_filter_message() is None
