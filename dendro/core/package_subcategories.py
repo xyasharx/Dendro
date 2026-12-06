@@ -32,6 +32,7 @@ def classification_rationale_text(reason: str) -> str:
     return reason
 
 
+_CLI_NAME_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[-_]+")
 _CLI_EDITOR_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "ed",
@@ -573,7 +574,7 @@ def cli_subcategory(
     description: str = "",
 ) -> str:
     normalized = name.strip().casefold()
-    tokens = frozenset(part for part in re.split(r"[-_]+", normalized) if part)
+    tokens = frozenset(part for part in _CLI_NAME_SPLIT_RE.split(normalized) if part)
     prov_names = {
         p.split("=", 1)[0].split("<", 1)[0].split(">", 1)[0].strip().casefold()
         for p in provides

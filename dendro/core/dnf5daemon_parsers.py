@@ -674,6 +674,7 @@ _COMPS_PACKAGE_TYPE_LABELS: dict[str, int] = {
     "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
     "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
 }
+_COMPS_PACKAGE_TYPE_SPLIT_RE: re.Pattern[str] = re.compile(r"[,|+\s]+")
 
 
 def _parse_comps_package_type(raw_type: Any) -> int:
@@ -689,7 +690,7 @@ def _parse_comps_package_type(raw_type: Any) -> int:
         if text.isdigit():
             return int(text)
         flags = 0
-        for token in re.split(r"[,|+\s]+", text):
+        for token in _COMPS_PACKAGE_TYPE_SPLIT_RE.split(text):
             flags |= _COMPS_PACKAGE_TYPE_LABELS.get(token, 0)
         return flags
     try:

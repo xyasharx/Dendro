@@ -321,7 +321,7 @@ class WorkerScope:
             pool_parent = (
                 thread_pool.parent() if isinstance(thread_pool, QObject) else None
             )
-            try:
+            with contextlib.suppress(TypeError):
                 if thread_pool is None:
                     weakref.finalize(owner, _finalize_scope, self._state, None, None)
                 elif pool_parent is None:
@@ -332,8 +332,6 @@ class WorkerScope:
                     weakref.finalize(
                         owner, _finalize_scope, self._state, None, self._thread_pool_ref
                     )
-            except TypeError:
-                pass
 
     @property
     def is_closed(self) -> bool:

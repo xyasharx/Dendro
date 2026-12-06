@@ -697,3 +697,67 @@ def test_debug_log_helpers_emit_utc_timestamps(
     )
     startup_err = capsys.readouterr().err
     assert "+00:00] [Dendro:debug] Qt platform=" in startup_err
+
+
+def test_package_changelog_worker_formats_dates_in_utc(monkeypatch) -> None:
+    import os
+    import time
+
+    from dendro.core import backend
+
+    had_tz = "TZ" in os.environ
+    previous_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    if hasattr(time, "tzset"):
+        time.tzset()
+
+    try:
+        # 2026-12-03T01:00:00Z -> would be 2026-12-02 in America/New_York if naive localtime
+        utc_ts = 1796259600
+        fake_rpm = SimpleNamespace(
+            RPMTAG_CHANGELOGNAME="changelogname",
+            RPMTAG_CHANGELOGTIME="changelogtime",
+            RPMTAG_CHANGELOGTEXT="changelogtext",
+            RPMTAG_NAME="name",
+            RPMTAG_EPOCH="epoch",
+            RPMTAG_VERSION="version",
+            RPMTAG_RELEASE="release",
+            RPMTAG_ARCH="arch",
+        )
+
+        class _FakeTs:
+            def dbMatch(self, *_args: object) -> list[dict[str, object]]:
+                return [
+                    {
+                        "name": "demo",
+                        "epoch": None,
+                        "version": "1.0",
+                        "release": "1.fc44",
+                        "arch": "noarch",
+                        "changelogname": [b"Maintainer <m@example.org> - 1.0-1"],
+                        "changelogtime": [utc_ts],
+                        "changelogtext": [b"- Initial build"],
+                    }
+                ]
+
+        monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+        monkeypatch.setattr(backend, "rpm", fake_rpm, raising=False)
+        monkeypatch.setattr(backend, "create_rpm_transaction_set", _FakeTs)
+
+        worker = backend.PackageChangelogWorker("demo")
+        loaded: list[list[object]] = []
+        worker.signals.package_changelog_loaded.connect(
+            lambda _pkg, entries: loaded.append(entries)
+        )
+        worker.run()
+
+        assert len(loaded) == 1
+        assert len(loaded[0]) == 1
+        assert loaded[0][0].date_str == "2026-12-03"
+    finally:
+        if had_tz and previous_tz is not None:
+            os.environ["TZ"] = previous_tz
+        else:
+            os.environ.pop("TZ", None)
+        if hasattr(time, "tzset"):
+            time.tzset()

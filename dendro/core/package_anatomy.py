@@ -516,9 +516,6 @@ class PackagePhysicalAnatomy:
                 self.provided_metainfo_files.add(name.lower())
         self.has_jar_files = has_jar
 
-    def _inspect_provides(self, provides: Iterable[str]) -> None:
-        self._inspect_provides_collecting(provides)
-
     def _inspect_provides_collecting(
         self, provides: Iterable[str]
     ) -> tuple[set[str], bool]:

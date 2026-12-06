@@ -7,7 +7,7 @@ import logging
 import stat
 import subprocess
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from PyQt6.QtCore import pyqtSlot
@@ -306,7 +306,9 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
                     PackageChangelogEntry(
                         author=_decode_rpm_str(raw_author),
                         timestamp=timestamp,
-                        date_str=datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d")
+                        date_str=datetime.fromtimestamp(timestamp, tz=UTC).strftime(
+                            "%Y-%m-%d"
+                        )
                         if timestamp
                         else "",
                         text=text,

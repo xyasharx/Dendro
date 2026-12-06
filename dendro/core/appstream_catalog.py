@@ -1358,7 +1358,3 @@ class AppStreamCatalog:
         ):
             desktops.update(comp.compulsory_for_desktops)
         return tuple(sorted(desktops))
-
-    def _index_component(self, component: Any) -> None:
-        """Backward-compatible helper delegating to ``_index_xml_component``."""
-        self._index_xml_component(component)

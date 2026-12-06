@@ -54,12 +54,6 @@ def _bundled_ecosystem_ids_for_clean_capability(
     return frozenset(matched) if matched else _EMPTY_IDS
 
 
-def bundled_ecosystem_ids_for_capability(capability: str) -> frozenset[str]:
-    """Return ecosystem IDs signaled by a ``bundled(crate/golang(...))`` provide."""
-    cleaned = capability.strip()
-    return _bundled_ecosystem_ids_for_clean_capability(cleaned, cleaned.casefold())
-
-
 @dataclass(frozen=True, slots=True)
 class EcosystemSpec:
     """One evidence-backed language or platform ecosystem."""
