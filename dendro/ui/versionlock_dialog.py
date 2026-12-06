@@ -31,6 +31,7 @@ from dendro.core.versionlock import (
     VersionlockRule,
     VersionlockSnapshot,
 )
+from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
@@ -81,13 +82,13 @@ class VersionlockDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         header_row = QHBoxLayout()
-        header_row.setSpacing(10)
+        header_row.setSpacing(SPACE_SM)
         self.title_label = QLabel()
-        self.title_label.setObjectName("SectionHeadingLabel")
+        self.title_label.setObjectName("DialogTitleLabel")
         self.btn_refresh = QPushButton()
         self.btn_refresh.setObjectName("HeaderToolBtn")
         refresh_icon = theme_icon("view-refresh")
@@ -113,6 +114,8 @@ class VersionlockDialog(QDialog):
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setTextVisible(False)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
@@ -128,6 +131,7 @@ class VersionlockDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setWordWrap(True)
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
@@ -145,15 +149,15 @@ class VersionlockDialog(QDialog):
         form_card = QFrame()
         form_card.setObjectName("StatsFrame")
         form_layout = QVBoxLayout(form_card)
-        form_layout.setContentsMargins(12, 10, 12, 10)
-        form_layout.setSpacing(8)
+        form_layout.setContentsMargins(*CARD_MARGINS)
+        form_layout.setSpacing(SPACE_SM)
 
         self.form_title_label = QLabel()
         self.form_title_label.setObjectName("SectionHeadingLabel")
         form_layout.addWidget(self.form_title_label)
 
         fields_row = QHBoxLayout()
-        fields_row.setSpacing(8)
+        fields_row.setSpacing(SPACE_SM)
         self.name_input = QLineEdit()
         self.evr_input = QLineEdit()
         self.arch_input = QLineEdit()

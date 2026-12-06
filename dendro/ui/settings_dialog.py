@@ -48,11 +48,13 @@ from dendro.core.network_updates import (
     read_network_check_state,
 )
 from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE, get_app_settings
+from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import THEME_DISPLAY_OPTIONS, get_resolved_theme_key
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 #: Message ids for the Preferences page captions.
 #:
@@ -165,8 +167,8 @@ class DendroSettingsDialog(QDialog):
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(16, 14, 16, 14)
-        main_layout.setSpacing(12)
+        main_layout.setContentsMargins(*DIALOG_MARGINS)
+        main_layout.setSpacing(SPACE_MD)
 
         self.tabs = SegmentedTabWidget(fill_tabs=False)
         # Named so it shares the inspector dock's segmented-pill tab styling
@@ -186,7 +188,7 @@ class DendroSettingsDialog(QDialog):
         theme_group = QFrame()
         theme_group.setObjectName("StatsFrame")
         theme_layout = QVBoxLayout(theme_group)
-        theme_layout.setContentsMargins(12, 12, 12, 12)
+        theme_layout.setContentsMargins(*CARD_MARGINS)
         theme_layout.setSpacing(6)
 
         self._theme_title = QLabel()
@@ -231,7 +233,7 @@ class DendroSettingsDialog(QDialog):
         language_group = QFrame()
         language_group.setObjectName("StatsFrame")
         language_layout = QVBoxLayout(language_group)
-        language_layout.setContentsMargins(12, 12, 12, 12)
+        language_layout.setContentsMargins(*CARD_MARGINS)
         language_layout.setSpacing(6)
 
         self._language_title = QLabel()
@@ -278,7 +280,7 @@ class DendroSettingsDialog(QDialog):
         epoch_group = QFrame()
         epoch_group.setObjectName("StatsFrame")
         epoch_layout = QVBoxLayout(epoch_group)
-        epoch_layout.setContentsMargins(12, 12, 12, 12)
+        epoch_layout.setContentsMargins(*CARD_MARGINS)
         epoch_layout.setSpacing(6)
 
         self.chk_show_epoch = QCheckBox()
@@ -311,7 +313,7 @@ class DendroSettingsDialog(QDialog):
         key_group = QFrame()
         key_group.setObjectName("StatsFrame")
         key_layout = QVBoxLayout(key_group)
-        key_layout.setContentsMargins(12, 12, 12, 12)
+        key_layout.setContentsMargins(*CARD_MARGINS)
         key_layout.setSpacing(6)
 
         self.chk_auto_import_keys = QCheckBox()
@@ -564,8 +566,8 @@ class DendroSettingsDialog(QDialog):
         header_card = QFrame()
         header_card.setObjectName("AICard")
         h_layout = QHBoxLayout(header_card)
-        h_layout.setContentsMargins(12, 12, 12, 12)
-        h_layout.setSpacing(12)
+        h_layout.setContentsMargins(*CARD_MARGINS)
+        h_layout.setSpacing(SPACE_MD)
 
         icon_lbl = QLabel()
         icon_lbl.setObjectName("AboutApplicationIcon")
@@ -787,13 +789,7 @@ class DendroSettingsDialog(QDialog):
         width = max(hint.width(), content_w + 48, 560)
         height = max(hint.height(), content_h + chrome_h, 400)
 
-        screen = self.screen()
-        if screen is not None:
-            available = screen.availableGeometry()
-            height = min(height, max(400, available.height() - 120))
-            width = min(width, max(560, available.width() - 80))
-
-        self.resize(width, height)
+        fit_size_to_available_geometry(self, width, height)
 
     def _open_github_repository(self) -> None:
         """Open Dendro's repository through the shared feedback gateway."""

@@ -965,3 +965,27 @@ def test_xdg_facet_search_and_inspector_provenance(qtbot) -> None:
     panel.set_package_info(pkg)
     assert "Functional leaf:" in panel.rationale_label.text()
     assert "database (appstream)" in panel.rationale_label.text()
+
+
+def test_system_settings_is_nested_under_user_apps_in_sidebar() -> None:
+    from dendro.core.taxonomy import sidebar_hierarchy_errors, sidebar_rows
+
+    spec = category_spec("system_settings")
+    assert spec is not None
+    assert spec.sidebar_section == "apps"
+    assert spec.is_subcategory is True
+    assert sidebar_hierarchy_errors() == ()
+
+    rows = [
+        row
+        for row in sidebar_rows()
+        if not row.is_header
+        and (row_spec := category_spec(row.tag)) is not None
+        and row_spec.sidebar_section == "apps"
+    ]
+    assert rows[0].tag == "user_apps"
+    assert rows[0].is_subcategory is False
+    assert all(row.is_subcategory for row in rows[1:])
+    settings_row = next(row for row in rows if row.tag == "system_settings")
+    assert settings_row.is_subcategory is True
+    assert settings_row.parent_tag == "user_apps"

@@ -30,6 +30,13 @@ from PyQt6.QtWidgets import (
 from dendro.core.dnf5daemon import InstalledKernelsInventory, KernelReleaseGroup
 from dendro.core.i18n import format_byte_size, format_number, tr, tr_plural
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import (
+    CARD_MARGINS,
+    DIALOG_MARGINS,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XS,
+)
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
@@ -218,12 +225,11 @@ class KernelCleanupDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         self.title_label = QLabel(tr("Installed Linux Kernels"))
         self.title_label.setObjectName("DialogTitleLabel")
-        self.title_label.setProperty("fontRole", "dialogTitle")
         self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
@@ -240,8 +246,8 @@ class KernelCleanupDialog(QDialog):
         self.stats_frame = QFrame()
         self.stats_frame.setObjectName("StatsFrame")
         stats_layout = QVBoxLayout(self.stats_frame)
-        stats_layout.setContentsMargins(12, 10, 12, 10)
-        stats_layout.setSpacing(4)
+        stats_layout.setContentsMargins(*CARD_MARGINS)
+        stats_layout.setSpacing(SPACE_XS)
 
         self.running_kernel_label = QLabel("")
         self.running_kernel_label.setObjectName("StatFieldValue")
@@ -257,14 +263,14 @@ class KernelCleanupDialog(QDialog):
         layout.addWidget(self.stats_frame)
 
         self.warning_label = QLabel("")
-        self.warning_label.setObjectName("PlanWarningLabel")
+        self.warning_label.setObjectName("PlanWarningTitle")
         self.warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.warning_label.setWordWrap(True)
         self.warning_label.hide()
         layout.addWidget(self.warning_label)
 
         controls_row = QHBoxLayout()
-        controls_row.setSpacing(8)
+        controls_row.setSpacing(SPACE_SM)
 
         self.keep_label = QLabel(tr("Keep newest:"))
         self.keep_label.setTextFormat(Qt.TextFormat.PlainText)

@@ -127,7 +127,7 @@ _CATEGORY_SPECS: Final[tuple[CategorySpec, ...]] = (
         pillar=PillarId.APPS,
         section="apps",
         order=9,
-        subcategory=False,
+        subcategory=True,
         flag="is_system_settings",
     ),
     # Command-line tools

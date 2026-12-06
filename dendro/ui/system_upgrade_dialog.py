@@ -39,8 +39,15 @@ from dendro.core.fedora_releases import (
     validate_target_releasever,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.ui.design_tokens import (
+    COMPACT_CARD_MARGINS,
+    DIALOG_MARGINS,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 
 def _set_dynamic_tone(widget: QWidget, property_name: str, tone: str) -> None:
@@ -69,7 +76,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Fedora System Release Upgrade"))
         self.setMinimumSize(560, 520)
-        self.resize(640, 600)
+        fit_size_to_available_geometry(self, 640, 600)
 
         self._current_release = current_release
         self._today_provider = today_provider or date.today
@@ -381,12 +388,12 @@ class SystemReleaseUpgradeDialog(QDialog):
 
     def _init_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(*DIALOG_MARGINS)
+        root.setSpacing(SPACE_MD)
 
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(10)
+        title_row.setSpacing(SPACE_SM)
 
         title_label = QLabel(tr("Fedora System Release Upgrade"))
         title_label.setObjectName("DialogTitleLabel")
@@ -566,7 +573,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.step1_notice_card.setObjectName("SystemUpgradeNoticeCard")
         self.step1_notice_card.setProperty("noticeTone", "info")
         s1_notice_layout = QVBoxLayout(self.step1_notice_card)
-        s1_notice_layout.setContentsMargins(12, 8, 12, 8)
+        s1_notice_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
         self.step1_notice_label = QLabel()
         self.step1_notice_label.setObjectName("SystemUpgradeNoticeText")
         self.step1_notice_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -694,7 +701,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         # Footer wizard buttons
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(SPACE_SM)
 
         self.cancel_button = QPushButton(tr("Cancel"))
         cancel_icon = theme_icon("process-stop")

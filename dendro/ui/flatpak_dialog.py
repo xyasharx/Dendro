@@ -85,6 +85,12 @@ from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
     start_scoped_worker,
 )
+from dendro.ui.design_tokens import (
+    DIALOG_MARGINS,
+    ICON_SIZE_HEADER_GLYPH,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.flatpak_maintenance_dialogs import (
     FlatpakHistoryDialog,
     FlatpakMasksDialog,
@@ -92,10 +98,11 @@ from dendro.ui.flatpak_maintenance_dialogs import (
 )
 from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
-from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
+from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 SCOPE_NOTICE = (
     "Flatpak apps and runtimes are managed by Flatpak, not by DNF. They are not part "
@@ -192,8 +199,8 @@ class _UninstallConfirmDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Uninstall Flatpak App"))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         title = QLabel(tr("Uninstall {name}?").format(name=entry.name))
         title.setObjectName("DialogTitleLabel")
@@ -230,11 +237,13 @@ class _UninstallConfirmDialog(QDialog):
             layout.addWidget(self.runtime_box)
 
         button_row = QHBoxLayout()
+        button_row.setSpacing(SPACE_SM)
         button_row.addStretch(1)
         cancel_button = QPushButton(tr("Cancel"))
         cancel_button.setDefault(True)
         cancel_button.clicked.connect(self.reject)
         uninstall_button = QPushButton(tr("Uninstall"))
+        uninstall_button.setObjectName("DangerButton")
         uninstall_button.setAutoDefault(False)
         uninstall_button.clicked.connect(self.accept)
         button_row.addWidget(cancel_button)
@@ -261,10 +270,10 @@ class _UnusedRuntimesDialog(QDialog):
     def __init__(self, preview: UnusedRuntimesPreview, parent: QWidget | None):
         super().__init__(parent)
         self.setWindowTitle(tr("Clean Unused Flatpak Runtimes"))
-        self.resize(680, 380)
+        fit_size_to_available_geometry(self, 680, 380)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         title = QLabel(tr("Unused Flatpak Runtimes Ready to Remove"))
         title.setObjectName("DialogTitleLabel")
@@ -291,6 +300,8 @@ class _UnusedRuntimesDialog(QDialog):
         table.setHorizontalHeaderLabels([tr(h) for h in _UNUSED_PREVIEW_HEADERS])
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
         if (vh := table.verticalHeader()) is not None:
             vh.setVisible(False)
         if (hh := table.horizontalHeader()) is not None:
@@ -308,9 +319,12 @@ class _UnusedRuntimesDialog(QDialog):
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 table.setItem(row, col, item)
         table.resizeColumnsToContents()
+        self._row_fitter = WholeRowFitter(table)
+        cast(Any, table).installEventFilter(self._row_fitter)
         layout.addWidget(table, stretch=1)
 
         button_row = QHBoxLayout()
+        button_row.setSpacing(SPACE_SM)
         button_row.addStretch(1)
         cancel_btn = QPushButton(tr("Cancel"))
         cancel_btn.setDefault(True)
@@ -415,7 +429,7 @@ class FlatpakInventoryDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle(tr("Flatpak Apps & Runtimes"))
-        self.resize(1020, 620)
+        fit_size_to_available_geometry(self, 1020, 620)
         self._request_serial = 0
         # Active async action: "refresh", "uninstall", "update", "update_all",
         # "cleanup_preview", "cleanup", "install", "remote", or None.
@@ -441,14 +455,17 @@ class FlatpakInventoryDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         header_layout = QHBoxLayout()
+        header_layout.setSpacing(SPACE_SM)
         icon = QLabel(self)
         flatpak_icon = theme_icon("application-x-flatpak", "system-software-install")
         if not flatpak_icon.isNull():
-            icon.setPixmap(flatpak_icon.pixmap(20, 20))
+            icon.setPixmap(
+                flatpak_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
+            )
             header_layout.addWidget(icon)
 
         self.title_label = QLabel(tr("Flatpak Apps & Runtimes"))
@@ -496,14 +513,12 @@ class FlatpakInventoryDialog(QDialog):
         self.notice_label.setObjectName("FlatpakScopeNotice")
         self.notice_label.setWordWrap(True)
         self.notice_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.notice_label.setFont(scaled_font(DETAIL_PT_DELTA))
         layout.addWidget(self.notice_label)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("FlatpakStatusLabel")
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
-        self.status_label.setFont(scaled_font(DETAIL_PT_DELTA))
         layout.addWidget(self.status_label)
 
         # Shown while an update, update-all, or install streams progress.
@@ -518,7 +533,6 @@ class FlatpakInventoryDialog(QDialog):
         self.progress_steps_label.setObjectName("FlatpakProgressSteps")
         self.progress_steps_label.setTextFormat(Qt.TextFormat.PlainText)
         self.progress_steps_label.setWordWrap(True)
-        self.progress_steps_label.setFont(scaled_font(DETAIL_PT_DELTA))
         self.progress_steps_label.setVisible(False)
         layout.addWidget(self.progress_steps_label)
 
@@ -527,7 +541,6 @@ class FlatpakInventoryDialog(QDialog):
         self.hint_label.setObjectName("FlatpakSelectionHint")
         self.hint_label.setTextFormat(Qt.TextFormat.PlainText)
         self.hint_label.setWordWrap(True)
-        self.hint_label.setFont(scaled_font(DETAIL_PT_DELTA))
         self.hint_label.setVisible(False)
         layout.addWidget(self.hint_label)
 
@@ -540,10 +553,11 @@ class FlatpakInventoryDialog(QDialog):
         # Tab 0: Installed inventory (exact 9-column contract)
         installed_tab = QWidget()
         installed_layout = QVBoxLayout(installed_tab)
-        installed_layout.setContentsMargins(0, 8, 0, 0)
-        installed_layout.setSpacing(8)
+        installed_layout.setContentsMargins(0, SPACE_SM, 0, 0)
+        installed_layout.setSpacing(SPACE_SM)
 
         bulk_bar = QHBoxLayout()
+        bulk_bar.setSpacing(SPACE_SM)
         self.permissions_btn = QPushButton(tr("Permissions…"))
         self.permissions_btn.setObjectName("FlatpakPermissionsButton")
         self.permissions_btn.setCursor(Qt.CursorShape.PointingHandCursor)

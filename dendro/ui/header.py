@@ -48,9 +48,11 @@ from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.models import SIZE_CONSTRAINT_PATTERN
 from dendro.core.taxonomy import category_label, sidebar_category_ids
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.styles import _debug_log
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # Valid search filter keys and canonical options for validation and autocompletion
 VALID_FILTER_KEYS = {
@@ -742,7 +744,7 @@ class SearchFilterHelpDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("SearchFilterHelpDialog")
         self.setWindowTitle(tr("Search filter reference"))
-        self.resize(580, 500)
+        fit_size_to_available_geometry(self, 580, 500)
         self.setMinimumSize(380, 320)
         self.example_chips: list[QPushButton] = []
         self._init_ui()
@@ -750,8 +752,8 @@ class SearchFilterHelpDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         self.title_label = QLabel(tr("Search filter reference"))
         self.title_label.setObjectName("DialogTitleLabel")

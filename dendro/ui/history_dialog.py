@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -52,6 +52,13 @@ from dendro.core.daemon_locale import (
 from dendro.core.dnf5daemon_types import can_build_reverse_transaction
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import (
+    COMPACT_CARD_MARGINS,
+    DIALOG_MARGINS,
+    ICON_SIZE_HEADER_GLYPH,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
     apply_labelled_fonts,
@@ -62,6 +69,7 @@ from dendro.ui.icons import theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The transaction table's columns are named here so the extraction tool can see
 # the message ids: a literal list handed to ``setHorizontalHeaderLabels`` is
@@ -155,7 +163,7 @@ class DnfHistoryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("DNF Transaction History"))
         self.setMinimumSize(860, 560)
-        self.resize(1040, 680)
+        fit_size_to_available_geometry(self, 1040, 680)
         self._entries: list[HistoryEntry] = []
         self._filtered_entries: list[HistoryEntry] = []
         self._history_request_serial = 0
@@ -201,24 +209,27 @@ class DnfHistoryDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         # ---------------------------------------------------------------------
         # 1. Header & Capability Notice
         # ---------------------------------------------------------------------
         header_layout = QHBoxLayout()
+        header_layout.setSpacing(SPACE_SM)
         header_icon = QLabel(self)
         hist_icon = theme_icon("document-open-recent", "view-history")
         if not hist_icon.isNull():
-            header_icon.setPixmap(hist_icon.pixmap(20, 20))
+            header_icon.setPixmap(
+                hist_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
+            )
             header_layout.addWidget(header_icon)
 
         self.title_label = QLabel(tr("System Package Transaction History"))
         self.title_label.setObjectName("DialogTitleLabel")
 
         self.refresh_btn = QPushButton(tr("Refresh"))
-        self.refresh_btn.setIcon(QIcon.fromTheme("view-refresh"))
+        self.refresh_btn.setIcon(theme_icon("view-refresh"))
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_btn.clicked.connect(self._on_refresh_clicked)
 
@@ -229,8 +240,9 @@ class DnfHistoryDialog(QDialog):
         capability_box = QFrame()
         capability_box.setObjectName("CoprBox")
         capability_layout = QHBoxLayout(capability_box)
-        capability_layout.setContentsMargins(10, 7, 10, 7)
-        info_icon: QIcon = QIcon.fromTheme("dialog-information")
+        capability_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
+        capability_layout.setSpacing(SPACE_SM)
+        info_icon = theme_icon("dialog-information")
         if not info_icon.isNull():
             capability_icon = QLabel(self)
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
@@ -270,6 +282,7 @@ class DnfHistoryDialog(QDialog):
         # 3. Bottom Action Bar
         # ---------------------------------------------------------------------
         bottom_layout = QHBoxLayout()
+        bottom_layout.setSpacing(SPACE_SM)
 
         self.inspect_btn = QPushButton(tr("Inspect Details"))
         self.inspect_btn.setIcon(
@@ -500,7 +513,7 @@ class DnfHistoryDialog(QDialog):
         self.recent_search_input.textChanged.connect(self._on_recent_search_changed)
 
         self.recent_refresh_btn = QPushButton(tr("Refresh Recent Changes"))
-        self.recent_refresh_btn.setIcon(QIcon.fromTheme("view-refresh"))
+        self.recent_refresh_btn.setIcon(theme_icon("view-refresh"))
         self.recent_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.recent_refresh_btn.clicked.connect(self._request_recent_changes)
 

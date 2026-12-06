@@ -10,7 +10,6 @@ from __future__ import annotations
 import html
 
 from PyQt6.QtCore import QEvent, Qt
-from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -32,7 +31,10 @@ from dendro.core.restart_awareness import (
     analyze_changes_restart_impact,
     analyze_transaction_plan_restart_impact,
 )
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
+from dendro.ui.icons import theme_icon
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 
 class TransactionPlanReviewDialog(QDialog):
@@ -48,11 +50,11 @@ class TransactionPlanReviewDialog(QDialog):
                 )
             )
             self.setMinimumSize(540, 420)
-            self.resize(780, 560)
+            fit_size_to_available_geometry(self, 780, 560)
         else:
             self.setWindowTitle(tr("Review DNF5 Transaction Plan"))
             self.setMinimumSize(520, 360)
-            self.resize(760, 500)
+            fit_size_to_available_geometry(self, 760, 500)
         self._init_ui()
         apply_labelled_fonts(self)
 
@@ -113,8 +115,8 @@ class TransactionPlanReviewDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         heading = QLabel(
             tr("DNF5 daemon resolved the Fedora {target} release upgrade").format(
@@ -134,8 +136,9 @@ class TransactionPlanReviewDialog(QDialog):
             warning_layout.setContentsMargins(14, 12, 14, 12)
             warning_layout.setSpacing(6)
             header_layout = QHBoxLayout()
+            header_layout.setSpacing(SPACE_SM)
             icon_label = QLabel()
-            warning_icon: QIcon = QIcon.fromTheme("dialog-warning")
+            warning_icon = theme_icon("dialog-warning")
             if not warning_icon.isNull():
                 icon_label.setPixmap(warning_icon.pixmap(22, 22))
                 header_layout.addWidget(icon_label)
@@ -160,8 +163,9 @@ class TransactionPlanReviewDialog(QDialog):
             layout.addWidget(warning_frame)
         else:
             safe_layout = QHBoxLayout()
+            safe_layout.setSpacing(SPACE_SM)
             safe_icon = QLabel()
-            icon: QIcon = QIcon.fromTheme("emblem-ok-symbolic")
+            icon = theme_icon("emblem-ok-symbolic", "dialog-ok-apply")
             if not icon.isNull():
                 safe_icon.setPixmap(icon.pixmap(20, 20))
                 safe_layout.addWidget(safe_icon)
@@ -395,8 +399,9 @@ class TransactionPlanReviewDialog(QDialog):
             layout.addWidget(self.restart_impact_note)
 
         button_layout = QHBoxLayout()
+        button_layout.setSpacing(SPACE_SM)
         cancel_button = QPushButton(tr("Discard Plan"))
-        cancel_icon: QIcon = QIcon.fromTheme("process-stop")
+        cancel_icon = theme_icon("process-stop", "dialog-cancel")
         if not cancel_icon.isNull():
             cancel_button.setIcon(cancel_icon)
         cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -404,7 +409,7 @@ class TransactionPlanReviewDialog(QDialog):
 
         self.execute_button = QPushButton(tr("Execute and Authenticate"))
         self.execute_button.setObjectName("ApplyButton")
-        execute_icon: QIcon = QIcon.fromTheme("dialog-ok-apply")
+        execute_icon = theme_icon("dialog-ok-apply", "emblem-default")
         if not execute_icon.isNull():
             self.execute_button.setIcon(execute_icon)
         self.execute_button.setCursor(Qt.CursorShape.PointingHandCursor)

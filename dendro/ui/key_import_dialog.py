@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
 from dendro.core.dnf5daemon import AUTOMATIC_KEY_IMPORT_PREFERENCE, RepositoryKeyPrompt
 from dendro.core.i18n import tr
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts
 
 
@@ -59,8 +60,8 @@ class RepositoryKeyImportDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         heading = QLabel(tr("A repository wants to add its signing key"))
         heading.setObjectName("DialogTitleLabel")
@@ -82,9 +83,9 @@ class RepositoryKeyImportDialog(QDialog):
         details = QFrame()
         details.setObjectName("StatsFrame")
         details_layout = QGridLayout(details)
-        details_layout.setContentsMargins(12, 12, 12, 12)
+        details_layout.setContentsMargins(*CARD_MARGINS)
         details_layout.setHorizontalSpacing(14)
-        details_layout.setVerticalSpacing(8)
+        details_layout.setVerticalSpacing(SPACE_SM)
 
         rows: list[tuple[str, str]] = []
         if self._prompt.user_ids:
@@ -132,7 +133,7 @@ class RepositoryKeyImportDialog(QDialog):
         layout.addWidget(self.remember_checkbox)
 
         buttons = QHBoxLayout()
-        buttons.setSpacing(8)
+        buttons.setSpacing(SPACE_SM)
         buttons.addStretch(1)
 
         self.decline_button = QPushButton(tr("Don't Trust"))

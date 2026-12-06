@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from dendro.core.i18n import format_number, tr
+from dendro.ui.design_tokens import SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 
@@ -54,10 +55,11 @@ class TransactionDrawer(QWidget):
         drawer_layout = QVBoxLayout(self)
         self._drawer_layout = drawer_layout
         drawer_layout.setContentsMargins(16, 12, 16, 12)
-        drawer_layout.setSpacing(10)
+        drawer_layout.setSpacing(SPACE_MD)
 
         # Header Info Bar
         header_layout = QHBoxLayout()
+        header_layout.setSpacing(SPACE_SM)
         self.title_label = QLabel(tr("Transaction Queue & Progress"))
         self.title_label.setObjectName("DrawerTitleLabel")
 
@@ -115,6 +117,7 @@ class TransactionDrawer(QWidget):
 
         # Bottom Action Bar
         action_layout = QHBoxLayout()
+        action_layout.setSpacing(SPACE_SM)
         action_layout.addStretch(1)
 
         self.cancel_btn = QPushButton(tr("Cancel"))

@@ -8,7 +8,7 @@ let the user pick an exact `(NEVRA, repository)` build to stage in the queue.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtWidgets import (
@@ -28,7 +28,9 @@ from PyQt6.QtWidgets import (
 from dendro.core.dnf5daemon import DnfPackageRecord, PackageRepoVersions
 from dendro.core.i18n import format_byte_size, tr
 from dendro.core.package_types import PackageInfo, PackageState
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts
+from dendro.ui.table_rows import WholeRowFitter
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -64,12 +66,11 @@ class _BasePackageVersionDialog(QDialog):
         self._selected_record: DnfPackageRecord | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         self.heading = QLabel()
         self.heading.setObjectName("DialogTitleLabel")
-        self.heading.setProperty("fontRole", "dialogTitle")
         self.heading.setWordWrap(True)
         layout.addWidget(self.heading)
 
@@ -102,6 +103,8 @@ class _BasePackageVersionDialog(QDialog):
             header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self._row_fitter = WholeRowFitter(self.table)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=1)
 
         self.status_label = QLabel()
@@ -110,6 +113,7 @@ class _BasePackageVersionDialog(QDialog):
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(SPACE_SM)
         buttons.addStretch(1)
 
         self.cancel_button = QPushButton()

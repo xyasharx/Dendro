@@ -441,3 +441,96 @@ def test_ui_source_avoids_ad_hoc_inline_stylesheets() -> None:
                     raise AssertionError(
                         f"Inline non-empty setStyleSheet() found in {path.name}:{node.lineno}"
                     )
+
+
+@pytest.mark.parametrize("theme_key", ("dark", "light", "dark_hc", "light_hc"))
+def test_design_system_tokens_and_controls_are_consistent(theme_key: str) -> None:
+    """Design-system heights, splitter handles, spinboxes, and Flatpak/error rules align."""
+    from dendro.ui import design_tokens
+
+    fonts_ast = ast.parse(
+        (PROJECT_ROOT / "dendro" / "ui" / "fonts.py").read_text(encoding="utf-8")
+    )
+    registered_label_ids: set[str] = set()
+    for node in fonts_ast.body:
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_LABEL_STYLES"
+            and isinstance(node.value, ast.Dict)
+        ):
+            for key in node.value.keys:
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    registered_label_ids.add(key.value)
+
+    c = THEMES_CONFIG[theme_key]
+    qss = build_stylesheet(c)
+
+    # Canonical spacing & radii invariants
+    assert design_tokens.SPACE_XS == 4
+    assert design_tokens.SPACE_SM == 8
+    assert design_tokens.SPACE_MD == 12
+    assert design_tokens.SPACE_LG == 16
+    assert design_tokens.RADIUS_LG > design_tokens.RADIUS_MD > design_tokens.RADIUS_SM
+    assert (
+        design_tokens.CONTROL_MIN_CONTENT_HEIGHT
+        + 2 * design_tokens.CONTROL_V_PADDING
+        + 2
+        == 36
+    )
+    assert (
+        design_tokens.TOOLBAR_MIN_CONTENT_HEIGHT
+        + 2 * design_tokens.TOOLBAR_V_PADDING
+        + 2
+        == 34
+    )
+    assert design_tokens.SPLITTER_HANDLE_PX == 4
+
+    # QSpinBox, QLineEdit, QComboBox, and QPushButton share uniform focus & height rules
+    spin_body = _rule_body(qss, "QSpinBox")
+    assert "min-height: 26px;" in spin_body
+    assert "border-radius: 7px;" in spin_body
+    assert "QSpinBox:focus" in qss
+
+    for splitter_sel in ("QSplitter::handle:horizontal", "QSplitter::handle:vertical"):
+        assert splitter_sel in qss
+    assert "width: 4px;" in _rule_body(qss, "QSplitter::handle:horizontal")
+    assert "height: 4px;" in _rule_body(qss, "QSplitter::handle:vertical")
+
+    # DialogErrorLabel and Flatpak status labels are styled in QSS and registered in _LABEL_STYLES
+    assert c["badge_fg_missing"] in _rule_body(qss, "QLabel#DialogErrorLabel")
+    for label_id in (
+        "DialogErrorLabel",
+        "FlatpakStatusLabel",
+        "FlatpakScopeNotice",
+        "FlatpakProgressSteps",
+        "FlatpakSelectionHint",
+        "FlatpakSectionTitle",
+        "HistoryCapabilityLabel",
+        "HistoryStatusLabel",
+        "HistoryScopeLabel",
+    ):
+        assert label_id in qss, f"Missing QSS rule for #{label_id}"
+        assert label_id in registered_label_ids, f"Missing font role for #{label_id}"
+
+
+def test_ui_dialogs_avoid_unclamped_initial_resize_and_dead_ids() -> None:
+    """Dialogs use fit_size_to_available_geometry() and avoid removed dead QSS IDs."""
+    ui_dir = PROJECT_ROOT / "dendro" / "ui"
+    dead_ids = ('"DialogPrimaryBtn"', '"DialogActionBtn"', '"PlanWarningLabel"')
+    dialog_paths = [
+        *sorted(ui_dir.glob("*_dialog.py")),
+        ui_dir / "flatpak_maintenance_dialogs.py",
+        ui_dir / "flatpak_remotes_widget.py",
+        ui_dir / "host_dialogs.py",
+    ]
+    for path in dialog_paths:
+        src = path.read_text(encoding="utf-8")
+        for dead_id in dead_ids:
+            assert dead_id not in src, f"Dead objectName {dead_id} found in {path.name}"
+        # Every dialog file except settings_dialog (_size_to_content)
+        # should not call bare self.resize(w, h)
+        if path.name != "settings_dialog.py":
+            assert "self.resize(" not in src, (
+                f"Bare self.resize() found in {path.name}; use fit_size_to_available_geometry()"
+            )

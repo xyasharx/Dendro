@@ -49,9 +49,17 @@ from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
     start_scoped_worker,
 )
+from dendro.ui.design_tokens import (
+    CARD_MARGINS,
+    COMPACT_CARD_MARGINS,
+    DIALOG_MARGINS,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 _CHANGE_FILTER_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
     ("all", "All Changes"),
@@ -82,7 +90,7 @@ class FlatpakMasksDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("FlatpakMasksDialog")
         self.setWindowTitle(tr("Flatpak Update Pinning (Masks)"))
-        self.resize(720, 480)
+        fit_size_to_available_geometry(self, 720, 480)
         self.setMinimumSize(560, 380)
 
         self._gate = operation_gate
@@ -94,8 +102,8 @@ class FlatpakMasksDialog(QDialog):
         self._masks: tuple[FlatpakMaskEntry, ...] = ()
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         intro = QLabel(
             tr(
@@ -103,12 +111,12 @@ class FlatpakMasksDialog(QDialog):
                 "Masks can match an exact app ID, a full ref, or use '*' globs."
             )
         )
+        intro.setObjectName("SubtleHelpLabel")
         intro.setWordWrap(True)
-        intro.setProperty("fontScale", DETAIL_PT_DELTA)
         layout.addWidget(intro)
 
         add_row = QHBoxLayout()
-        add_row.setSpacing(8)
+        add_row.setSpacing(SPACE_SM)
 
         self.pattern_input = QLineEdit()
         self.pattern_input.setObjectName("FlatpakMaskPatternInput")
@@ -127,7 +135,7 @@ class FlatpakMasksDialog(QDialog):
         add_row.addWidget(self.scope_combo)
 
         self.add_mask_btn = QPushButton(tr("Pin / Mask"))
-        self.add_mask_btn.setObjectName("DialogPrimaryBtn")
+        self.add_mask_btn.setObjectName("ApplyButton")
         self.add_mask_btn.setIcon(
             app_icon("category-versionlocked", "changes-prevent", "list-add")
         )
@@ -142,6 +150,7 @@ class FlatpakMasksDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         vertical_hdr = self.table.verticalHeader()
         if vertical_hdr is not None:
             vertical_hdr.setVisible(False)
@@ -154,12 +163,12 @@ class FlatpakMasksDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         self.status_label = QLabel(tr("Loading active Flatpak masks…"))
+        self.status_label.setObjectName("SubtleHelpLabel")
         self.status_label.setWordWrap(True)
-        self.status_label.setProperty("fontScale", DETAIL_PT_DELTA)
         layout.addWidget(self.status_label)
 
         footer = QHBoxLayout()
-        footer.setSpacing(8)
+        footer.setSpacing(SPACE_SM)
         self.remove_mask_btn = QPushButton(tr("Unmask Selected"))
         self.remove_mask_btn.setObjectName("HeaderToolBtn")
         self.remove_mask_btn.setIcon(theme_icon("changes-allow", "list-remove"))
@@ -176,7 +185,6 @@ class FlatpakMasksDialog(QDialog):
         footer.addStretch()
 
         self.close_btn = QPushButton(tr("Close"))
-        self.close_btn.setObjectName("DialogActionBtn")
         self.close_btn.clicked.connect(self.accept)
         footer.addWidget(self.close_btn)
         layout.addLayout(footer)
@@ -347,7 +355,7 @@ class FlatpakHistoryDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("FlatpakHistoryDialog")
         self.setWindowTitle(tr("Flatpak Transaction History"))
-        self.resize(940, 620)
+        fit_size_to_available_geometry(self, 940, 620)
         self.setMinimumSize(700, 460)
 
         self._thread_pool = thread_pool or QThreadPool()
@@ -357,11 +365,11 @@ class FlatpakHistoryDialog(QDialog):
         self._visible_entries: list[FlatpakHistoryEntry] = []
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row.setSpacing(SPACE_SM)
 
         self.search_input = QLineEdit()
         self.search_input.setObjectName("FlatpakHistorySearchInput")
@@ -412,6 +420,7 @@ class FlatpakHistoryDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         vertical_hdr = self.table.verticalHeader()
         if vertical_hdr is not None:
             vertical_hdr.setVisible(False)
@@ -431,10 +440,11 @@ class FlatpakHistoryDialog(QDialog):
         detail_frame = QFrame()
         detail_frame.setObjectName("InspectorSectionCard")
         detail_layout = QVBoxLayout(detail_frame)
-        detail_layout.setContentsMargins(12, 10, 12, 10)
-        detail_layout.setSpacing(6)
+        detail_layout.setContentsMargins(*CARD_MARGINS)
+        detail_layout.setSpacing(SPACE_SM)
 
         detail_hdr = QHBoxLayout()
+        detail_hdr.setSpacing(SPACE_SM)
         detail_title = QLabel(tr("Transaction Details (OSTree Commits)"))
         detail_title.setObjectName("InspectorSectionTitle")
         detail_hdr.addWidget(detail_title)
@@ -449,6 +459,7 @@ class FlatpakHistoryDialog(QDialog):
         detail_layout.addLayout(detail_hdr)
 
         self.detail_view = QTextEdit()
+        self.detail_view.setObjectName("ConsoleOutput")
         self.detail_view.setReadOnly(True)
         self.detail_view.setFont(scaled_fixed_font(DETAIL_PT_DELTA))
         self.detail_view.setMinimumHeight(96)
@@ -465,17 +476,17 @@ class FlatpakHistoryDialog(QDialog):
                 "systemd journal and does not store application version strings."
             )
         )
+        note.setObjectName("SubtleHelpLabel")
         note.setWordWrap(True)
-        note.setProperty("fontScale", DETAIL_PT_DELTA)
         layout.addWidget(note)
 
         footer = QHBoxLayout()
+        footer.setSpacing(SPACE_SM)
         self.status_label = QLabel(tr("Loading Flatpak history…"))
-        self.status_label.setProperty("fontScale", DETAIL_PT_DELTA)
+        self.status_label.setObjectName("SubtleHelpLabel")
         footer.addWidget(self.status_label, 1)
 
         self.close_btn = QPushButton(tr("Close"))
-        self.close_btn.setObjectName("DialogActionBtn")
         self.close_btn.clicked.connect(self.accept)
         footer.addWidget(self.close_btn)
         layout.addLayout(footer)
@@ -657,7 +668,7 @@ class FlatpakRepairDialog(QDialog):
         super().__init__(parent)
         self.setObjectName("FlatpakRepairDialog")
         self.setWindowTitle(tr("Flatpak OSTree Verification & Repair"))
-        self.resize(780, 540)
+        fit_size_to_available_geometry(self, 780, 540)
         self.setMinimumSize(600, 420)
 
         self._thread_pool = thread_pool or QThreadPool()
@@ -666,8 +677,8 @@ class FlatpakRepairDialog(QDialog):
         self._active_worker: FlatpakRepairWorker | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         intro = QLabel(
             tr(
@@ -676,12 +687,12 @@ class FlatpakRepairDialog(QDialog):
                 "be verified here with --dry-run and repaired in a root terminal."
             )
         )
+        intro.setObjectName("SubtleHelpLabel")
         intro.setWordWrap(True)
-        intro.setProperty("fontScale", DETAIL_PT_DELTA)
         layout.addWidget(intro)
 
         controls = QHBoxLayout()
-        controls.setSpacing(8)
+        controls.setSpacing(SPACE_SM)
 
         controls.addWidget(QLabel(tr("Installation:")))
         self.scope_combo = QComboBox()
@@ -697,10 +708,10 @@ class FlatpakRepairDialog(QDialog):
         layout.addLayout(controls)
 
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(SPACE_SM)
 
         self.verify_btn = QPushButton(tr("Verify (Dry Run)"))
-        self.verify_btn.setObjectName("DialogPrimaryBtn")
+        self.verify_btn.setObjectName("ApplyButton")
         self.verify_btn.setIcon(theme_icon("system-search", "document-preview"))
         self.verify_btn.clicked.connect(lambda: self._start_repair(dry_run=True))
         actions.addWidget(self.verify_btn)
@@ -712,7 +723,6 @@ class FlatpakRepairDialog(QDialog):
         actions.addWidget(self.repair_user_btn)
 
         self.cancel_btn = QPushButton(tr("Cancel"))
-        self.cancel_btn.setObjectName("DialogActionBtn")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         actions.addWidget(self.cancel_btn)
@@ -722,8 +732,8 @@ class FlatpakRepairDialog(QDialog):
         self.terminal_frame = QFrame()
         self.terminal_frame.setObjectName("InspectorSectionCard")
         term_layout = QHBoxLayout(self.terminal_frame)
-        term_layout.setContentsMargins(10, 8, 10, 8)
-        term_layout.setSpacing(8)
+        term_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
+        term_layout.setSpacing(SPACE_SM)
 
         self.terminal_label = QLabel()
         self.terminal_label.setFont(scaled_fixed_font(DETAIL_PT_DELTA))
@@ -740,6 +750,7 @@ class FlatpakRepairDialog(QDialog):
         layout.addWidget(self.terminal_frame)
 
         self.output_view = QTextEdit()
+        self.output_view.setObjectName("ConsoleOutput")
         self.output_view.setReadOnly(True)
         self.output_view.setFont(scaled_fixed_font(DETAIL_PT_DELTA))
         self.output_view.setPlaceholderText(
@@ -748,13 +759,13 @@ class FlatpakRepairDialog(QDialog):
         layout.addWidget(self.output_view, 1)
 
         footer = QHBoxLayout()
+        footer.setSpacing(SPACE_SM)
         self.status_label = QLabel(tr("Ready."))
+        self.status_label.setObjectName("SubtleHelpLabel")
         self.status_label.setWordWrap(True)
-        self.status_label.setProperty("fontScale", DETAIL_PT_DELTA)
         footer.addWidget(self.status_label, 1)
 
         self.close_btn = QPushButton(tr("Close"))
-        self.close_btn.setObjectName("DialogActionBtn")
         self.close_btn.clicked.connect(self.accept)
         footer.addWidget(self.close_btn)
         layout.addLayout(footer)
