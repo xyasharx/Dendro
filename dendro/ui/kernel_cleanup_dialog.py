@@ -59,6 +59,20 @@ def _format_install_timestamp(epoch_seconds: int) -> str:
         return tr("Unknown")
 
 
+def _coerce_check_state(raw_value: object) -> Qt.CheckState | None:
+    """Normalize ``CheckStateRole`` values (Qt returns ``int`` under PyQt6)."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, Qt.CheckState):
+        return raw_value
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        try:
+            return Qt.CheckState(raw_value)
+        except ValueError:
+            return None
+    return None
+
+
 class _KernelSelectDelegate(QStyledItemDelegate):
     """Paint high-contrast centered checkboxes (and a protected dash) in column 0."""
 
@@ -87,7 +101,7 @@ class _KernelSelectDelegate(QStyledItemDelegate):
 
         settings = get_app_settings()
         palette = get_delegate_palette(settings.value("theme", "auto", type=str))
-        check_state = index.data(Qt.ItemDataRole.CheckStateRole)
+        check_state = _coerce_check_state(index.data(Qt.ItemDataRole.CheckStateRole))
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -165,14 +179,14 @@ class _KernelSelectDelegate(QStyledItemDelegate):
             and option.rect.contains(event.position().toPoint())
             and bool(index.flags() & Qt.ItemFlag.ItemIsUserCheckable)
         ):
-            current = index.data(Qt.ItemDataRole.CheckStateRole)
+            current = _coerce_check_state(index.data(Qt.ItemDataRole.CheckStateRole))
             next_state = (
                 Qt.CheckState.Unchecked
                 if current == Qt.CheckState.Checked
                 else Qt.CheckState.Checked
             )
             return bool(
-                model.setData(index, next_state, Qt.ItemDataRole.CheckStateRole)
+                model.setData(index, next_state.value, Qt.ItemDataRole.CheckStateRole)
             )
         return super().editorEvent(event, model, option, index)
 
@@ -351,22 +365,30 @@ class KernelCleanupDialog(QDialog):
         self.setTabOrder(self.table, self.btn_close)
         self.setTabOrder(self.btn_close, self.btn_remove)
 
+    def _repopulate_preserving_selection(self, *, allow_selection: bool = True) -> None:
+        if self._inventory is None:
+            return
+        checked_ids = (
+            {group.release_id for group in self.selected_groups()}
+            if allow_selection
+            else set()
+        )
+        self._populate_table(self._inventory)
+        if checked_ids:
+            self._populating = True
+            try:
+                for row, group in enumerate(self._row_groups):
+                    if group.release_id in checked_ids and not group.is_running:
+                        item = self.table.item(row, 0)
+                        if item is not None:
+                            item.setCheckState(Qt.CheckState.Checked)
+            finally:
+                self._populating = False
+
     def set_read_only_mode(self, read_only: bool, note: str = "") -> None:
         self._read_only = read_only
         self._read_only_note = note.strip()
-        if self._inventory is not None:
-            checked_ids = {group.release_id for group in self.selected_groups()}
-            self._populate_table(self._inventory)
-            if checked_ids and not read_only:
-                self._populating = True
-                try:
-                    for row, group in enumerate(self._row_groups):
-                        if group.release_id in checked_ids and not group.is_running:
-                            item = self.table.item(row, 0)
-                            if item is not None:
-                                item.setCheckState(Qt.CheckState.Checked)
-                finally:
-                    self._populating = False
+        self._repopulate_preserving_selection(allow_selection=not read_only)
         self._sync_warnings()
         self._update_summary()
         self._update_controls()
@@ -648,18 +670,7 @@ class KernelCleanupDialog(QDialog):
         self.btn_close.setText(tr("Close"))
         self.btn_remove.setText(tr("Queue Kernel Removal…"))
         if self._inventory is not None:
-            checked_ids = {group.release_id for group in self.selected_groups()}
-            self._populate_table(self._inventory)
-            if checked_ids:
-                self._populating = True
-                try:
-                    for row, group in enumerate(self._row_groups):
-                        if group.release_id in checked_ids and not group.is_running:
-                            item = self.table.item(row, 0)
-                            if item is not None:
-                                item.setCheckState(Qt.CheckState.Checked)
-                finally:
-                    self._populating = False
+            self._repopulate_preserving_selection(allow_selection=not self._read_only)
             self._update_summary()
             self._sync_warnings()
         self._update_controls()
