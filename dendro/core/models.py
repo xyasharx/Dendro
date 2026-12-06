@@ -55,6 +55,7 @@ class CustomUserRoles:
     IsSecurityUpdateRole: Final[int] = Qt.ItemDataRole.UserRole + 14
     AdvisorySeverityRole: Final[int] = Qt.ItemDataRole.UserRole + 15
     AdvisoryIdRole: Final[int] = Qt.ItemDataRole.UserRole + 16
+    IsVersionlockedRole: Final[int] = Qt.ItemDataRole.UserRole + 17
 
 
 # =============================================================================
@@ -441,6 +442,37 @@ class DependencyTreeModel(QAbstractItemModel):
                 top_left,
                 bottom_right,
                 [CustomUserRoles.IsUserInstalledRole, Qt.ItemDataRole.DisplayRole],
+            )
+
+    def update_versionlocks(self, snapshot: Any) -> None:
+        """Update versionlock flags and rule summaries from a parsed VersionlockSnapshot."""
+        changed = False
+        for item in self.root_item.child_items:
+            if isinstance(item.payload, PackageInfo):
+                pkg = item.payload
+                locked = bool(snapshot.is_package_locked(pkg))
+                matching = snapshot.rules_for_package(pkg)
+                summary = "; ".join(
+                    f"{rule.name}: {rule.summary_text()}" for rule in matching
+                )
+                if pkg.is_versionlocked != locked or pkg.versionlock_summary != summary:
+                    pkg.is_versionlocked = locked
+                    pkg.versionlock_summary = summary
+                    changed = True
+
+        if changed and self.root_item.child_count() > 0:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(
+                self.root_item.child_count() - 1, self.COL_COUNT - 1
+            )
+            self.dataChanged.emit(
+                top_left,
+                bottom_right,
+                [
+                    CustomUserRoles.IsVersionlockedRole,
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.ToolTipRole,
+                ],
             )
 
     def update_available_upgrades(
@@ -1254,6 +1286,19 @@ class DependencyTreeModel(QAbstractItemModel):
             return getattr(item.payload, "advisory_severity", "")
         elif role == CustomUserRoles.AdvisoryIdRole:
             return getattr(item.payload, "advisory_id", "")
+        elif role == CustomUserRoles.IsVersionlockedRole:
+            return getattr(item.payload, "is_versionlocked", False)
+        elif (
+            role == Qt.ItemDataRole.ToolTipRole
+            and col == self.COL_NAME
+            and isinstance(item.payload, PackageInfo)
+            and item.payload.is_versionlocked
+            and not (item.payload.has_update and item.payload.is_security_update)
+        ):
+            summary = item.payload.versionlock_summary.strip()
+            if summary:
+                return tr("Versionlocked (DNF5): {rules}").format(rules=summary)
+            return tr("Versionlocked (DNF5 /etc/dnf/versionlock.toml)")
         elif (
             role == Qt.ItemDataRole.ToolTipRole
             and col in (self.COL_NAME, self.COL_STATUS)

@@ -23,6 +23,7 @@ from dendro.core.backend import (
     AppStreamCatalog,
     CompsGroupPackageMetadataWorker,
     CompsGroupsQueryWorker,
+    ConfigDriftScanWorker,
     DnfHistoryInfoWorker,
     DnfHistoryWorker,
     FedoraCompsCatalog,
@@ -45,6 +46,7 @@ from dendro.core.backend import (
     detect_current_fedora_release,
     is_running_in_flatpak,
 )
+from dendro.core.config_drift import ConfigDriftScanReport
 from dendro.core.dnf5daemon import (
     Dnf5DaemonError,
     DnfCompsGroup,
@@ -60,8 +62,14 @@ from dendro.core.dnf5daemon import (
 from dendro.core.i18n import active_locale, format_number, tr, tr_plural
 from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel, TreeItem
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
+from dendro.core.versionlock import VersionlockSnapshot, format_package_evr
+from dendro.core.versionlock_runner import (
+    VersionlockRunner,
+    is_versionlock_helper_installed,
+)
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
+from dendro.ui.config_drift_dialog import ConfigDriftDialog
 from dendro.ui.downgrade_dialog import (
     DowngradePackageDialog,
     InstallVersionDialog,
@@ -76,6 +84,7 @@ from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
 from dendro.ui.repo_dialog import RepoManagerDialog
 from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
+from dendro.ui.versionlock_dialog import VersionlockDialog
 from dendro.ui.window_presentation import (
     window_host_environment as _window_host_environment,
 )
@@ -115,6 +124,12 @@ class MainWindowDialogsMixin:
         transaction_drawer: TransactionDrawer
         repository_addition_runner: RepositoryAdditionRunner
         repository_deletion_runner: RepositoryDeletionRunner
+        versionlock_runner: VersionlockRunner
+        header: Any
+        _versionlock_snapshot: VersionlockSnapshot
+        _active_versionlock_dialog: VersionlockDialog | None
+        _active_config_drift_dialog: ConfigDriftDialog | None
+        current_config_drift_worker: ConfigDriftScanWorker | None
 
         current_local_rpm_inspection_worker: LocalRpmInspectionWorker | None
         _local_rpm_inspection_request_serial: int
@@ -160,6 +175,7 @@ class MainWindowDialogsMixin:
             advisories: tuple[SecurityAdvisory, ...],
             dialog: object | None = None,
         ) -> None: ...
+        def _start_versionlock_query(self) -> None: ...
 
     # -------------------------------------------------------------------------
     # Settings, Manifest, Repository Key & Local RPM Dialogs
@@ -181,6 +197,8 @@ class MainWindowDialogsMixin:
         dlg.tray_notifications_toggled.connect(self._on_tray_notifications_toggled)
         dlg.close_to_tray_toggled.connect(self._on_close_to_tray_toggled)
         dlg.export_manifest_requested.connect(self._open_manifest_export_dialog)
+        dlg.manage_versionlocks_requested.connect(self._open_versionlock_dialog)
+        dlg.scan_config_drift_requested.connect(self._open_config_drift_dialog)
         try:
             dlg.exec()
         finally:
@@ -2204,6 +2222,279 @@ class MainWindowDialogsMixin:
             TransactionRequest.from_values(removals=specs),
             "kernel_cleanup",
         )
+
+    # -------------------------------------------------------------------------
+    # DNF5 Versionlock Management & Read-Only Configuration Drift Scanner
+    # -------------------------------------------------------------------------
+    def _open_versionlock_dialog(self, prefill_pkg: object = None) -> None:
+        existing = getattr(self, "_active_versionlock_dialog", None)
+        if existing is not None:
+            if isinstance(prefill_pkg, PackageInfo):
+                evr = format_package_evr(prefill_pkg.epoch, prefill_pkg.version)
+                existing.prefill_package(prefill_pkg.name, evr, prefill_pkg.arch)
+            existing.raise_()
+            existing.activateWindow()
+            return
+
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        helper_ok = is_versionlock_helper_installed()
+        vl_cls = _mw_hook("VersionlockDialog", VersionlockDialog)
+        dialog = vl_cls(
+            cast(QWidget, self),
+            host_environment=environment,
+            helper_installed=helper_ok,
+        )
+        self._active_versionlock_dialog = dialog
+        dialog.set_snapshot(
+            getattr(self, "_versionlock_snapshot", VersionlockSnapshot())
+        )
+        if isinstance(prefill_pkg, PackageInfo):
+            evr = format_package_evr(prefill_pkg.epoch, prefill_pkg.version)
+            dialog.prefill_package(prefill_pkg.name, evr, prefill_pkg.arch)
+
+        dialog.refresh_requested.connect(self._on_versionlock_refresh_requested)
+        dialog.add_rule_requested.connect(self._on_versionlock_add_rule)
+        dialog.exclude_rule_requested.connect(self._on_versionlock_exclude_rule)
+        dialog.delete_rule_requested.connect(self._on_versionlock_delete_rule)
+        dialog.clear_all_requested.connect(self._on_versionlock_clear_all)
+        dialog.filter_locked_requested.connect(self._on_versionlock_filter_locked)
+        dialog.inspect_package_requested.connect(self._navigate_to_package)
+        connect_scoped_signal(
+            self,
+            dialog.finished,
+            self._clear_active_versionlock_dialog,
+            dialog,
+        )
+        dialog.show()
+        self._on_versionlock_refresh_requested()
+
+    def _clear_active_versionlock_dialog(
+        self, dialog: VersionlockDialog, _result: int = 0
+    ) -> None:
+        if getattr(self, "_active_versionlock_dialog", None) is dialog:
+            self._active_versionlock_dialog = None
+        dialog.deleteLater()
+
+    def _on_versionlock_refresh_requested(self) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        if dialog is not None:
+            dialog.set_busy(True, tr("Loading /etc/dnf/versionlock.toml…"))
+        self._start_versionlock_query()
+
+    def _on_versionlock_add_rule(
+        self, name: str, evr: str, arch: str, comment: str
+    ) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        try:
+            if dialog is not None:
+                dialog.set_busy(
+                    True,
+                    tr("Adding versionlock for {name} (waiting for Polkit)…").format(
+                        name=name
+                    ),
+                )
+            self.versionlock_runner.add_lock(name, evr, arch=arch, comment=comment)
+        except Exception as exc:
+            if dialog is not None:
+                dialog.set_busy(False)
+                dialog.set_operation_status(str(exc), tone="error")
+            else:
+                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+
+    def _on_versionlock_exclude_rule(
+        self, name: str, evr: str, arch: str, comment: str
+    ) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        try:
+            if dialog is not None:
+                dialog.set_busy(
+                    True,
+                    tr("Excluding version for {name} (waiting for Polkit)…").format(
+                        name=name
+                    ),
+                )
+            self.versionlock_runner.exclude_version(
+                name, evr, arch=arch, comment=comment
+            )
+        except Exception as exc:
+            if dialog is not None:
+                dialog.set_busy(False)
+                dialog.set_operation_status(str(exc), tone="error")
+            else:
+                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+
+    def _on_versionlock_delete_rule(self, name: str, index: int) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        try:
+            if dialog is not None:
+                dialog.set_busy(
+                    True,
+                    tr("Removing versionlock for {name} (waiting for Polkit)…").format(
+                        name=name
+                    ),
+                )
+            self.versionlock_runner.delete_rule(name, index=index)
+        except Exception as exc:
+            if dialog is not None:
+                dialog.set_busy(False)
+                dialog.set_operation_status(str(exc), tone="error")
+            else:
+                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+
+    def _on_versionlock_clear_all(self) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        try:
+            if dialog is not None:
+                dialog.set_busy(
+                    True, tr("Clearing all versionlocks (waiting for Polkit)…")
+                )
+            self.versionlock_runner.clear_all()
+        except Exception as exc:
+            if dialog is not None:
+                dialog.set_busy(False)
+                dialog.set_operation_status(str(exc), tone="error")
+            else:
+                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+
+    def _on_versionlock_add_package(self, package: object) -> None:
+        if isinstance(package, PackageInfo):
+            evr = format_package_evr(package.epoch, package.version)
+            self._on_versionlock_add_rule(package.name, evr, package.arch, "")
+
+    def _on_versionlock_exclude_package(self, package: object) -> None:
+        if isinstance(package, PackageInfo):
+            evr = format_package_evr(package.epoch, package.version)
+            self._on_versionlock_exclude_rule(package.name, evr, package.arch, "")
+
+    def _on_versionlock_delete_package(self, package: object) -> None:
+        if isinstance(package, PackageInfo):
+            self._on_versionlock_delete_rule(package.name, -1)
+
+    def _on_versionlock_runner_finished(self, success: bool, summary: str) -> None:
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        if dialog is not None:
+            dialog.set_busy(False)
+            dialog.set_operation_status(summary, tone="success" if success else "error")
+        if success:
+            self.status_bar.showMessage(summary, 5000)
+            self._start_versionlock_query()
+        else:
+            self.status_bar.showMessage(summary, 7000)
+            if dialog is None:
+                self._show_transaction_error(tr("Versionlock Update Failed"), summary)
+
+    def _on_versionlock_filter_locked(self) -> None:
+        header = getattr(self, "header", None)
+        if header is not None and hasattr(header, "search_input"):
+            header.search_input.setText("status:locked")
+        dialog = getattr(self, "_active_versionlock_dialog", None)
+        if dialog is not None:
+            dialog.close()
+
+    def _open_config_drift_dialog(self, package_name: str = "") -> None:
+        existing = getattr(self, "_active_config_drift_dialog", None)
+        if existing is not None:
+            if package_name:
+                existing.set_package_filter(package_name)
+            existing.raise_()
+            existing.activateWindow()
+            return
+
+        cd_cls = _mw_hook("ConfigDriftDialog", ConfigDriftDialog)
+        dialog = cd_cls(cast(QWidget, self))
+        self._active_config_drift_dialog = dialog
+        if package_name:
+            dialog.set_package_filter(package_name)
+        dialog.rescan_requested.connect(self._load_config_drift)
+        dialog.inspect_package_requested.connect(self._navigate_to_package)
+        connect_scoped_signal(
+            self,
+            dialog.finished,
+            self._clear_active_config_drift_dialog,
+            dialog,
+        )
+        dialog.show()
+        self._load_config_drift()
+
+    def _clear_active_config_drift_dialog(
+        self, dialog: ConfigDriftDialog, _result: int = 0
+    ) -> None:
+        if getattr(self, "_active_config_drift_dialog", None) is dialog:
+            self._active_config_drift_dialog = None
+        worker = getattr(self, "current_config_drift_worker", None)
+        if worker is not None:
+            worker.cancel()
+            self.current_config_drift_worker = None
+        dialog.deleteLater()
+
+    def _load_config_drift(self) -> None:
+        dialog = getattr(self, "_active_config_drift_dialog", None)
+        if dialog is None:
+            return
+        prev = getattr(self, "current_config_drift_worker", None)
+        if prev is not None:
+            prev.cancel()
+            self.current_config_drift_worker = None
+
+        dialog.set_scanning(True)
+        worker_cls = _mw_hook("ConfigDriftScanWorker", ConfigDriftScanWorker)
+        worker = worker_cls()
+        self.current_config_drift_worker = worker
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_config_drift_loaded,
+            worker,
+            dialog,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.error_occurred,
+            self._on_config_drift_failed,
+            worker,
+            dialog,
+            worker=worker,
+        )
+        try:
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            if worker is getattr(self, "current_config_drift_worker", None):
+                self.current_config_drift_worker = None
+                active = getattr(self, "_active_config_drift_dialog", None)
+                if active is dialog and active is not None:
+                    active.set_error(
+                        tr(
+                            "Could not start configuration drift scan: {error_type}: {error}"
+                        ).format(error_type=type(error).__name__, error=error)
+                    )
+
+    def _on_config_drift_loaded(
+        self,
+        worker: ConfigDriftScanWorker,
+        dialog: ConfigDriftDialog,
+        report: Any,
+    ) -> None:
+        if worker is not getattr(self, "current_config_drift_worker", None):
+            return
+        self.current_config_drift_worker = None
+        if getattr(self, "_active_config_drift_dialog", None) is dialog and isinstance(
+            report, ConfigDriftScanReport
+        ):
+            dialog.set_report(report)
+
+    def _on_config_drift_failed(
+        self,
+        worker: ConfigDriftScanWorker,
+        dialog: ConfigDriftDialog,
+        message: str,
+    ) -> None:
+        if worker is not getattr(self, "current_config_drift_worker", None):
+            return
+        self.current_config_drift_worker = None
+        if getattr(self, "_active_config_drift_dialog", None) is dialog:
+            dialog.set_error(message)
 
 
 __all__ = ("MainWindowDialogsMixin",)

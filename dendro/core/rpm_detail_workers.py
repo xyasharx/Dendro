@@ -10,11 +10,16 @@ import threading
 from datetime import UTC, datetime
 from typing import Any
 
-from PyQt6.QtCore import pyqtSlot
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from dendro.core.backend_parsers import (
     CVE_REGEX_PATTERN,
     parse_rpm_verify_line,
+)
+from dendro.core.config_drift import (
+    RPMFILE_CONFIG,
+    ConfigDriftScanReport,
+    scan_config_drift,
 )
 from dendro.core.i18n import tr
 from dendro.core.package_types import (
@@ -97,6 +102,19 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                             filenames = hdr[rpm_mod.RPMTAG_FILENAMES] or []
                             filesizes = read_rpm_file_sizes(hdr, rpm_mod)
                             filemodes = hdr[rpm_mod.RPMTAG_FILEMODES] or []
+                            fileflags_tag = getattr(rpm_mod, "RPMTAG_FILEFLAGS", None)
+                            try:
+                                raw_fileflags = (
+                                    hdr[fileflags_tag] or []
+                                    if fileflags_tag is not None
+                                    else []
+                                )
+                            except (KeyError, IndexError, TypeError):
+                                raw_fileflags = []
+                            has_fileflags = len(raw_fileflags) == len(filenames)
+                            config_bit = getattr(
+                                rpm_mod, "RPMFILE_CONFIG", RPMFILE_CONFIG
+                            )
                             if len(filesizes) != len(filenames) or len(
                                 filemodes
                             ) != len(filenames):
@@ -119,7 +137,11 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                                 mode_octal = oct(mode_int)
 
                                 is_dir = stat.S_ISDIR(mode_int)
-                                is_config = path.startswith("/etc/")
+                                is_config = (
+                                    bool(int(raw_fileflags[i]) & config_bit)
+                                    if has_fileflags
+                                    else path.startswith("/etc/")
+                                )
                                 is_executable = stat.S_ISREG(mode_int) and bool(
                                     mode_int & 0o111
                                 )
@@ -146,7 +168,8 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                 field_separator = "\x1f"
                 query_format = (
                     f"[%{{FILENAMES}}{field_separator}%{{LONGFILESIZES}}"
-                    f"{field_separator}%{{FILEMODES:octal}}\n]"
+                    f"{field_separator}%{{FILEMODES:octal}}"
+                    f"{field_separator}%{{FILEFLAGS}}\n]"
                 )
                 cmd = [
                     "rpm",
@@ -179,12 +202,13 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                         if not line:
                             continue
                         parts = line.split(field_separator)
-                        if len(parts) != 3:
+                        if len(parts) not in (3, 4):
                             raise RuntimeError(
                                 "rpm file-list query returned a malformed file record; "
                                 "refusing to display a partial manifest."
                             )
-                        path, size_text, mode = parts
+                        path, size_text, mode = parts[:3]
+                        raw_flag = parts[3] if len(parts) == 4 else ""
                         if not path.startswith("/"):
                             raise RuntimeError(
                                 "rpm file-list query returned a file record with an invalid path."
@@ -213,7 +237,14 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                             is_executable = stat.S_ISREG(parsed_mode) and bool(
                                 parsed_mode & 0o111
                             )
-                        is_config = path.startswith("/etc/")
+                        try:
+                            is_config = (
+                                bool(int(raw_flag) & RPMFILE_CONFIG)
+                                if raw_flag
+                                else path.startswith("/etc/")
+                            )
+                        except ValueError:
+                            is_config = path.startswith("/etc/")
 
                         files.append(
                             PackageFileInfo(
@@ -992,7 +1023,67 @@ class PackageCapabilitiesWorker(ShutdownSafeRunnable):
             )
 
 
+class ConfigDriftSignals(QObject):
+    """Signals emitted by :class:`ConfigDriftScanWorker`."""
+
+    loaded = pyqtSignal(object)
+    error_occurred = pyqtSignal(str)
+
+
+class ConfigDriftScanWorker(ShutdownSafeRunnable):
+    """Read-only background worker scanning ``%config`` files for ``.rpmnew``/``.rpmsave``."""
+
+    def __init__(self, *, package_name: str = "") -> None:
+        super().__init__()
+        self.signals = ConfigDriftSignals()
+        self.package_name = package_name.strip()
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+        in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
+        if in_flatpak():
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    flatpak_read_only_unavailable("Configuration drift scanning")
+                )
+            return
+
+        host_env_fn = _backend_hook("get_host_environment", _get_host_environment)
+        environment = host_env_fn()
+        if not environment.supports_local_rpm_inspection:
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    environment.feature_unavailable("Configuration drift scanning")
+                )
+            return
+
+        try:
+            report: ConfigDriftScanReport = scan_config_drift(
+                package_name=self.package_name,
+                cancel_check=self._is_cancelled.is_set,
+            )
+        except Exception as exc:
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    tr("Could not scan configuration drift: {detail}").format(
+                        detail=describe_subprocess_failure(exc)
+                    )
+                )
+            return
+
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(report)
+
+
 __all__ = (
+    "ConfigDriftScanWorker",
+    "ConfigDriftSignals",
     "PackageCapabilitiesWorker",
     "PackageChangelogWorker",
     "PackageFilesWorker",

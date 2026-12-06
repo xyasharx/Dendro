@@ -172,9 +172,8 @@ That is what makes the sidebar trustworthy rather than decorative.
 - **Maintainer scriptlets & changelogs** shows `%pre`, `%post`, `%preun`, and
   `%postun` from the RPM header alongside RPM changelogs with recognised CVE
   and Bugzilla links before anything changes.
-- **File integrity check** (`rpm -V`) runs under a stable C locale inside a
-  virtualized file manifest table, reports digest, size, mode, and timestamp
-  differences, and distinguishes unreadable root-only paths (`[UNREADABLE]`)
+- **File integrity check & configuration drift scanner** (`rpm -V` & `.rpmnew`/`.rpmsave`) runs under a stable C locale inside a
+  virtualized file manifest table, identifies `%config` files via `RPMTAG_FILEFLAGS`, scans `.rpmnew` and `.rpmsave` siblings in a read-only unified diff viewer (`Ctrl+Shift+D`), and distinguishes unreadable root-only paths (`[UNREADABLE]`)
   from genuinely missing or modified files.
 - **Desktop launcher validation** uses RPM header directory indexes
   (`DIRINDEXES`/`OLDFILENAMES`) and Desktop Entry 1.5 metadata to tell a
@@ -245,6 +244,7 @@ That is what makes the sidebar trustworthy rather than decorative.
   `kernel-uname-r`), and queues older selected kernel NEVRAs through
   `Rpm.remove` + `Goal.resolve` so you review the exact daemon plan before
   execution.
+- **DNF5 package versionlock management (`Ctrl+Shift+L`)** parses `/etc/dnf/versionlock.toml` (schema `1.0`), flags locked packages in the tree (`VERSIONLOCKED` pill and `status:locked` / `Versionlocked` category), displays matching rules in the inspector, and lets RPM installations add locks, exclude versions, delete rules, or clear locks via a dedicated Polkit-authorized helper (`dendro-versionlock-helper`).
 - **Repository origin validation** classifies Fedora, COPR, and RPM Fusion origins
   from parsed `baseurl` hostnames, so a matching string in a path, query,
   user-info field, or lookalike hostname is not treated as official.
@@ -591,6 +591,7 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | `security:yes`, `severity:critical` | Pending security updates (`security:yes`/`no`) or severity (`critical`, `important`, `moderate`, `low`, `none`) |
 | `status:user`, `status:manual` | Explicitly installed packages, including layered or overridden ones on Fedora Atomic |
 | `status:layered`, `status:override`, `status:base` | OSTree deployment provenance on Fedora Atomic hosts |
+| `status:locked`, `status:versionlocked` | Packages matched by active `/etc/dnf/versionlock.toml` rules |
 | `status:orphan` | Unneeded leaf dependencies |
 | `status:queued` | Packages staged for installation, removal, upgrade, reinstall, downgrade, or distro-sync |
 | `arch:x86_64`, `arch:noarch` | Target CPU architecture |
@@ -618,6 +619,8 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>U</kbd> | Open the guided Fedora system release upgrade assistant |
 | <kbd>Ctrl</kbd> + <kbd>O</kbd> | Open a local `.rpm` package file |
 | <kbd>Ctrl</kbd> + <kbd>E</kbd> | Export a reproducible system manifest (JSON, TOML, or Kickstart) |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> | Open DNF5 `/etc/dnf/versionlock.toml` rule manager |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> | Open read-only `.rpmnew` / `.rpmsave` configuration drift scanner |
 | <kbd>Ctrl</kbd> + <kbd>I</kbd> | Toggle the package inspector panel |
 | <kbd>Ctrl</kbd> + <kbd>,</kbd> | Open Preferences & About Dendro |
 | <kbd>F11</kbd> | Toggle fullscreen window mode |

@@ -84,6 +84,12 @@ class MainWindowActionsMixin:
         _sidebar_auto_collapsed: bool
         _manual_sidebar_override: bool
 
+        def _on_versionlock_add_package(self, package: object) -> None: ...
+        def _on_versionlock_exclude_package(self, package: object) -> None: ...
+        def _on_versionlock_delete_package(self, package: object) -> None: ...
+        def _open_versionlock_dialog(self, prefill_pkg: object = None) -> None: ...
+        def _open_config_drift_dialog(self, package_name: str = "") -> None: ...
+
         def width(self) -> int: ...
         def _start_update_check(
             self, *, force_refresh: bool, notify: bool, user_initiated: bool = True
@@ -1027,6 +1033,94 @@ class MainWindowActionsMixin:
                     )
                 )
                 menu.addAction(verify_act)
+
+                drift_act = QAction(
+                    tr("Scan Config Drift (.rpmnew / .rpmsave)…"), host_widget
+                )
+                drift_act.setIcon(theme_icon("document-properties", "edit-find"))
+                drift_act.triggered.connect(
+                    WeakBoundSlot(
+                        self,
+                        lambda owner, pkg, _checked=False: (
+                            owner._open_config_drift_dialog(pkg.name)
+                        ),
+                        item.payload,
+                        pass_owner=True,
+                    )
+                )
+                menu.addAction(drift_act)
+
+            if isinstance(item.payload, PackageInfo):
+                vl_menu = menu.addMenu(tr("DNF5 Versionlock"))
+                if vl_menu is not None:
+                    can_vl_mutate = environment.supports_versionlock_helper
+                    if item.payload.version.strip():
+                        vl_add_act = QAction(
+                            tr("Lock Version ({version})").format(
+                                version=item.payload.version
+                            ),
+                            host_widget,
+                        )
+                        vl_add_act.setEnabled(can_vl_mutate)
+                        vl_add_act.triggered.connect(
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, pkg, _checked=False: (
+                                    owner._on_versionlock_add_package(pkg)
+                                ),
+                                item.payload,
+                                pass_owner=True,
+                            )
+                        )
+                        vl_menu.addAction(vl_add_act)
+
+                        vl_excl_act = QAction(
+                            tr("Exclude Version ({version})").format(
+                                version=item.payload.version
+                            ),
+                            host_widget,
+                        )
+                        vl_excl_act.setEnabled(can_vl_mutate)
+                        vl_excl_act.triggered.connect(
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, pkg, _checked=False: (
+                                    owner._on_versionlock_exclude_package(pkg)
+                                ),
+                                item.payload,
+                                pass_owner=True,
+                            )
+                        )
+                        vl_menu.addAction(vl_excl_act)
+
+                    if item.payload.is_versionlocked:
+                        vl_del_act = QAction(tr("Remove Versionlock"), host_widget)
+                        vl_del_act.setEnabled(can_vl_mutate)
+                        vl_del_act.triggered.connect(
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, pkg, _checked=False: (
+                                    owner._on_versionlock_delete_package(pkg)
+                                ),
+                                item.payload,
+                                pass_owner=True,
+                            )
+                        )
+                        vl_menu.addAction(vl_del_act)
+
+                    vl_menu.addSeparator()
+                    vl_manage_act = QAction(tr("Manage Versionlocks…"), host_widget)
+                    vl_manage_act.triggered.connect(
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, pkg, _checked=False: (
+                                owner._open_versionlock_dialog(pkg)
+                            ),
+                            item.payload,
+                            pass_owner=True,
+                        )
+                    )
+                    vl_menu.addAction(vl_manage_act)
 
             copy_chain_act = QAction(tr("Copy Dependency Chain"), host_widget)
             copy_chain_act.setIcon(theme_icon("view-list-tree", "edit-copy"))

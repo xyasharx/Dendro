@@ -88,6 +88,10 @@ install -Dpm 0755 tools/dendro-repo-helper.py \
     %{buildroot}%{_libexecdir}/dendro-repo-helper
 %py3_shebang_fix %{buildroot}%{_libexecdir}/dendro-repo-helper
 
+install -Dpm 0755 tools/dendro-versionlock-helper.py \
+    %{buildroot}%{_libexecdir}/dendro-versionlock-helper
+%py3_shebang_fix %{buildroot}%{_libexecdir}/dendro-versionlock-helper
+
 install -Dpm 0644 data/org.dendro.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/org.dendro.policy
 desktop-file-install \
@@ -150,6 +154,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{bash_completions_dir}/dendro
 %{_mandir}/man1/dendro.1*
 %{_libexecdir}/dendro-repo-helper
+%{_libexecdir}/dendro-versionlock-helper
 %{_datadir}/polkit-1/actions/org.dendro.policy
 %{_datadir}/applications/io.github.xyasharx.Dendro.desktop
 %{_metainfodir}/io.github.xyasharx.Dendro.metainfo.xml

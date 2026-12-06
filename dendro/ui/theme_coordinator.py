@@ -914,6 +914,12 @@ class ThemeCoordinator:
             self.tree_delegate.set_theme(resolved_key)
             self.sidebar.set_theme(resolved_key)
             self.inspector_panel.set_theme(resolved_key)
+            active_vl = getattr(self, "_active_versionlock_dialog", None)
+            if active_vl is not None and is_qobject_alive(active_vl):
+                active_vl.set_theme(resolved_key)
+            active_cd = getattr(self, "_active_config_drift_dialog", None)
+            if active_cd is not None and is_qobject_alive(active_cd):
+                active_cd.set_theme(resolved_key)
 
             if tree_vp is not None:
                 tree_vp.update()

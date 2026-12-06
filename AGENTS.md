@@ -40,6 +40,7 @@ change.
 │   │   ├── classification_audit.py# Corpus coverage & evidence-gap audit engine
 │   │   ├── classification_evaluation.py # Labelled corpus accuracy & abstention evaluation
 │   │   ├── comps_catalog.py       # Streaming defusedxml Fedora Comps group/category catalog
+│   │   ├── config_drift.py        # Read-only %config RPMTAG_FILEFLAGS .rpmnew/.rpmsave scanner & unified diff engine
 │   │   ├── daemon_locale.py       # Which D-Bus strings are data and which are prose
 │   │   ├── dbus_transport.py      # Pure-Python jeepney system D-Bus transport & FD codec
 │   │   ├── desktop_entries.py     # System .desktop index & desktop entry lookup helpers
@@ -94,9 +95,12 @@ change.
 │   │   ├── taxonomy_registry.py   # Declarative category specification table
 │   │   ├── taxonomy_schema.py     # Taxonomy enums, dataclasses, pillars & section schemas
 │   │   ├── transaction_controller.py # Daemon plan resolution, review, & execution
+│   │   ├── versionlock.py         # Pure-Python tomllib /etc/dnf/versionlock.toml parser, matcher & serializer
+│   │   ├── versionlock_runner.py  # Polkit-authorized pkexec runner for dendro-versionlock-helper
 │   │   └── worker_lifecycle.py    # Shutdown-safe QRunnable base (teardown no-op)
 │   └── ui/                        # PyQt6 UI layer (never blocks event loop)
 │       ├── advisory_dialog.py     # Security advisory list & detail pane
+│       ├── config_drift_dialog.py # Read-only .rpmnew/.rpmsave drift inspector & unified diff viewer
 │       ├── delegates.py           # Tree rendering & status delegates
 │       ├── downgrade_dialog.py    # Older repository version chooser for downgrades
 │       ├── external_links.py      # URL launching with surfaced failures
@@ -140,6 +144,7 @@ change.
 │       ├── theme_palettes.py      # Light/dark color palettes & display theme options
 │       ├── transaction_drawer.py  # Progress & Polkit authorization status
 │       ├── transaction_plan_dialog.py # Pre-execution transaction plan review
+│       ├── versionlock_dialog.py  # DNF5 /etc/dnf/versionlock.toml rule manager dialog
 │       ├── window_placement.py    # Fit the window to the screen's available area
 │       └── window_presentation.py # Title/empty-state presentation decisions
 ├── pyproject.toml                 # Canonical version & packaging metadata
@@ -165,6 +170,7 @@ change.
 │   ├── dendro-repo-helper.py      # Root helper for /etc/yum.repos.d/ add/delete
 │   ├── dendro-taxonomy-audit.py   # Read-only metadata corpus audit CLI
 │   ├── dendro-taxonomy-evaluate.py# Versioned labelled-corpus evaluation CLI
+│   ├── dendro-versionlock-helper.py # Root helper for /etc/dnf/versionlock.toml add/exclude/delete/clear
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
 └── tests/                         # 74 test files; unit & headless Qt (fake D-Bus)
@@ -184,10 +190,12 @@ change.
    - Check resolved removal items against `/etc/dnf/protected.d/` independently of taxonomy classification and surface explicit warnings.
 3. **Serialize all host-affecting operations.**
    - Route daemon-backed mutations and constrained helper runs through `dendro/core/operation_gate.py` so concurrent host mutations cannot race.
-4. **Keep `tools/dendro-repo-helper.py` strictly constrained and RPM-install-only.**
-   - Flatpak, AppImage, and source checkouts do **not** have the installed root helper (`data/org.dendro.policy`) and **must never** attempt to invoke a host helper or spawn a host shell.
+4. **Keep `tools/dendro-repo-helper.py` and `tools/dendro-versionlock-helper.py` strictly constrained and RPM-install-only.**
+   - Flatpak, AppImage, and source checkouts do **not** have the installed root helpers (`data/org.dendro.policy`) and **must never** attempt to invoke a host helper or spawn a host shell.
    - `.repo` downloads (`dendro/core/repository_addition.py`) accept **only direct HTTPS URLs** or strictly validated COPR shorthands (`copr:owner/project`, `owner/project`, `@group/project` expanded deterministically to Fedora's official `https://copr.fedorainfracloud.org/.../*.repo` URL via `resolve_copr_shorthand` — never `dnf copr` commands, local file paths, HTTP URLs, or shell commands), run as the unprivileged desktop user, bound response size, require UTF-8 text, and normalize line endings before Polkit authorization.
-   - The helper itself must independently enforce its small option allowlist, require HTTPS repo URLs and package signature verification, reject duplicate repo IDs, and write root-owned files under `/etc/yum.repos.d/` with atomic no-overwrite semantics.
+   - The repo helper itself must independently enforce its small option allowlist, require HTTPS repo URLs and package signature verification, reject duplicate repo IDs, and write root-owned files under `/etc/yum.repos.d/` with atomic no-overwrite semantics.
+   - `tools/dendro-versionlock-helper.py` (`dendro/core/versionlock_runner.py`, `dendro/core/versionlock.py`) manages exclusively /etc/dnf/versionlock.toml via Polkit (`org.dendro.versionlock-helper`), enforces `O_NOFOLLOW` root-ownership checks on `/etc/dnf`, validates DNF5 `version = "1.0"` schema/keys (`evr`/`epoch`/`arch`)/comparators, refuses immutable hosts (`OSTree`, `bootc`, read-only `/usr`), and writes via bounded atomic `os.replace`.
+   - `dendro/core/config_drift.py` (`dendro/ui/config_drift_dialog.py`) is strictly read-only (`RPMTAG_FILEFLAGS` / `RPMFILE_CONFIG` `.rpmnew`/`.rpmsave` discovery and unified diffing) and surfaces root-only unreadable paths explicitly as `[UNREADABLE]` without privilege escalation.
    - After any terminal helper outcome, refresh the daemon-backed repository list rather than assuming local file state matches daemon state.
 5. **Validate repository origins from parsed `baseurl` hostnames.**
    - Classify Fedora, COPR, and RPM Fusion origins strictly from parsed `baseurl` hostnames—never by substring matching in paths, queries, userinfo fields, or lookalike hostnames.

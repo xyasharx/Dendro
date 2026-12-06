@@ -8,11 +8,12 @@
 
   <!--
     Package transactions are authorized by dnf5daemon-server's own Polkit
-    actions. This is deliberately Dendro's only privileged action. Its fixed
-    helper can either delete one validated third-party .repo file or atomically
-    create one new, independently validated repository configuration below
-    /etc/yum.repos.d. It cannot fetch network data, invoke DNF, invoke a shell,
-    overwrite a repository file, or run arbitrary commands.
+    actions. Dendro's constrained helpers cover only two narrow configuration
+    tasks that org.rpm.dnf.v0 does not expose:
+      1. Adding or removing validated .repo files under /etc/yum.repos.d.
+      2. Managing DNF5 versionlock rules in /etc/dnf/versionlock.toml.
+    Neither helper can fetch network data, invoke DNF, invoke a shell, or
+    run arbitrary commands.
   -->
   <action id="org.dendro.repo-helper">
     <description>Add or remove a constrained RPM repository configuration file</description>
@@ -23,5 +24,16 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/dendro-repo-helper</annotate>
+  </action>
+
+  <action id="org.dendro.versionlock-helper">
+    <description>Manage DNF5 package versionlock rules</description>
+    <message>Authentication is required to modify DNF5 versionlock configuration (/etc/dnf/versionlock.toml)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/dendro-versionlock-helper</annotate>
   </action>
 </policyconfig>

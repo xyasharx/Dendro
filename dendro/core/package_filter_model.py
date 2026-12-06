@@ -441,6 +441,10 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                             and getattr(root_pkg, "ostree_origin", "") != "override"
                         )
                         or (
+                            val_lower in ("locked", "versionlocked")
+                            and not getattr(root_pkg, "is_versionlocked", False)
+                        )
+                        or (
                             val_lower == "base"
                             and getattr(root_pkg, "ostree_origin", "") != "base"
                         )
@@ -460,6 +464,8 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                             "layered",
                             "override",
                             "base",
+                            "locked",
+                            "versionlocked",
                         }
                     ):
                         return False

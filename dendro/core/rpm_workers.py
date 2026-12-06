@@ -60,6 +60,8 @@ from dendro.core.rpm_dep_workers import (
     _get_host_environment,
 )
 from dendro.core.rpm_detail_workers import (
+    ConfigDriftScanWorker,
+    ConfigDriftSignals,
     PackageCapabilitiesWorker,
     PackageChangelogWorker,
     PackageFilesWorker,
@@ -717,6 +719,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
 
 __all__ = (
     "BackendSignals",
+    "ConfigDriftScanWorker",
+    "ConfigDriftSignals",
     "DependencyTreeWorker",
     "PackageCapabilitiesWorker",
     "PackageChangelogWorker",

@@ -819,7 +819,7 @@ def test_file_inspector_fallback_uses_the_selected_multilib_nevra(
             "rpm",
             "-q",
             "--queryformat",
-            "[%{FILENAMES}\x1f%{LONGFILESIZES}\x1f%{FILEMODES:octal}\n]",
+            "[%{FILENAMES}\x1f%{LONGFILESIZES}\x1f%{FILEMODES:octal}\x1f%{FILEFLAGS}\n]",
             "--",
             "shared-runtime-2:4.0-1.fc44.i686",
         ]

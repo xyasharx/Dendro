@@ -225,6 +225,8 @@ def category_matches(package: Any, identifier: str) -> bool:
         return bool(getattr(package, "is_orphan", False))
     if spec.identifier == "user_installed":
         return bool(getattr(package, "is_user_installed", False))
+    if spec.identifier == "versionlocked":
+        return bool(getattr(package, "is_versionlocked", False))
     if spec.identifier == "queued":
         return _state_name(package) in {
             "QUEUED_INSTALL",

@@ -104,6 +104,8 @@ _PREFERENCES_MESSAGES: tuple[str, ...] = (
     "metered or tethered links and keeps tray alerts quiet when paused.",
     "System backup and reproducible manifest",
     "Export System Manifest…",
+    "Manage Versionlocks…",
+    "Scan Config Drift (.rpmnew / .rpmsave)…",
     "Export explicitly installed RPMs, active third-party and COPR URLs, "
     "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
     "or Kickstart (.ks).",
@@ -123,6 +125,8 @@ class DendroSettingsDialog(QDialog):
     tray_notifications_toggled = pyqtSignal(bool)
     close_to_tray_toggled = pyqtSignal(bool)
     export_manifest_requested = pyqtSignal()
+    manage_versionlocks_requested = pyqtSignal()
+    scan_config_drift_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -491,6 +495,32 @@ class DendroSettingsDialog(QDialog):
         self.btn_export_manifest.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_export_manifest.clicked.connect(self._on_export_manifest_clicked)
 
+        self.btn_manage_versionlocks = QPushButton()
+        self._translatable_text(
+            self.btn_manage_versionlocks, "setText", "Manage Versionlocks…"
+        )
+        self.btn_manage_versionlocks.setObjectName("HeaderToolBtn")
+        self.btn_manage_versionlocks.setIcon(
+            theme_icon("changes-prevent", "system-lock-screen")
+        )
+        self.btn_manage_versionlocks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_manage_versionlocks.clicked.connect(
+            self._on_manage_versionlocks_clicked
+        )
+
+        self.btn_scan_config_drift = QPushButton()
+        self._translatable_text(
+            self.btn_scan_config_drift,
+            "setText",
+            "Scan Config Drift (.rpmnew / .rpmsave)…",
+        )
+        self.btn_scan_config_drift.setObjectName("HeaderToolBtn")
+        self.btn_scan_config_drift.setIcon(
+            theme_icon("document-properties", "edit-find")
+        )
+        self.btn_scan_config_drift.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_scan_config_drift.clicked.connect(self._on_scan_config_drift_clicked)
+
         manifest_desc = QLabel()
         self._translatable_text(
             manifest_desc,
@@ -504,6 +534,8 @@ class DendroSettingsDialog(QDialog):
 
         manifest_layout.addWidget(self._manifest_title)
         manifest_layout.addWidget(self.btn_export_manifest)
+        manifest_layout.addWidget(self.btn_manage_versionlocks)
+        manifest_layout.addWidget(self.btn_scan_config_drift)
         manifest_layout.addWidget(manifest_desc)
         prefs_layout.addWidget(manifest_group)
 
@@ -911,3 +943,11 @@ class DendroSettingsDialog(QDialog):
     def _on_export_manifest_clicked(self) -> None:
         self.accept()
         self.export_manifest_requested.emit()
+
+    def _on_manage_versionlocks_clicked(self) -> None:
+        self.accept()
+        self.manage_versionlocks_requested.emit()
+
+    def _on_scan_config_drift_clicked(self) -> None:
+        self.accept()
+        self.scan_config_drift_requested.emit()
