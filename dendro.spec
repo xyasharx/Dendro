@@ -36,6 +36,7 @@ Requires:       dnf5daemon-server-polkit
 Requires:       polkit
 Requires:       ca-certificates
 Requires:       hicolor-icon-theme
+Requires:       python3-libdnf5
 Requires:       python3dist(pygobject)
 Requires:       python3dist(rpm)
 # Hindi ships as a translated locale. Without a Devanagari-capable font the UI
@@ -91,6 +92,10 @@ install -Dpm 0755 tools/dendro-repo-helper.py \
 install -Dpm 0755 tools/dendro-versionlock-helper.py \
     %{buildroot}%{_libexecdir}/dendro-versionlock-helper
 %py3_shebang_fix %{buildroot}%{_libexecdir}/dendro-versionlock-helper
+
+install -Dpm 0755 tools/dendro-mark-helper.py \
+    %{buildroot}%{_libexecdir}/dendro-mark-helper
+%py3_shebang_fix %{buildroot}%{_libexecdir}/dendro-mark-helper
 
 install -Dpm 0644 data/org.dendro.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/org.dendro.policy
@@ -155,6 +160,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_mandir}/man1/dendro.1*
 %{_libexecdir}/dendro-repo-helper
 %{_libexecdir}/dendro-versionlock-helper
+%{_libexecdir}/dendro-mark-helper
 %{_datadir}/polkit-1/actions/org.dendro.policy
 %{_datadir}/applications/io.github.xyasharx.Dendro.desktop
 %{_metainfodir}/io.github.xyasharx.Dendro.metainfo.xml

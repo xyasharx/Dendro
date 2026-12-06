@@ -104,6 +104,7 @@ from dendro.core.i18n import (
     reverse_translate,
     tr,
 )
+from dendro.core.mark_runner import MarkRunner
 from dendro.core.models import (
     COLUMN_HEADERS,
     STATUS_EXTRA_LABELS,
@@ -252,6 +253,7 @@ class MainWindow(
         self.current_versionlock_worker: VersionlockQueryWorker | None = None
         self._versionlock_snapshot: VersionlockSnapshot = VersionlockSnapshot()
         self._active_versionlock_dialog: VersionlockDialog | None = None
+        self._install_reasons_cache: dict[str, str] = {}
         self.current_config_drift_worker: ConfigDriftScanWorker | None = None
         self._active_config_drift_dialog: ConfigDriftDialog | None = None
         self._busy_operations: set[str] = set()
@@ -506,6 +508,12 @@ class MainWindow(
             parent=self,
         )
         self.versionlock_runner.finished.connect(self._on_versionlock_runner_finished)
+        self.mark_runner = MarkRunner(
+            environment_detector=_detect_host_env,
+            host_operation_gate=self.host_operation_gate,
+            parent=self,
+        )
+        self.mark_runner.finished.connect(self._on_mark_runner_finished)
 
         self.batch_bar = QFrame()
         self.batch_bar.setObjectName("BatchSelectionBar")
@@ -812,6 +820,9 @@ class MainWindow(
         self.inspector_panel.manage_versionlocks_requested.connect(
             self._open_versionlock_dialog
         )
+        self.inspector_panel.install_reason_change_requested.connect(
+            self._on_mark_package_reason_requested
+        )
         self.inspector_panel.config_drift_requested.connect(
             self._open_config_drift_dialog
         )
@@ -1019,6 +1030,7 @@ class MainWindow(
             and not self.repository_addition_runner.is_running
             and not self.repository_deletion_runner.is_running
             and not self.versionlock_runner.is_running
+            and not self.mark_runner.is_running
         ):
             self._close_after_transaction = False
             timer = getattr(self, "_close_defer_timer", None)
@@ -1203,6 +1215,7 @@ class MainWindow(
             or bool(
                 getattr(getattr(self, "versionlock_runner", None), "is_running", False)
             )
+            or bool(getattr(getattr(self, "mark_runner", None), "is_running", False))
         ):
             if not self._close_after_transaction:
                 reply = QMessageBox.question(
@@ -1267,6 +1280,7 @@ class MainWindow(
             "repository_addition_runner",
             "repository_deletion_runner",
             "versionlock_runner",
+            "mark_runner",
         ):
             runner = getattr(self, runner_attr, None)
             shutdown_fn = getattr(runner, "shutdown", None)

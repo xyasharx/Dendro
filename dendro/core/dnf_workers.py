@@ -22,9 +22,9 @@ from dendro.core.backend_parsers import (
     _parse_dnf5_history_info_json,
     _parse_dnf5_history_json,
     _parse_dnf_package_identity_output,
+    _parse_install_reasons_fd_records,
     _parse_remote_fd_records,
     _parse_remote_package_records,
-    _parse_userinstalled_fd_records,
     classification_package_fields,
 )
 from dendro.core.dnf5daemon import (
@@ -251,7 +251,9 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
                 )
                 if self._is_cancelled.is_set():
                     return
-                user_pkg_nevras = _parse_userinstalled_fd_records(raw_records)
+                user_pkg_nevras, install_reasons = _parse_install_reasons_fd_records(
+                    raw_records
+                )
             except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError):
                 if in_flatpak or (
                     not cli_hooked and not effective_env.supports_dnf_cli_queries
@@ -288,6 +290,7 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
                 return
             else:
                 if not self._is_cancelled.is_set():
+                    self.signals.install_reasons_loaded.emit(install_reasons)
                     self.signals.userinstalled_loaded.emit(user_pkg_nevras)
                 return
             finally:

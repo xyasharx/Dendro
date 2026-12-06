@@ -428,9 +428,28 @@ def _parse_dnf_package_identity_output(output: str, query_name: str) -> set[str]
     return package_nevras
 
 
-def _parse_userinstalled_fd_records(records: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Extract user-installed NEVRAs from ``Rpm.list_fd`` installed JSON records."""
+def _normalize_install_reason(raw_reason: object) -> str:
+    """Normalize DNF5 ``reason`` strings to stable canonical tokens."""
+    norm = str(raw_reason or "").strip().casefold()
+    if norm == "user":
+        return "user"
+    if norm == "dependency":
+        return "dependency"
+    if norm in ("weak dependency", "weak"):
+        return "weak"
+    if norm == "group":
+        return "group"
+    if norm in ("external user", "external"):
+        return "external"
+    return ""
+
+
+def _parse_install_reasons_fd_records(
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[set[str], dict[str, str]]:
+    """Extract user-installed NEVRAs and full install-reason map from ``Rpm.list_fd``."""
     user_pkg_nevras: set[str] = set()
+    install_reasons: dict[str, str] = {}
     for raw in records:
         if not isinstance(raw, Mapping):
             raise RuntimeError("DNF5 daemon returned a non-map package record.")
@@ -449,20 +468,26 @@ def _parse_userinstalled_fd_records(records: Sequence[Mapping[str, Any]]) -> set
             raise RuntimeError(
                 f"DNF5 daemon returned an invalid installed package record: {raw!r}"
             )
-        reason = str(raw.get("reason") or "").strip().casefold()
-        if reason in _NON_USERINSTALLED_REASONS:
-            continue
-        user_pkg_nevras.add(
-            PackageInfo(
-                name=name,
-                version=version,
-                release=release,
-                arch=arch,
-                epoch=_normalise_rpm_epoch(raw.get("epoch", "")),
-                state=PackageState.INSTALLED,
-            ).full_nevra
-        )
-    return user_pkg_nevras
+        nevra = PackageInfo(
+            name=name,
+            version=version,
+            release=release,
+            arch=arch,
+            epoch=_normalise_rpm_epoch(raw.get("epoch", "")),
+            state=PackageState.INSTALLED,
+        ).full_nevra
+        raw_reason = str(raw.get("reason") or "").strip().casefold()
+        norm_reason = _normalize_install_reason(raw_reason)
+        if norm_reason:
+            install_reasons[nevra] = norm_reason
+        if raw_reason not in _NON_USERINSTALLED_REASONS:
+            user_pkg_nevras.add(nevra)
+    return user_pkg_nevras, install_reasons
+
+
+def _parse_userinstalled_fd_records(records: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Extract user-installed NEVRAs from ``Rpm.list_fd`` installed JSON records."""
+    return _parse_install_reasons_fd_records(records)[0]
 
 
 def _clean_remote_text(value: Any) -> str:
@@ -964,9 +989,11 @@ __all__ = (
     "_dnf5_json_option_is_unsupported",
     "_history_entry_from_daemon_transaction",
     "_is_dnf5_binary",
+    "_normalize_install_reason",
     "_parse_dnf5_history_info_json",
     "_parse_dnf5_history_json",
     "_parse_dnf_package_identity_output",
+    "_parse_install_reasons_fd_records",
     "_parse_remote_fd_records",
     "_parse_remote_package_records",
     "_parse_userinstalled_fd_records",

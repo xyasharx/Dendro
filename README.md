@@ -245,6 +245,7 @@ That is what makes the sidebar trustworthy rather than decorative.
   `Rpm.remove` + `Goal.resolve` so you review the exact daemon plan before
   execution.
 - **DNF5 package versionlock management (`Ctrl+Shift+L`)** parses `/etc/dnf/versionlock.toml` (schema `1.0`), flags locked packages in the tree (`VERSIONLOCKED` pill and `status:locked` / `Versionlocked` category), displays matching rules in the inspector, and lets RPM installations add locks, exclude versions, delete rules, or clear locks via a dedicated Polkit-authorized helper (`dendro-versionlock-helper`).
+- **DNF5 install-reason visibility & marking (`user` / `dependency` / `weak`)** surfaces exact package reasons from DNF5 daemon (`User`, `Dependency`, `Weak Dependency`, `Group`, `External`) in the inspector and search filters (`status:user`, `status:dep`, `status:weak`, `status:group`), and lets traditional RPM installations toggle `user`, `dependency`, or `weak` via `dendro-mark-helper` (`libdnf5` API + Polkit).
 - **Repository origin validation** classifies Fedora, COPR, and RPM Fusion origins
   from parsed `baseurl` hostnames, so a matching string in a path, query,
   user-info field, or lookalike hostname is not treated as official.
@@ -590,6 +591,7 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | `status:update`, `status:upgradable` | Installed packages with pending updates |
 | `security:yes`, `severity:critical` | Pending security updates (`security:yes`/`no`) or severity (`critical`, `important`, `moderate`, `low`, `none`) |
 | `status:user`, `status:manual` | Explicitly installed packages, including layered or overridden ones on Fedora Atomic |
+| `status:dep`, `status:dependency`, `status:weak`, `status:group` | Packages installed as dependencies, weak dependencies, or group members |
 | `status:layered`, `status:override`, `status:base` | OSTree deployment provenance on Fedora Atomic hosts |
 | `status:locked`, `status:versionlocked` | Packages matched by active `/etc/dnf/versionlock.toml` rules |
 | `status:orphan` | Unneeded leaf dependencies |

@@ -59,10 +59,11 @@ Dendro is explicitly structured around least privilege. Security reports affecti
 
 ### In-Scope Security Boundaries
 
-1. **Constrained Repository & Versionlock Helpers, COPR Shorthand & Polkit Policy**
-   (`tools/dendro-repo-helper.py`, `tools/dendro-versionlock-helper.py`, `data/org.dendro.policy`, `dendro/core/repository_addition.py`, `dendro/core/repository_deletion.py`, `dendro/core/versionlock.py`, `dendro/core/versionlock_runner.py`)
+1. **Constrained Repository, Versionlock & Install-Reason Helpers, COPR Shorthand & Polkit Policy**
+   (`tools/dendro-repo-helper.py`, `tools/dendro-versionlock-helper.py`, `tools/dendro-mark-helper.py`, `data/org.dendro.policy`, `dendro/core/repository_addition.py`, `dendro/core/repository_deletion.py`, `dendro/core/versionlock.py`, `dendro/core/versionlock_runner.py`, `dendro/core/mark_runner.py`)
    - Any bypass of the repo helper's option allowlist, HTTPS source requirement, GPG signature enforcement (`gpgcheck`), or duplicate repository ID checks.
    - Any bypass of `tools/dendro-versionlock-helper.py` path confinement (/etc/dnf/versionlock.toml), `O_NOFOLLOW` root-ownership checks, immutable-host gating, or DNF5 versionlock TOML schema/condition/comparator validation (`epoch`/`evr`/`arch`).
+   - Any bypass of `tools/dendro-mark-helper.py` reason allowlist (`user`, `dependency`, `weak`), package-spec validation, immutable-host gating, `libdnf5` `Repo.Type_SYSTEM`-only restriction, or `HostOperationGate` serialization.
    - Any bypass in `resolve_copr_shorthand` (`copr:owner/project`, `owner/project`, `@group/project`) allowing non-HTTPS origins, off-host redirects, path traversal (`..`), whitespace, control characters, or arbitrary command/local-path injection.
    - Path traversal, symlink/TOCTOU races, or non-atomic/overwrite bugs affecting `/etc/yum.repos.d/`.
    - Discrepancies between the unprivileged `.repo` content validated in the UI/fetch path and what the root helper actually writes.
@@ -76,9 +77,9 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Any bypass allowing host restart calls (`org.freedesktop.login1`) or `dnf5 needs-restarting` probes from Flatpak, Fedora Atomic/OSTree, composefs `bootc`, read-only `/usr`, or unbooted containers, or triggering `Reboot(True)` without user confirmation.
    - Concurrency/race conditions circumventing `dendro/core/operation_gate.py`.
 
-3. **Flatpak Privilege Path, Remotes, Runtime Cleanup & Permissions**
-   (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`, `dendro/core/flatpak_runtime_removal.py`, `dendro/core/flatpak_uninstall.py`, `dendro/core/flatpak_maintenance.py`, `dendro/core/flatpak_remotes.py`, `dendro/core/flatpak_permissions.py`, `dendro/core/flatpak_cancel.py`)
-   - Any attempt by Dendro to escalate privilege itself — `sudo`, `pkexec`, a setuid path, or `flatpak-spawn --host` — instead of letting **Flatpak's own Polkit helper** authorize the operation.
+3. **Flatpak Privilege Path, Remotes, Runtime Cleanup, Masks, History, Repair & Permissions**
+   (`dendro/core/flatpak_system_update.py`, `dendro/core/flatpak_system_uninstall.py`, `dendro/core/flatpak_runtime_removal.py`, `dendro/core/flatpak_uninstall.py`, `dendro/core/flatpak_maintenance.py`, `dendro/core/flatpak_remotes.py`, `dendro/core/flatpak_permissions.py`, `dendro/core/flatpak_advanced.py`, `dendro/core/flatpak_cancel.py`)
+   - Any attempt by Dendro to escalate privilege itself — `sudo`, `pkexec`, a setuid path, or `flatpak-spawn --host` — instead of letting **Flatpak's own Polkit helper** authorize the operation (including keeping system-wide `flatpak repair` strictly `--dry-run` in-app and surfacing a copyable terminal command instead of wrapping `flatpak repair --system` in `pkexec`/`sudo`).
    - Dendro reading, storing, or echoing a password; or `--noninteractive` appearing on any **system-wide** Flatpak invocation (`install`, `update`, `uninstall`, `remote-*`), where it suppresses the Polkit prompt and fails the operation instead of authorizing it. (On `--user` operations the flag only suppresses progress output and is legitimate.)
    - Any non-HTTPS remote source URL, embedded credentials, whitespace/control characters, or argument injection in `flatpak_remotes.py` or `flatpak_permissions.py` (including INI separator or option injection via filesystem/env/D-Bus/portal tokens).
    - Any permissions path attempting system-wide or `/etc` override edits rather than strictly scoping to `--user` overrides and portal resets.
