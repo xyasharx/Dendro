@@ -567,3 +567,204 @@ def test_main_window_downgrade_and_distro_sync_flows(qapp) -> None:
     MainWindow._open_downgrade_dialog(fake_win, source_idx)
     MainWindow._sync_package_to_repo_version(fake_win, source_idx)
     assert pkg.state == PackageState.INSTALLED
+
+
+def test_install_version_dialog_and_multi_repo_queue_flow(qtbot) -> None:
+    """InstallVersionDialog, tree model, inspector, and MainWindow handle multi-repo selection."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QDialog
+
+    from dendro.core.dnf5daemon_types import DnfPackageRecord, PackageRepoVersions
+    from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
+    from dendro.core.models import DependencyTreeModel
+    from dendro.core.package_types import PackageInfo, PackageState
+    from dendro.ui.downgrade_dialog import InstallVersionDialog
+    from dendro.ui.inspector_panel import PackageInspectorPanel
+    from dendro.ui.main_window import MainWindow
+
+    pkg = PackageInfo(
+        name="helix",
+        version="25.07",
+        release="1.fc44",
+        arch="x86_64",
+        repository="fedora",
+        state=PackageState.AVAILABLE,
+        summary="A post-modern modal text editor",
+    )
+    records = (
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.07",
+            release="1.fc44",
+            arch="x86_64",
+            repository="copr:custom:helix",
+            download_size_bytes=5_000_000,
+        ),
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.07",
+            release="1.fc44",
+            arch="x86_64",
+            repository="fedora",
+            download_size_bytes=4_900_000,
+        ),
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.01",
+            release="1.fc44",
+            arch="x86_64",
+            repository="updates-archive",
+            download_size_bytes=4_700_000,
+        ),
+    )
+    versions = PackageRepoVersions(
+        package_name="helix",
+        arch="x86_64",
+        installed=(),
+        available=records,
+        downgrades=(),
+        sync_target=records[0],
+        sync_needed=False,
+        sync_direction="",
+    )
+
+    dialog = InstallVersionDialog(pkg, versions=versions)
+    qtbot.addWidget(dialog)
+    assert dialog.table.rowCount() == 3
+    assert dialog.queue_button.isEnabled() is True
+    assert dialog.selected_record() == records[0]
+
+    # Pick the older build from updates-archive
+    dialog.table.selectRow(2)
+    assert dialog.selected_record() == records[2]
+    dialog._accept_selected()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+
+    model = DependencyTreeModel()
+    model.set_packages([pkg])
+    source_idx = model.index(0, 0)
+
+    # Wire via MainWindow._open_install_version_dialog
+    class _FakeSignals:
+        def __init__(self) -> None:
+            self.loaded_cb: list = []
+            self.failed_cb: list = []
+
+        @property
+        def loaded(self):
+            return SimpleNamespace(connect=lambda fn: self.loaded_cb.append(fn))
+
+        @property
+        def failed(self):
+            return SimpleNamespace(connect=lambda fn: self.failed_cb.append(fn))
+
+    class _FakeWorker:
+        last_instance = None
+
+        def __init__(self, *_a, **_kw) -> None:
+            self.signals = _FakeSignals()
+            self.cancelled = False
+            _FakeWorker.last_instance = self
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class _FakeInstallDlg:
+        def __init__(self, package, parent=None) -> None:
+            self.package = package
+            self._chosen: DnfPackageRecord | None = None
+
+        def set_versions(self, vers: PackageRepoVersions) -> None:
+            self._chosen = vers.available[2]
+
+        def set_error(self, detail: str) -> None:
+            pass
+
+        def exec(self) -> int:
+            for cb in _FakeWorker.last_instance.signals.loaded_cb:
+                cb(self.package.name, versions)
+            return QDialog.DialogCode.Accepted
+
+        def selected_record(self) -> DnfPackageRecord | None:
+            return self._chosen
+
+    class _FakePool:
+        def start(self, _worker) -> None:
+            pass
+
+    messages: list[str] = []
+    fake_win = SimpleNamespace(
+        host_environment=HostEnvironment.traditional(),
+        tree_model=model,
+        thread_pool=_FakePool(),
+        status_bar=SimpleNamespace(showMessage=lambda m, *_a: messages.append(m)),
+        current_package_versions_worker=None,
+        _package_versions_request_serial=0,
+        _resolve_window_hook=lambda name, default: (
+            _FakeInstallDlg
+            if name == "InstallVersionDialog"
+            else _FakeWorker
+            if name == "PackageVersionsQueryWorker"
+            else default
+        ),
+    )
+
+    MainWindow._open_install_version_dialog(fake_win, source_idx)
+    assert pkg.state == PackageState.QUEUED_INSTALL
+    assert pkg.transaction_spec == "helix-25.01-1.fc44.x86_64"
+    assert pkg.queued_target_version == "25.01-1.fc44"
+    assert pkg.queued_target_repo == "updates-archive"
+    assert any("updates-archive" in msg for msg in messages)
+
+    specs = model.get_queued_transaction_specs()
+    assert specs.installs == ("helix-25.01-1.fc44.x86_64",)
+    assert dict(specs.install_repo_ids) == {
+        "helix-25.01-1.fc44.x86_64": ("updates-archive",),
+    }
+
+    # Tree model displays pinned version and tooltip with repo
+    ver_idx = model.index(0, DependencyTreeModel.COL_VERSION)
+    assert model.data(ver_idx, Qt.ItemDataRole.DisplayRole) == "25.01-1.fc44"
+    tip = model.data(ver_idx, Qt.ItemDataRole.ToolTipRole)
+    assert "updates-archive" in tip
+
+    # Re-opening InstallVersionDialog pre-selects the currently queued build
+    reopen_dlg = InstallVersionDialog(pkg, versions=versions)
+    qtbot.addWidget(reopen_dlg)
+    assert reopen_dlg.selected_record() == records[2]
+
+    # Inspector reflects queued repo & version and exposes Versions… button
+    panel = PackageInspectorPanel()
+    qtbot.addWidget(panel)
+    panel.set_host_environment(HostEnvironment.traditional())
+    panel.set_package_info(pkg)
+    assert panel.versions_btn.isHidden() is False
+    assert panel.versions_btn.isEnabled() is True
+    assert panel.lbl_repo.text() == "Repo: updates-archive"
+    assert "25.01-1.fc44" in panel._stat_values["lbl_upgrade_status"].text()
+
+    requested_pkgs: list[object] = []
+    panel.install_version_requested.connect(requested_pkgs.append)
+    panel.versions_btn.click()
+    assert requested_pkgs == [pkg]
+
+    # Toggling back clears target spec, version, and repo
+    model.toggle_queue_state(source_idx)
+    assert pkg.state == PackageState.AVAILABLE
+    assert pkg.queued_target_spec == ""
+    assert pkg.queued_target_version == ""
+    assert pkg.queued_target_repo == ""
+    assert pkg.transaction_spec == "helix.x86_64"
+
+    panel.refresh_package_status(pkg)
+    assert panel.lbl_repo.text() == "Repo: fedora"
+
+    # Read-only immutable host refuses version picker cleanly
+    fake_win.host_environment = HostEnvironment(
+        kind=HostEnvironmentKind.ATOMIC_OSTREE, ostree_booted=True
+    )
+    MainWindow._open_install_version_dialog(fake_win, source_idx)
+    assert pkg.state == PackageState.AVAILABLE

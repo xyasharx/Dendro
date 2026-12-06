@@ -537,6 +537,7 @@ class PackageInfo:
     advisory_severity: str = ""
     queued_target_spec: str = ""
     queued_target_version: str = ""
+    queued_target_repo: str = ""
 
     # Hierarchy and file collections
     has_dependencies: bool = True
@@ -614,7 +615,10 @@ class PackageInfo:
         """Return the narrowest DNF selector appropriate for this staged action."""
         if self.state == PackageState.QUEUED_REMOVE:
             return self.full_nevra
-        if self.state == PackageState.QUEUED_DOWNGRADE and self.queued_target_spec:
+        if (
+            self.state in (PackageState.QUEUED_INSTALL, PackageState.QUEUED_DOWNGRADE)
+            and self.queued_target_spec
+        ):
             return self.queued_target_spec
         if self.state == PackageState.QUEUED_REINSTALL:
             if all(

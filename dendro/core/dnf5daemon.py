@@ -444,13 +444,21 @@ class Dnf5DaemonClient(
                     (request.upgrades, {}),
                 )
             if install_specs:
-                self._call(
-                    session_path,
-                    RPM_INTERFACE,
-                    "install",
-                    ("as", "a{sv}"),
-                    (install_specs, {}),
-                )
+                install_groups: dict[tuple[str, ...], list[str]] = {}
+                for raw_spec, prepared_spec in zip(
+                    request.installs, install_specs, strict=True
+                ):
+                    repo_ids = request.install_repo_ids.get(raw_spec, ())
+                    install_groups.setdefault(repo_ids, []).append(prepared_spec)
+                for repo_ids, group_specs in install_groups.items():
+                    options: dict[str, Any] = {"repo_ids": repo_ids} if repo_ids else {}
+                    self._call(
+                        session_path,
+                        RPM_INTERFACE,
+                        "install",
+                        ("as", "a{sv}"),
+                        (tuple(group_specs), options),
+                    )
             if request.removals:
                 self._call(
                     session_path,

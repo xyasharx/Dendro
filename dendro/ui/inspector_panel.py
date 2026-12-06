@@ -95,6 +95,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     """Side panel displaying package metadata, taxonomy paths, and inspection tabs."""
 
     package_action_requested = pyqtSignal(object)
+    install_version_requested = pyqtSignal(object)
     reinstall_requested = pyqtSignal(object)
     history_requested = pyqtSignal(str)
     package_navigate_requested = pyqtSignal(str)
@@ -329,6 +330,13 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.queue_btn.clicked.connect(self._on_queue_btn_clicked)
 
+        self.versions_btn = QPushButton(tr("Versions…"))
+        self.versions_btn.setObjectName("InspectorVersionsBtn")
+        self.versions_btn.setToolTip(tr("Choose a specific version and repository"))
+        self.versions_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.versions_btn.clicked.connect(self._on_versions_btn_clicked)
+        self.versions_btn.hide()
+
         self.copy_btn = QPushButton(tr("Copy"))
         self.copy_btn.setObjectName("InspectorCopyBtn")
         self.copy_btn.setIcon(QIcon.fromTheme("edit-copy"))
@@ -344,6 +352,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.url_btn.clicked.connect(self._open_project_url)
 
         action_layout.addWeightedWidget(self.queue_btn, 2)
+        action_layout.addWeightedWidget(self.versions_btn, 1)
         action_layout.addWeightedWidget(self.copy_btn, 1)
         action_layout.addWeightedWidget(self.url_btn, 1)
         self._pinned_layout.addLayout(action_layout)
@@ -748,6 +757,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.close_btn.setAccessibleName(tr("Close package details"))
         self.close_btn.setToolTip(tr("Close panel"))
         self.metadata_toggle_btn.setText(tr("Package summary"))
+        self.versions_btn.setText(tr("Versions…"))
+        self.versions_btn.setToolTip(tr("Choose a specific version and repository"))
         self._reset_copy_button()
         self.url_btn.setText(tr("Homepage"))
         self.url_btn.setToolTip(tr("Open official project website"))
@@ -892,6 +903,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
 
         self.queue_btn.setText(tr("Queue Action"))
         self.queue_btn.setEnabled(False)
+        self.versions_btn.setEnabled(False)
+        self.versions_btn.hide()
         self.copy_btn.setEnabled(False)
         self.url_btn.setEnabled(False)
         self.history_btn.setEnabled(False)
@@ -1043,7 +1056,20 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             install_type = tr("Dependency (Auto)")
         self._set_stat("lbl_install_type", "Type", install_type)
 
-        if pkg.state == PackageState.QUEUED_DOWNGRADE and pkg.queued_target_version:
+        if pkg.state == PackageState.QUEUED_INSTALL:
+            self._set_stat("lbl_repo", "Repo", pkg.queued_target_repo or pkg.repository)
+        elif pkg.state == PackageState.AVAILABLE:
+            self._set_stat("lbl_repo", "Repo", pkg.repository)
+
+        if pkg.state == PackageState.QUEUED_INSTALL and pkg.queued_target_version:
+            self._set_stat(
+                "lbl_upgrade_status", "Update", f"-> {pkg.queued_target_version}"
+            )
+            self._stat_values["lbl_upgrade_status"].setText(
+                tr("Install → {version}").format(version=pkg.queued_target_version)
+            )
+            self._set_status_tone("update")
+        elif pkg.state == PackageState.QUEUED_DOWNGRADE and pkg.queued_target_version:
             self._set_stat(
                 "lbl_upgrade_status", "Update", f"-> {pkg.queued_target_version}"
             )
@@ -1124,6 +1150,13 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         if queue_style is not None:
             queue_style.unpolish(self.queue_btn)
             queue_style.polish(self.queue_btn)
+        show_versions_btn = (
+            pkg.state in (PackageState.AVAILABLE, PackageState.QUEUED_INSTALL)
+            and self._host_environment.supports_dnf5_daemon_mutations
+            and self._host_environment.supports_dnf5_daemon_queries
+        )
+        self.versions_btn.setVisible(show_versions_btn)
+        self.versions_btn.setEnabled(show_versions_btn)
         self._sync_verify_reinstall_button()
         self._sync_metadata_toggle_ui()
 
@@ -1402,6 +1435,10 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     def _on_queue_btn_clicked(self) -> None:
         if self._current_package:
             self.package_action_requested.emit(self._current_package)
+
+    def _on_versions_btn_clicked(self) -> None:
+        if self._current_package:
+            self.install_version_requested.emit(self._current_package)
 
     def _reset_copy_button(self) -> None:
         self._copy_feedback_timer.stop()

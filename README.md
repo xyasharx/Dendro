@@ -183,11 +183,13 @@ That is what makes the sidebar trustworthy rather than decorative.
 
 ### Change packages safely
 
-- **Daemon-backed transactions** resolve install, remove, upgrade,
-  **Reinstall**, **Downgrade** (with repository version picker), and
-  **Distro-sync** requests—single or multi-selection batch queued—through
-  `dnf5daemon-server`, show the daemon's structured plan, and execute only
-  that retained plan after you confirm it.
+- **Daemon-backed transactions** resolve install (including per-package version
+  and source repository selection via `Select Version / Repository…` /
+  `Versions…` backed by `repo_ids`), remove, upgrade, **Reinstall**,
+  **Downgrade** (with repository version picker), and **Distro-sync**
+  requests—single or multi-selection batch queued—through `dnf5daemon-server`,
+  show the daemon's structured plan, and execute only that retained plan after
+  you confirm it.
 - **Plan sizes & protected-package warnings** shows download and net disk-size
   impact alongside explicit removal warnings read independently from
   `/etc/dnf/protected.d/`.

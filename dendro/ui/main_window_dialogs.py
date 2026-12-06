@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from PyQt6.QtCore import QModelIndex, QThreadPool
@@ -46,6 +47,7 @@ from dendro.core.backend import (
 from dendro.core.dnf5daemon import (
     Dnf5DaemonError,
     DnfCompsGroup,
+    DnfPackageRecord,
     OfflineTransactionStatus,
     PackageRepoVersions,
     RepositoryKeyPrompt,
@@ -58,7 +60,11 @@ from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel, Tre
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
-from dendro.ui.downgrade_dialog import DowngradePackageDialog
+from dendro.ui.downgrade_dialog import (
+    DowngradePackageDialog,
+    InstallVersionDialog,
+    _BasePackageVersionDialog,
+)
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.history_dialog import DnfHistoryDialog
@@ -372,14 +378,20 @@ class MainWindowDialogsMixin:
         self._begin_transaction_resolution(request, "local_rpm")
 
     # -------------------------------------------------------------------------
-    # Downgrade, Version Sync & System Release Upgrade Dialogs
+    # Downgrade, Install Version/Repo, Sync & System Release Upgrade Dialogs
     # -------------------------------------------------------------------------
-    def _open_downgrade_dialog(self, source_index: QModelIndex) -> None:
+    def _open_version_picker_dialog(
+        self,
+        source_index: QModelIndex,
+        *,
+        action_label: str,
+        dialog_hook_name: str,
+        default_dialog_cls: type[_BasePackageVersionDialog],
+        on_selected: Callable[[QModelIndex, PackageInfo, DnfPackageRecord], None],
+    ) -> None:
         environment = _window_host_environment(self)
         if not environment.supports_dnf5_daemon_mutations:
-            _title, detail = environment.dnf5_daemon_unavailable(
-                tr("downgrade packages")
-            )
+            _title, detail = environment.dnf5_daemon_unavailable(action_label)
             self.status_bar.showMessage(detail, 6000)
             return
         if not environment.supports_dnf5_daemon_queries:
@@ -401,9 +413,9 @@ class MainWindowDialogsMixin:
 
         resolve_hook = getattr(self, "_resolve_window_hook", None)
         dialog_cls = (
-            resolve_hook("DowngradePackageDialog", DowngradePackageDialog)
+            resolve_hook(dialog_hook_name, default_dialog_cls)
             if callable(resolve_hook)
-            else _mw_hook("DowngradePackageDialog", DowngradePackageDialog)
+            else _mw_hook(dialog_hook_name, default_dialog_cls)
         )
         dialog = dialog_cls(package, self)
         worker_cls = (
@@ -470,22 +482,73 @@ class MainWindowDialogsMixin:
         if fresh_item is None:
             return
         target_index = self.tree_model.createIndex(fresh_item.row(), 0, fresh_item)
-        if self.tree_model.set_package_queue_state(
-            target_index,
-            PackageState.QUEUED_DOWNGRADE,
-            target_spec=chosen.full_nevra,
-            target_version=chosen.evr,
-        ):
-            self.status_bar.showMessage(
-                tr("Queued downgrade of {name} to {version}.").format(
-                    name=package.name, version=chosen.evr
-                ),
-                4000,
-            )
+        on_selected(target_index, package, chosen)
+
+    def _open_downgrade_dialog(self, source_index: QModelIndex) -> None:
+        def _apply_downgrade(
+            target_index: QModelIndex,
+            package: PackageInfo,
+            chosen: DnfPackageRecord,
+        ) -> None:
+            if self.tree_model.set_package_queue_state(
+                target_index,
+                PackageState.QUEUED_DOWNGRADE,
+                target_spec=chosen.full_nevra,
+                target_version=chosen.evr,
+            ):
+                self.status_bar.showMessage(
+                    tr("Queued downgrade of {name} to {version}.").format(
+                        name=package.name, version=chosen.evr
+                    ),
+                    4000,
+                )
+
+        MainWindowDialogsMixin._open_version_picker_dialog(
+            self,
+            source_index,
+            action_label=tr("downgrade packages"),
+            dialog_hook_name="DowngradePackageDialog",
+            default_dialog_cls=DowngradePackageDialog,
+            on_selected=_apply_downgrade,
+        )
+
+    def _open_install_version_dialog(self, source_index: QModelIndex) -> None:
+        def _apply_install_choice(
+            target_index: QModelIndex,
+            package: PackageInfo,
+            chosen: DnfPackageRecord,
+        ) -> None:
+            if self.tree_model.set_package_queue_state(
+                target_index,
+                PackageState.QUEUED_INSTALL,
+                target_spec=chosen.full_nevra,
+                target_version=chosen.evr,
+                target_repo=chosen.repository,
+            ):
+                repo_label = chosen.repository or tr("Unknown")
+                self.status_bar.showMessage(
+                    tr(
+                        "Queued {name} ({version} from {repo}) for installation."
+                    ).format(
+                        name=package.name,
+                        version=chosen.evr,
+                        repo=repo_label,
+                    ),
+                    4000,
+                )
+
+        MainWindowDialogsMixin._open_version_picker_dialog(
+            self,
+            source_index,
+            action_label=tr("install packages"),
+            dialog_hook_name="InstallVersionDialog",
+            default_dialog_cls=InstallVersionDialog,
+            on_selected=_apply_install_choice,
+        )
 
     def _on_downgrade_versions_loaded(
         self,
-        dialog: DowngradePackageDialog,
+        dialog: _BasePackageVersionDialog,
         request_serial: int,
         expected_name: str,
         pkg_name: str,
@@ -501,7 +564,7 @@ class MainWindowDialogsMixin:
 
     def _on_downgrade_versions_failed(
         self,
-        dialog: DowngradePackageDialog,
+        dialog: _BasePackageVersionDialog,
         request_serial: int,
         expected_name: str,
         pkg_name: str,
