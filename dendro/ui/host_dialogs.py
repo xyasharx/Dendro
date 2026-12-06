@@ -22,8 +22,16 @@ from dendro.core.backend import LocalRpmInspectionResult, RpmSignatureState
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.taxonomy import category_label, classification_evidence_label
+from dendro.ui.design_tokens import (
+    CARD_MARGINS,
+    DIALOG_MARGINS,
+    ICON_SIZE_HERO,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.window_placement import fit_size_to_available_geometry
 from dendro.ui.window_presentation import format_byte_size as _format_byte_size
 
 
@@ -65,7 +73,7 @@ class LocalRpmInstallDialog(QDialog):
             else HostEnvironment.traditional()
         )
         self._refresh_window_title()
-        self.resize(640, 470)
+        fit_size_to_available_geometry(self, 640, 470)
         self._init_ui()
         apply_labelled_fonts(self)
 
@@ -89,19 +97,20 @@ class LocalRpmInstallDialog(QDialog):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         # Header Info Card
         header_card = QFrame()
         header_card.setObjectName("AICard")
         card_layout = QHBoxLayout(header_card)
-        card_layout.setContentsMargins(12, 10, 12, 10)
+        card_layout.setContentsMargins(*CARD_MARGINS)
+        card_layout.setSpacing(SPACE_SM)
 
         pkg_icon = QLabel()
         icon = theme_icon("package-x-generic", "application-x-rpm")
         if not icon.isNull():
-            pkg_icon.setPixmap(icon.pixmap(36, 36))
+            pkg_icon.setPixmap(icon.pixmap(ICON_SIZE_HERO, ICON_SIZE_HERO))
         card_layout.addWidget(pkg_icon)
 
         title_layout = QVBoxLayout()
@@ -266,6 +275,7 @@ class LocalRpmInstallDialog(QDialog):
             layout.addWidget(self.environment_notice_label)
 
         btn_bar = QHBoxLayout()
+        btn_bar.setSpacing(SPACE_SM)
         btn_cancel = QPushButton(tr("Cancel") if allows_install else tr("Close"))
         btn_cancel.clicked.connect(self.reject)
 

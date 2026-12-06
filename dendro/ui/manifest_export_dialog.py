@@ -41,8 +41,10 @@ from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
     start_scoped_worker,
 )
+from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 
 class SystemManifestDialog(QDialog):
@@ -85,7 +87,7 @@ class SystemManifestDialog(QDialog):
 
         self.setObjectName("SystemManifestDialog")
         self.setWindowTitle(tr("Export Reproducible System Manifest"))
-        self.resize(780, 620)
+        fit_size_to_available_geometry(self, 780, 620)
         self.setMinimumSize(540, 420)
 
         self._init_ui()
@@ -97,8 +99,8 @@ class SystemManifestDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         self.title_label = QLabel(tr("Reproducible System Manifest Export"))
         self.title_label.setObjectName("DialogTitleLabel")
@@ -120,8 +122,8 @@ class SystemManifestDialog(QDialog):
         controls_card = QFrame()
         controls_card.setObjectName("StatsFrame")
         controls_layout = QVBoxLayout(controls_card)
-        controls_layout.setContentsMargins(12, 10, 12, 10)
-        controls_layout.setSpacing(8)
+        controls_layout.setContentsMargins(*CARD_MARGINS)
+        controls_layout.setSpacing(SPACE_SM)
 
         format_row = QHBoxLayout()
         format_row.setContentsMargins(0, 0, 0, 0)
@@ -194,6 +196,7 @@ class SystemManifestDialog(QDialog):
         layout.addWidget(self.feedback_label)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(SPACE_SM)
         self.copy_btn = QPushButton(tr("Copy to Clipboard"))
         self.copy_btn.setIcon(theme_icon("edit-copy"))
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)

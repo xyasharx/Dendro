@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from html import escape
-from typing import Final
+from typing import Any, Final, cast
 from urllib.parse import quote
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
@@ -42,9 +42,12 @@ from dendro.core.dnf5daemon import SecurityAdvisory
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.package_types import split_rpm_nevra
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.styles import get_delegate_palette
+from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # How a severity is coloured reuses the delegate palette so the badge stays
 # consistent with the rest of the window instead of inventing new colours.
@@ -141,7 +144,7 @@ class SecurityAdvisoryDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Security Advisories"))
-        self.resize(940, 640)
+        fit_size_to_available_geometry(self, 940, 640)
         self.setMinimumSize(720, 460)
         self._advisories = advisories
         self._references: tuple[tuple[str, str], ...] = ()
@@ -165,8 +168,8 @@ class SecurityAdvisoryDialog(QDialog):
     # -------------------------------------------------------------------------
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         self.heading = QLabel()
         self.heading.setObjectName("DialogTitleLabel")
@@ -217,6 +220,8 @@ class SecurityAdvisoryDialog(QDialog):
         self.table.setColumnWidth(3, 250)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._on_reference_activated)
+        self._row_fitter = WholeRowFitter(self.table)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=3)
 
         # A rich-text view so each reference in the detail pane is clickable in

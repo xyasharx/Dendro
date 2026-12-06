@@ -32,10 +32,12 @@ from dendro.core.backend import PackageInfo, PackageState, format_byte_size
 from dendro.core.dnf5daemon_types import DnfCompsGroup, DnfCompsPackage
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Package",
@@ -110,7 +112,7 @@ class CompsGroupsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Fedora Comps Groups & Collections"))
         self.setMinimumSize(820, 540)
-        self.resize(1040, 680)
+        fit_size_to_available_geometry(self, 1040, 680)
 
         self._groups: tuple[DnfCompsGroup, ...] = ()
         self._filtered_groups: list[DnfCompsGroup] = []
@@ -134,12 +136,12 @@ class CompsGroupsDialog(QDialog):
     # -------------------------------------------------------------------------
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         # Top Title + Refresh Row
         header_row = QHBoxLayout()
-        header_row.setSpacing(10)
+        header_row.setSpacing(SPACE_SM)
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
 

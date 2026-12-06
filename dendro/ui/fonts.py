@@ -224,8 +224,21 @@ _LABEL_STYLES: Final[dict[str, tuple[int, QFont.Weight, float | None]]] = {
     "CompsGroupMetaLabel": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
     "CompsGroupsNoticeText": (BODY_PT_DELTA, QFont.Weight.DemiBold, None),
     "DialogTitleLabel": (HEADING_PT_DELTA, QFont.Weight.Bold, None),
+    "DialogErrorLabel": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
     "DrawerTitleLabel": (HEADING_PT_DELTA, QFont.Weight.Bold, None),
     "DrawerSummaryLabel": (BODY_PT_DELTA, QFont.Weight.Normal, None),
+    "BatchSelectionLabel": (BODY_PT_DELTA, QFont.Weight.DemiBold, None),
+    "HistoryScopeLabel": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
+    "HistoryCapabilityLabel": (BODY_PT_DELTA, QFont.Weight.Normal, None),
+    "HistoryStatusLabel": (BODY_PT_DELTA, QFont.Weight.Normal, None),
+    "FlatpakScopeNotice": (DETAIL_PT_DELTA, QFont.Weight.Normal, None),
+    "FlatpakStatusLabel": (DETAIL_PT_DELTA, QFont.Weight.DemiBold, None),
+    "FlatpakProgressSteps": (DETAIL_PT_DELTA, QFont.Weight.Normal, None),
+    "FlatpakSelectionHint": (DETAIL_PT_DELTA, QFont.Weight.Normal, None),
+    "FlatpakSectionTitle": (BODY_PT_DELTA, QFont.Weight.DemiBold, None),
+    "RestartBannerBadge": (DETAIL_PT_DELTA, QFont.Weight.Bold, None),
+    "RestartBannerTitle": (BODY_PT_DELTA, QFont.Weight.Bold, None),
+    "RestartBannerDetail": (DETAIL_PT_DELTA, QFont.Weight.Normal, None),
 }
 
 

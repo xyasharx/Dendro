@@ -3,6 +3,18 @@
 
 from __future__ import annotations
 
+from dendro.ui.design_tokens import (
+    CONTROL_FOCUS_V_PADDING,
+    CONTROL_MIN_CONTENT_HEIGHT,
+    CONTROL_V_PADDING,
+    RADIUS_MD,
+    SPLITTER_HANDLE_PX,
+    TOOLBAR_FOCUS_H_PADDING,
+    TOOLBAR_FOCUS_V_PADDING,
+    TOOLBAR_H_PADDING,
+    TOOLBAR_MIN_CONTENT_HEIGHT,
+    TOOLBAR_V_PADDING,
+)
 from dendro.ui.qss_controls import QssThemeTokens
 
 
@@ -763,30 +775,52 @@ QTextBrowser#InspectorScriptletsBrowser:focus {{
 }}
 
 /* Theme-Adaptive Dialog, Drawer, Header & Inspector Semantic Labels */
-QPushButton#HeaderDangerBtn {{
+QPushButton#HeaderDangerBtn,
+QPushButton#FlatpakUninstallButton {{
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 7px;
-    padding: 5px 10px;
+    border-radius: {RADIUS_MD}px;
+    padding: {CONTROL_V_PADDING}px 12px;
+    min-height: {CONTROL_MIN_CONTENT_HEIGHT}px;
     color: {c["badge_fg_missing"]};
     font-weight: 600;
 }}
 
-QPushButton#HeaderDangerBtn:hover {{
+QWidget#HeaderContainer QPushButton#HeaderDangerBtn {{
+    padding: {TOOLBAR_V_PADDING}px {TOOLBAR_H_PADDING}px;
+    min-height: {TOOLBAR_MIN_CONTENT_HEIGHT}px;
+}}
+
+QPushButton#HeaderDangerBtn:hover,
+QPushButton#FlatpakUninstallButton:hover {{
     background-color: {c["badge_bg_missing"]};
     border: {t["pill_border_danger"]};
     color: {c["badge_fg_missing"]};
 }}
 
-QPushButton#HeaderDangerBtn:focus {{
+QPushButton#HeaderDangerBtn:pressed,
+QPushButton#FlatpakUninstallButton:pressed {{
+    background-color: {c["danger_bg"]};
+    color: {c["danger_text"]};
+}}
+
+QPushButton#HeaderDangerBtn:disabled,
+QPushButton#FlatpakUninstallButton:disabled {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    color: {c["text_dim"]};
+}}
+
+QPushButton#HeaderDangerBtn:focus,
+QPushButton#FlatpakUninstallButton:focus {{
     border: 2px solid {c["accent"]};
-    padding: 4px 9px;
+    padding: {CONTROL_FOCUS_V_PADDING}px 11px;
 }}
 
 QWidget#HeaderContainer QPushButton#HeaderDangerBtn:focus,
 QWidget#HeaderContainer QPushButton#HeaderDangerBtn:hover:focus {{
     border: 2px solid {c["accent"]};
-    padding: 2px 9px;
+    padding: {TOOLBAR_FOCUS_V_PADDING}px {TOOLBAR_FOCUS_H_PADDING}px;
 }}
 
 QLabel#AboutFieldName, QLabel#SectionHeadingLabel {{
@@ -813,8 +847,24 @@ QLabel#DrawerSummaryLabel {{
     color: {c["text_secondary"]};
 }}
 
-QLabel#SubtleHelpLabel, QLabel#AIProvenanceLabel {{
+QLabel#SubtleHelpLabel,
+QLabel#AIProvenanceLabel,
+QLabel#FlatpakScopeNotice,
+QLabel#FlatpakProgressSteps,
+QLabel#FlatpakSelectionHint,
+QLabel#HistoryCapabilityLabel,
+QLabel#HistoryStatusLabel {{
     color: {c["text_secondary"]};
+}}
+
+QLabel#FlatpakStatusLabel {{
+    color: {c["text_primary"]};
+    font-weight: 600;
+}}
+
+QLabel#DialogErrorLabel {{
+    color: {c["badge_fg_missing"]};
+    font-weight: 600;
 }}
 
 QLabel#LocalRpmFieldName {{
@@ -1344,6 +1394,14 @@ QStatusBar {{
 
 QSplitter::handle {{
     background-color: {c["border_subtle"]};
+}}
+
+QSplitter::handle:horizontal {{
+    width: {SPLITTER_HANDLE_PX}px;
+}}
+
+QSplitter::handle:vertical {{
+    height: {SPLITTER_HANDLE_PX}px;
 }}
 
 QSplitter::handle:hover {{

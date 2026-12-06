@@ -14,7 +14,7 @@ from typing import Any, Final, cast
 from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QTextCursor
+from PyQt6.QtGui import QAction, QColor, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -43,10 +43,18 @@ from dendro.core.repository_deletion import (
     is_package_owned_repository_file,
 )
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import (
+    COMPACT_CARD_MARGINS,
+    DIALOG_MARGINS,
+    ICON_SIZE_HEADER_GLYPH,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The repository table's columns are named here so the extraction tool can see
 # the message ids: a literal list handed to ``setHorizontalHeaderLabels`` is
@@ -72,7 +80,7 @@ class RepoManagerDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("System Software Repositories"))
-        self.resize(860, 630)
+        fit_size_to_available_geometry(self, 860, 630)
         self._repos: list[RepoInfo] = []
         self._loading = False
         self._busy = False
@@ -84,19 +92,22 @@ class RepoManagerDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         header_bar = QHBoxLayout()
+        header_bar.setSpacing(SPACE_SM)
         header_icon = QLabel(self)
         title_icon = theme_icon("system-software-install", "software-properties")
         if not title_icon.isNull():
-            header_icon.setPixmap(title_icon.pixmap(20, 20))
+            header_icon.setPixmap(
+                title_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
+            )
             header_bar.addWidget(header_icon)
         self.title_label = QLabel(tr("System Software Repositories"))
         self.title_label.setObjectName("DialogTitleLabel")
         self.btn_refresh = QPushButton(tr("Refresh"))
-        self.btn_refresh.setIcon(QIcon.fromTheme("view-refresh"))
+        self.btn_refresh.setIcon(theme_icon("view-refresh"))
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh.clicked.connect(self.refresh_requested.emit)
         header_bar.addWidget(self.title_label, stretch=1)
@@ -106,9 +117,10 @@ class RepoManagerDialog(QDialog):
         capability = QFrame()
         capability.setObjectName("CoprBox")
         capability_layout = QHBoxLayout(capability)
-        capability_layout.setContentsMargins(10, 7, 10, 7)
+        capability_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
+        capability_layout.setSpacing(SPACE_SM)
         capability_icon = QLabel(self)
-        info_icon: QIcon = QIcon.fromTheme("dialog-information")
+        info_icon = theme_icon("dialog-information")
         if not info_icon.isNull():
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
             capability_layout.addWidget(capability_icon)
@@ -128,8 +140,8 @@ class RepoManagerDialog(QDialog):
         add_box = QFrame()
         add_box.setObjectName("RepoAddBox")
         add_layout = QVBoxLayout(add_box)
-        add_layout.setContentsMargins(10, 8, 10, 8)
-        add_layout.setSpacing(5)
+        add_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
+        add_layout.setSpacing(SPACE_SM)
         self.add_label = QLabel(
             tr("Add HTTPS repository URL (.repo) or COPR project (copr:owner/project)")
         )
@@ -137,6 +149,7 @@ class RepoManagerDialog(QDialog):
         self.add_label.setWordWrap(True)
         add_layout.addWidget(self.add_label)
         add_row = QHBoxLayout()
+        add_row.setSpacing(SPACE_SM)
         self.repo_address_input = QLineEdit()
         self.repo_address_input.setObjectName("RepoAddressInput")
         self.repo_address_input.setAccessibleName(tr("Repository configuration URL"))
@@ -209,10 +222,11 @@ class RepoManagerDialog(QDialog):
         self.operation_panel = QFrame()
         self.operation_panel.setObjectName("RepoOperationPanel")
         operation_layout = QVBoxLayout(self.operation_panel)
-        operation_layout.setContentsMargins(10, 8, 10, 8)
-        operation_layout.setSpacing(6)
+        operation_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
+        operation_layout.setSpacing(SPACE_SM)
 
         op_header = QHBoxLayout()
+        op_header.setSpacing(SPACE_SM)
         self.operation_status_label = QLabel("")
         self.operation_status_label.setObjectName("RepoOperationStatus")
         self.operation_status_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -254,6 +268,7 @@ class RepoManagerDialog(QDialog):
         layout.addWidget(self.operation_panel)
 
         bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(SPACE_SM)
         self.btn_clean_cache = QPushButton(tr("Cache & Metadata"))
         self.btn_clean_cache.setIcon(theme_icon("edit-clear", "drive-harddisk"))
         self.btn_clean_cache.setToolTip(

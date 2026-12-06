@@ -56,8 +56,10 @@ from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
     start_scoped_worker,
 )
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.window_placement import fit_size_to_available_geometry
 
 REMOTE_COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Name",
@@ -86,10 +88,10 @@ class _AddRemoteDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle(tr("Add Flatpak Remote"))
-        self.resize(520, 250)
+        fit_size_to_available_geometry(self, 520, 260)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         title = QLabel(tr("Add a Flatpak Remote Repository"))
         title.setObjectName("DialogTitleLabel")
@@ -97,6 +99,7 @@ class _AddRemoteDialog(QDialog):
         layout.addWidget(title)
 
         preset_row = QHBoxLayout()
+        preset_row.setSpacing(SPACE_SM)
         preset_hint = QLabel(tr("Quick preset:"))
         preset_hint.setTextFormat(Qt.TextFormat.PlainText)
         self.flathub_btn = QPushButton(tr("Fill Flathub"))
@@ -110,7 +113,7 @@ class _AddRemoteDialog(QDialog):
         layout.addLayout(preset_row)
 
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setSpacing(SPACE_SM)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText(tr("Remote identifier (e.g. flathub)"))
         self.url_edit = QLineEdit()
@@ -128,17 +131,19 @@ class _AddRemoteDialog(QDialog):
         layout.addLayout(form)
 
         self.error_label = QLabel("")
-        self.error_label.setObjectName("FlatpakSelectionHint")
+        self.error_label.setObjectName("DialogErrorLabel")
         self.error_label.setWordWrap(True)
         self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setVisible(False)
         layout.addWidget(self.error_label)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(SPACE_SM)
         buttons.addStretch(1)
         cancel_btn = QPushButton(tr("Cancel"))
         cancel_btn.clicked.connect(self.reject)
         self.add_btn = QPushButton(tr("Add Remote"))
+        self.add_btn.setObjectName("ApplyButton")
         self.add_btn.setDefault(True)
         self.add_btn.clicked.connect(self._validate_and_accept)
         buttons.addWidget(cancel_btn)

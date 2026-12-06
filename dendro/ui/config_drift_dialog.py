@@ -36,6 +36,7 @@ from dendro.core.config_drift import (
 )
 from dendro.core.i18n import format_byte_size, format_number, tr
 from dendro.core.settings import get_app_settings
+from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
@@ -126,13 +127,13 @@ class ConfigDriftDialog(QDialog):
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*DIALOG_MARGINS)
+        layout.setSpacing(SPACE_MD)
 
         header_row = QHBoxLayout()
-        header_row.setSpacing(10)
+        header_row.setSpacing(SPACE_SM)
         self.title_label = QLabel()
-        self.title_label.setObjectName("SectionHeadingLabel")
+        self.title_label.setObjectName("DialogTitleLabel")
         self.btn_rescan = QPushButton()
         self.btn_rescan.setObjectName("HeaderToolBtn")
         refresh_icon = theme_icon("view-refresh")
@@ -151,6 +152,8 @@ class ConfigDriftDialog(QDialog):
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setTextVisible(False)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
@@ -161,7 +164,7 @@ class ConfigDriftDialog(QDialog):
         layout.addWidget(self.error_label)
 
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row.setSpacing(SPACE_SM)
         self.search_input = QLineEdit()
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._apply_filter)
@@ -186,6 +189,7 @@ class ConfigDriftDialog(QDialog):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
