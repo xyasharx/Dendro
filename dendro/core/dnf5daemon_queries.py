@@ -40,13 +40,16 @@ from dendro.core.dnf5daemon_types import (
     DnfHistoryTransaction,
     DnfPackageRecord,
     DnfRepository,
+    InstalledKernelsInventory,
     PackageRepoVersions,
     RecentChangesSummary,
     SecurityAdvisory,
     _as_text,
+    _normalise_cache_clean_type,
     _normalise_repository_id,
     _normalise_specs,
     _require_sequence,
+    build_installed_kernels_inventory,
     build_package_repo_versions,
 )
 from dendro.core.package_types import PackageCapabilities
@@ -82,6 +85,19 @@ _VERSION_QUERY_PACKAGE_ATTRS: Final[tuple[str, ...]] = (
     "download_size",
     "buildtime",
     "summary",
+)
+
+_KERNEL_QUERY_PACKAGE_ATTRS: Final[tuple[str, ...]] = (
+    "name",
+    "epoch",
+    "version",
+    "release",
+    "arch",
+    "install_size",
+    "install_time",
+    "from_repo_id",
+    "reason",
+    "provides",
 )
 
 _CAPABILITY_PACKAGE_ATTRS: Final[tuple[str, ...]] = (
@@ -244,12 +260,27 @@ class _Dnf5DaemonQueriesMixin:
             load_available_repos=False,
         )
 
-    def clean_cache(self: _Dnf5QueryHost) -> None:
-        self._require_daemon_mutations("clean DNF5 metadata and package caches")
+    def clean_cache(self: _Dnf5QueryHost, cache_type: str = "all") -> None:
+        normalized = _normalise_cache_clean_type(cache_type)
+        action_descriptions = {
+            "expire-cache": "expire cached DNF5 repository metadata",
+            "packages": "clean cached DNF5 RPM package archives",
+            "metadata": "clean cached DNF5 repository metadata",
+            "dbcache": "clean DNF5 repository database caches",
+            "all": "clean DNF5 metadata and package caches",
+        }
+        error_titles = {
+            "expire-cache": "DNF metadata refresh failed",
+            "packages": "DNF package cache clean failed",
+            "metadata": "DNF metadata cache clean failed",
+            "dbcache": "DNF database cache clean failed",
+            "all": "DNF cache clean failed",
+        }
+        self._require_daemon_mutations(action_descriptions[normalized])
         self._clean_cache(
-            "all",
+            normalized,
             interactive=True,
-            error_title="DNF cache clean failed",
+            error_title=error_titles[normalized],
             invalid_reply_detail="The daemon did not provide a valid cache-cleaning result.",
         )
 
@@ -405,6 +436,62 @@ class _Dnf5DaemonQueriesMixin:
             package_name=normalized_name,
             arch=arch,
             installed_evr=installed_evr,
+        )
+
+    def list_installed_kernels(
+        self: _Dnf5QueryHost,
+        *,
+        cancel_event: threading.Event | None = None,
+        running_release: str | None = None,
+    ) -> InstalledKernelsInventory:
+        """Query installed installonly ``kernel*`` RPMs via ``Rpm.list_fd``."""
+        self._require_daemon_queries("inspect installed Linux kernels")
+        if cancel_event is not None and cancel_event.is_set():
+            return build_installed_kernels_inventory(
+                (), running_release=running_release
+            )
+
+        options: dict[str, Any] = {
+            "scope": "installed",
+            "patterns": ("kernel*",),
+            "package_attrs": _KERNEL_QUERY_PACKAGE_ATTRS,
+            "interactive": False,
+            "with_src": False,
+            "with_nevra": True,
+            "with_provides": True,
+            "with_filenames": False,
+            "with_binaries": False,
+            "icase": True,
+        }
+
+        def _query(session_path: str) -> tuple[Mapping[str, Any], ...]:
+            try:
+                return self._stream_packages_fd_in_session(
+                    session_path, options, cancel_event=cancel_event
+                )
+            except Dnf5DaemonUnsupportedError:
+                response = self._call(
+                    session_path,
+                    RPM_INTERFACE,
+                    "list",
+                    ("a{sv}",),
+                    (options,),
+                )
+                if len(response) != 1:
+                    raise Dnf5DaemonCallError(
+                        "DNF5 daemon returned invalid kernel data",
+                        "Rpm.list did not return exactly one array for installed kernels.",
+                    ) from None
+                items = _require_sequence(response[0], "installed kernels")
+                return tuple(item for item in items if isinstance(item, Mapping))
+
+        raw_records = self._with_session(
+            _query,
+            load_system_repo=True,
+            load_available_repos=False,
+        )
+        return build_installed_kernels_inventory(
+            raw_records, running_release=running_release
         )
 
     def _stream_packages_fd_in_session(

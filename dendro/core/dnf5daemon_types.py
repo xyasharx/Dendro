@@ -1855,6 +1855,46 @@ class OfflineTransactionStatus:
         return "poweroff" if self.poweroff_after else "reboot"
 
 
+VALID_CACHE_CLEAN_TYPES: Final[frozenset[str]] = frozenset(
+    {"all", "packages", "metadata", "dbcache", "expire-cache"}
+)
+
+
+def _normalise_cache_clean_type(cache_type: str) -> str:
+    if not isinstance(cache_type, str):
+        raise Dnf5DaemonValidationError(
+            tr("Invalid cache clean mode"),
+            tr("Cache clean mode must be a valid DNF5 cache type string."),
+        )
+    normalized = cache_type.strip().casefold()
+    if normalized not in VALID_CACHE_CLEAN_TYPES:
+        raise Dnf5DaemonValidationError(
+            tr("Invalid cache clean mode"),
+            tr(
+                "Unsupported cache clean mode: {cache_type!r}. "
+                "Expected one of: all, packages, metadata, dbcache, expire-cache."
+            ).format(cache_type=cache_type),
+        )
+    return normalized
+
+
+def _normalise_transaction_comment(comment: str | None) -> str:
+    if comment is None:
+        return "Dendro"
+    if not isinstance(comment, str):
+        raise Dnf5DaemonValidationError(
+            tr("Invalid transaction comment"),
+            tr("Transaction comment must be text."),
+        )
+    if "\x00" in comment:
+        raise Dnf5DaemonValidationError(
+            tr("Invalid transaction comment"),
+            tr("Transaction comment cannot contain null bytes."),
+        )
+    cleaned = _single_line(comment, max_length=500)
+    return cleaned or "Dendro"
+
+
 def _normalise_offline_finish_action(action: str) -> str:
     if not isinstance(action, str):
         raise Dnf5DaemonValidationError(
@@ -1870,3 +1910,354 @@ def _normalise_offline_finish_action(action: str) -> str:
             ).format(action=action),
         )
     return normalized
+
+
+_NON_INSTALLONLY_KERNEL_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "kernel-headers",
+        "kernel-cross-headers",
+        "kernel-tools",
+        "kernel-tools-libs",
+        "kernel-tools-libs-devel",
+        "kernel-doc",
+        "kernel-srpm-macros",
+        "kernel-rpm-macros",
+        "kernel-abi-stablelists",
+        "kernel-selftests-internal",
+    }
+)
+
+_KNOWN_INSTALLONLY_KERNEL_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "kernel",
+        "kernel-core",
+        "kernel-modules",
+        "kernel-modules-core",
+        "kernel-modules-extra",
+        "kernel-modules-internal",
+        "kernel-devel",
+        "kernel-devel-matched",
+        "kernel-uki-virt",
+        "kernel-debug",
+        "kernel-debug-core",
+        "kernel-debug-modules",
+        "kernel-debug-modules-core",
+        "kernel-debug-modules-extra",
+        "kernel-debug-modules-internal",
+        "kernel-debug-devel",
+        "kernel-debug-devel-matched",
+        "kernel-debug-uki-virt",
+        "kernel-rt",
+        "kernel-rt-core",
+        "kernel-rt-modules",
+        "kernel-rt-modules-core",
+        "kernel-rt-modules-extra",
+        "kernel-rt-devel",
+        "kernel-pae",
+        "kernel-pae-core",
+        "kernel-pae-modules",
+        "kernel-pae-modules-core",
+        "kernel-pae-devel",
+        "kernel-lpae",
+        "kernel-lpae-core",
+        "kernel-lpae-modules",
+        "kernel-lpae-modules-core",
+        "kernel-lpae-devel",
+        "kernel-16k",
+        "kernel-16k-core",
+        "kernel-16k-modules",
+        "kernel-16k-modules-core",
+        "kernel-16k-devel",
+    }
+)
+
+_KERNEL_VARIANTS: Final[tuple[str, ...]] = ("debug", "rt", "lpae", "PAE", "16k")
+
+
+def _coerce_nonnegative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _coerce_provides(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        text = value.strip()
+        return (text,) if text else ()
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items: list[str] = []
+        for entry in value:
+            text = _as_text(entry).strip()
+            if text:
+                items.append(text)
+        return tuple(items)
+    return ()
+
+
+def _has_installonly_provide(provides: Sequence[str]) -> bool:
+    for entry in provides:
+        lowered = entry.casefold()
+        if lowered.startswith(("installonlypkg(", "multiversion(kernel")):
+            return True
+    return False
+
+
+def _detect_kernel_variant(name: str, vr_arch: str, provides: Sequence[str]) -> str:
+    uname_prefix = f"kernel-uname-r = {vr_arch}+".casefold()
+    for entry in provides:
+        stripped = entry.strip()
+        lowered = stripped.casefold()
+        if lowered.startswith(uname_prefix):
+            return stripped[len(uname_prefix) :].strip()
+    lowered_name = name.casefold()
+    for variant in _KERNEL_VARIANTS:
+        token = f"-{variant.casefold()}"
+        if lowered_name == f"kernel{token}" or lowered_name.startswith(
+            f"kernel{token}-"
+        ):
+            return variant
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledKernelPackage:
+    """One installed installonly kernel RPM record."""
+
+    name: str
+    epoch: str
+    version: str
+    release: str
+    arch: str
+    install_size_bytes: int = 0
+    install_time: int = 0
+    from_repo_id: str = ""
+    reason: str = ""
+    provides: tuple[str, ...] = ()
+
+    @property
+    def evr_tuple(self) -> tuple[str, str, str]:
+        return (_normalise_rpm_epoch(self.epoch), self.version, self.release)
+
+    @property
+    def evr(self) -> str:
+        epoch = _normalise_rpm_epoch(self.epoch)
+        vr = f"{self.version}-{self.release}" if self.release else self.version
+        return f"{epoch}:{vr}" if epoch != "0" and vr else vr
+
+    @property
+    def vr_arch(self) -> str:
+        vr = f"{self.version}-{self.release}" if self.release else self.version
+        return f"{vr}.{self.arch}" if self.arch else vr
+
+    @property
+    def nevra(self) -> str:
+        return (
+            f"{self.name}-{self.evr}.{self.arch}"
+            if self.arch
+            else f"{self.name}-{self.evr}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KernelReleaseGroup:
+    """Installed kernel packages grouped by release ID and flavor variant."""
+
+    release_id: str
+    version: str
+    release: str
+    arch: str
+    variant: str
+    evr_tuple: tuple[str, str, str]
+    packages: tuple[InstalledKernelPackage, ...]
+    total_size_bytes: int
+    install_time: int
+    is_running: bool = False
+    is_latest: bool = False
+
+    @property
+    def is_removable(self) -> bool:
+        """Whether this kernel group can be queued for removal (never the running kernel)."""
+        return not self.is_running
+
+    @property
+    def package_names(self) -> tuple[str, ...]:
+        return tuple(pkg.name for pkg in self.packages)
+
+    @property
+    def removal_specs(self) -> tuple[str, ...]:
+        return tuple(pkg.nevra for pkg in self.packages)
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledKernelsInventory:
+    """Running-kernel-aware inventory of installed multi-version kernel releases."""
+
+    running_kernel: str
+    running_kernel_matched: bool
+    groups: tuple[KernelReleaseGroup, ...]
+    total_size_bytes: int
+
+    def older_removable_groups(
+        self, keep_latest: int = 2
+    ) -> tuple[KernelReleaseGroup, ...]:
+        """Return older non-running, non-latest kernel groups beyond ``keep_latest``."""
+        keep = max(1, int(keep_latest))
+        kept_per_lane: dict[tuple[str, str], int] = {}
+        removable: list[KernelReleaseGroup] = []
+        for group in self.groups:
+            lane = (group.arch, group.variant)
+            kept = kept_per_lane.get(lane, 0)
+            if group.is_running or group.is_latest or kept < keep:
+                kept_per_lane[lane] = kept + 1
+                continue
+            removable.append(group)
+        return tuple(removable)
+
+
+def build_installed_kernels_inventory(
+    raw_records: Sequence[Mapping[str, Any]],
+    *,
+    running_release: str | None = None,
+) -> InstalledKernelsInventory:
+    """Group installed installonly ``kernel*`` RPM records and protect the running kernel."""
+    if running_release is None:
+        try:
+            running = os.uname().release.strip()
+        except OSError:
+            running = ""
+    else:
+        running = running_release.strip()
+
+    parsed: list[InstalledKernelPackage] = []
+    evrs_by_name_arch: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
+
+    for raw in raw_records:
+        if not isinstance(raw, Mapping):
+            continue
+        name = _as_text(raw.get("name", "")).strip()
+        version = _as_text(raw.get("version", "")).strip()
+        release = _as_text(raw.get("release", "")).strip()
+        arch = _as_text(raw.get("arch", "")).strip()
+        if not name or not version or not release or not arch:
+            continue
+        epoch = _normalise_rpm_epoch(_as_text(raw.get("epoch", "")).strip())
+        provides = _coerce_provides(raw.get("provides"))
+        pkg = InstalledKernelPackage(
+            name=name,
+            epoch=epoch,
+            version=version,
+            release=release,
+            arch=arch,
+            install_size_bytes=_coerce_nonnegative_int(
+                raw.get("install_size", raw.get("size_bytes", 0))
+            ),
+            install_time=_coerce_nonnegative_int(raw.get("install_time", 0)),
+            from_repo_id=_as_text(raw.get("from_repo_id", "")).strip(),
+            reason=_as_text(raw.get("reason", "")).strip(),
+            provides=provides,
+        )
+        parsed.append(pkg)
+        evrs_by_name_arch.setdefault((name.casefold(), arch.casefold()), set()).add(
+            pkg.evr_tuple
+        )
+
+    grouped: dict[str, list[InstalledKernelPackage]] = {}
+    group_meta: dict[str, tuple[str, str, str, str, tuple[str, str, str]]] = {}
+
+    for pkg in parsed:
+        name_cf = pkg.name.casefold()
+        has_provide = _has_installonly_provide(pkg.provides)
+        if name_cf in _NON_INSTALLONLY_KERNEL_NAMES and not has_provide:
+            continue
+        multi_installed = (
+            len(evrs_by_name_arch.get((name_cf, pkg.arch.casefold()), ())) > 1
+        )
+        known_kernel_pkg = name_cf in _KNOWN_INSTALLONLY_KERNEL_NAMES
+        if not (has_provide or multi_installed or known_kernel_pkg):
+            continue
+
+        variant = _detect_kernel_variant(pkg.name, pkg.vr_arch, pkg.provides)
+        release_id = f"{pkg.vr_arch}+{variant}" if variant else pkg.vr_arch
+        grouped.setdefault(release_id, []).append(pkg)
+        group_meta.setdefault(
+            release_id,
+            (pkg.version, pkg.release, pkg.arch, variant, pkg.evr_tuple),
+        )
+
+    running_cf = running.casefold()
+    running_uname_provide = f"kernel-uname-r = {running}".casefold() if running else ""
+
+    preliminary: list[KernelReleaseGroup] = []
+    for release_id, pkgs in grouped.items():
+        version, release, arch, variant, evr_tuple = group_meta[release_id]
+        sorted_pkgs = tuple(sorted(pkgs, key=lambda item: (item.name, item.nevra)))
+        is_running = bool(
+            running
+            and (
+                release_id.casefold() == running_cf
+                or any(
+                    entry.strip().casefold() == running_uname_provide
+                    for pkg in sorted_pkgs
+                    for entry in pkg.provides
+                )
+            )
+        )
+        preliminary.append(
+            KernelReleaseGroup(
+                release_id=release_id,
+                version=version,
+                release=release,
+                arch=arch,
+                variant=variant,
+                evr_tuple=evr_tuple,
+                packages=sorted_pkgs,
+                total_size_bytes=sum(pkg.install_size_bytes for pkg in sorted_pkgs),
+                install_time=max((pkg.install_time for pkg in sorted_pkgs), default=0),
+                is_running=is_running,
+                is_latest=False,
+            )
+        )
+
+    def _compare_groups_desc(a: KernelReleaseGroup, b: KernelReleaseGroup) -> int:
+        cmp_evr = compare_rpm_evr(a.evr_tuple, b.evr_tuple)
+        if cmp_evr != 0:
+            return -cmp_evr
+        if a.install_time != b.install_time:
+            return -1 if a.install_time > b.install_time else 1
+        if a.release_id != b.release_id:
+            return -1 if a.release_id > b.release_id else 1
+        return 0
+
+    preliminary.sort(key=cmp_to_key(_compare_groups_desc))
+    seen_lanes: set[tuple[str, str]] = set()
+    final_groups: list[KernelReleaseGroup] = []
+    for group in preliminary:
+        lane = (group.arch, group.variant)
+        is_latest = lane not in seen_lanes
+        seen_lanes.add(lane)
+        final_groups.append(
+            KernelReleaseGroup(
+                release_id=group.release_id,
+                version=group.version,
+                release=group.release,
+                arch=group.arch,
+                variant=group.variant,
+                evr_tuple=group.evr_tuple,
+                packages=group.packages,
+                total_size_bytes=group.total_size_bytes,
+                install_time=group.install_time,
+                is_running=group.is_running,
+                is_latest=is_latest,
+            )
+        )
+
+    return InstalledKernelsInventory(
+        running_kernel=running,
+        running_kernel_matched=any(group.is_running for group in final_groups),
+        groups=tuple(final_groups),
+        total_size_bytes=sum(group.total_size_bytes for group in final_groups),
+    )

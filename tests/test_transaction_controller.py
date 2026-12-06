@@ -758,3 +758,66 @@ def test_offline_maintenance_operations_emit_results_and_release_gate(
         assert gate.active is None
     finally:
         pool.waitForDone(2_000)
+
+
+def test_granular_clean_cache_and_comment_forwarding(qtbot) -> None:
+    class _GranularClient(LifecycleClient):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.clean_modes: list[str] = []
+            self.comments: list[str] = []
+
+        def clean_cache(self, cache_type: str = "all") -> None:
+            self.calls.append(f"clean_cache:{cache_type}")
+            self.clean_modes.append(cache_type)
+
+        def execute(
+            self, _plan: TransactionPlan, *, comment: str = ""
+        ) -> TransactionExecutionResult | None:
+            self.calls.append("execute")
+            self.comments.append(comment)
+            return self.execute_result
+
+        def execute_offline(
+            self,
+            _plan: TransactionPlan,
+            *,
+            download_only: bool = False,
+            finish_action: str = "reboot",
+            comment: str = "",
+        ) -> TransactionExecutionResult:
+            self.calls.append("execute_offline")
+            self.comments.append(f"offline:{comment}:{download_only}:{finish_action}")
+            return TransactionExecutionResult(False, True)
+
+    client = _GranularClient(resolver=lambda req: make_plan(req))
+    pool = QThreadPool()
+    pool.setMaxThreadCount(2)
+    ctrl = DnfTransactionController(client, lambda: {"systemd"}, thread_pool=pool)
+    try:
+        with qtbot.waitSignal(ctrl.maintenance_finished, timeout=1_000) as sig:
+            ctrl.clean_cache("expire-cache")
+        assert sig.args == ["refresh metadata cache", True, ""]
+
+        with qtbot.waitSignal(ctrl.maintenance_finished, timeout=1_000) as sig:
+            ctrl.clean_cache("packages")
+        assert sig.args == ["clean downloaded packages", True, ""]
+        assert client.clean_modes == ["expire-cache", "packages"]
+
+        with qtbot.waitSignal(ctrl.plan_ready, timeout=1_000):
+            ctrl.resolve(TransactionRequest.from_values(installs=["ripgrep"]))
+        with qtbot.waitSignal(ctrl.transaction_finished, timeout=1_000) as sig:
+            ctrl.execute_ready_plan(comment="Before Mesa upgrade")
+        assert sig.args == [True, ""]
+
+        with qtbot.waitSignal(ctrl.plan_ready, timeout=1_000):
+            ctrl.resolve(TransactionRequest.from_values(installs=["bat"]))
+        with qtbot.waitSignal(ctrl.transaction_finished, timeout=1_000) as sig:
+            ctrl.stage_ready_plan(comment="Offline batch note")
+        assert sig.args == [True, ""]
+        assert client.comments == [
+            "Before Mesa upgrade",
+            "offline:Offline batch note:False:reboot",
+        ]
+    finally:
+        pool.waitForDone(2_000)

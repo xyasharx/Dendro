@@ -52,6 +52,7 @@ from dendro.core.dnf5daemon_progress import (
 )
 from dendro.core.dnf5daemon_queries import (
     _ADVISORY_ATTRS,
+    _KERNEL_QUERY_PACKAGE_ATTRS,
     _UPDATE_PACKAGE_ATTRS,
     _VERSION_QUERY_PACKAGE_ATTRS,
     RepositoryListSignals,
@@ -91,6 +92,7 @@ from dendro.core.dnf5daemon_types import (
     SESSION_MANAGER_INTERFACE,
     SYSTEM_UPGRADE_MODES,
     TRANSACTION_ERROR,
+    VALID_CACHE_CLEAN_TYPES,
     VALID_OFFLINE_FINISH_ACTIONS,
     WRITE_TO_FD_FINISHED_SIGNAL,
     DbusInt64,
@@ -112,6 +114,9 @@ from dendro.core.dnf5daemon_types import (
     DnfSolverProblemRule,
     DnfTransactionProblem,
     HistoryPackageChange,
+    InstalledKernelPackage,
+    InstalledKernelsInventory,
+    KernelReleaseGroup,
     OfflineTransactionPhase,
     OfflineTransactionStatus,
     PackageRepoVersions,
@@ -129,15 +134,18 @@ from dendro.core.dnf5daemon_types import (
     _inbound_package_names,
     _is_effective_removal,
     _looks_like_local_rpm,
+    _normalise_cache_clean_type,
     _normalise_offline_finish_action,
     _normalise_repository_id,
     _normalise_specs,
+    _normalise_transaction_comment,
     _require_sequence,
     _signed_size,
     _single_line,
     _size_attribute,
     advisory_affected_targets,
     build_available_updates_map,
+    build_installed_kernels_inventory,
     build_package_repo_versions,
     build_reverse_transaction_preview,
     can_build_reverse_transaction,
@@ -163,8 +171,6 @@ def repository_key_import_is_automatic() -> bool:
 def _is_protected_transaction_item(item: TransactionItem, protected: set[str]) -> bool:
     """Match protected package names as well as running-kernel NEVRA specs."""
     name_cf = item.name.casefold()
-    if name_cf in protected:
-        return True
     version = str(item.package.get("version") or "").strip()
     release = str(item.package.get("release") or "").strip()
     arch = str(item.package.get("arch") or "").strip()
@@ -172,9 +178,23 @@ def _is_protected_transaction_item(item: TransactionItem, protected: set[str]) -
         vr = f"{version}-{release}".casefold()
         if f"{name_cf}-{vr}" in protected:
             return True
-        if arch and f"{name_cf}-{vr}.{arch.casefold()}" in protected:
-            return True
-    return False
+        if arch:
+            vr_arch = f"{name_cf}-{vr}.{arch.casefold()}"
+            if vr_arch in protected or any(
+                entry.startswith(f"{vr_arch}+") for entry in protected
+            ):
+                return True
+        # When protected includes explicit running-kernel specs (e.g.
+        # "kernel-core-6.12.1-300.fc44.x86_64"), removing a DIFFERENT older
+        # installonly kernel version keeps the running kernel intact and must
+        # not raise a false protected-system-removal alert.
+        if name_cf.startswith("kernel") and any(
+            entry.startswith(f"{name_cf}-")
+            and entry[len(name_cf) + 1 : len(name_cf) + 2].isdigit()
+            for entry in protected
+        ):
+            return False
+    return name_cf in protected
 
 
 LOGGER = logging.getLogger(__name__)
@@ -585,7 +605,9 @@ class Dnf5DaemonClient(
                 ) from cleanup_error
             raise
 
-    def execute(self, plan: TransactionPlan) -> TransactionExecutionResult:
+    def execute(
+        self, plan: TransactionPlan, *, comment: str = ""
+    ) -> TransactionExecutionResult:
         """Execute exactly the retained plan; never rebuild intent from the UI."""
         self._require_daemon_mutations("execute package transactions")
         self._assert_active_plan(plan)
@@ -600,12 +622,13 @@ class Dnf5DaemonClient(
                 "Nothing to execute",
                 "DNF resolved this request to no package changes, so no transaction was started.",
             )
+        effective_comment = _normalise_transaction_comment(comment)
         self._call(
             plan.session_path,
             GOAL_INTERFACE,
             "do_transaction",
             ("a{sv}",),
-            ({"interactive": True, "comment": "Dendro"},),
+            ({"interactive": True, "comment": effective_comment},),
         )
         with self._lock:
             progress = self._progress.get(plan.token)
@@ -943,9 +966,11 @@ __all__ = (
     "SESSION_MANAGER_INTERFACE",
     "SYSTEM_UPGRADE_MODES",
     "TRANSACTION_ERROR",
+    "VALID_CACHE_CLEAN_TYPES",
     "VALID_OFFLINE_FINISH_ACTIONS",
     "WRITE_TO_FD_FINISHED_SIGNAL",
     "_ADVISORY_ATTRS",
+    "_KERNEL_QUERY_PACKAGE_ATTRS",
     "_UPDATE_PACKAGE_ATTRS",
     "_VERSION_QUERY_PACKAGE_ATTRS",
     "DNFGoalAction",
@@ -969,7 +994,10 @@ __all__ = (
     "DnfSolverProblemRule",
     "DnfTransactionProblem",
     "HistoryPackageChange",
+    "InstalledKernelPackage",
+    "InstalledKernelsInventory",
     "JeepneyDbusTransport",
+    "KernelReleaseGroup",
     "OfflineTransactionPhase",
     "OfflineTransactionStatus",
     "PackageRepoVersions",
@@ -1001,9 +1029,11 @@ __all__ = (
     "_looks_like_local_rpm",
     "_marshal_argument",
     "_marshal_variant_value",
+    "_normalise_cache_clean_type",
     "_normalise_offline_finish_action",
     "_normalise_repository_id",
     "_normalise_specs",
+    "_normalise_transaction_comment",
     "_parse_advisories",
     "_parse_comps_groups",
     "_parse_fd_package_json_line",
@@ -1021,6 +1051,7 @@ __all__ = (
     "_unwrap_dbus_value",
     "advisory_affected_targets",
     "build_available_updates_map",
+    "build_installed_kernels_inventory",
     "build_package_repo_versions",
     "build_reverse_transaction_preview",
     "can_build_reverse_transaction",

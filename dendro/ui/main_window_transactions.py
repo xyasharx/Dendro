@@ -430,6 +430,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 installs, removals, upgrades
             )
         self.transaction_drawer.start_execution_mode()
+        comment_fn = getattr(dialog, "transaction_comment", None)
+        comment = str(comment_fn()).strip() if callable(comment_fn) else ""
         if dialog.stage_for_next_boot() or plan.request.is_system_upgrade:
             download_only_fn = getattr(dialog, "stage_download_only", None)
             finish_action_fn = getattr(dialog, "stage_finish_action", None)
@@ -448,12 +450,18 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                     if download_only
                     else tr("Staging this transaction for the next boot…")
                 )
-                if not download_only and finish_action == "reboot":
+                if not download_only and finish_action == "reboot" and not comment:
                     self.transaction_controller.stage_ready_plan()
+                elif not comment:
+                    self.transaction_controller.stage_ready_plan(
+                        download_only=download_only,
+                        finish_action=finish_action,
+                    )
                 else:
                     self.transaction_controller.stage_ready_plan(
                         download_only=download_only,
                         finish_action=finish_action,
+                        comment=comment,
                     )
             except Dnf5DaemonError as error:
                 self._pending_transaction_kind = ""
@@ -462,7 +470,10 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             return
         try:
             self.status_bar.showMessage(tr("Awaiting DNF5 daemon authorization…"))
-            self.transaction_controller.execute_ready_plan()
+            if comment:
+                self.transaction_controller.execute_ready_plan(comment=comment)
+            else:
+                self.transaction_controller.execute_ready_plan()
         except Dnf5DaemonError as error:
             self.transaction_drawer.finish_execution_mode(False)
             self._show_transaction_error(error.title, error.detail)
@@ -612,6 +623,10 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 restart_check = getattr(self, "_start_restart_impact_check", None)
                 if callable(restart_check):
                     restart_check(plan_items)
+                kernel_dialog = getattr(self, "_active_kernel_dialog", None)
+                load_kernels = getattr(self, "_load_installed_kernels", None)
+                if kernel_dialog is not None and callable(load_kernels):
+                    load_kernels()
         else:
             self.status_bar.showMessage(
                 tr("Transaction failed or was cancelled: {detail}").format(

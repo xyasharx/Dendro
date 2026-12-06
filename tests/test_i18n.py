@@ -222,6 +222,10 @@ def test_german_uses_real_umlauts_not_asii_transliteration() -> None:
         # "Neues Paket" is correct German for "New package"; the "ue" spans a
         # syllable boundary rather than standing in for "ü".
         "Neues",
+        "Neueste",
+        "Paketquellen",
+        "erneuern",
+        "erneuert",
     }
     transliterations = ("ae", "oe", "ue")
     offenders = []

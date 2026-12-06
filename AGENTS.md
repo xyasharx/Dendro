@@ -115,6 +115,7 @@ change.
 │       ├── inspector_renderers.py # Pure HTML document builders for inspector tabs
 │       ├── inspector_tabs.py      # Inspector tab builders (overview, deps, files, scripts, advisories)
 │       ├── inspector_widgets.py   # Inspector cards, chips, badges, disclosure buttons & metric strips
+│       ├── kernel_cleanup_dialog.py # Running-kernel-safe old Linux kernel cleanup dialog
 │       ├── key_import_dialog.py   # Repository signing-key trust decision
 │       ├── main_window.py         # Main controller shell, QThreadPool workers, tray
 │       ├── main_window_actions.py # MainWindow mixin for filters, navigation, batches & clipboard

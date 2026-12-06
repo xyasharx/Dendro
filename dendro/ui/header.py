@@ -854,6 +854,7 @@ class HeaderBar(QWidget):
     open_rpm_clicked = pyqtSignal()
     reload_clicked = pyqtSignal()
     repos_clicked = pyqtSignal()
+    kernels_clicked = pyqtSignal()
     settings_clicked = pyqtSignal()
     updates_clicked = pyqtSignal()
     upgrade_system_clicked = pyqtSignal()
@@ -1249,6 +1250,19 @@ class HeaderBar(QWidget):
         self.repos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.repos_btn.clicked.connect(self.repos_clicked.emit)
 
+        self.kernels_btn = QPushButton(tr("Kernels"))
+        self.kernels_btn.setIcon(
+            app_icon("header-kernels", "computer", "applications-system")
+        )
+        self.kernels_btn.setObjectName("HeaderToolBtn")
+        self.kernels_btn.setToolTip(
+            tr(
+                "Inspect installed Linux kernels and safely remove older unused releases"
+            )
+        )
+        self.kernels_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.kernels_btn.clicked.connect(self.kernels_clicked.emit)
+
         self.flatpak_btn = QPushButton(tr("Flatpak"))
         self.flatpak_btn.setIcon(
             app_icon(
@@ -1364,6 +1378,7 @@ class HeaderBar(QWidget):
         main_layout.addWidget(self.advisories_btn)
         main_layout.addWidget(self.groups_btn)
         main_layout.addWidget(self.repos_btn)
+        main_layout.addWidget(self.kernels_btn)
         main_layout.addWidget(self.flatpak_btn)
         main_layout.addWidget(self.system_upgrade_btn)
         main_layout.addWidget(self.inspector_btn)
@@ -1387,6 +1402,7 @@ class HeaderBar(QWidget):
             self.advisories_btn,
             self.groups_btn,
             self.repos_btn,
+            self.kernels_btn,
             self.flatpak_btn,
             self.system_upgrade_btn,
             self.inspector_btn,
@@ -1667,6 +1683,7 @@ class HeaderBar(QWidget):
             (self.advisories_btn, "Security"),
             (self.groups_btn, "Groups"),
             (self.repos_btn, "Repos"),
+            (self.kernels_btn, "Kernels"),
             (self.flatpak_btn, "Flatpak"),
             (self.system_upgrade_btn, "OS Upgrade…"),
             (self.inspector_btn, "Details"),
@@ -1706,6 +1723,11 @@ class HeaderBar(QWidget):
         )
         self.repos_btn.setToolTip(
             tr("Manage software repositories, RPM Fusion & COPR channels")
+        )
+        self.kernels_btn.setToolTip(
+            tr(
+                "Inspect installed Linux kernels and safely remove older unused releases"
+            )
         )
         self.flatpak_btn.setToolTip(
             tr(
@@ -1815,6 +1837,10 @@ class HeaderBar(QWidget):
                 tr("manage DNF5 repositories")
             )
             self.repos_btn.setToolTip(repo_reason)
+            _title, kernels_reason = environment.dnf5_daemon_unavailable(
+                tr("inspect installed Linux kernels")
+            )
+            self.kernels_btn.setToolTip(kernels_reason)
             _title, advisory_reason = environment.dnf5_daemon_unavailable(
                 tr("read security advisories")
             )
@@ -1824,6 +1850,11 @@ class HeaderBar(QWidget):
             )
             self.groups_btn.setToolTip(groups_reason)
         else:
+            self.kernels_btn.setToolTip(
+                tr(
+                    "Inspect installed Linux kernels and safely remove older unused releases"
+                )
+            )
             self.groups_btn.setToolTip(
                 tr(
                     "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"

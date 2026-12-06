@@ -20,6 +20,7 @@ from dendro.core.dnf5daemon_types import (
     TransactionExecutionResult,
     TransactionPlan,
     _normalise_offline_finish_action,
+    _normalise_transaction_comment,
 )
 
 
@@ -90,9 +91,11 @@ class _Dnf5DaemonOfflineMixin:
         *,
         download_only: bool = False,
         finish_action: str = "reboot",
+        comment: str = "",
     ) -> TransactionExecutionResult:
         """Download the retained plan for offline application (or pre-staging)."""
         normalized_finish = _normalise_offline_finish_action(finish_action)
+        effective_comment = _normalise_transaction_comment(comment)
         self._require_daemon_mutations(
             "pre-stage package transactions for offline updates"
             if download_only
@@ -107,7 +110,7 @@ class _Dnf5DaemonOfflineMixin:
         options: dict[str, Any] = {
             "interactive": True,
             "offline": True,
-            "comment": "Dendro",
+            "comment": effective_comment,
         }
         if download_only:
             options["downloadonly"] = True
