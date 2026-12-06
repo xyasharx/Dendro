@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1554" width="100%" height="100%" role="img" aria-labelledby="title" aria-describedby="description">
   <title id="title">Dendro evidence-driven RPM and Flatpak architecture</title>
-  <desc id="description">Dendro's PyQt6 interface uses RPM, AppStream, Comps and DNF5 evidence for conservative classification, searchable desktop facets and removal review. Separate tools audit coverage and evaluate supplied labels. Bounded daemon sessions, asynchronous workers, Flatpak services and host capability guardrails connect to Fedora system boundaries.</desc>
+  <desc id="description">Dendro's PyQt6 interface uses standardized HIG design tokens, RPM, AppStream, Comps, and DNF5 evidence for conservative classification, multi-repository/version install selection, versionlock rules, install-reason marking, config drift diffs, running-kernel-safe kernel cleanup, and Flatpak masks, history, and repair under kernel-verified Fedora host guardrails.</desc>
 
   <defs>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -44,7 +44,7 @@
 
     <g transform="translate(856, 0)">
       <rect width="76" height="23" rx="4" class="pill"/>
-      <text x="38" y="15" text-anchor="middle" class="code">v2.24.0</text>
+      <text x="38" y="15" text-anchor="middle" class="code">v2.25.0</text>
       <rect x="85" width="103" height="23" rx="4" class="pill"/>
       <text x="136" y="15" text-anchor="middle" class="code">Fedora 44+</text>
       <rect x="197" width="87" height="23" rx="4" class="pill"/>
@@ -59,34 +59,34 @@
 
     <g transform="translate(14, 29)">
       <rect width="268" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">MainWindow, Themes &amp; Locales</text>
-      <text x="10" y="35" class="card-copy">Workarea-clamped window, live 8-locale UI,</text>
-      <text x="10" y="49" class="card-copy">high-contrast modes &amp; local .rpm opening</text>
-      <text x="10" y="65" class="code">main_window.py · theme_palettes · i18n</text>
+      <text x="10" y="18" class="card-title">MainWindow, Tray &amp; HIG Tokens</text>
+      <text x="10" y="35" class="card-copy">Workarea-clamped UI, close-to-tray,</text>
+      <text x="10" y="49" class="card-copy">8-locale live i18n &amp; 4px/8px HIG tokens</text>
+      <text x="10" y="65" class="code">main_window · design_tokens · themes</text>
     </g>
 
     <g transform="translate(295, 29)">
       <rect width="272" height="75" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Header, Search &amp; Comps Groups</text>
-      <text x="10" y="35" class="card-copy">Searchable XDG facets, scope chip, F1 help,</text>
+      <text x="10" y="18" class="card-title">Header, Sidebar &amp; Comps Groups</text>
+      <text x="10" y="35" class="card-copy">Nested desktop facets, scope chip, F1 help,</text>
       <text x="10" y="49" class="card-copy">segmented pills &amp; Fedora Comps groups</text>
       <text x="10" y="65" class="code">header.py · sidebar · groups_dialog.py</text>
     </g>
 
     <g transform="translate(580, 29)">
       <rect width="272" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Inspector, Diffs &amp; Advisories</text>
-      <text x="10" y="35" class="card-copy">Collapsible card, Capabilities, multi-hop</text>
-      <text x="10" y="49" class="card-copy">deps, evidence, CVEs &amp; removal review</text>
-      <text x="10" y="65" class="code">inspector_panel · history · advisory</text>
+      <text x="10" y="18" class="card-title">Inspector, Locks, Drift &amp; Reasons</text>
+      <text x="10" y="35" class="card-copy">Multi-repo/version chooser, versionlock,</text>
+      <text x="10" y="49" class="card-copy">install reason, config drift &amp; CVEs</text>
+      <text x="10" y="65" class="code">inspector · versionlock · config_drift</text>
     </g>
 
     <g transform="translate(865, 29)">
       <rect width="261" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Plans, Banners, Upgrade &amp; Export</text>
-      <text x="10" y="35" class="card-copy">Batch queue, reinstall/downgrade/sync,</text>
-      <text x="10" y="49" class="card-copy">offline/restart banners, upgrade &amp; manifest</text>
-      <text x="10" y="65" class="code">offline_banner · restart · upgrade</text>
+      <text x="10" y="18" class="card-title">Plans, Kernels, Cache &amp; Upgrade</text>
+      <text x="10" y="35" class="card-copy">Plan comments, running-kernel-safe cleanup,</text>
+      <text x="10" y="49" class="card-copy">selective cache clean, upgrade &amp; manifest</text>
+      <text x="10" y="65" class="code">transaction_plan · kernels · upgrade</text>
     </g>
   </g>
 
@@ -236,18 +236,18 @@
 
     <g transform="translate(686, 29)">
       <rect width="214" height="72" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Queries</text>
-      <text x="10" y="35" class="card-copy">Rpm.list_fd, History, Offline,</text>
-      <text x="10" y="49" class="card-copy">3-session cap, retry &amp; cleanup</text>
-      <text x="10" y="64" class="code">dnf_workers · dnf5daemon*.py</text>
+      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Helpers</text>
+      <text x="10" y="35" class="card-copy">Multi-repo install, notes, cache,</text>
+      <text x="10" y="49" class="card-copy">versionlock &amp; mark runners</text>
+      <text x="10" y="64" class="code">dnf5daemon · versionlock · mark</text>
     </g>
 
     <g transform="translate(910, 29)">
       <rect width="216" height="72" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Verify &amp; OSTree Workers</text>
-      <text x="10" y="35" class="card-copy">Deps, files, rpm -V (LC_ALL=C),</text>
-      <text x="10" y="49" class="card-copy">scripts, jeepney OSTree</text>
-      <text x="10" y="64" class="code">ShutdownSafeRunnable / pool</text>
+      <text x="10" y="18" class="card-title">Verify, Drift &amp; OSTree</text>
+      <text x="10" y="35" class="card-copy">rpm -V (LC_ALL=C), .rpmnew/.rpmsave</text>
+      <text x="10" y="49" class="card-copy">diffs, UTC logs &amp; jeepney OSTree</text>
+      <text x="10" y="64" class="code">config_drift · ShutdownSafeRunnable</text>
     </g>
 
     <!-- Row 2: Lifecycle, schedule, restart & export -->
@@ -304,11 +304,11 @@
 
     <g transform="translate(238, 29)">
       <rect width="214" height="84" rx="4" class="card-green"/>
-      <text x="10" y="18" class="card-title">Inventory &amp; runtime cleanup</text>
-      <text x="10" y="35" class="card-copy">Read-only app/runtime inventory,</text>
-      <text x="10" y="49" class="card-copy">version diff &amp; dry-run</text>
-      <text x="10" y="63" class="card-copy">flatpak uninstall --unused cleanup</text>
-      <text x="10" y="77" class="code-green">flatpak_inventory · maintenance</text>
+      <text x="10" y="18" class="card-title">Inventory, Masks &amp; Repair</text>
+      <text x="10" y="35" class="card-copy">App/runtime inventory, version</text>
+      <text x="10" y="49" class="card-copy">diff, update masks, journal history,</text>
+      <text x="10" y="63" class="card-copy">repair &amp; unused runtime cleanup</text>
+      <text x="10" y="77" class="code-green">flatpak_inventory · advanced</text>
     </g>
 
     <g transform="translate(462, 29)">
@@ -450,11 +450,11 @@
 
     <g transform="translate(910, 29)">
       <rect width="216" height="84" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Repository helper (+ COPR)</text>
-      <text x="10" y="35" class="card-copy">RPM-only HTTPS .repo &amp; COPR slug</text>
-      <text x="10" y="49" class="card-copy">add/del; rejects OSTree, bootc,</text>
-      <text x="10" y="63" class="card-copy">usroverlay &amp; read-only /usr</text>
-      <text x="10" y="77" class="code">/usr/libexec/dendro-repo-helper</text>
+      <text x="10" y="18" class="card-title">Constrained Polkit helpers</text>
+      <text x="10" y="35" class="card-copy">RPM-only repo/COPR, versionlock</text>
+      <text x="10" y="49" class="card-copy">&amp; libdnf5 mark helpers; reject</text>
+      <text x="10" y="63" class="card-copy">OSTree, bootc &amp; read-only /usr</text>
+      <text x="10" y="77" class="code">dendro-{repo,versionlock,mark}</text>
     </g>
 
     <g transform="translate(14, 125)">
@@ -465,13 +465,13 @@
       <text x="324" y="42" class="card-copy">Repo caches</text>
       <text x="412" y="42" class="code">/var/cache/libdnf5 · rpm-ostree/repomd</text>
       <text x="680" y="42" class="card-copy">Protection</text>
-      <text x="742" y="42" class="code">/etc/dnf/protected.d</text>
-      <text x="900" y="42" class="card-copy">Network / Power</text>
-      <text x="994" y="42" class="code">QNetInfo · logind</text>
+      <text x="742" y="42" class="code">protected.d · versionlock.toml</text>
+      <text x="916" y="42" class="card-copy">Network/Power</text>
+      <text x="998" y="42" class="code">QNetInfo · logind</text>
       <text x="12" y="68" class="card-copy">Host state</text>
       <text x="98" y="68" class="code">/run/ostree-booted · bootc · /usr</text>
-      <text x="324" y="68" class="card-copy">Repos &amp; apps</text>
-      <text x="412" y="68" class="code">dnf5/repos.d · AppStream 1.0 · DEP-11 · comps</text>
+      <text x="324" y="68" class="card-copy">Config &amp; apps</text>
+      <text x="412" y="68" class="code">repos.d · .rpmnew/.rpmsave · AppStream · comps</text>
       <text x="680" y="68" class="card-copy">Safety rule</text>
       <text x="742" y="68" class="code">missing or contradictory facts → unresolved</text>
     </g>

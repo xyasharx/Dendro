@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.24.0
+Version:        2.25.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -170,6 +170,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
 
 %changelog
+* Sun Dec 06 2026 Dendro maintainers <yashar@duck.com> - 2.25.0-1
+- Add DNF5 versionlock management (/etc/dnf/versionlock.toml via constrained Polkit helper), read-only RPM config drift (.rpmnew/.rpmsave) scanning and unified diffing, and DNF5 install-reason marking (user/dependency/weak via libdnf5).
+- Add multi-repository and multi-version install selection, transaction notes/comments, granular cache cleanup controls, running-kernel-safe kernel cleanup, and optional close-to-tray behavior.
+- Add Flatpak update masks, systemd journal history, and verification/repair dialogs, unify HIG design tokens and dialog/widget layouts, nest system_settings under user_apps in the sidebar, and fix comps daemon client cleanup and UTC RPM changelog dates.
+
 * Fri Dec 04 2026 Dendro maintainers <yashar@duck.com> - 2.24.0-1
 - Improve package taxonomy evidence and provenance, preserve searchable desktop categories, handle ambiguous classifications conservatively, and add labelled-corpus evaluation tools without claiming a reviewed accuracy benchmark.
 - Clarify removal review guidance, improve GNOME system theme detection and Fedora upgrade support presentation, and limit daemon sessions while batching RPM dependency lookups.
