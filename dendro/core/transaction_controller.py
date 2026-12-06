@@ -402,15 +402,18 @@ class DnfTransactionController(QObject):
             ),
         }
         guard_action, operation_label, log_message = meta[normalized]
+
+        def _run_clean() -> None:
+            self._client.clean_cache(normalized)
+
+        operation: Callable[[], object] = (
+            self._client.clean_cache if normalized == "all" else _run_clean
+        )
         self._start_maintenance(
             guard_action=guard_action,
             operation_label=operation_label,
             log_message=log_message,
-            callable_operation=(
-                self._client.clean_cache
-                if normalized == "all"
-                else (lambda: self._client.clean_cache(normalized))
-            ),
+            callable_operation=operation,
         )
 
     def schedule_offline_transaction(self) -> None:
