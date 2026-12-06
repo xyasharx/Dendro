@@ -239,6 +239,7 @@ def test_kernel_cleanup_dialog_protects_running_kernel_and_emits_selected_nevras
     running_item = dialog.table.item(1, 0)
     assert running_item is not None
     assert not bool(running_item.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+    assert running_item.data(Qt.ItemDataRole.CheckStateRole) is None
     assert dialog.table.item(1, 2).text() == "Running (Protected)"
     assert dialog.table.item(0, 2).text() == "Latest Installed"
     assert dialog.table.item(2, 2).text() == "Older Release"
@@ -256,6 +257,103 @@ def test_kernel_cleanup_dialog_protects_running_kernel_and_emits_selected_nevras
     dialog.remove_kernels_requested.connect(lambda specs: emitted.append(tuple(specs)))
     dialog.btn_remove.click()
     assert emitted == [("kernel-core-6.12.4-200.fc44.x86_64",)]
+
+
+def test_kernel_cleanup_checkbox_visible_on_alternating_dark_and_light_rows(
+    qtbot, qapp, monkeypatch
+) -> None:
+    from PyQt6.QtGui import QColor
+
+    from dendro.ui.styles import get_theme_stylesheet
+    from dendro.ui.theme_palettes import THEMES_CONFIG
+
+    # 3 releases where Row 0 is running, Row 1 (odd alternating row) & Row 2 are older!
+    inv = build_installed_kernels_inventory(
+        [
+            {
+                "name": "kernel-core",
+                "epoch": "0",
+                "version": "7.3.6",
+                "release": "300.fc45",
+                "arch": "x86_64",
+                "install_size": 72_000_000,
+                "install_time": 1_750_000_300,
+                "provides": [
+                    "installonlypkg(kernel)",
+                    "kernel-uname-r = 7.3.6-300.fc45.x86_64",
+                ],
+            },
+            {
+                "name": "kernel-core",
+                "epoch": "0",
+                "version": "7.3.4",
+                "release": "300.fc45",
+                "arch": "x86_64",
+                "install_size": 71_000_000,
+                "install_time": 1_749_000_200,
+                "provides": [
+                    "installonlypkg(kernel)",
+                    "kernel-uname-r = 7.3.4-300.fc45.x86_64",
+                ],
+            },
+            {
+                "name": "kernel-core",
+                "epoch": "0",
+                "version": "7.3.3",
+                "release": "300.fc45",
+                "arch": "x86_64",
+                "install_size": 70_000_000,
+                "install_time": 1_748_000_100,
+                "provides": [
+                    "installonlypkg(kernel)",
+                    "kernel-uname-r = 7.3.3-300.fc45.x86_64",
+                ],
+            },
+        ],
+        running_release="7.3.6-300.fc45.x86_64",
+    )
+
+    for theme in ("dark", "light"):
+        monkeypatch.setattr(
+            "dendro.ui.kernel_cleanup_dialog.get_app_settings",
+            lambda _theme=theme: SimpleNamespace(
+                value=lambda _k, default=None, **_kw: _theme
+            ),
+        )
+        qapp.setStyleSheet(get_theme_stylesheet(theme))
+        dialog = KernelCleanupDialog()
+        qtbot.addWidget(dialog)
+        dialog.set_inventory(inv)
+        dialog.resize(760, 420)
+        dialog.show()
+        for _ in range(4):
+            qapp.processEvents()
+
+        viewport = dialog.table.viewport()
+        assert viewport is not None
+        image = viewport.grab().toImage()
+
+        # Row 1 is the odd alternating row (bg_surface) and MUST have a visible unchecked checkbox!
+        rect1 = dialog.table.visualRect(dialog.table.model().index(1, 0))
+        row_bg = QColor(THEMES_CONFIG[theme]["bg_surface"])
+        best_delta = 0
+        for y in range(rect1.top() + 2, rect1.bottom() - 1):
+            for x in range(rect1.left() + 2, rect1.right() - 1):
+                px = image.pixelColor(x, y)
+                delta = max(
+                    abs(px.red() - row_bg.red()),
+                    abs(px.green() - row_bg.green()),
+                    abs(px.blue() - row_bg.blue()),
+                )
+                best_delta = max(best_delta, delta)
+        assert best_delta >= 40, (
+            f"Unchecked checkbox on odd row in {theme} theme is invisible (delta={best_delta})"
+        )
+
+        # Clicking column 0 on Row 1 toggles it to Checked.
+        qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=rect1.center())
+        assert dialog.table.item(1, 0).checkState() == Qt.CheckState.Checked
+        dialog.close()
 
 
 def test_kernel_cleanup_dialog_read_only_and_header_button(qtbot) -> None:
