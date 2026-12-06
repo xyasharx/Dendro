@@ -1,10 +1,9 @@
-"""Version chooser dialog for staging a per-package RPM downgrade.
+"""Version & repository chooser dialogs for RPM downgrades and installs.
 
-When a user chooses **Downgrade…** for an installed package, this dialog queries
-available repository builds via the DNF5 daemon and lists only versions strictly
-older than the installed NEVRA (sorted newest-first). Picking one stores its
-exact target NEVRA on the tree row without changing any system files until the
-staged transaction is resolved, reviewed, and committed.
+When a user chooses **Downgrade…** for an installed package or **Select
+Version / Repository…** for an available package, these dialogs query enabled
+repositories via the DNF5 daemon without collapsing multi-repo candidates and
+let the user pick an exact `(NEVRA, repository)` build to stage in the queue.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.dnf5daemon import DnfPackageRecord, PackageRepoVersions
 from dendro.core.i18n import format_byte_size, tr
-from dendro.core.package_types import PackageInfo
+from dendro.core.package_types import PackageInfo, PackageState
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
@@ -40,8 +39,11 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
 )
 
 
-class DowngradePackageDialog(QDialog):
-    """Modal picker listing older repository versions for one installed package."""
+class _BasePackageVersionDialog(QDialog):
+    """Shared modal picker table for selecting a repository RPM build."""
+
+    _dialog_object_name: str = "PackageVersionDialog"
+    _table_object_name: str = "PackageVersionsTable"
 
     def __init__(
         self,
@@ -51,7 +53,7 @@ class DowngradePackageDialog(QDialog):
         versions: PackageRepoVersions | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setObjectName("DowngradePackageDialog")
+        self.setObjectName(self._dialog_object_name)
         self.setModal(True)
 
         self.package = package
@@ -83,7 +85,7 @@ class DowngradePackageDialog(QDialog):
         layout.addWidget(self.progress_bar)
 
         self.table = QTableWidget(0, len(COLUMN_HEADERS))
-        self.table.setObjectName("DowngradeVersionsTable")
+        self.table.setObjectName(self._table_object_name)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -134,16 +136,43 @@ class DowngradePackageDialog(QDialog):
         else:
             self.retranslate()
 
+    def _extract_records(self, versions: PackageRepoVersions) -> list[DnfPackageRecord]:
+        raise NotImplementedError
+
+    def _initial_selected_row(self, records: list[DnfPackageRecord]) -> int:
+        return 0
+
+    def _dialog_title(self) -> str:
+        raise NotImplementedError
+
+    def _heading_text(self) -> str:
+        raise NotImplementedError
+
+    def _summary_text(self) -> str:
+        raise NotImplementedError
+
+    def _queue_button_text(self) -> str:
+        raise NotImplementedError
+
+    def _loading_text(self) -> str:
+        raise NotImplementedError
+
+    def _empty_text(self) -> str:
+        raise NotImplementedError
+
+    def _ready_text(self) -> str:
+        raise NotImplementedError
+
     def selected_record(self) -> DnfPackageRecord | None:
-        """Return the chosen downgrade build, or ``None`` if nothing was chosen."""
+        """Return the chosen repository build, or ``None`` if nothing was chosen."""
         return self._selected_record
 
     def set_versions(self, versions: PackageRepoVersions) -> None:
-        """Populate the table with sorted downgrade candidates from the daemon."""
+        """Populate the table with sorted candidate builds from the daemon."""
         self._versions = versions
         self._loading = False
         self._error_detail = ""
-        self._records = list(versions.downgrades)
+        self._records = self._extract_records(versions)
 
         self.progress_bar.hide()
         self.table.setRowCount(len(self._records))
@@ -166,7 +195,11 @@ class DowngradePackageDialog(QDialog):
         has_choices = bool(self._records)
         self.table.setVisible(has_choices)
         if has_choices:
-            self.table.selectRow(0)
+            target_row = max(
+                0,
+                min(self._initial_selected_row(self._records), len(self._records) - 1),
+            )
+            self.table.selectRow(target_row)
             self.table.setFocus(Qt.FocusReason.OtherFocusReason)
         else:
             self._selected_record = None
@@ -211,28 +244,17 @@ class DowngradePackageDialog(QDialog):
 
     def retranslate(self) -> None:
         """Refresh all dialog labels when initialized or after a locale switch."""
-        self.setWindowTitle(tr("Downgrade {name}").format(name=self.package.name))
-        self.heading.setText(
-            tr("Select an older version of {name}").format(name=self.package.name)
-        )
-        installed_version = self.package.full_version
-        installed_repo = self.package.repository or tr("Unknown")
-        self.summary_label.setText(
-            tr("Currently installed: {version} (from {repo})").format(
-                version=installed_version,
-                repo=installed_repo,
-            )
-        )
+        self.setWindowTitle(self._dialog_title())
+        self.heading.setText(self._heading_text())
+        self.summary_label.setText(self._summary_text())
         self.table.setHorizontalHeaderLabels([tr(col) for col in COLUMN_HEADERS])
         self.cancel_button.setText(tr("Cancel"))
-        self.queue_button.setText(tr("Queue Downgrade"))
+        self.queue_button.setText(self._queue_button_text())
 
         if self._loading:
             self.progress_bar.show()
             self.table.hide()
-            self.status_label.setText(
-                tr("Querying enabled repositories for older builds…")
-            )
+            self.status_label.setText(self._loading_text())
             self.status_label.show()
         elif self._error_detail:
             self.status_label.setText(
@@ -242,19 +264,10 @@ class DowngradePackageDialog(QDialog):
             )
             self.status_label.show()
         elif not self._records:
-            self.status_label.setText(
-                tr(
-                    "No older versions of {name} are available in the enabled repositories."
-                ).format(name=self.package.name)
-            )
+            self.status_label.setText(self._empty_text())
             self.status_label.show()
         else:
-            self.status_label.setText(
-                tr(
-                    "Staging a downgrade records your target build in the queue; "
-                    "DNF5 still resolves dependencies before making system changes."
-                )
-            )
+            self.status_label.setText(self._ready_text())
             self.status_label.show()
 
     def changeEvent(self, event: QEvent | None) -> None:
@@ -265,4 +278,116 @@ class DowngradePackageDialog(QDialog):
             self.retranslate()
 
 
-__all__ = ("COLUMN_HEADERS", "DowngradePackageDialog")
+class DowngradePackageDialog(_BasePackageVersionDialog):
+    """Modal picker listing older repository versions for one installed package."""
+
+    _dialog_object_name = "DowngradePackageDialog"
+    _table_object_name = "DowngradeVersionsTable"
+
+    def _extract_records(self, versions: PackageRepoVersions) -> list[DnfPackageRecord]:
+        return list(versions.downgrades)
+
+    def _dialog_title(self) -> str:
+        return tr("Downgrade {name}").format(name=self.package.name)
+
+    def _heading_text(self) -> str:
+        return tr("Select an older version of {name}").format(name=self.package.name)
+
+    def _summary_text(self) -> str:
+        installed_version = self.package.full_version
+        installed_repo = self.package.repository or tr("Unknown")
+        return tr("Currently installed: {version} (from {repo})").format(
+            version=installed_version,
+            repo=installed_repo,
+        )
+
+    def _queue_button_text(self) -> str:
+        return tr("Queue Downgrade")
+
+    def _loading_text(self) -> str:
+        return tr("Querying enabled repositories for older builds…")
+
+    def _empty_text(self) -> str:
+        return tr(
+            "No older versions of {name} are available in the enabled repositories."
+        ).format(name=self.package.name)
+
+    def _ready_text(self) -> str:
+        return tr(
+            "Staging a downgrade records your target build in the queue; "
+            "DNF5 still resolves dependencies before making system changes."
+        )
+
+
+class InstallVersionDialog(_BasePackageVersionDialog):
+    """Modal picker listing available versions and repositories for an installable package."""
+
+    _dialog_object_name = "InstallVersionDialog"
+    _table_object_name = "InstallVersionsTable"
+
+    def _extract_records(self, versions: PackageRepoVersions) -> list[DnfPackageRecord]:
+        return list(versions.available)
+
+    def _initial_selected_row(self, records: list[DnfPackageRecord]) -> int:
+        if (
+            self.package.state == PackageState.QUEUED_INSTALL
+            and self.package.queued_target_spec
+        ):
+            target_repo = self.package.queued_target_repo
+            for idx, record in enumerate(records):
+                if record.full_nevra == self.package.queued_target_spec and (
+                    not target_repo or record.repository == target_repo
+                ):
+                    return idx
+        return 0
+
+    def _dialog_title(self) -> str:
+        return tr("Select Version & Repository for {name}").format(
+            name=self.package.name
+        )
+
+    def _heading_text(self) -> str:
+        return tr("Select version and repository for {name}").format(
+            name=self.package.name
+        )
+
+    def _summary_text(self) -> str:
+        if (
+            self.package.state == PackageState.QUEUED_INSTALL
+            and self.package.queued_target_version
+        ):
+            repo = (
+                self.package.queued_target_repo
+                or self.package.repository
+                or tr("Unknown")
+            )
+            return tr("Currently queued: {version} (from {repo})").format(
+                version=self.package.queued_target_version,
+                repo=repo,
+            )
+        candidate_version = self.package.full_version
+        candidate_repo = self.package.repository or tr("Unknown")
+        return tr("Default candidate: {version} (from {repo})").format(
+            version=candidate_version,
+            repo=candidate_repo,
+        )
+
+    def _queue_button_text(self) -> str:
+        return tr("Queue Installation")
+
+    def _loading_text(self) -> str:
+        return tr("Querying enabled repositories for available builds…")
+
+    def _empty_text(self) -> str:
+        return tr(
+            "No installable builds of {name} are available in the enabled repositories."
+        ).format(name=self.package.name)
+
+    def _ready_text(self) -> str:
+        return tr(
+            "Choosing a build pins both its exact version and source repository in the queue; "
+            "DNF5 resolves dependencies across enabled repositories."
+        )
+
+
+__all__ = ("COLUMN_HEADERS", "DowngradePackageDialog", "InstallVersionDialog")

@@ -106,6 +106,7 @@ class MainWindowActionsMixin:
             self, package: PackageInfo | str
         ) -> None: ...
         def _open_downgrade_dialog(self, source_index: QModelIndex) -> None: ...
+        def _open_install_version_dialog(self, source_index: QModelIndex) -> None: ...
         def _sync_package_to_repo_version(self, source_index: QModelIndex) -> None: ...
 
     # -------------------------------------------------------------------------
@@ -658,6 +659,14 @@ class MainWindowActionsMixin:
                 )
             self._refresh_active_inspector_status()
 
+    def _on_inspector_install_version_requested(self, package: object) -> None:
+        if not isinstance(package, PackageInfo):
+            return
+        item = self.tree_model.item_for_package(package)
+        if item and isinstance(item.payload, PackageInfo):
+            idx = self.tree_model.createIndex(item.row(), 0, item)
+            self._open_install_version_dialog(idx)
+
     def _on_discard_all_clicked(self) -> None:
         """1-click cancellation of all queued actions across the session."""
         specs = self.tree_model.get_queued_transaction_specs()
@@ -926,10 +935,46 @@ class MainWindowActionsMixin:
                         )
                     )
                     menu.addAction(in_act)
+
+                    if environment.supports_dnf5_daemon_queries:
+                        ver_act = QAction(
+                            tr("Select Version / Repository…"), host_widget
+                        )
+                        ver_act.setIcon(
+                            theme_icon("system-software-install", "list-add")
+                        )
+                        ver_act.triggered.connect(
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, idx, _checked=False: (
+                                    owner._open_install_version_dialog(idx)
+                                ),
+                                source_index,
+                                pass_owner=True,
+                            )
+                        )
+                        menu.addAction(ver_act)
                 menu.addSeparator()
             elif allows_mutations and (
                 state == PackageState.QUEUED_INSTALL or state in QUEUED_INSTALLED_STATES
             ):
+                if (
+                    state == PackageState.QUEUED_INSTALL
+                    and environment.supports_dnf5_daemon_queries
+                ):
+                    ver_act = QAction(tr("Select Version / Repository…"), host_widget)
+                    ver_act.setIcon(theme_icon("system-software-install", "list-add"))
+                    ver_act.triggered.connect(
+                        WeakBoundSlot(
+                            self,
+                            lambda owner, idx, _checked=False: (
+                                owner._open_install_version_dialog(idx)
+                            ),
+                            source_index,
+                            pass_owner=True,
+                        )
+                    )
+                    menu.addAction(ver_act)
                 cancel_act = QAction(tr("Remove from Queue"), host_widget)
                 cancel_act.setIcon(QIcon.fromTheme("edit-undo"))
                 cancel_act.triggered.connect(

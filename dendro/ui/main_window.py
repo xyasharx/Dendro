@@ -128,7 +128,7 @@ from dendro.core.worker_lifecycle import (
 )
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
-from dendro.ui.downgrade_dialog import DowngradePackageDialog
+from dendro.ui.downgrade_dialog import DowngradePackageDialog, InstallVersionDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.groups_dialog import CompsGroupsDialog
@@ -745,6 +745,9 @@ class MainWindow(
         self.inspector_panel.package_action_requested.connect(
             self._on_inspector_queue_action
         )
+        self.inspector_panel.install_version_requested.connect(
+            self._on_inspector_install_version_requested
+        )
         self.inspector_panel.reinstall_requested.connect(
             self._on_inspector_reinstall_requested
         )
@@ -1290,6 +1293,7 @@ __all__ = (
     "FedoraReleasesQueryWorker",
     "FlatpakInventoryDialog",
     "HostModeBanner",
+    "InstallVersionDialog",
     "LocalRpmInspectionWorker",
     "LocalRpmInstallDialog",
     "MainWindow",

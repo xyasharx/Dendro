@@ -3690,3 +3690,123 @@ def test_comps_catalog_closes_owned_daemon_client_when_list_groups_missing(
     catalog = FedoraCompsCatalog(load_comps=False)
     assert catalog.ensure_daemon_groups() is False
     assert closed is True
+
+
+def test_build_package_repo_versions_preserves_same_nevra_across_repositories() -> None:
+    from dendro.core.dnf5daemon_types import (
+        DnfPackageRecord,
+        build_package_repo_versions,
+    )
+
+    records = (
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.07",
+            release="1.fc44",
+            arch="x86_64",
+            repository="fedora",
+            is_installed=False,
+        ),
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.07",
+            release="1.fc44",
+            arch="x86_64",
+            repository="copr:custom:helix",
+            is_installed=False,
+        ),
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.07",
+            release="1.fc44",
+            arch="x86_64",
+            repository="copr:custom:helix",
+            is_installed=False,
+        ),
+        DnfPackageRecord(
+            name="helix",
+            epoch="0",
+            version="25.01",
+            release="1.fc44",
+            arch="x86_64",
+            repository="updates",
+            is_installed=False,
+        ),
+    )
+
+    versions = build_package_repo_versions(records, package_name="helix", arch="x86_64")
+    assert [(r.full_nevra, r.repository) for r in versions.available] == [
+        ("helix-25.07-1.fc44.x86_64", "copr:custom:helix"),
+        ("helix-25.07-1.fc44.x86_64", "fedora"),
+        ("helix-25.01-1.fc44.x86_64", "updates"),
+    ]
+
+
+def test_transaction_request_install_repo_ids_validation() -> None:
+    req = TransactionRequest.from_values(
+        installs=["helix-25.07-1.fc44.x86_64", "ripgrep.x86_64"],
+        install_repo_ids={
+            "helix-25.07-1.fc44.x86_64": ["copr:custom:helix", "copr:custom:helix"],
+        },
+    )
+    assert dict(req.install_repo_ids) == {
+        "helix-25.07-1.fc44.x86_64": ("copr:custom:helix",),
+    }
+
+    with pytest.raises(Dnf5DaemonValidationError, match="queued for installation"):
+        TransactionRequest.from_values(
+            installs=["ripgrep.x86_64"],
+            install_repo_ids={"helix.x86_64": ["fedora"]},
+        )
+
+    with pytest.raises(Dnf5DaemonValidationError, match="Local RPM"):
+        TransactionRequest.from_values(
+            installs=["/tmp/example.rpm"],
+            install_repo_ids={"/tmp/example.rpm": ["fedora"]},
+        )
+
+    with pytest.raises(Dnf5DaemonValidationError, match="sequence of IDs"):
+        TransactionRequest.from_values(
+            installs=["ripgrep.x86_64"],
+            install_repo_ids={"ripgrep.x86_64": "fedora"},  # type: ignore[dict-item]
+        )
+
+
+def test_resolve_groups_install_calls_by_repo_ids() -> None:
+    from dendro.core.dbus_transport import marshal_variant_value
+
+    transport = RecordingTransport()
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+    request = TransactionRequest.from_values(
+        installs=[
+            "ripgrep.x86_64",
+            "helix-25.07-1.fc44.x86_64",
+            "bat-0.25.0-1.fc44.x86_64",
+        ],
+        install_repo_ids={
+            "helix-25.07-1.fc44.x86_64": ("copr:custom:helix",),
+            "bat-0.25.0-1.fc44.x86_64": ("updates-testing",),
+        },
+    )
+    plan = client.resolve(request, set())
+    assert plan.request == request
+
+    install_calls = [
+        call for call in transport.calls if call[1:3] == (RPM_INTERFACE, "install")
+    ]
+    assert [(call[4][0], call[4][1]) for call in install_calls] == [
+        (("ripgrep.x86_64",), {}),
+        (("helix-25.07-1.fc44.x86_64",), {"repo_ids": ("copr:custom:helix",)}),
+        (("bat-0.25.0-1.fc44.x86_64",), {"repo_ids": ("updates-testing",)}),
+    ]
+    assert marshal_variant_value(install_calls[1][4][1]) == (
+        "a{sv}",
+        {"repo_ids": ("as", ["copr:custom:helix"])},
+    )

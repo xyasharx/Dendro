@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag, StrEnum
 from functools import cmp_to_key
+from types import MappingProxyType
 from typing import Any, Final
 
 from dendro.core.i18n import format_byte_size, format_number, tr
@@ -542,6 +543,48 @@ def _is_effective_removal(item: TransactionItem, inbound_names: set[str]) -> boo
     return item.name.casefold() not in inbound_names
 
 
+def _normalise_install_repo_ids(
+    raw: Mapping[str, Sequence[str]] | None,
+    installs: tuple[str, ...],
+) -> Mapping[str, tuple[str, ...]]:
+    if not raw:
+        return MappingProxyType({})
+    if not isinstance(raw, Mapping):
+        raise Dnf5DaemonValidationError(
+            tr("Invalid repository selection"),
+            tr("Per-package repository constraints must be a mapping."),
+        )
+    install_set = set(installs)
+    normalised: dict[str, tuple[str, ...]] = {}
+    for spec, repo_values in raw.items():
+        clean_spec = _normalise_specs((spec,), "install")[0]
+        if clean_spec not in install_set:
+            raise Dnf5DaemonValidationError(
+                tr("Invalid repository selection"),
+                tr(
+                    "Repository constraints may only be set for packages queued for installation."
+                ),
+            )
+        if _looks_like_local_rpm(clean_spec):
+            raise Dnf5DaemonValidationError(
+                tr("Invalid repository selection"),
+                tr("Local RPM file installations cannot be scoped to a repository."),
+            )
+        if isinstance(repo_values, (str, bytes)) or not isinstance(
+            repo_values, Sequence
+        ):
+            raise Dnf5DaemonValidationError(
+                tr("Invalid repository selection"),
+                tr("Each package repository constraint must be a sequence of IDs."),
+            )
+        cleaned_repos = tuple(
+            dict.fromkeys(_normalise_repository_id(repo_id) for repo_id in repo_values)
+        )
+        if cleaned_repos:
+            normalised[clean_spec] = cleaned_repos
+    return MappingProxyType(normalised)
+
+
 @dataclass(frozen=True, slots=True)
 class TransactionRequest:
     """The complete intent presented to DNF for one atomic resolution."""
@@ -556,6 +599,9 @@ class TransactionRequest:
     system_upgrade_releasever: str = ""
     system_upgrade_mode: str = "distrosync"
     allow_erasing: bool = False
+    install_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     @property
     def is_system_upgrade(self) -> bool:
@@ -651,6 +697,8 @@ class TransactionRequest:
                 ).format(conflicts=", ".join(conflicts)),
             )
 
+        install_repo_ids = _normalise_install_repo_ids(self.install_repo_ids, installs)
+
         object.__setattr__(self, "installs", installs)
         object.__setattr__(self, "removals", removals)
         object.__setattr__(self, "upgrades", upgrades)
@@ -660,6 +708,7 @@ class TransactionRequest:
         object.__setattr__(self, "system_upgrade_releasever", releasever)
         object.__setattr__(self, "system_upgrade_mode", upgrade_mode)
         object.__setattr__(self, "allow_erasing", bool(self.allow_erasing))
+        object.__setattr__(self, "install_repo_ids", install_repo_ids)
 
     @classmethod
     def from_values(
@@ -675,7 +724,24 @@ class TransactionRequest:
         system_upgrade_releasever: str = "",
         system_upgrade_mode: str = "distrosync",
         allow_erasing: bool = False,
+        install_repo_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> TransactionRequest:
+        normalised_repo_ids: dict[str, tuple[str, ...]] = {}
+        if install_repo_ids is not None:
+            if not isinstance(install_repo_ids, Mapping):
+                raise Dnf5DaemonValidationError(
+                    tr("Invalid repository selection"),
+                    tr("Per-package repository constraints must be a mapping."),
+                )
+            for spec, repos in install_repo_ids.items():
+                if isinstance(repos, (str, bytes)) or not isinstance(repos, Sequence):
+                    raise Dnf5DaemonValidationError(
+                        tr("Invalid repository selection"),
+                        tr(
+                            "Each package repository constraint must be a sequence of IDs."
+                        ),
+                    )
+                normalised_repo_ids[spec] = tuple(repos)
         return cls(
             tuple(installs),
             tuple(removals),
@@ -687,6 +753,7 @@ class TransactionRequest:
             system_upgrade_releasever,
             system_upgrade_mode,
             bool(allow_erasing),
+            normalised_repo_ids,
         )
 
 
@@ -1192,10 +1259,11 @@ def build_package_repo_versions(
     available_sorted = sorted(available_records, key=cmp_to_key(_compare_records_desc))
 
     deduped_available: list[DnfPackageRecord] = []
-    seen_nevras: set[str] = set()
+    seen_candidates: set[tuple[str, str]] = set()
     for record in available_sorted:
-        if record.full_nevra not in seen_nevras:
-            seen_nevras.add(record.full_nevra)
+        candidate_key = (record.full_nevra, record.repository)
+        if candidate_key not in seen_candidates:
+            seen_candidates.add(candidate_key)
             deduped_available.append(record)
 
     ref_evr: tuple[str, str, str] | None = None

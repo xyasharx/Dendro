@@ -9,7 +9,8 @@ Zero font emoji glyphs to prevent Fontconfig shaping failures.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Final
 
 from PyQt6.QtCore import (
@@ -271,6 +272,9 @@ class QueuedTransactionSpecs:
     reinstalls: tuple[str, ...] = ()
     downgrades: tuple[str, ...] = ()
     distro_syncs: tuple[str, ...] = ()
+    install_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     @property
     def total_count(self) -> int:
@@ -567,6 +571,7 @@ class DependencyTreeModel(QAbstractItemModel):
                 pkg.state = PackageState.QUEUED_UPGRADE
                 pkg.queued_target_spec = ""
                 pkg.queued_target_version = ""
+                pkg.queued_target_repo = ""
                 newly_queued += 1
                 changed = True
 
@@ -780,6 +785,7 @@ class DependencyTreeModel(QAbstractItemModel):
             pkg.state = target_state
             pkg.queued_target_spec = ""
             pkg.queued_target_version = ""
+            pkg.queued_target_repo = ""
             updated += 1
             min_row = row if min_row is None else min(min_row, row)
             max_row = row if max_row is None else max(max_row, row)
@@ -835,6 +841,7 @@ class DependencyTreeModel(QAbstractItemModel):
                 item.payload.state = PackageState.INSTALLED
                 item.payload.queued_target_spec = ""
                 item.payload.queued_target_version = ""
+                item.payload.queued_target_repo = ""
             elif current_state == PackageState.INSTALLED:
                 item.payload.state = (
                     PackageState.QUEUED_UPGRADE
@@ -843,21 +850,28 @@ class DependencyTreeModel(QAbstractItemModel):
                 )
                 item.payload.queued_target_spec = ""
                 item.payload.queued_target_version = ""
+                item.payload.queued_target_repo = ""
             elif current_state == PackageState.AVAILABLE:
                 item.payload.state = PackageState.QUEUED_INSTALL
                 item.payload.queued_target_spec = ""
                 item.payload.queued_target_version = ""
+                item.payload.queued_target_repo = ""
             elif current_state == PackageState.QUEUED_INSTALL:
                 item.payload.state = PackageState.AVAILABLE
                 item.payload.queued_target_spec = ""
                 item.payload.queued_target_version = ""
+                item.payload.queued_target_repo = ""
 
             top_left = self.index(item.row(), 0, index.parent())
             bottom_right = self.index(item.row(), self.COL_COUNT - 1, index.parent())
             self.dataChanged.emit(
                 top_left,
                 bottom_right,
-                [Qt.ItemDataRole.DisplayRole, CustomUserRoles.PackageStateRole],
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.ToolTipRole,
+                    CustomUserRoles.PackageStateRole,
+                ],
             )
             self.queue_state_changed.emit()
 
@@ -868,6 +882,7 @@ class DependencyTreeModel(QAbstractItemModel):
         *,
         target_spec: str = "",
         target_version: str = "",
+        target_repo: str = "",
     ) -> bool:
         """Explicitly set one package row's queued state and optional target."""
         if not index.isValid():
@@ -880,13 +895,18 @@ class DependencyTreeModel(QAbstractItemModel):
         item.payload.state = target_state
         item.payload.queued_target_spec = target_spec
         item.payload.queued_target_version = target_version
+        item.payload.queued_target_repo = target_repo
 
         top_left = self.index(item.row(), 0, index.parent())
         bottom_right = self.index(item.row(), self.COL_COUNT - 1, index.parent())
         self.dataChanged.emit(
             top_left,
             bottom_right,
-            [Qt.ItemDataRole.DisplayRole, CustomUserRoles.PackageStateRole],
+            [
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.ToolTipRole,
+                CustomUserRoles.PackageStateRole,
+            ],
         )
         self.queue_state_changed.emit()
         return True
@@ -953,11 +973,13 @@ class DependencyTreeModel(QAbstractItemModel):
                     item.payload.state = PackageState.INSTALLED
                     item.payload.queued_target_spec = ""
                     item.payload.queued_target_version = ""
+                    item.payload.queued_target_repo = ""
                     changed = True
                 elif item.payload.state == PackageState.QUEUED_INSTALL:
                     item.payload.state = PackageState.AVAILABLE
                     item.payload.queued_target_spec = ""
                     item.payload.queued_target_version = ""
+                    item.payload.queued_target_repo = ""
                     changed = True
 
         if changed and self.root_item.child_count() > 0:
@@ -968,7 +990,11 @@ class DependencyTreeModel(QAbstractItemModel):
             self.dataChanged.emit(
                 top_left,
                 bottom_right,
-                [Qt.ItemDataRole.DisplayRole, CustomUserRoles.PackageStateRole],
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.ToolTipRole,
+                    CustomUserRoles.PackageStateRole,
+                ],
             )
             self.queue_state_changed.emit()
 
@@ -980,13 +1006,18 @@ class DependencyTreeModel(QAbstractItemModel):
         reinstalls: list[str] = []
         downgrades: list[str] = []
         distro_syncs: list[str] = []
+        install_repo_ids: dict[str, tuple[str, ...]] = {}
 
         for item in self.root_item.child_items:
             if not isinstance(item.payload, PackageInfo):
                 continue
             state = item.payload.state
             if state == PackageState.QUEUED_INSTALL:
-                installs.append(item.payload.transaction_spec)
+                spec = item.payload.transaction_spec
+                installs.append(spec)
+                target_repo = item.payload.queued_target_repo.strip()
+                if target_repo:
+                    install_repo_ids[spec] = (target_repo,)
             elif state == PackageState.QUEUED_REMOVE:
                 removals.append(item.payload.transaction_spec)
             elif state == PackageState.QUEUED_UPGRADE:
@@ -1005,6 +1036,7 @@ class DependencyTreeModel(QAbstractItemModel):
             reinstalls=tuple(reinstalls),
             downgrades=tuple(downgrades),
             distro_syncs=tuple(distro_syncs),
+            install_repo_ids=MappingProxyType(install_repo_ids),
         )
 
     def get_queued_packages(self) -> tuple[list[str], list[str], list[str]]:
@@ -1153,6 +1185,16 @@ class DependencyTreeModel(QAbstractItemModel):
             if col == self.COL_VERSION:
                 if isinstance(item.payload, PackageInfo):
                     curr_v = item.payload.format_version(self._show_epoch)
+                    if (
+                        item.payload.state == PackageState.QUEUED_INSTALL
+                        and item.payload.queued_target_version
+                    ):
+                        target_v = item.payload.queued_target_version
+                        if self._show_epoch and ":" not in target_v:
+                            return f"0:{target_v}"
+                        if not self._show_epoch and ":" in target_v:
+                            return target_v.split(":", 1)[1]
+                        return target_v
                     target_v = ""
                     if (
                         item.payload.state
@@ -1229,6 +1271,22 @@ class DependencyTreeModel(QAbstractItemModel):
             if adv_id:
                 return tr("Security update: {advisory_id}").format(advisory_id=adv_id)
             return tr("Security update")
+        elif (
+            role == Qt.ItemDataRole.ToolTipRole
+            and col in (self.COL_NAME, self.COL_VERSION, self.COL_STATUS)
+            and isinstance(item.payload, PackageInfo)
+            and item.payload.state == PackageState.QUEUED_INSTALL
+            and (item.payload.queued_target_spec or item.payload.queued_target_repo)
+        ):
+            repo_name = (
+                item.payload.queued_target_repo
+                or item.payload.repository
+                or tr("Unknown")
+            )
+            return tr("Queued build: {spec} (from {repo})").format(
+                spec=item.payload.transaction_spec,
+                repo=repo_name,
+            )
 
         return None
 
