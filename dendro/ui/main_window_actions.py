@@ -24,6 +24,7 @@ from dendro.core.backend import (
     PackageState,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.mark_runner import is_mark_helper_installed
 from dendro.core.models import (
     QUEUED_INSTALLED_STATES,
     DependencyTreeModel,
@@ -89,6 +90,9 @@ class MainWindowActionsMixin:
         def _on_versionlock_delete_package(self, package: object) -> None: ...
         def _open_versionlock_dialog(self, prefill_pkg: object = None) -> None: ...
         def _open_config_drift_dialog(self, package_name: str = "") -> None: ...
+        def _on_mark_packages_reason_requested(
+            self, specs: tuple[str, ...] | list[str], reason: str
+        ) -> None: ...
 
         def width(self) -> int: ...
         def _start_update_check(
@@ -824,6 +828,44 @@ class MainWindowActionsMixin:
                     menu.addAction(act_clear)
                 menu.addSeparator()
 
+            installed_specs = tuple(
+                it.payload.full_nevra
+                for _, it in selected_rows
+                if isinstance(it.payload, PackageInfo)
+                and (
+                    it.payload.state == PackageState.INSTALLED
+                    or it.payload.state in QUEUED_INSTALLED_STATES
+                )
+            )
+            if installed_specs:
+                mark_menu = menu.addMenu(tr("Install Reason"))
+                if mark_menu is not None:
+                    can_mark = (
+                        environment.supports_mark_helper and is_mark_helper_installed()
+                    )
+                    for reason_val, label in (
+                        ("user", tr("Mark as User-Installed")),
+                        ("dependency", tr("Mark as Dependency")),
+                        ("weak", tr("Mark as Weak Dependency")),
+                    ):
+                        mark_act = QAction(label, host_widget)
+                        mark_act.setEnabled(can_mark)
+                        mark_act.triggered.connect(
+                            WeakBoundSlot(
+                                self,
+                                lambda owner, specs, target_reason, _checked=False: (
+                                    owner._on_mark_packages_reason_requested(
+                                        specs, target_reason
+                                    )
+                                ),
+                                installed_specs,
+                                reason_val,
+                                pass_owner=True,
+                            )
+                        )
+                        mark_menu.addAction(mark_act)
+                menu.addSeparator()
+
             act_copy_many = QAction(
                 tr("Copy {count} Package Names").format(
                     count=format_number(len(selected_rows))
@@ -1121,6 +1163,42 @@ class MainWindowActionsMixin:
                         )
                     )
                     vl_menu.addAction(vl_manage_act)
+
+                if state == PackageState.INSTALLED or state in QUEUED_INSTALLED_STATES:
+                    mark_menu = menu.addMenu(tr("Install Reason"))
+                    if mark_menu is not None:
+                        can_mark = (
+                            environment.supports_mark_helper
+                            and is_mark_helper_installed()
+                        )
+                        current_reason = item.payload.install_reason or (
+                            "user" if item.payload.is_user_installed else "dependency"
+                        )
+                        for reason_val, label in (
+                            ("user", tr("Mark as User-Installed")),
+                            ("dependency", tr("Mark as Dependency")),
+                            ("weak", tr("Mark as Weak Dependency")),
+                        ):
+                            mark_act = QAction(label, host_widget)
+                            mark_act.setCheckable(True)
+                            mark_act.setChecked(current_reason == reason_val)
+                            mark_act.setEnabled(
+                                can_mark and current_reason != reason_val
+                            )
+                            mark_act.triggered.connect(
+                                WeakBoundSlot(
+                                    self,
+                                    lambda owner, specs, target_reason, _checked=False: (
+                                        owner._on_mark_packages_reason_requested(
+                                            specs, target_reason
+                                        )
+                                    ),
+                                    (item.payload.full_nevra,),
+                                    reason_val,
+                                    pass_owner=True,
+                                )
+                            )
+                            mark_menu.addAction(mark_act)
 
             copy_chain_act = QAction(tr("Copy Dependency Chain"), host_widget)
             copy_chain_act.setIcon(theme_icon("view-list-tree", "edit-copy"))

@@ -349,6 +349,11 @@ class HostEnvironment:
         return self.kind is HostEnvironmentKind.TRADITIONAL_FEDORA
 
     @property
+    def supports_mark_helper(self) -> bool:
+        """Privileged DNF5 install-reason updates via ``dendro-mark-helper``."""
+        return self.kind is HostEnvironmentKind.TRADITIONAL_FEDORA
+
+    @property
     def supports_dnf_cli_queries(self) -> bool:
         """Unprivileged read-only ``'dnf5'`` metadata, history, and search queries."""
         return self.kind in {
@@ -609,6 +614,45 @@ class HostEnvironment:
         return (
             tr("Versionlock helper is unavailable"),
             tr("Versionlock management is not supported in this runtime environment."),
+        )
+
+    def mark_helper_unavailable(self) -> tuple[str, str]:
+        """Return ``(title, detail)`` when ``dendro-mark-helper`` is disallowed."""
+        if self.kind is HostEnvironmentKind.FLATPAK_SANDBOX:
+            return (
+                tr("Install-reason changes are unavailable in Flatpak"),
+                tr(
+                    "Flatpak Dendro can use the narrowly permitted DNF5 system service, "
+                    "but it cannot launch a host privileged helper."
+                ),
+            )
+        if self.kind is HostEnvironmentKind.ATOMIC_OSTREE:
+            return (
+                tr("Install-reason changes are disabled on Fedora Atomic"),
+                tr(
+                    "Changing DNF install reasons is disabled on Fedora Atomic and "
+                    "OSTree hosts because package layering is managed by 'rpm-ostree'."
+                ),
+            )
+        if self.kind is HostEnvironmentKind.READ_ONLY_USR:
+            return (
+                tr("Install-reason changes are disabled on read-only hosts"),
+                tr(
+                    "Changing DNF install reasons is disabled on immutable or "
+                    "read-only '/usr' hosts."
+                ),
+            )
+        if self.kind is HostEnvironmentKind.UNBOOTED_CONTAINER:
+            return (
+                tr("Install-reason changes are unavailable in this container"),
+                tr(
+                    "Polkit authorization is disabled inside an unbooted container "
+                    "without its own 'systemd' session and system bus."
+                ),
+            )
+        return (
+            tr("Install-reason helper is unavailable"),
+            tr("Install-reason changes are not supported in this runtime environment."),
         )
 
     def feature_unavailable(self, feature: str) -> str:

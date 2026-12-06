@@ -91,6 +91,7 @@ from dendro.ui.window_presentation import (
 
 if TYPE_CHECKING:
     from dendro.core.dnf5daemon import Dnf5DaemonClient
+    from dendro.core.mark_runner import MarkRunner
     from dendro.core.repository_addition import RepositoryAdditionRunner
     from dendro.core.repository_deletion import RepositoryDeletionRunner
     from dendro.core.transaction_controller import DnfTransactionController
@@ -125,6 +126,7 @@ class MainWindowDialogsMixin:
         repository_addition_runner: RepositoryAdditionRunner
         repository_deletion_runner: RepositoryDeletionRunner
         versionlock_runner: VersionlockRunner
+        mark_runner: MarkRunner
         header: Any
         _versionlock_snapshot: VersionlockSnapshot
         _active_versionlock_dialog: VersionlockDialog | None
@@ -2383,6 +2385,31 @@ class MainWindowDialogsMixin:
             self.status_bar.showMessage(summary, 7000)
             if dialog is None:
                 self._show_transaction_error(tr("Versionlock Update Failed"), summary)
+
+    def _on_mark_package_reason_requested(self, package: object, reason: str) -> None:
+        if isinstance(package, PackageInfo):
+            self._on_mark_packages_reason_requested((package.full_nevra,), reason)
+
+    def _on_mark_packages_reason_requested(
+        self, specs: tuple[str, ...] | list[str], reason: str
+    ) -> None:
+        try:
+            self.status_bar.showMessage(
+                tr("Updating package install reason (waiting for Polkit)…"), 5000
+            )
+            self.mark_runner.mark_packages(reason, list(specs))
+        except Exception as exc:
+            self._show_transaction_error(tr("Install Reason Error"), str(exc))
+
+    def _on_mark_runner_finished(self, success: bool, summary: str) -> None:
+        if success:
+            self.status_bar.showMessage(summary, 6000)
+            start_aux = getattr(self, "_start_auxiliary_queries", None)
+            if callable(start_aux):
+                start_aux()
+        else:
+            self.status_bar.showMessage(summary, 7000)
+            self._show_transaction_error(tr("Install Reason Update Failed"), summary)
 
     def _on_versionlock_filter_locked(self) -> None:
         header = getattr(self, "header", None)

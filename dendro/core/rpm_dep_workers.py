@@ -141,6 +141,7 @@ class BackendSignals(QObject):
     packages_loaded = pyqtSignal(list)
     orphans_loaded = pyqtSignal(set)
     userinstalled_loaded = pyqtSignal(set)
+    install_reasons_loaded = pyqtSignal(dict)
     dependencies_resolved = pyqtSignal(str, list, object)
     reverse_dependencies_resolved = pyqtSignal(str, list)
     package_files_loaded = pyqtSignal(str, list)

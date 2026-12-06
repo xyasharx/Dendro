@@ -64,6 +64,7 @@ class _InspectorTabsHost(Protocol):
     versionlock_exclude_requested: Any
     versionlock_delete_requested: Any
     manage_versionlocks_requested: Any
+    install_reason_change_requested: Any
 
     tab_overview: QWidget
     tab_capabilities: QWidget
@@ -86,6 +87,13 @@ class _InspectorTabsHost(Protocol):
     btn_exclude_version: QPushButton
     btn_unlock_version: QPushButton
     btn_manage_versionlocks: QPushButton
+    install_reason_card: QFrame
+    install_reason_title_label: QLabel
+    install_reason_badge: QLabel
+    install_reason_detail_label: QLabel
+    btn_mark_user: QPushButton
+    btn_mark_dependency: QPushButton
+    btn_mark_weak: QPushButton
     description_card: QFrame
     description_title_label: QLabel
     desc_text: QTextEdit
@@ -115,6 +123,9 @@ class _InspectorTabsHost(Protocol):
     def _on_lock_version_clicked(self) -> None: ...
     def _on_exclude_version_clicked(self) -> None: ...
     def _on_unlock_version_clicked(self) -> None: ...
+    def _on_mark_user_clicked(self) -> None: ...
+    def _on_mark_dependency_clicked(self) -> None: ...
+    def _on_mark_weak_clicked(self) -> None: ...
 
     text_copied: Any
 
@@ -279,6 +290,61 @@ class _InspectorTabsMixin:
         vl_layout.addLayout(vl_actions)
         layout.addWidget(self.versionlock_card)
 
+        self.install_reason_card = QFrame()
+        self.install_reason_card.setObjectName("InspectorSectionCard")
+        ir_layout = QVBoxLayout(self.install_reason_card)
+        ir_layout.setContentsMargins(14, 12, 14, 12)
+        ir_layout.setSpacing(6)
+
+        ir_header_row = QHBoxLayout()
+        ir_header_row.setSpacing(8)
+        self.install_reason_title_label = QLabel(tr("DNF5 Install Reason"))
+        self.install_reason_title_label.setProperty("messageId", "DNF5 Install Reason")
+        self.install_reason_title_label.setObjectName("InspectorSectionTitle")
+        self.install_reason_badge = QLabel(tr("Unknown"))
+        self.install_reason_badge.setProperty("messageId", "Unknown")
+        self.install_reason_badge.setObjectName("AIRiskBadge")
+        self.install_reason_badge.setWordWrap(True)
+        ir_header_row.addWidget(self.install_reason_title_label, stretch=1)
+        ir_header_row.addWidget(self.install_reason_badge)
+        ir_layout.addLayout(ir_header_row)
+
+        self.install_reason_detail_label = QLabel(
+            tr(
+                "Select an installed package to inspect or change its DNF5 install reason."
+            )
+        )
+        self.install_reason_detail_label.setProperty(
+            "messageId",
+            "Select an installed package to inspect or change its DNF5 install reason.",
+        )
+        self.install_reason_detail_label.setObjectName("AIRationaleLabel")
+        self.install_reason_detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.install_reason_detail_label.setWordWrap(True)
+        ir_layout.addWidget(self.install_reason_detail_label)
+
+        ir_actions = _WrappingButtonRowLayout(h_spacing=6, v_spacing=6)
+        self.btn_mark_user = QPushButton(tr("Mark User"))
+        self.btn_mark_user.setObjectName("HeaderToolBtn")
+        self.btn_mark_user.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mark_user.clicked.connect(self._on_mark_user_clicked)
+
+        self.btn_mark_dependency = QPushButton(tr("Mark Dependency"))
+        self.btn_mark_dependency.setObjectName("HeaderToolBtn")
+        self.btn_mark_dependency.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mark_dependency.clicked.connect(self._on_mark_dependency_clicked)
+
+        self.btn_mark_weak = QPushButton(tr("Mark Weak"))
+        self.btn_mark_weak.setObjectName("HeaderToolBtn")
+        self.btn_mark_weak.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mark_weak.clicked.connect(self._on_mark_weak_clicked)
+
+        ir_actions.addWidget(self.btn_mark_user)
+        ir_actions.addWidget(self.btn_mark_dependency)
+        ir_actions.addWidget(self.btn_mark_weak)
+        ir_layout.addLayout(ir_actions)
+        layout.addWidget(self.install_reason_card)
+
         self.description_card = QFrame()
         self.description_card.setObjectName("InspectorSectionCard")
         description_layout = QVBoxLayout(self.description_card)
@@ -329,6 +395,20 @@ class _InspectorTabsMixin:
     def _on_unlock_version_clicked(self: _InspectorTabsHost) -> None:
         if self._current_package is not None:
             self.versionlock_delete_requested.emit(self._current_package)
+
+    def _on_mark_user_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.install_reason_change_requested.emit(self._current_package, "user")
+
+    def _on_mark_dependency_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.install_reason_change_requested.emit(
+                self._current_package, "dependency"
+            )
+
+    def _on_mark_weak_clicked(self: _InspectorTabsHost) -> None:
+        if self._current_package is not None:
+            self.install_reason_change_requested.emit(self._current_package, "weak")
 
     def _sync_description_height(self: _InspectorTabsHost, *_args: object) -> None:
         document = self.desc_text.document()

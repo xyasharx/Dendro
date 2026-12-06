@@ -26,6 +26,7 @@ from dendro.core.backend import (
 )
 from dendro.core.dnf5daemon import OfflineTransactionStatus
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.mark_runner import is_mark_helper_installed
 from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel
 from dendro.core.network_updates import (
     BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE,
@@ -109,6 +110,7 @@ class MainWindowQueriesMixin:
         current_versionlock_worker: VersionlockQueryWorker | None
 
         _versionlock_snapshot: VersionlockSnapshot
+        _install_reasons_cache: dict[str, str]
         _rpmostree_status: RpmOstreeHostStatus | None
         _offline_status: OfflineTransactionStatus | None
         _reboot_capability: RebootCapability
@@ -390,6 +392,16 @@ class MainWindowQueriesMixin:
             )
             connect_scoped_signal(
                 self,
+                userinstalled_worker.signals.install_reasons_loaded,
+                getattr(self, "_on_install_reasons_loaded", None)
+                or MainWindowQueriesMixin._on_install_reasons_loaded.__get__(
+                    self, type(self)
+                ),
+                userinstalled_worker,
+                worker=userinstalled_worker,
+            )
+            connect_scoped_signal(
+                self,
                 userinstalled_worker.signals.status_update,
                 getattr(self, "_show_status_for_current_worker", None)
                 or MainWindowQueriesMixin._show_status_for_current_worker.__get__(
@@ -627,6 +639,10 @@ class MainWindowQueriesMixin:
             if self._user_installed_cache:
                 for p in packages:
                     p.is_user_installed = p.full_nevra in self._user_installed_cache
+            reasons_cache = getattr(self, "_install_reasons_cache", None)
+            if reasons_cache:
+                for p in packages:
+                    p.install_reason = reasons_cache.get(p.full_nevra, "")
             if self._orphan_cache:
                 for p in packages:
                     p.is_orphan = p.full_nevra in self._orphan_cache
@@ -673,6 +689,21 @@ class MainWindowQueriesMixin:
         self.current_query_worker = None
 
         self._start_auxiliary_queries()
+
+    def _on_install_reasons_loaded(
+        self, worker: UserInstalledQueryWorker, reasons_map: dict[str, str]
+    ) -> None:
+        if worker is not self.current_userinstalled_worker:
+            return
+        self._install_reasons_cache = dict(reasons_map)
+        self.tree_model.update_install_reasons(reasons_map)
+        if self._all_packages_cache:
+            for p in self._all_packages_cache:
+                p.install_reason = reasons_map.get(p.full_nevra, "")
+        self.proxy_model.refresh_filter()
+        _refresh_window_empty_state(self)
+        self.inspector_panel.set_mark_helper_installed(is_mark_helper_installed())
+        self._refresh_active_inspector_status()
 
     def _on_userinstalled_loaded(
         self, worker: UserInstalledQueryWorker, user_pkg_nevras: set[str]

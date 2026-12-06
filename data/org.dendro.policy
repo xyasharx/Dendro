@@ -8,12 +8,13 @@
 
   <!--
     Package transactions are authorized by dnf5daemon-server's own Polkit
-    actions. Dendro's constrained helpers cover only two narrow configuration
-    tasks that org.rpm.dnf.v0 does not expose:
+    actions. Dendro's constrained helpers cover only three narrow tasks that
+    org.rpm.dnf.v0 does not expose:
       1. Adding or removing validated .repo files under /etc/yum.repos.d.
       2. Managing DNF5 versionlock rules in /etc/dnf/versionlock.toml.
-    Neither helper can fetch network data, invoke DNF, invoke a shell, or
-    run arbitrary commands.
+      3. Updating package install reasons (user, dependency, weak) via libdnf5.
+    None of these helpers can fetch network data, invoke DNF CLI, invoke a
+    shell, or run arbitrary commands.
   -->
   <action id="org.dendro.repo-helper">
     <description>Add or remove a constrained RPM repository configuration file</description>
@@ -35,5 +36,16 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/dendro-versionlock-helper</annotate>
+  </action>
+
+  <action id="org.dendro.mark-helper">
+    <description>Change DNF5 package install reason (user, dependency, or weak)</description>
+    <message>Authentication is required to update package install reasons in DNF5</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/dendro-mark-helper</annotate>
   </action>
 </policyconfig>

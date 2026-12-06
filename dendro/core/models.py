@@ -56,6 +56,7 @@ class CustomUserRoles:
     AdvisorySeverityRole: Final[int] = Qt.ItemDataRole.UserRole + 15
     AdvisoryIdRole: Final[int] = Qt.ItemDataRole.UserRole + 16
     IsVersionlockedRole: Final[int] = Qt.ItemDataRole.UserRole + 17
+    InstallReasonRole: Final[int] = Qt.ItemDataRole.UserRole + 18
 
 
 # =============================================================================
@@ -442,6 +443,37 @@ class DependencyTreeModel(QAbstractItemModel):
                 top_left,
                 bottom_right,
                 [CustomUserRoles.IsUserInstalledRole, Qt.ItemDataRole.DisplayRole],
+            )
+
+    def update_install_reasons(self, reason_map: Mapping[str, str]) -> None:
+        """Update normalized DNF5 install reasons from exact installed RPM identities."""
+        changed = False
+        for item in self.root_item.child_items:
+            if isinstance(item.payload, PackageInfo):
+                pkg = item.payload
+                new_reason = reason_map.get(pkg.full_nevra, "")
+                if pkg.install_reason != new_reason:
+                    pkg.install_reason = new_reason
+                    changed = True
+                if new_reason:
+                    is_user = new_reason in ("user", "group", "external")
+                    if pkg.is_user_installed != is_user:
+                        pkg.is_user_installed = is_user
+                        changed = True
+
+        if changed and self.root_item.child_count() > 0:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(
+                self.root_item.child_count() - 1, self.COL_COUNT - 1
+            )
+            self.dataChanged.emit(
+                top_left,
+                bottom_right,
+                [
+                    CustomUserRoles.InstallReasonRole,
+                    CustomUserRoles.IsUserInstalledRole,
+                    Qt.ItemDataRole.DisplayRole,
+                ],
             )
 
     def update_versionlocks(self, snapshot: Any) -> None:
@@ -1288,6 +1320,8 @@ class DependencyTreeModel(QAbstractItemModel):
             return getattr(item.payload, "advisory_id", "")
         elif role == CustomUserRoles.IsVersionlockedRole:
             return getattr(item.payload, "is_versionlocked", False)
+        elif role == CustomUserRoles.InstallReasonRole:
+            return getattr(item.payload, "install_reason", "")
         elif (
             role == Qt.ItemDataRole.ToolTipRole
             and col == self.COL_NAME

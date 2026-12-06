@@ -385,6 +385,23 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                         return False
 
                 elif key == "status":
+                    is_installed_pkg = root_pkg.state in (
+                        PackageState.INSTALLED,
+                        PackageState.QUEUED_REMOVE,
+                        PackageState.QUEUED_UPGRADE,
+                        PackageState.QUEUED_REINSTALL,
+                        PackageState.QUEUED_DOWNGRADE,
+                        PackageState.QUEUED_DISTRO_SYNC,
+                    )
+                    pkg_reason = getattr(root_pkg, "install_reason", "")
+                    is_dep_pkg = is_installed_pkg and (
+                        pkg_reason in ("dependency", "weak")
+                        if pkg_reason
+                        else (
+                            not getattr(root_pkg, "is_user_installed", False)
+                            and not getattr(root_pkg, "ostree_origin", "")
+                        )
+                    )
                     if (
                         (
                             val_lower in ("update", "upgradable", "upgrade")
@@ -403,6 +420,15 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                             )
                             and not getattr(root_pkg, "is_user_installed", False)
                         )
+                        or (val_lower in ("dep", "dependency") and not is_dep_pkg)
+                        or (
+                            val_lower == "weak"
+                            and not (is_installed_pkg and pkg_reason == "weak")
+                        )
+                        or (
+                            val_lower == "group"
+                            and not (is_installed_pkg and pkg_reason == "group")
+                        )
                         or (
                             val_lower == "queued"
                             and root_pkg.state
@@ -415,18 +441,7 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                                 PackageState.QUEUED_DISTRO_SYNC,
                             )
                         )
-                        or (
-                            val_lower == "installed"
-                            and root_pkg.state
-                            not in (
-                                PackageState.INSTALLED,
-                                PackageState.QUEUED_REMOVE,
-                                PackageState.QUEUED_UPGRADE,
-                                PackageState.QUEUED_REINSTALL,
-                                PackageState.QUEUED_DOWNGRADE,
-                                PackageState.QUEUED_DISTRO_SYNC,
-                            )
-                        )
+                        or (val_lower == "installed" and not is_installed_pkg)
                         or (
                             val_lower in ("available", "remote")
                             and root_pkg.state != PackageState.AVAILABLE
@@ -457,6 +472,10 @@ class PackageFilterProxyModel(QSortFilterProxyModel):
                             "user",
                             "userinstalled",
                             "manual",
+                            "dep",
+                            "dependency",
+                            "weak",
+                            "group",
                             "queued",
                             "installed",
                             "available",

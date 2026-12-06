@@ -48,6 +48,7 @@ from dendro.core.backend import (
 )
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_number, tr
+from dendro.core.mark_runner import is_mark_helper_installed
 from dendro.core.package_subcategories import classification_rationale_text
 from dendro.core.rpmostree_status import RpmOstreeOriginKind
 from dendro.core.taxonomy import (
@@ -108,6 +109,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     versionlock_exclude_requested = pyqtSignal(object)
     versionlock_delete_requested = pyqtSignal(object)
     manage_versionlocks_requested = pyqtSignal()
+    install_reason_change_requested = pyqtSignal(object, str)
     config_drift_requested = pyqtSignal(str)
     file_verification_requested = pyqtSignal(str)
     changelog_requested = pyqtSignal(str)
@@ -145,6 +147,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._host_environment: HostEnvironment = HostEnvironment.traditional()
         self._versionlock_snapshot: VersionlockSnapshot | None = None
         self._versionlock_helper_installed: bool = True
+        self._mark_helper_installed: bool = is_mark_helper_installed()
 
         self._query_debounce_timer = QTimer(self)
         self._query_debounce_timer.setSingleShot(True)
@@ -198,6 +201,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._versionlock_helper_installed = helper_installed
         if self._current_package is not None:
             self._render_versionlock_card(self._current_package)
+
+    def set_mark_helper_installed(self, helper_installed: bool) -> None:
+        """Update cached availability of ``/usr/libexec/dendro-mark-helper``."""
+        self._mark_helper_installed = bool(helper_installed)
+        if self._current_package is not None:
+            self._render_install_reason_card(self._current_package)
 
     STAT_NAME_TRACKING_PX = 0.3
     _STAT_NAME_GUTTER_PADDING = 4
@@ -743,6 +752,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self.classification_title_label,
             self.rationale_title_label,
             self.versionlock_title_label,
+            self.install_reason_title_label,
             self.description_title_label,
             self.files_empty_label,
             self.reverse_empty_label,
@@ -761,6 +771,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 self.rationale_label,
                 self.versionlock_status_badge,
                 self.versionlock_rules_label,
+                self.install_reason_badge,
+                self.install_reason_detail_label,
                 self.packager_label,
             ):
                 message = label.property("messageId")
@@ -808,6 +820,9 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.btn_exclude_version.setText(tr("Exclude Version"))
         self.btn_unlock_version.setText(tr("Remove Lock"))
         self.btn_manage_versionlocks.setText(tr("Manage Locks…"))
+        self.btn_mark_user.setText(tr("Mark User"))
+        self.btn_mark_dependency.setText(tr("Mark Dependency"))
+        self.btn_mark_weak.setText(tr("Mark Weak"))
         self.btn_config_drift.setText(tr("Config Drift…"))
         self.btn_config_drift.setToolTip(
             tr("Scan %config files for unmerged .rpmnew and .rpmsave files")
@@ -922,6 +937,16 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.rationale_label.setText(tr("Classification rationale will appear here."))
         self.desc_text.clear()
         self.description_card.setVisible(False)
+        self.install_reason_card.setVisible(False)
+        self.install_reason_badge.setText(tr("Unknown"))
+        self.install_reason_detail_label.setText(
+            tr(
+                "Select an installed package to inspect or change its DNF5 install reason."
+            )
+        )
+        self.btn_mark_user.setEnabled(False)
+        self.btn_mark_dependency.setEnabled(False)
+        self.btn_mark_weak.setEnabled(False)
 
         self._set_stat("lbl_size", "Size", "")
         self._set_stat("lbl_arch", "Arch", "")
@@ -1063,6 +1088,22 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 install_type = tr("Base Image (OSTree)")
             elif self._host_environment.is_immutable_host:
                 install_type = tr("Installed (Immutable)")
+            elif pkg.install_reason == "user":
+                install_type = tr("Explicit (User)")
+            elif pkg.install_reason == "group":
+                install_type = tr("Group Member")
+            elif pkg.install_reason == "external":
+                install_type = tr("External")
+            elif pkg.install_reason == "weak":
+                install_type = (
+                    tr("Orphan (Leaf)")
+                    if pkg.is_orphan
+                    else tr("Weak Dependency (Auto)")
+                )
+            elif pkg.install_reason == "dependency":
+                install_type = (
+                    tr("Orphan (Leaf)") if pkg.is_orphan else tr("Dependency (Auto)")
+                )
             elif pkg.is_user_installed:
                 install_type = tr("Explicit (User)")
             elif pkg.is_orphan:
@@ -1190,7 +1231,84 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.versions_btn.setEnabled(show_versions_btn)
         self._sync_verify_reinstall_button()
         self._render_versionlock_card(pkg)
+        self._render_install_reason_card(pkg)
         self._sync_metadata_toggle_ui()
+
+    def _render_install_reason_card(self, pkg: PackageInfo) -> None:
+        pal = get_delegate_palette(self._current_theme)
+        is_installed = pkg.state in _INSTALLED_INSPECTION_STATES
+        self.install_reason_card.setVisible(is_installed)
+        if not is_installed:
+            return
+
+        reason = pkg.install_reason or (
+            "user" if pkg.is_user_installed else "dependency"
+        )
+        if self._host_environment.is_immutable_host:
+            badge_text = tr("Managed by OS Image")
+            badge_color = pal["text_dim"].name()
+            detail_text = tr(
+                "Install reasons are managed by your OSTree/bootc image deployment."
+            )
+        elif reason == "user":
+            badge_text = tr("User-Installed")
+            badge_color = pal["badge_fg_installed"].name()
+            detail_text = tr(
+                "Explicitly requested by user — kept when running 'dnf autoremove'."
+            )
+        elif reason == "group":
+            badge_text = tr("Group")
+            badge_color = pal["accent"].name()
+            detail_text = tr(
+                "Installed as part of a DNF software group — kept while the group is installed."
+            )
+        elif reason == "external":
+            badge_text = tr("External")
+            badge_color = pal["text_dim"].name()
+            detail_text = tr(
+                "Installed outside DNF (for example via local rpm) — kept by autoremove."
+            )
+        elif reason == "weak":
+            badge_text = tr("Weak Dependency")
+            badge_color = pal["badge_fg_tag"].name()
+            detail_text = tr(
+                "Installed automatically as a weak dependency (Recommends/Supplements)."
+            )
+        else:
+            badge_text = tr("Dependency")
+            badge_color = pal["badge_fg_queued_in"].name()
+            detail_text = tr(
+                "Installed automatically as a dependency — eligible for 'dnf autoremove' if unused."
+            )
+
+        self.install_reason_badge.setText(badge_text)
+        self.install_reason_detail_label.setText(detail_text)
+        style_text(
+            self.install_reason_badge,
+            delta=DETAIL_PT_DELTA,
+            bold=True,
+            color=badge_color,
+            padding="2px 0px",
+        )
+
+        can_mutate = (
+            self._host_environment.supports_mark_helper and self._mark_helper_installed
+        )
+        if not self._host_environment.supports_mark_helper:
+            _title, tip = self._host_environment.mark_helper_unavailable()
+        elif not self._mark_helper_installed:
+            tip = tr(
+                "Changing DNF5 install reasons requires Dendro's RPM-installed Polkit helper (/usr/libexec/dendro-mark-helper)."
+            )
+        else:
+            tip = ""
+
+        self.btn_mark_user.setEnabled(can_mutate and reason != "user")
+        self.btn_mark_dependency.setEnabled(can_mutate and reason != "dependency")
+        self.btn_mark_weak.setEnabled(can_mutate and reason != "weak")
+        self.btn_mark_user.setToolTip(tip)
+        self.btn_mark_dependency.setToolTip(tip)
+        self.btn_mark_weak.setToolTip(tip)
 
     def _render_versionlock_card(self, pkg: PackageInfo) -> None:
         pal = get_delegate_palette(self._current_theme)

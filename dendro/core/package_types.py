@@ -499,6 +499,7 @@ class PackageInfo:
     # Core & Application Flags
     is_orphan: bool = False
     is_user_installed: bool = False
+    install_reason: str = ""
     is_versionlocked: bool = False
     versionlock_summary: str = ""
     is_desktop_app: bool = False

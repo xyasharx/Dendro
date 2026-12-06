@@ -54,6 +54,7 @@ change.
 │   │   ├── dnf_workers.py         # QThreadPool DNF5 daemon & DNF CLI query workers
 │   │   ├── ecosystems.py          # Declarative RPM ecosystem evidence registry
 │   │   ├── fedora_releases.py     # Running Fedora release detection & Bodhi/fallback targets
+│   │   ├── flatpak_advanced.py    # Flatpak update masks, systemd journal history & repair workers
 │   │   ├── flatpak_cancel.py      # Cancellable subprocess runner
 │   │   ├── flatpak_common.py      # Shared Flatpak binary checks, validation & helpers
 │   │   ├── flatpak_inventory.py   # App/runtime enumeration & typed entries
@@ -68,6 +69,7 @@ change.
 │   │   ├── flatpak_versions.py    # Available-version queries
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup
+│   │   ├── mark_runner.py         # Polkit-authorized pkexec runner for dendro-mark-helper
 │   │   ├── metadata_codecs.py     # Bounded zlib/xz/zstd decompression & YAML AppStream codecs
 │   │   ├── models.py              # DependencyTreeModel, custom roles & tree nodes
 │   │   ├── network_updates.py     # Scheduled update checks & QNetworkInformation metered gating
@@ -105,6 +107,7 @@ change.
 │       ├── downgrade_dialog.py    # Older repository version chooser for downgrades
 │       ├── external_links.py      # URL launching with surfaced failures
 │       ├── flatpak_dialog.py      # Flatpak apps, runtimes, remotes & permissions workspace
+│       ├── flatpak_maintenance_dialogs.py # Flatpak masks, history & OSTree verification/repair dialogs
 │       ├── flatpak_permissions_widget.py # Per-user Flatpak overrides & portal permissions UI
 │       ├── flatpak_remotes_widget.py # Flatpak remotes management & app browser UI
 │       ├── fonts.py               # Font scaling & labelled-font application
@@ -167,6 +170,7 @@ change.
 │   └── org.dendro.policy          # Polkit policy for constrained repo helper
 ├── tools/
 │   ├── dendro-i18n.py             # Translation extractor & catalog coverage check
+│   ├── dendro-mark-helper.py      # Root libdnf5 helper for package install-reason updates (user/dependency/weak)
 │   ├── dendro-repo-helper.py      # Root helper for /etc/yum.repos.d/ add/delete
 │   ├── dendro-taxonomy-audit.py   # Read-only metadata corpus audit CLI
 │   ├── dendro-taxonomy-evaluate.py# Versioned labelled-corpus evaluation CLI
@@ -190,11 +194,12 @@ change.
    - Check resolved removal items against `/etc/dnf/protected.d/` independently of taxonomy classification and surface explicit warnings.
 3. **Serialize all host-affecting operations.**
    - Route daemon-backed mutations and constrained helper runs through `dendro/core/operation_gate.py` so concurrent host mutations cannot race.
-4. **Keep `tools/dendro-repo-helper.py` and `tools/dendro-versionlock-helper.py` strictly constrained and RPM-install-only.**
+4. **Keep `tools/dendro-repo-helper.py`, `tools/dendro-versionlock-helper.py`, and `tools/dendro-mark-helper.py` strictly constrained and RPM-install-only.**
    - Flatpak, AppImage, and source checkouts do **not** have the installed root helpers (`data/org.dendro.policy`) and **must never** attempt to invoke a host helper or spawn a host shell.
    - `.repo` downloads (`dendro/core/repository_addition.py`) accept **only direct HTTPS URLs** or strictly validated COPR shorthands (`copr:owner/project`, `owner/project`, `@group/project` expanded deterministically to Fedora's official `https://copr.fedorainfracloud.org/.../*.repo` URL via `resolve_copr_shorthand` — never `dnf copr` commands, local file paths, HTTP URLs, or shell commands), run as the unprivileged desktop user, bound response size, require UTF-8 text, and normalize line endings before Polkit authorization.
    - The repo helper itself must independently enforce its small option allowlist, require HTTPS repo URLs and package signature verification, reject duplicate repo IDs, and write root-owned files under `/etc/yum.repos.d/` with atomic no-overwrite semantics.
    - `tools/dendro-versionlock-helper.py` (`dendro/core/versionlock_runner.py`, `dendro/core/versionlock.py`) manages exclusively /etc/dnf/versionlock.toml via Polkit (`org.dendro.versionlock-helper`), enforces `O_NOFOLLOW` root-ownership checks on `/etc/dnf`, validates DNF5 `version = "1.0"` schema/keys (`evr`/`epoch`/`arch`)/comparators, refuses immutable hosts (`OSTree`, `bootc`, read-only `/usr`), and writes via bounded atomic `os.replace`.
+   - `tools/dendro-mark-helper.py` (`dendro/core/mark_runner.py`, `org.dendro.mark-helper`) mutates package install reasons (`user`, `dependency`, `weak`) exclusively in-process via `libdnf5.base.Goal.add_rpm_reason_change` with `Repo.Type_SYSTEM` only (never invoking `dnf`/`dnf5` CLI, network repos, or raw internal state files) and refuses immutable hosts (`OSTree`, `bootc`, read-only `/usr`).
    - `dendro/core/config_drift.py` (`dendro/ui/config_drift_dialog.py`) is strictly read-only (`RPMTAG_FILEFLAGS` / `RPMFILE_CONFIG` `.rpmnew`/`.rpmsave` discovery and unified diffing) and surfaces root-only unreadable paths explicitly as `[UNREADABLE]` without privilege escalation.
    - After any terminal helper outcome, refresh the daemon-backed repository list rather than assuming local file state matches daemon state.
 5. **Validate repository origins from parsed `baseurl` hostnames.**

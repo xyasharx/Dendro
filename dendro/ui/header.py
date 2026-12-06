@@ -88,6 +88,10 @@ VALID_FILTER_VALUES = {
         "user",
         "userinstalled",
         "manual",
+        "dep",
+        "dependency",
+        "weak",
+        "group",
         "queued",
         "installed",
         "available",
@@ -198,6 +202,10 @@ FILTER_AUTOCOMPLETE_ITEMS = [
     "status:upgradable",
     "status:user",
     "status:manual",
+    "status:dep",
+    "status:dependency",
+    "status:weak",
+    "status:group",
     "status:layered",
     "status:override",
     "status:base",
@@ -337,7 +345,10 @@ SEARCH_FILTER_VALUES: dict[str, str] = {
     "name": "<code>status</code>",
     "value": "<code>update</code>",
     "update_aliases": "<code>update</code>/<code>upgradable</code>/<code>upgrade</code>",
-    "user_aliases": "<code>user</code>/<code>userinstalled</code>/<code>manual</code>",
+    "user_aliases": (
+        "<code>user</code>/<code>userinstalled</code>/<code>manual</code>, "
+        "<code>dep</code>/<code>dependency</code>/<code>weak</code>/<code>group</code>"
+    ),
     "atomic_aliases": (
         "<code>layered</code>/<code>override</code>/<code>base</code> (Fedora Atomic)"
     ),
@@ -704,6 +715,8 @@ class SearchFilterHelpDialog(QDialog):
         "severity:critical",
         "severity:important",
         "status:user",
+        "status:dep",
+        "status:weak",
         "status:orphan",
         "status:layered",
         "status:queued",

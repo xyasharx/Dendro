@@ -38,6 +38,11 @@ from PyQt6.QtWidgets import (
 )
 
 from dendro.core.backend import format_byte_size
+from dendro.core.flatpak_advanced import (
+    FlatpakMaskEntry,
+    FlatpakMasksWorker,
+    flatpak_entry_is_masked,
+)
 from dendro.core.flatpak_cancel import CancellableRunner
 from dendro.core.flatpak_inventory import (
     FlatpakEntry,
@@ -80,10 +85,15 @@ from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
     start_scoped_worker,
 )
+from dendro.ui.flatpak_maintenance_dialogs import (
+    FlatpakHistoryDialog,
+    FlatpakMasksDialog,
+    FlatpakRepairDialog,
+)
 from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
-from dendro.ui.icons import theme_icon
+from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import WholeRowFitter
 
@@ -414,6 +424,8 @@ class FlatpakInventoryDialog(QDialog):
         self._last_result = ""
         # Last successful inventory, used for unused-runtime & Permissions sync.
         self._entries: tuple[FlatpakEntry, ...] = ()
+        self._masks: tuple[FlatpakMaskEntry, ...] = ()
+        self._mask_serial = 0
         # Cancel callback for active cancellable system-wide actions, or None.
         self._cancel: Callable[[], None] | None = None
         self._cancel_requested = False
@@ -558,7 +570,34 @@ class FlatpakInventoryDialog(QDialog):
         )
         self.clean_unused_btn.clicked.connect(self._on_clean_unused_clicked)
 
+        self.masks_btn = QPushButton(tr("Masks…"))
+        self.masks_btn.setObjectName("FlatpakMasksButton")
+        self.masks_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.masks_btn.setToolTip(
+            tr("Pin or mask Flatpak refs to skip updates (flatpak mask).")
+        )
+        self.masks_btn.clicked.connect(self._on_open_masks_clicked)
+
+        self.history_btn = QPushButton(tr("History…"))
+        self.history_btn.setObjectName("FlatpakHistoryButton")
+        self.history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.history_btn.setToolTip(
+            tr("Browse Flatpak transaction history from the systemd journal.")
+        )
+        self.history_btn.clicked.connect(self._on_open_history_clicked)
+
+        self.repair_btn = QPushButton(tr("Repair…"))
+        self.repair_btn.setObjectName("FlatpakRepairButton")
+        self.repair_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.repair_btn.setToolTip(
+            tr("Verify OSTree integrity and repair user Flatpak installations.")
+        )
+        self.repair_btn.clicked.connect(self._on_open_repair_clicked)
+
         bulk_bar.addWidget(self.permissions_btn)
+        bulk_bar.addWidget(self.masks_btn)
+        bulk_bar.addWidget(self.history_btn)
+        bulk_bar.addWidget(self.repair_btn)
         bulk_bar.addStretch(1)
         bulk_bar.addWidget(self.update_all_btn)
         bulk_bar.addWidget(self.clean_unused_btn)
@@ -695,9 +734,18 @@ class FlatpakInventoryDialog(QDialog):
         )
         self.update_all_btn.setEnabled(idle and bool(self._entries))
         self.clean_unused_btn.setEnabled(idle and bool(self._entries))
+        self.masks_btn.setEnabled(idle)
+        self.history_btn.setEnabled(idle)
+        self.repair_btn.setEnabled(idle)
         reason = unavailable_reason(entry)
-        self.hint_label.setText(reason)
-        self.hint_label.setVisible(bool(reason))
+        masked_note = (
+            tr("Pinned (masked): updates for this entry are blocked by 'flatpak mask'.")
+            if entry is not None and flatpak_entry_is_masked(entry, self._masks)
+            else ""
+        )
+        hint = f"{reason} {masked_note}".strip()
+        self.hint_label.setText(hint)
+        self.hint_label.setVisible(bool(hint))
         # A disabled button gets its reason as a tooltip, so the user can see why.
         self.uninstall_btn.setToolTip(reason or tr(_UNINSTALL_TIP))
         self.update_btn.setToolTip(reason or tr(_UPDATE_TIP))
@@ -723,6 +771,50 @@ class FlatpakInventoryDialog(QDialog):
         self.permissions_widget.select_app(entry.application_id)
         self.tab_widget.setCurrentIndex(2)
 
+    def _on_open_masks_clicked(self) -> None:
+        entry = self.selected_entry()
+        prefill_pattern = entry.application_id if entry is not None else ""
+        prefill_scope = (
+            "user"
+            if entry is not None and entry.installation == "user"
+            else "system"
+            if entry is not None
+            else "user"
+        )
+        dlg = FlatpakMasksDialog(
+            self,
+            operation_gate=self.host_operation_gate,
+            prefill_pattern=prefill_pattern,
+            prefill_scope=prefill_scope,
+        )
+        dlg.masks_changed.connect(self._start_masks_refresh)
+        dlg.exec()
+
+    def _on_open_history_clicked(self) -> None:
+        dlg = FlatpakHistoryDialog(self)
+        dlg.exec()
+
+    def _on_open_repair_clicked(self) -> None:
+        dlg = FlatpakRepairDialog(self)
+        dlg.repair_completed.connect(self._on_refresh_clicked)
+        dlg.exec()
+
+    @pyqtSlot()
+    def _start_masks_refresh(self) -> None:
+        self._mask_serial += 1
+        serial = self._mask_serial
+        worker = FlatpakMasksWorker(serial)
+        _connect_dialog_worker(self, worker.signals.loaded, self._on_masks_loaded)
+        _start_dialog_worker(self, self._thread_pool, worker)
+
+    @pyqtSlot(int, object)
+    def _on_masks_loaded(self, serial: int, masks: object) -> None:
+        if serial != self._mask_serial:
+            return
+        self._masks = tuple(masks) if isinstance(masks, (list, tuple)) else ()
+        if self._entries:
+            self._fill_table(self._entries)
+
     def retranslate(self) -> None:
         self.setWindowTitle(tr("Flatpak Apps & Runtimes"))
         self.title_label.setText(tr("Flatpak Apps & Runtimes"))
@@ -730,6 +822,9 @@ class FlatpakInventoryDialog(QDialog):
         self.uninstall_btn.setText(tr("Uninstall…"))
         self.update_btn.setText(tr("Update"))
         self.permissions_btn.setText(tr("Permissions…"))
+        self.masks_btn.setText(tr("Masks…"))
+        self.history_btn.setText(tr("History…"))
+        self.repair_btn.setText(tr("Repair…"))
         self.update_all_btn.setText(tr("Update All…"))
         self.clean_unused_btn.setText(tr("Clean Unused…"))
         self.cancel_btn.setText(tr("Cancel"))
@@ -822,6 +917,7 @@ class FlatpakInventoryDialog(QDialog):
         self.status_label.setToolTip("")
         self._update_controls()
         self._fit_table_columns()
+        self._start_masks_refresh()
         return True
 
     @pyqtSlot(int, str)
@@ -1160,6 +1256,7 @@ class FlatpakInventoryDialog(QDialog):
         self.table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             size_text = entry.installed_size_text or "—"
+            is_masked = flatpak_entry_is_masked(entry, self._masks)
             kind_label = (
                 tr("App")
                 if entry.kind == "app"
@@ -1184,9 +1281,19 @@ class FlatpakInventoryDialog(QDialog):
                 else:
                     item = QTableWidgetItem(text)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                item.setToolTip(text)
+                item.setToolTip(
+                    f"{text} — {tr('Pinned (masked)')}" if is_masked else text
+                )
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, entry)
+                    if is_masked:
+                        item.setIcon(
+                            app_icon(
+                                "category-versionlocked",
+                                "changes-prevent",
+                                "emblem-readonly",
+                            )
+                        )
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
         self._row_fitter.fit()
