@@ -29,8 +29,10 @@ def _sample_plan() -> TransactionPlan:
         request=TransactionRequest.from_values(installs=["ripgrep"]),
         items=(
             TransactionItem(
+                object_type="Package",
                 action="Install",
                 reason="User",
+                attributes={},
                 package={
                     "name": "ripgrep",
                     "epoch": "0",

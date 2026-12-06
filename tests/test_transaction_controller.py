@@ -805,13 +805,13 @@ def test_granular_clean_cache_and_comment_forwarding(qtbot) -> None:
         assert client.clean_modes == ["expire-cache", "packages"]
 
         with qtbot.waitSignal(ctrl.plan_ready, timeout=1_000):
-            ctrl.resolve_request(TransactionRequest.from_values(installs=["ripgrep"]))
+            ctrl.resolve(TransactionRequest.from_values(installs=["ripgrep"]))
         with qtbot.waitSignal(ctrl.transaction_finished, timeout=1_000) as sig:
             ctrl.execute_ready_plan(comment="Before Mesa upgrade")
         assert sig.args == [True, ""]
 
         with qtbot.waitSignal(ctrl.plan_ready, timeout=1_000):
-            ctrl.resolve_request(TransactionRequest.from_values(installs=["bat"]))
+            ctrl.resolve(TransactionRequest.from_values(installs=["bat"]))
         with qtbot.waitSignal(ctrl.transaction_finished, timeout=1_000) as sig:
             ctrl.stage_ready_plan(comment="Offline batch note")
         assert sig.args == [True, ""]

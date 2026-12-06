@@ -273,9 +273,7 @@ class RepoManagerDialog(QDialog):
                 "Expire cached repository metadata so fresh mirror data is fetched on the next check."
             )
         )
-        self.action_refresh_metadata.triggered.connect(
-            lambda: self._on_clean_cache_mode_selected("expire-cache")
-        )
+        self.action_refresh_metadata.triggered.connect(self._trigger_refresh_metadata)
         self.action_clean_packages = QAction(
             theme_icon("edit-clear", "user-trash"),
             tr("Clean Downloaded Packages"),
@@ -286,9 +284,7 @@ class RepoManagerDialog(QDialog):
                 "Delete cached downloaded RPM archives without discarding repository metadata."
             )
         )
-        self.action_clean_packages.triggered.connect(
-            lambda: self._on_clean_cache_mode_selected("packages")
-        )
+        self.action_clean_packages.triggered.connect(self._trigger_clean_packages)
         self.action_clean_all = QAction(
             theme_icon("edit-clear-all", "edit-clear"),
             tr("Clean All Caches"),
@@ -299,9 +295,7 @@ class RepoManagerDialog(QDialog):
                 "Remove all cached downloaded RPM archives, database caches, and repository metadata."
             )
         )
-        self.action_clean_all.triggered.connect(
-            lambda: self._on_clean_cache_mode_selected("all")
-        )
+        self.action_clean_all.triggered.connect(self._trigger_clean_all)
         self.clean_cache_menu.addAction(self.action_refresh_metadata)
         self.clean_cache_menu.addSeparator()
         self.clean_cache_menu.addAction(self.action_clean_packages)
@@ -816,6 +810,15 @@ class RepoManagerDialog(QDialog):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.repo_add_requested.emit(address)
+
+    def _trigger_refresh_metadata(self) -> None:
+        self._on_clean_cache_mode_selected("expire-cache")
+
+    def _trigger_clean_packages(self) -> None:
+        self._on_clean_cache_mode_selected("packages")
+
+    def _trigger_clean_all(self) -> None:
+        self._on_clean_cache_mode_selected("all")
 
     def _on_clean_cache_mode_selected(self, cache_type: str) -> None:
         if cache_type == "expire-cache":

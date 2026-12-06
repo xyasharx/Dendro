@@ -65,7 +65,8 @@ class KernelCleanupDialog(QDialog):
         self.setObjectName("KernelCleanupDialog")
         self.setWindowTitle(tr("Installed Linux Kernels"))
         self.setModal(True)
-        fit_size_to_available_geometry(self, 860, 560, min_width=640, min_height=420)
+        self.setMinimumSize(640, 420)
+        fit_size_to_available_geometry(self, 860, 560)
 
         self._inventory: InstalledKernelsInventory | None = None
         self._loading = False
