@@ -50,7 +50,7 @@ from dendro.core.worker_lifecycle import (
     start_scoped_worker,
 )
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_fixed_font
-from dendro.ui.icons import theme_icon
+from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.table_rows import WholeRowFitter
 
 _CHANGE_FILTER_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
@@ -128,7 +128,9 @@ class FlatpakMasksDialog(QDialog):
 
         self.add_mask_btn = QPushButton(tr("Pin / Mask"))
         self.add_mask_btn.setObjectName("DialogPrimaryBtn")
-        self.add_mask_btn.setIcon(theme_icon("changes-prevent", "list-add"))
+        self.add_mask_btn.setIcon(
+            app_icon("category-versionlocked", "changes-prevent", "list-add")
+        )
         self.add_mask_btn.clicked.connect(self._on_add_mask_clicked)
         add_row.addWidget(self.add_mask_btn)
         layout.addLayout(add_row)
@@ -212,7 +214,9 @@ class FlatpakMasksDialog(QDialog):
         self.table.setRowCount(len(self._masks))
         for row, entry in enumerate(self._masks):
             pat_item = QTableWidgetItem(entry.pattern)
-            pat_item.setIcon(theme_icon("changes-prevent", "emblem-readonly"))
+            pat_item.setIcon(
+                app_icon("category-versionlocked", "changes-prevent", "emblem-readonly")
+            )
             pat_item.setToolTip(entry.pattern)
             scope_item = QTableWidgetItem(_format_mask_scope(entry.scope))
             self.table.setItem(row, 0, pat_item)

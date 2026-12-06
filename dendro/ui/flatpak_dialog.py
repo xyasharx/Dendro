@@ -93,7 +93,7 @@ from dendro.ui.flatpak_maintenance_dialogs import (
 from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
-from dendro.ui.icons import theme_icon
+from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import WholeRowFitter
 
@@ -1287,7 +1287,13 @@ class FlatpakInventoryDialog(QDialog):
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, entry)
                     if is_masked:
-                        item.setIcon(theme_icon("changes-prevent", "emblem-readonly"))
+                        item.setIcon(
+                            app_icon(
+                                "category-versionlocked",
+                                "changes-prevent",
+                                "emblem-readonly",
+                            )
+                        )
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
         self._row_fitter.fit()
