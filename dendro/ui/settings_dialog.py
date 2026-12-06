@@ -104,6 +104,8 @@ _PREFERENCES_MESSAGES: tuple[str, ...] = (
     "metered or tethered links and keeps tray alerts quiet when paused.",
     "System backup and reproducible manifest",
     "Export System Manifest…",
+    "Manage Versionlocks…",
+    "Scan Config Drift (.rpmnew / .rpmsave)…",
     "Export explicitly installed RPMs, active third-party and COPR URLs, "
     "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
     "or Kickstart (.ks).",
@@ -525,7 +527,7 @@ class DendroSettingsDialog(QDialog):
             "setText",
             "Export explicitly installed RPMs, active third-party and COPR URLs, "
             "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
-            "or Kickstart (.ks), or inspect DNF5 versionlock rules and .rpmnew/.rpmsave drift.",
+            "or Kickstart (.ks).",
         )
         manifest_desc.setWordWrap(True)
         manifest_desc.setObjectName("SubtleHelpLabel")

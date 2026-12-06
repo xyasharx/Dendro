@@ -1200,7 +1200,9 @@ class MainWindow(
             or self.transaction_controller.has_ready_plan
             or self.repository_addition_runner.is_running
             or self.repository_deletion_runner.is_running
-            or self.versionlock_runner.is_running
+            or bool(
+                getattr(getattr(self, "versionlock_runner", None), "is_running", False)
+            )
         ):
             if not self._close_after_transaction:
                 reply = QMessageBox.question(
