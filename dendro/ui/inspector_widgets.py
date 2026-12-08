@@ -585,7 +585,6 @@ class ChevronTreeWidget(QTreeWidget):
     def drawBranches(
         self, painter: QPainter | None, rect: QRect, index: QModelIndex
     ) -> None:
-        super().drawBranches(painter, rect, index)
         if painter is None or not rect.isValid() or rect.width() <= 0:
             return
         model = self.model()
