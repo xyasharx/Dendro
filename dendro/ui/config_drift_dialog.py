@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -98,7 +98,11 @@ def _format_mtime(mtime: float | None) -> str:
     if mtime is None or mtime <= 0:
         return "—"
     try:
-        return datetime.fromtimestamp(mtime).astimezone().strftime("%Y-%m-%d %H:%M")
+        return (
+            datetime.fromtimestamp(mtime, tz=UTC)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+        )
     except (OSError, OverflowError, ValueError):
         return "—"
 

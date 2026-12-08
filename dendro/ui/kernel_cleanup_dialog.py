@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, pyqtSignal
@@ -58,7 +58,7 @@ def _format_install_timestamp(epoch_seconds: int) -> str:
         return tr("Unknown")
     try:
         return (
-            datetime.fromtimestamp(epoch_seconds)
+            datetime.fromtimestamp(epoch_seconds, tz=UTC)
             .astimezone()
             .strftime("%Y-%m-%d %H:%M")
         )

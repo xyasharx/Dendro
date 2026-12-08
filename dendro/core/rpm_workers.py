@@ -98,7 +98,11 @@ def _format_rpm_timestamp(raw_value: Any) -> str:
     if timestamp <= 0:
         return ""
     try:
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+        return (
+            datetime.fromtimestamp(timestamp, tz=UTC)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+        )
     except (OSError, ValueError, OverflowError):
         return ""
 

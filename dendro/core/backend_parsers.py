@@ -10,7 +10,7 @@ import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from dendro.core.dnf5daemon import DnfHistoryTransaction
@@ -722,7 +722,11 @@ def _history_entry_from_daemon_transaction(
 ) -> HistoryEntry:
     """Adapt one D-Bus ``History.list`` transaction to a UI ``HistoryEntry``."""
     try:
-        date_time = datetime.fromtimestamp(tx.start_time).strftime("%Y-%m-%d %H:%M:%S")
+        date_time = (
+            datetime.fromtimestamp(tx.start_time, tz=UTC)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M:%S")
+        )
     except (OSError, OverflowError, ValueError) as exc:
         raise RuntimeError(
             f"DNF5 daemon returned an unsupported start time for transaction {tx.transaction_id}."
@@ -840,7 +844,11 @@ def _parse_dnf5_history_json(output: str) -> list[HistoryEntry]:
             action_text = status_text or "Recorded"
 
         try:
-            date_time = datetime.fromtimestamp(start_time).strftime("%Y-%m-%d %H:%M:%S")
+            date_time = (
+                datetime.fromtimestamp(start_time, tz=UTC)
+                .astimezone()
+                .strftime("%Y-%m-%d %H:%M:%S")
+            )
         except (OSError, OverflowError, ValueError) as exc:
             raise RuntimeError(
                 f"dnf5 history returned an unsupported start time for transaction {transaction_id}."
