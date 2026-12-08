@@ -391,23 +391,52 @@ def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
         arch = _ELF_MACHINES.get(e_machine, "")
 
         if ei_class == 2 and len(ehdr) >= 64:
-            e_shoff, e_shentsize, e_shnum, e_shstrndx = (
-                struct.unpack_from(f"{endian}Q", ehdr, 40)[0],
-                *struct.unpack_from(f"{endian}HHH", ehdr, 58),
+            e_phoff = struct.unpack_from(f"{endian}Q", ehdr, 32)[0]
+            e_shoff = struct.unpack_from(f"{endian}Q", ehdr, 40)[0]
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+                f"{endian}HHHHH", ehdr, 54
             )
+            min_phentsize = 56
+            ph_fmt = f"{endian}IIQQQQQQ"
             min_shentsize = 64
             sh_fmt = f"{endian}IIQQQQ"
         else:
-            e_shoff, e_shentsize, e_shnum, e_shstrndx = (
-                struct.unpack_from(f"{endian}I", ehdr, 32)[0],
-                *struct.unpack_from(f"{endian}HHH", ehdr, 46),
+            e_phoff = struct.unpack_from(f"{endian}I", ehdr, 28)[0]
+            e_shoff = struct.unpack_from(f"{endian}I", ehdr, 32)[0]
+            e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+                f"{endian}HHHHH", ehdr, 42
             )
+            min_phentsize = 32
+            ph_fmt = f"{endian}IIIIIIII"
             min_shentsize = 40
             sh_fmt = f"{endian}IIIIII"
 
         raw_update_info = ""
         signed_elf = False
         elf_end = 0
+
+        if (
+            e_phoff > 0
+            and 0 < e_phnum <= 256
+            and min_phentsize <= e_phentsize <= 256
+            and e_phoff + e_phnum * e_phentsize <= file_size
+        ):
+            ph_bytes = _pread_exact_bounded(fd, e_phoff, e_phnum * e_phentsize)
+            for idx in range(e_phnum):
+                off = idx * e_phentsize
+                if off + min_phentsize > len(ph_bytes):
+                    break
+                if ei_class == 2:
+                    _p_type, _p_flags, p_offset, _vaddr, _paddr, p_filesz, _, _ = (
+                        struct.unpack_from(ph_fmt, ph_bytes, off)
+                    )
+                else:
+                    _p_type, p_offset, _vaddr, _paddr, p_filesz, _, _, _ = (
+                        struct.unpack_from(ph_fmt, ph_bytes, off)
+                    )
+                if p_offset + p_filesz <= file_size:
+                    elf_end = max(elf_end, p_offset + p_filesz)
+            elf_end = max(elf_end, e_phoff + e_phnum * e_phentsize)
 
         if (
             e_shoff > 0

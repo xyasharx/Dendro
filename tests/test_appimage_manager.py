@@ -505,6 +505,58 @@ def test_external_companion_runner_security_and_host_environment_gating(
     run_external_companion_update(appman_entry, tools)
     assert recorded_cmds == [["/home/user/.local/bin/appman", "-u", "krita"]]
 
+    # AppMan installed into a subdirectory with AM-updater uses directory slug over display name
+    appman_dir = tmp_path / "brave"
+    appman_dir.mkdir()
+    (appman_dir / "AM-updater").write_text("#!/bin/sh\n", encoding="utf-8")
+    brave_bin = appman_dir / "brave.AppImage"
+    brave_bin.write_bytes(b"\x7fELF")
+    brave_entry = AppImageEntry(
+        name="Brave Web Browser",
+        file_path=str(brave_bin),
+        directory=str(appman_dir),
+        version="1.75.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=1024,
+        executable=True,
+        signed_elf=False,
+        manager_source="AppMan",
+        desktop_entry_path="",
+        update_spec=None,
+        raw_update_info="",
+    )
+    run_external_companion_update(brave_entry, tools)
+    assert recorded_cmds[-1] == ["/home/user/.local/bin/appman", "-u", "brave"]
+
+    # Stripped ELF (e_shoff == 0) detects SquashFS via program header elf_end
+    ph_off = 64
+    ph_size = 56
+    elf_end = ph_off + ph_size
+    stripped_buf = bytearray(elf_end + 8)
+    stripped_buf[0:4] = b"\x7fELF"
+    stripped_buf[4] = 2  # ELF64
+    stripped_buf[5] = 1  # little-endian
+    stripped_buf[8:11] = b"AI\x02"
+    struct.pack_into("<Q", stripped_buf, 32, ph_off)  # e_phoff
+    struct.pack_into("<H", stripped_buf, 54, ph_size)  # e_phentsize
+    struct.pack_into("<H", stripped_buf, 56, 1)  # e_phnum
+    struct.pack_into(
+        "<IIQQQQQQ", stripped_buf, ph_off, 1, 5, 0, 0, 0, elf_end, elf_end, 4096
+    )
+    stripped_buf[elf_end : elf_end + 4] = b"hsqs"
+    stripped_path = tmp_path / "StrippedTool-2.1.0-x86_64"
+    stripped_path.write_bytes(bytes(stripped_buf))
+    stripped_meta = inspect_appimage_elf(stripped_path)
+    assert stripped_meta.payload_fs == "SquashFS"
+    inv_stripped = scan_appimage_inventory(
+        scan_dirs=(tmp_path,),
+        desktop_dir=tmp_path / "missing_apps",
+        app_manager_registry=tmp_path / "missing_installations.json",
+    )
+    assert any(Path(item.file_path) == stripped_path for item in inv_stripped.entries)
+
     # Reject unsafe name injection
     bad_entry = AppImageEntry(
         name="krita; rm -rf /",

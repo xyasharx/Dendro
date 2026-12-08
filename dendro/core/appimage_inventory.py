@@ -12,7 +12,7 @@ import os
 import shutil
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -70,15 +70,6 @@ class ExternalAppImageTools:
     appman_path: str = ""
     appimageupdatetool_path: str = ""
 
-    @property
-    def summary_lines(self) -> tuple[str, ...]:
-        """Human-readable status descriptions for each optional tool."""
-        return (
-            f"AppManager (kem-a): {self.app_manager_path or 'Not installed'}",
-            f"AppMan (ivan-hc user mode): {self.appman_path or 'Not installed'}",
-            f"appimageupdatetool (zsync delta): {self.appimageupdatetool_path or 'Not installed'}",
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class AppImageEntry:
@@ -101,21 +92,6 @@ class AppImageEntry:
     update_status: str = "unchecked"
     available_version: str = ""
     update_detail: str = ""
-
-    def with_update_state(
-        self,
-        *,
-        status: str,
-        available_version: str = "",
-        detail: str = "",
-    ) -> AppImageEntry:
-        """Return a copy with updated remote-check status."""
-        return replace(
-            self,
-            update_status=status,
-            available_version=available_version,
-            update_detail=detail,
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,13 +197,53 @@ def discover_external_tools() -> ExternalAppImageTools:
     )
 
 
+_NON_BINARY_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {
+        ".asc",
+        ".bak",
+        ".conf",
+        ".config",
+        ".css",
+        ".desktop",
+        ".home",
+        ".html",
+        ".ico",
+        ".jpg",
+        ".jpeg",
+        ".json",
+        ".log",
+        ".md",
+        ".old",
+        ".part",
+        ".png",
+        ".py",
+        ".sh",
+        ".sha1",
+        ".sha256",
+        ".sha512",
+        ".sig",
+        ".svg",
+        ".tmp",
+        ".txt",
+        ".webp",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".zsync",
+    }
+)
+
+
 def _is_candidate_filename(path: Path) -> bool:
     name_lower = path.name.lower()
+    if name_lower.startswith("."):
+        return False
     if name_lower.endswith(".appimage"):
         return True
-    # AppImageSpec notes the extension is optional; inside ~/Applications
-    # (including AppManager's .installed/<app>/), inspect extensionless ELF files.
-    return "." not in path.name and not name_lower.startswith(".")
+    # AppImageSpec notes the extension is optional; inspect extensionless ELF files
+    # (and filenames containing version dots like Foo-1.2.3-x86_64) while skipping
+    # obvious non-binary assets and sidecar files.
+    return path.suffix.lower() not in _NON_BINARY_SUFFIXES
 
 
 def _detect_appman_marker(file_path: Path) -> bool:
