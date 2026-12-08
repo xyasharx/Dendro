@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import functools
 import hashlib
 import json
 import os
@@ -106,6 +107,7 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+@functools.lru_cache(maxsize=1)
 def _build_https_opener() -> urllib.request.OpenerDirector:
     context = ssl.create_default_context()
     return urllib.request.build_opener(
@@ -371,10 +373,12 @@ def _check_with_zsync_url(
     inferred_ver = ""
     if meta.filename:
         _, inferred_ver, _ = infer_name_version_arch(meta.filename)
-    avail_ver = sanitize_metadata_text(
-        release_tag.lstrip("v") or inferred_ver or "Newer build",
-        max_length=48,
-    )
+    normalized_tag = release_tag.lstrip("v").strip()
+    if normalized_tag.lower() in {"", "continuous", "nightly", "latest", "edge"}:
+        avail_ver_raw = inferred_ver or normalized_tag or "Newer build"
+    else:
+        avail_ver_raw = normalized_tag or inferred_ver or "Newer build"
+    avail_ver = sanitize_metadata_text(avail_ver_raw, max_length=48)
     return AppImageUpdateCheckResult(
         file_path=entry.file_path,
         status="update_available",
@@ -686,7 +690,15 @@ def run_external_companion_update(
         cmd = [tools.app_manager_path, "update", entry.file_path]
         tool_label = "AppManager"
     elif entry.manager_source == "AppMan" and tools.appman_path:
-        safe_name = entry.name.strip()
+        parent = Path(entry.file_path).parent
+        pkg_candidate = (
+            parent.name
+            if ((parent / "AM-updater").exists() or (parent / "remove").exists())
+            else entry.name
+        )
+        safe_name = pkg_candidate.strip()
+        if not _APPMAN_NAME_RE.fullmatch(safe_name):
+            safe_name = entry.name.strip()
         if not _APPMAN_NAME_RE.fullmatch(safe_name):
             raise AppImageError("AppMan entry name contains unsupported characters.")
         cmd = [tools.appman_path, "-u", safe_name]
@@ -817,8 +829,21 @@ def _update_desktop_entry_version(desktop_path: Path, new_version: str) -> None:
             updated.append(line)
     if not replaced:
         updated.append(f"X-AppImage-Version={safe_ver}")
+    text = "\n".join(updated) + "\n"
     with contextlib.suppress(OSError):
-        desktop_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".dendro-desktop-",
+            suffix=".tmp",
+            dir=str(desktop_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, desktop_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
 
 
 def remove_desktop_entry(

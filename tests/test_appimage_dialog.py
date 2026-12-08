@@ -159,5 +159,9 @@ def test_appimage_refresh_and_metadata_digest_run_scoped_workers(
     dialog.check_updates_btn.click()
     qtbot.waitUntil(lambda: dialog._pending is None, timeout=5000)
 
+    # Live locale retranslation hook must execute cleanly without raising
+    dialog.retranslate()
+    assert dialog.table.rowCount() == 1
+
     meta_dialog.close()
     dialog.close()

@@ -77,12 +77,6 @@ from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import WholeRowFitter
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
-APPIMAGE_SCOPE_NOTICE: Final[str] = (
-    "AppImages run strictly in user space and are separate from RPM packages and "
-    "DNF5 transactions. Dendro scans your configured user folders, inspects embedded "
-    "Type 2 update metadata, and verifies digests before replacing binaries."
-)
-
 APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
     "Name",
     "Version",
@@ -540,21 +534,21 @@ class AppImageManagerDialog(QDialog):
         config_layout.setContentsMargins(0, SPACE_SM, 0, 0)
         config_layout.setSpacing(SPACE_MD)
 
-        dirs_heading = QLabel(tr("User-Space Scan Directories"))
-        dirs_heading.setObjectName("AppImageSectionTitle")
-        dirs_heading.setTextFormat(Qt.TextFormat.PlainText)
-        config_layout.addWidget(dirs_heading)
+        self.dirs_heading = QLabel(tr("User-Space Scan Directories"))
+        self.dirs_heading.setObjectName("AppImageSectionTitle")
+        self.dirs_heading.setTextFormat(Qt.TextFormat.PlainText)
+        config_layout.addWidget(self.dirs_heading)
 
-        dirs_help = QLabel(
+        self.dirs_help = QLabel(
             tr(
                 "Dendro scans these user-owned folders (to depth 2) for Type 1 and Type 2 "
                 "AppImage binaries. System directories (/usr, /etc, /opt) are excluded."
             )
         )
-        dirs_help.setObjectName("AppImageScopeNotice")
-        dirs_help.setWordWrap(True)
-        dirs_help.setTextFormat(Qt.TextFormat.PlainText)
-        config_layout.addWidget(dirs_help)
+        self.dirs_help.setObjectName("AppImageScopeNotice")
+        self.dirs_help.setWordWrap(True)
+        self.dirs_help.setTextFormat(Qt.TextFormat.PlainText)
+        config_layout.addWidget(self.dirs_help)
 
         self.dirs_list = QListWidget()
         self.dirs_list.setObjectName("AppImageDirsList")
@@ -579,10 +573,12 @@ class AppImageManagerDialog(QDialog):
         dir_btns.addStretch(1)
         config_layout.addLayout(dir_btns)
 
-        tools_heading = QLabel(tr("External User-Space Companion Tools (Optional)"))
-        tools_heading.setObjectName("AppImageSectionTitle")
-        tools_heading.setTextFormat(Qt.TextFormat.PlainText)
-        config_layout.addWidget(tools_heading)
+        self.tools_heading = QLabel(
+            tr("External User-Space Companion Tools (Optional)")
+        )
+        self.tools_heading.setObjectName("AppImageSectionTitle")
+        self.tools_heading.setTextFormat(Qt.TextFormat.PlainText)
+        config_layout.addWidget(self.tools_heading)
 
         self.tools_summary_label = QLabel("")
         self.tools_summary_label.setObjectName("AppImageScopeNotice")
@@ -597,10 +593,10 @@ class AppImageManagerDialog(QDialog):
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(SPACE_SM)
         bottom_row.addStretch(1)
-        close_btn = QPushButton(tr("Close"))
-        close_btn.setDefault(True)
-        close_btn.clicked.connect(self.accept)
-        bottom_row.addWidget(close_btn)
+        self.close_btn = QPushButton(tr("Close"))
+        self.close_btn.setDefault(True)
+        self.close_btn.clicked.connect(self.accept)
+        bottom_row.addWidget(self.close_btn)
         layout.addLayout(bottom_row)
 
     def _sync_directories_ui(self) -> None:
@@ -651,6 +647,13 @@ class AppImageManagerDialog(QDialog):
                 outdated.append((entry, result))
         return tuple(outdated)
 
+    def _has_matching_external_tool(self, entry: AppImageEntry) -> bool:
+        if entry.manager_source == "AppManager":
+            return bool(self._tools.app_manager_path)
+        if entry.manager_source == "AppMan":
+            return bool(self._tools.appman_path)
+        return False
+
     def _update_controls(self) -> None:
         busy = self._pending is not None
         on_installed = self.tab_widget.currentIndex() == 0
@@ -669,10 +672,7 @@ class AppImageManagerDialog(QDialog):
                     selected_check is not None
                     and selected_check.status == "update_available"
                 )
-                or (
-                    selected.manager_source in {"AppManager", "AppMan"}
-                    and bool(self._tools.app_manager_path or self._tools.appman_path)
-                )
+                or self._has_matching_external_tool(selected)
             )
         )
         outdated_count = len(self._outdated_entries())
@@ -801,6 +801,59 @@ class AppImageManagerDialog(QDialog):
 
         self.table.setSortingEnabled(True)
         self._fit_table_columns()
+
+    def retranslate(self) -> None:
+        self.setWindowTitle(tr("AppImage Applications"))
+        self.title_label.setText(tr("AppImage Applications"))
+        self.check_updates_btn.setText(tr("Check Updates"))
+        self.update_btn.setText(tr("Update"))
+        self.remove_btn.setText(tr("Remove…"))
+        self.cancel_btn.setText(tr("Cancel"))
+        self.refresh_btn.setText(tr("Refresh"))
+        self.notice_label.setText(
+            tr(
+                "AppImages run strictly in user space and are separate from RPM packages "
+                "and DNF5 transactions. Dendro scans your configured user folders, "
+                "inspects embedded Type 2 update metadata, and verifies digests before "
+                "replacing binaries."
+            )
+        )
+        self.progress_bar.setAccessibleName(tr("AppImage operation progress"))
+        self.add_appimage_btn.setText(tr("Add AppImage…"))
+        self.update_all_btn.setText(tr("Update All"))
+        self.inspect_btn.setText(tr("Inspect Metadata…"))
+        self.table.setAccessibleName(tr("Installed AppImages"))
+        self.table.setHorizontalHeaderLabels(
+            [
+                tr("Name"),
+                tr("Version"),
+                tr("Arch"),
+                tr("Format"),
+                tr("Source"),
+                tr("Update Info"),
+                tr("Desktop"),
+                tr("Size"),
+            ]
+        )
+        self.tab_widget.setTabText(0, tr("Installed AppImages"))
+        self.tab_widget.setTabText(1, tr("Scan Directories & Tools"))
+        self.dirs_heading.setText(tr("User-Space Scan Directories"))
+        self.dirs_help.setText(
+            tr(
+                "Dendro scans these user-owned folders (to depth 2) for Type 1 and Type 2 "
+                "AppImage binaries. System directories (/usr, /etc, /opt) are excluded."
+            )
+        )
+        self.dirs_list.setAccessibleName(tr("Configured AppImage scan directories"))
+        self.add_dir_btn.setText(tr("Add Folder…"))
+        self.remove_dir_btn.setText(tr("Remove Folder"))
+        self.reset_dirs_btn.setText(tr("Reset Defaults"))
+        self.tools_heading.setText(tr("External User-Space Companion Tools (Optional)"))
+        self.close_btn.setText(tr("Close"))
+        self._sync_directories_ui()
+        if self._entries:
+            self._populate_table()
+        self._update_controls()
 
     def _fit_table_columns(self) -> None:
         header = self.table.horizontalHeader()
@@ -1010,10 +1063,8 @@ class AppImageManagerDialog(QDialog):
             return
         check = self._check_results.get(selected.file_path)
         use_ext = (
-            check is None
-            and selected.manager_source in {"AppManager", "AppMan"}
-            and bool(self._tools.app_manager_path or self._tools.appman_path)
-        )
+            check is None or check.status != "update_available"
+        ) and self._has_matching_external_tool(selected)
         self._start_apply_updates(((selected, check),), use_external_manager=use_ext)
 
     @pyqtSlot()
@@ -1273,7 +1324,6 @@ def start_appimage_refresh(
 
 __all__ = (
     "APPIMAGE_COLUMNS",
-    "APPIMAGE_SCOPE_NOTICE",
     "AppImageManagerDialog",
     "start_appimage_refresh",
 )
