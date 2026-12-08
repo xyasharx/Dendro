@@ -8,6 +8,7 @@ report whether a browser later loads the remote page successfully.
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Final
 
 from PyQt6.QtCore import QUrl
@@ -158,5 +159,41 @@ def open_external_web_url(
         parent,
         tr("Cannot Open Link"),
         f"{detail_lines[0]}\n\n{detail_lines[1]}\n\n{detail_lines[2]}",
+    )
+    return False
+
+
+def open_local_folder(
+    parent: QWidget | None,
+    folder_path: str | Path,
+) -> bool:
+    """Ask the desktop file manager to open an existing local directory."""
+    resolved = Path(folder_path)
+    if not resolved.is_dir():
+        QMessageBox.warning(
+            parent,
+            tr("Cannot Open Folder"),
+            f"{tr('The folder no longer exists:')}\n{resolved}",
+        )
+        return False
+
+    url = QUrl.fromLocalFile(str(resolved))
+    gio_opened = _launch_uri_through_gio(url)
+    if gio_opened is None:
+        try:
+            with restored_host_desktop_env():
+                opened = QDesktopServices.openUrl(url)
+        except RuntimeError:
+            opened = False
+    else:
+        opened = gio_opened
+
+    if opened:
+        return True
+
+    QMessageBox.warning(
+        parent,
+        tr("Cannot Open Folder"),
+        f"{tr('Dendro could not ask your desktop file manager to open this folder.')}\n\n{resolved}",
     )
     return False

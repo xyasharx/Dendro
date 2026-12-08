@@ -142,6 +142,7 @@ def test_no_translation_merely_repeats_the_english_source(locale: str) -> None:
         "Error: {detail}",
         "Error: {message}",
         "Flatpak",
+        "AppImage",
         "ID",
         # French spells this severity exactly as English does.
         "Important",
@@ -156,6 +157,7 @@ def test_no_translation_merely_repeats_the_english_source(locale: str) -> None:
         "Status:",
         # German and French keep the Latin "Version" for a software release.
         "Version",
+        "Version:",
         # German uses "Name" unchanged in a table header.
         "Name",
         # Placeholders only, no prose: the order and the punctuation are what a
@@ -1074,7 +1076,7 @@ def test_no_hook_runs_inside_the_signal_that_changed_the_language() -> None:
 # Header labels that are legitimately identical after a language change: a
 # product name that is never translated, and cognates where the target language
 # uses the same word.
-_HEADER_UNCHANGED_OK = {"Flatpak", "Repos", "Details"}
+_HEADER_UNCHANGED_OK = {"AppImage", "Flatpak", "Repos", "Details"}
 
 
 def _header_snapshot(header):

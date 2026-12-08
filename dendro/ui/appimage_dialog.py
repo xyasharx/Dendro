@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from PyQt6.QtCore import Qt, QThreadPool, QUrl, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QDesktopServices, QFontMetrics
+from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot
+from PyQt6.QtGui import QCloseEvent, QFontMetrics
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -70,6 +70,7 @@ from dendro.ui.design_tokens import (
     SPACE_MD,
     SPACE_SM,
 )
+from dendro.ui.external_links import open_local_folder
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
@@ -226,7 +227,10 @@ class _AppImageMetadataDialog(QDialog):
             f"{entry.appimage_type} ({entry.payload_fs})",
         )
         _row(tr("Size:"), format_byte_size(entry.size_bytes))
-        _row(tr("Executable:"), tr("Yes") if entry.executable else tr("No"))
+        _row(
+            tr("Executable:"),
+            tr("Executable (+x)") if entry.executable else tr("Not executable"),
+        )
         _row(
             tr("Embedded ELF Signature:"),
             tr("Present (.sha256_sig)") if entry.signed_elf else tr("None"),
@@ -280,8 +284,7 @@ class _AppImageMetadataDialog(QDialog):
         self._digest_label.setText(detail)
 
     def _on_open_folder(self) -> None:
-        folder = str(Path(self._entry.file_path).parent)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        open_local_folder(self, Path(self._entry.file_path).parent)
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         self._worker_scope.shutdown(wait=True, timeout_ms=2000)
@@ -432,7 +435,6 @@ class AppImageManagerDialog(QDialog):
 
         self.tab_widget = SegmentedTabWidget(fill_tabs=False)
         self.tab_widget.setObjectName("AppImageWorkspaceTabs")
-        self.tab_widget.currentChanged.connect(self._on_tab_changed)
 
         # ---- Tab 0: Installed AppImages ----
         installed_tab = QWidget()
@@ -589,6 +591,7 @@ class AppImageManagerDialog(QDialog):
         config_layout.addWidget(self.tools_summary_label)
 
         self.tab_widget.addTab(config_tab, tr("Scan Directories & Tools"))
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tab_widget, stretch=1)
 
         bottom_row = QHBoxLayout()
@@ -615,9 +618,7 @@ class AppImageManagerDialog(QDialog):
             tr(
                 "Built-in HTTPS .zsync & GitHub Releases Engine: Active (zero external tools required)"
             ),
-            tr("AppManager (kem-a): {path}").format(
-                path=self._tools.app_manager_path or tr("Not installed")
-            ),
+            f"AppManager (kem-a): {self._tools.app_manager_path or tr('Not installed')}",
             tr("AppMan (user-space mode): {path}").format(
                 path=self._tools.appman_path or tr("Not installed")
             ),

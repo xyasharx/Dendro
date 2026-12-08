@@ -531,7 +531,7 @@ class _HeaderFlowLayout(QLayout):
         if widget is not None and widget is self._stretch_widget:
             minimum = item.minimumSize()
             return QSize(
-                max(minimum.width(), min(192, hint.width())),
+                max(minimum.width(), min(168, hint.width())),
                 max(minimum.height(), hint.height()),
             )
         if widget is not None and widget is self._separator_widget:
