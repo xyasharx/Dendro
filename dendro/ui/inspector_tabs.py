@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QTextBrowser,
     QTextEdit,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -34,7 +33,7 @@ from dendro.core.backend import (
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.worker_lifecycle import WeakBoundSlot
 from dendro.ui.fonts import DETAIL_PT_DELTA, scaled_fixed_font, style_text
-from dendro.ui.icons import theme_icon
+from dendro.ui.icons import bundled_icon, theme_icon
 from dendro.ui.inspector_renderers import (
     changelog_error_html,
     changelog_html,
@@ -44,6 +43,7 @@ from dendro.ui.inspector_renderers import (
 )
 from dendro.ui.inspector_widgets import (
     _CAPABILITY_SECTIONS,
+    ChevronTreeWidget,
     _WrappingButtonRowLayout,
 )
 from dendro.ui.styles import get_delegate_palette
@@ -101,7 +101,7 @@ class _InspectorTabsHost(Protocol):
 
     capabilities_status_label: QLabel
     capabilities_search_input: QLineEdit
-    capabilities_tree: QTreeWidget
+    capabilities_tree: ChevronTreeWidget
     capabilities_empty_label: QLabel
 
     rev_status_label: QLabel
@@ -447,7 +447,7 @@ class _InspectorTabsMixin:
         )
         layout.addWidget(self.capabilities_search_input)
 
-        self.capabilities_tree = QTreeWidget()
+        self.capabilities_tree = ChevronTreeWidget()
         self.capabilities_tree.setObjectName("InspectorCapabilitiesTree")
         self.capabilities_tree.setAccessibleName(tr("RPM capabilities"))
         self.capabilities_tree.setHeaderHidden(True)
@@ -901,10 +901,14 @@ class _InspectorTabsMixin:
         self.rev_status_label.setStyleSheet("")
         self.rev_status_label.setToolTip("")
         if reverse_deps:
+            dep_icon = theme_icon("package-x-generic", "system-software-install")
+            if dep_icon.isNull():
+                dep_icon = bundled_icon("category-all")
             for dep in reverse_deps:
                 item = QListWidgetItem(f" {dep.resolved_package_name}")
                 item.setData(Qt.ItemDataRole.UserRole, dep.resolved_package_name)
-                item.setIcon(theme_icon("package-x-generic", "system-software-install"))
+                if not dep_icon.isNull():
+                    item.setIcon(dep_icon)
                 self.reverse_list.addItem(item)
         self._render_reverse_dependencies_status(reverse_deps)
         self._sync_empty_states()

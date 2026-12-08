@@ -176,6 +176,18 @@ def test_stylesheet_covers_danger_button_and_every_focusable_control(
     assert branch_selected is not None
     assert c["bg_selected"] in branch_selected.group("body")
 
+    # Capabilities and HistoryDiff trees override generic QTreeView::branch so their
+    # card/alternating gutters are never painted with bg_base (#181825) notches.
+    caps_branch = re.search(
+        r"QTreeWidget#InspectorCapabilitiesTree::branch,\s*QTreeWidget#HistoryDiffTree::branch \{(?P<body>[^}]*)\}",
+        qss,
+        re.DOTALL,
+    )
+    assert caps_branch is not None
+    assert "background-color: transparent;" in caps_branch.group("body")
+    assert "QTreeView::branch:closed:has-children:has-siblings" in qss
+    assert "QTreeView::branch:open:has-children:!has-siblings" in qss
+
     # No custom-ID QPushButton styled in stylesheet_builder may lack a :focus rule.
     styled_button_ids = set(re.findall(r"QPushButton#([A-Za-z0-9_]+)", qss))
     focused_button_ids = set(

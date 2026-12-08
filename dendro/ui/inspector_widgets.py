@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-from PyQt6.QtCore import QObject, QRect, QSize, Qt
+from PyQt6.QtCore import QEvent, QModelIndex, QObject, QPointF, QRect, QSize, Qt
 from PyQt6.QtGui import (
     QColor,
     QIcon,
@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QStyle,
     QStyleOptionTabWidgetFrame,
+    QTreeWidget,
     QVBoxLayout,
     QWidget,
     QWidgetItem,
@@ -36,6 +37,7 @@ from PyQt6.QtWidgets import (
 from dendro.core.backend import PackageState
 from dendro.core.i18n import tr
 from dendro.ui.segmented_tabs import SegmentedTabWidget
+from dendro.ui.styles import get_delegate_palette
 
 #: Message ids for the metadata card. Declared once so the extraction tool can
 #: see them; the card itself looks them up rather than repeating the literals
@@ -545,10 +547,81 @@ def build_stats_card(
     return stats_frame
 
 
+class ChevronTreeWidget(QTreeWidget):
+    """QTreeWidget that paints crisp HiDPI vector disclosure chevrons directly.
+
+    QSS ``QTreeView::branch`` rules suppress Qt's native ``PE_IndicatorBranch``
+    arrow unless an SVG marker URL is attached; painting the vector chevron in
+    ``drawBranches()`` guarantees crisp, theme-matched disclosures even when
+    disk marker caches or SVG plugins are unavailable.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._explicit_chevron_color = False
+        self._chevron_color = QColor(get_delegate_palette("auto")["accent"])
+
+    def set_chevron_color(self, color: QColor) -> None:
+        self._explicit_chevron_color = True
+        resolved = QColor(color)
+        if resolved != self._chevron_color:
+            self._chevron_color = resolved
+            if (vp := self.viewport()) is not None:
+                vp.update()
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        super().changeEvent(event)
+        if (
+            not self._explicit_chevron_color
+            and event is not None
+            and event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange)
+        ):
+            resolved = QColor(get_delegate_palette("auto")["accent"])
+            if resolved != self._chevron_color:
+                self._chevron_color = resolved
+                if (vp := self.viewport()) is not None:
+                    vp.update()
+
+    def drawBranches(
+        self, painter: QPainter | None, rect: QRect, index: QModelIndex
+    ) -> None:
+        if painter is None or not rect.isValid() or rect.width() <= 0:
+            return
+        model = self.model()
+        if model is None or not model.hasChildren(index):
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        pen = QPen(self._chevron_color)
+        pen.setWidthF(1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+
+        cx = rect.center().x()
+        cy = rect.center().y()
+
+        path = QPainterPath()
+        if self.isExpanded(index):
+            path.moveTo(QPointF(cx - 4.0, cy - 1.8))
+            path.lineTo(QPointF(cx, cy + 2.2))
+            path.lineTo(QPointF(cx + 4.0, cy - 1.8))
+        else:
+            path.moveTo(QPointF(cx - 2.2, cy - 4.0))
+            path.lineTo(QPointF(cx + 1.8, cy))
+            path.lineTo(QPointF(cx - 2.2, cy + 4.0))
+
+        painter.drawPath(path)
+        painter.restore()
+
+
 __all__ = (
     "_CAPABILITY_SECTIONS",
     "_INSTALLED_INSPECTION_STATES",
     "_STATS_CARD_MESSAGES",
+    "ChevronTreeWidget",
     "_CollapsibleSectionButton",
     "_InspectorTabWidget",
     "_PanelScrollArea",
