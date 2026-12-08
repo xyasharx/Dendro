@@ -267,12 +267,12 @@ class _AppImageMetadataDialog(QDialog):
     def _start_digest(self) -> None:
         worker = AppImageDigestWorker(self._entry.file_path)
         connect_scoped_signal(
-            self, worker.signals.computed, self._on_digest_computed, worker
+            self, worker.signals.computed, self._on_digest_computed, worker=worker
         )
         connect_scoped_signal(
-            self, worker.signals.failed, self._on_digest_failed, worker
+            self, worker.signals.failed, self._on_digest_failed, worker=worker
         )
-        start_scoped_worker(self, worker)
+        start_scoped_worker(self, self._thread_pool, worker)
 
     @pyqtSlot(str, str)
     def _on_digest_computed(self, file_path: str, digest: str) -> None:
@@ -842,12 +842,20 @@ class AppImageManagerDialog(QDialog):
         self._cancel = worker.cancel
         self._cancel_requested = False
         connect_scoped_signal(
-            self, worker.signals.loaded, self._on_inventory_loaded, serial
+            self,
+            worker.signals.loaded,
+            self._on_inventory_loaded,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self, worker.signals.failed, self._on_inventory_failed, serial
+            self,
+            worker.signals.failed,
+            self._on_inventory_failed,
+            serial,
+            worker=worker,
         )
-        start_scoped_worker(self, worker)
+        start_scoped_worker(self, self._thread_pool, worker)
 
     @pyqtSlot(int, object)
     def _on_inventory_loaded(self, serial: int, inventory: object) -> None:
@@ -927,18 +935,30 @@ class AppImageManagerDialog(QDialog):
         worker = AppImageUpdateCheckWorker(self._entries, self._tools)
         self._cancel = worker.cancel
         connect_scoped_signal(
-            self, worker.signals.progress, self._on_check_progress, serial
+            self,
+            worker.signals.progress,
+            self._on_check_progress,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self, worker.signals.checked, self._on_single_checked, serial
+            self, worker.signals.checked, self._on_single_checked, serial, worker=worker
         )
         connect_scoped_signal(
-            self, worker.signals.finished, self._on_checks_finished, serial
+            self,
+            worker.signals.finished,
+            self._on_checks_finished,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self, worker.signals.failed, self._on_operation_failed, serial
+            self,
+            worker.signals.failed,
+            self._on_operation_failed,
+            serial,
+            worker=worker,
         )
-        start_scoped_worker(self, worker)
+        start_scoped_worker(self, self._thread_pool, worker)
         self._update_controls()
 
     @pyqtSlot(int, int, int, str)
@@ -1026,15 +1046,27 @@ class AppImageManagerDialog(QDialog):
         )
         self._cancel = worker.cancel
         connect_scoped_signal(
-            self, worker.signals.progress, self._on_apply_progress, serial
+            self,
+            worker.signals.progress,
+            self._on_apply_progress,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self, worker.signals.succeeded, self._on_apply_succeeded, serial
+            self,
+            worker.signals.succeeded,
+            self._on_apply_succeeded,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self, worker.signals.failed, self._on_operation_failed, serial
+            self,
+            worker.signals.failed,
+            self._on_operation_failed,
+            serial,
+            worker=worker,
         )
-        start_scoped_worker(self, worker)
+        start_scoped_worker(self, self._thread_pool, worker)
         self._update_controls()
 
     @pyqtSlot(int, int, int, str)

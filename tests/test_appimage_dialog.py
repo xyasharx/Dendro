@@ -16,7 +16,11 @@ from dendro.core.appimage_inventory import (
     ExternalAppImageTools,
 )
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
-from dendro.ui.appimage_dialog import AppImageManagerDialog
+from dendro.ui.appimage_dialog import (
+    AppImageManagerDialog,
+    _AppImageMetadataDialog,
+    start_appimage_refresh,
+)
 from dendro.ui.header import HeaderBar
 from dendro.ui.host_dialogs import HostModeBanner
 
@@ -99,4 +103,61 @@ def test_appimage_manager_dialog_populates_table_and_controls(
     assert dialog.toggle_exec_btn.isEnabled() is True
     assert dialog.desktop_btn.isEnabled() is True
     assert dialog.inspect_btn.isEnabled() is True
+    dialog.close()
+
+
+def test_appimage_refresh_and_metadata_digest_run_scoped_workers(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    """Opening AppImage Manager and Inspect Details executes QThreadPool workers cleanly."""
+    import hashlib
+    import struct
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    app_path = apps_dir / "SampleTool-1.2.3-x86_64.AppImage"
+    header = bytearray(64)
+    header[0:4] = b"\x7fELF"
+    header[4] = 2
+    header[5] = 1
+    header[6] = 1
+    header[8:11] = b"AI\x02"
+    struct.pack_into("<H", header, 18, 0x3E)
+    payload = bytes(header) + b"hsqs" + b"\x00" * 128
+    app_path.write_bytes(payload)
+    expected_sha256 = hashlib.sha256(payload).hexdigest()
+
+    monkeypatch.setattr(
+        "dendro.core.appimage_inventory.default_scan_directories",
+        lambda: (str(apps_dir),),
+    )
+
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    start_appimage_refresh(dialog, dialog._thread_pool)
+    qtbot.waitUntil(
+        lambda: dialog._pending is None and dialog.table.rowCount() == 1,
+        timeout=5000,
+    )
+    assert dialog.table.item(0, 0).text() == "SampleTool"
+
+    meta_dialog = _AppImageMetadataDialog(
+        dialog._entries[0], dialog._thread_pool, dialog
+    )
+    qtbot.addWidget(meta_dialog)
+    qtbot.waitUntil(
+        lambda: meta_dialog._digest_label.text() == expected_sha256,
+        timeout=5000,
+    )
+
+    # Trigger update-check worker path as well (with no embedded .upd_info)
+    dialog.check_updates_btn.click()
+    qtbot.waitUntil(lambda: dialog._pending is None, timeout=5000)
+
+    meta_dialog.close()
     dialog.close()
