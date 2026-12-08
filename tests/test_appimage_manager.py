@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import struct
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -384,11 +385,12 @@ def test_parse_zsync_header_security_and_check_apply_atomic_update(
             self.close()
 
     def _fake_open_https(url: str, **_kwargs: object) -> _FakeResp:
-        if "api.github.com" in url:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.hostname == "api.github.com":
             return _FakeResp(release_json)
-        if url.endswith(".zsync"):
+        if parsed.path.endswith(".zsync"):
             return _FakeResp(zsync_text)
-        if url.endswith(".AppImage"):
+        if parsed.path.endswith(".AppImage"):
             return _FakeResp(new_blob)
         raise AssertionError(f"Unexpected URL: {url}")
 

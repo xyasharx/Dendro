@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from dendro.core.appimage_elf import compute_file_digest
 from dendro.core.appimage_inventory import (
@@ -39,12 +39,18 @@ class AppImageInventoryWorker(ShutdownSafeRunnable):
         self.signals = AppImageInventorySignals()
         self._scan_dirs = scan_dirs
         self._cancel_event = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._cancel_event.set()
-        super().cancel()
 
-    def _run_work(self) -> None:
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
         try:
             inventory = scan_appimage_inventory(
                 self._scan_dirs,
@@ -82,12 +88,16 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
         self._entries = entries
         self._tools = tools
         self._cancel_event = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._cancel_event.set()
-        super().cancel()
 
-    def _run_work(self) -> None:
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @pyqtSlot()
+    def run(self) -> None:
         total = len(self._entries)
         results: list[AppImageUpdateCheckResult] = []
         try:
@@ -139,12 +149,16 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
         self._tools = tools
         self._use_external_manager = use_external_manager
         self._cancel_event = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._cancel_event.set()
-        super().cancel()
 
-    def _run_work(self) -> None:
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @pyqtSlot()
+    def run(self) -> None:
         total_items = len(self._targets)
         summaries: list[str] = []
         try:
@@ -231,12 +245,18 @@ class AppImageDigestWorker(ShutdownSafeRunnable):
         self.signals = AppImageDigestSignals()
         self._file_path = file_path
         self._cancel_event = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._cancel_event.set()
-        super().cancel()
 
-    def _run_work(self) -> None:
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
         try:
             digest = compute_file_digest(
                 Path(self._file_path),
