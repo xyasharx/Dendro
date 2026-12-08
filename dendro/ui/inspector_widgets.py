@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import (
 from dendro.core.backend import PackageState
 from dendro.core.i18n import tr
 from dendro.ui.segmented_tabs import SegmentedTabWidget
-from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
+from dendro.ui.styles import get_delegate_palette
 
 #: Message ids for the metadata card. Declared once so the extraction tool can
 #: see them; the card itself looks them up rather than repeating the literals
@@ -558,11 +558,11 @@ class ChevronTreeWidget(QTreeWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._chevron_color = QColor(
-            get_delegate_palette(get_resolved_theme_key())["accent"]
-        )
+        self._explicit_chevron_color = False
+        self._chevron_color = QColor(get_delegate_palette("auto")["accent"])
 
     def set_chevron_color(self, color: QColor) -> None:
+        self._explicit_chevron_color = True
         resolved = QColor(color)
         if resolved != self._chevron_color:
             self._chevron_color = resolved
@@ -571,13 +571,16 @@ class ChevronTreeWidget(QTreeWidget):
 
     def changeEvent(self, event: QEvent | None) -> None:
         super().changeEvent(event)
-        if event is not None and event.type() in (
-            QEvent.Type.PaletteChange,
-            QEvent.Type.StyleChange,
+        if (
+            not self._explicit_chevron_color
+            and event is not None
+            and event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange)
         ):
-            self.set_chevron_color(
-                get_delegate_palette(get_resolved_theme_key())["accent"]
-            )
+            resolved = QColor(get_delegate_palette("auto")["accent"])
+            if resolved != self._chevron_color:
+                self._chevron_color = resolved
+                if (vp := self.viewport()) is not None:
+                    vp.update()
 
     def drawBranches(
         self, painter: QPainter | None, rect: QRect, index: QModelIndex
