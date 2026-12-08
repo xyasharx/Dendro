@@ -870,6 +870,7 @@ class HeaderBar(QWidget):
     advisories_clicked = pyqtSignal()
     groups_clicked = pyqtSignal()
     flatpak_clicked = pyqtSignal()
+    appimage_clicked = pyqtSignal()
     open_rpm_clicked = pyqtSignal()
     reload_clicked = pyqtSignal()
     repos_clicked = pyqtSignal()
@@ -1012,7 +1013,7 @@ class HeaderBar(QWidget):
         )
 
     def _init_ui(self):
-        main_layout = _HeaderFlowLayout(self, h_spacing=4, v_spacing=6)
+        main_layout = _HeaderFlowLayout(self, h_spacing=3, v_spacing=6)
         main_layout.setContentsMargins(12, 8, 12, 8)
 
         self._search_group = QWidget(self)
@@ -1297,6 +1298,19 @@ class HeaderBar(QWidget):
         self.flatpak_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.flatpak_btn.clicked.connect(self.flatpak_clicked.emit)
 
+        self.appimage_btn = QPushButton(tr("AppImage"))
+        self.appimage_btn.setIcon(
+            app_icon("header-appimage", "application-x-executable")
+        )
+        self.appimage_btn.setObjectName("HeaderToolBtn")
+        self.appimage_btn.setToolTip(
+            tr(
+                "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
+            )
+        )
+        self.appimage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.appimage_btn.clicked.connect(self.appimage_clicked.emit)
+
         self.system_upgrade_btn = QPushButton(tr("OS Upgrade…"))
         os_upgrade_icon = app_icon(
             "header-upgrade", "system-software-update", "software-update-available"
@@ -1399,6 +1413,7 @@ class HeaderBar(QWidget):
         main_layout.addWidget(self.repos_btn)
         main_layout.addWidget(self.kernels_btn)
         main_layout.addWidget(self.flatpak_btn)
+        main_layout.addWidget(self.appimage_btn)
         main_layout.addWidget(self.system_upgrade_btn)
         main_layout.addWidget(self.inspector_btn)
         main_layout.addWidget(self.open_rpm_btn)
@@ -1423,6 +1438,7 @@ class HeaderBar(QWidget):
             self.repos_btn,
             self.kernels_btn,
             self.flatpak_btn,
+            self.appimage_btn,
             self.system_upgrade_btn,
             self.inspector_btn,
             self.open_rpm_btn,
@@ -1704,6 +1720,7 @@ class HeaderBar(QWidget):
             (self.repos_btn, "Repos"),
             (self.kernels_btn, "Kernels"),
             (self.flatpak_btn, "Flatpak"),
+            (self.appimage_btn, "AppImage"),
             (self.system_upgrade_btn, "OS Upgrade…"),
             (self.inspector_btn, "Details"),
             (self.discard_btn, "Discard"),
@@ -1753,6 +1770,16 @@ class HeaderBar(QWidget):
                 "View Flatpak apps and runtimes (separate from RPM packages; update or uninstall user and system apps)"
             )
         )
+        if not self._host_environment.supports_appimage_management:
+            self.appimage_btn.setToolTip(
+                tr("User-space AppImage management is unavailable inside Flatpak.")
+            )
+        else:
+            self.appimage_btn.setToolTip(
+                tr(
+                    "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
+                )
+            )
         self.system_upgrade_btn.setToolTip(
             tr("Upgrade to a newer Fedora system release via DNF5 (Ctrl+Shift+U)")
         )
@@ -1848,9 +1875,19 @@ class HeaderBar(QWidget):
             self.open_rpm_btn.setToolTip(
                 tr("Opening local .rpm files is unavailable inside Flatpak.")
             )
+            self.appimage_btn.setEnabled(False)
+            self.appimage_btn.setToolTip(
+                tr("User-space AppImage management is unavailable inside Flatpak.")
+            )
         else:
             self.open_rpm_btn.setEnabled(True)
             self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
+            self.appimage_btn.setEnabled(True)
+            self.appimage_btn.setToolTip(
+                tr(
+                    "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
+                )
+            )
         if not environment.supports_dnf5_daemon_queries:
             _title, repo_reason = environment.dnf5_daemon_unavailable(
                 tr("manage DNF5 repositories")

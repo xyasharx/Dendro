@@ -312,6 +312,7 @@ class HostModeBanner(QFrame):
     """Compact inline notice shown on Atomic, read-only ``/usr``, and container hosts."""
 
     flatpak_requested = pyqtSignal()
+    appimage_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -372,6 +373,23 @@ class HostModeBanner(QFrame):
             self.flatpak_action_btn, alignment=Qt.AlignmentFlag.AlignVCenter
         )
 
+        self.appimage_action_btn = QPushButton(tr("Manage AppImages"))
+        self.appimage_action_btn.setObjectName("HeaderToolBtn")
+        self.appimage_action_btn.setIcon(
+            theme_icon("application-x-executable", "system-software-install")
+        )
+        self.appimage_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.appimage_action_btn.setToolTip(
+            tr(
+                "Inspect, integrate, and update user-space AppImages independently from RPMs"
+            )
+        )
+        self.appimage_action_btn.clicked.connect(self.appimage_requested.emit)
+        self.appimage_action_btn.setVisible(False)
+        layout.addWidget(
+            self.appimage_action_btn, alignment=Qt.AlignmentFlag.AlignVCenter
+        )
+
         apply_labelled_fonts(self)
         self.setVisible(False)
 
@@ -382,6 +400,7 @@ class HostModeBanner(QFrame):
             self.deployment_label.clear()
             self.deployment_label.setVisible(False)
             self.flatpak_action_btn.setVisible(False)
+            self.appimage_action_btn.setVisible(False)
             self.setVisible(False)
             return
         title, detail = banner
@@ -392,6 +411,9 @@ class HostModeBanner(QFrame):
         self.flatpak_action_btn.setVisible(
             environment.is_immutable_host and environment.supports_flatpak_management
         )
+        self.appimage_action_btn.setVisible(
+            environment.is_immutable_host and environment.supports_appimage_management
+        )
         self.setVisible(True)
 
     def retranslate(self) -> None:
@@ -399,6 +421,12 @@ class HostModeBanner(QFrame):
         self.flatpak_action_btn.setToolTip(
             tr(
                 "Open installed Flatpak applications and runtimes for updates or removal"
+            )
+        )
+        self.appimage_action_btn.setText(tr("Manage AppImages"))
+        self.appimage_action_btn.setToolTip(
+            tr(
+                "Inspect, integrate, and update user-space AppImages independently from RPMs"
             )
         )
         if self._environment is not None:

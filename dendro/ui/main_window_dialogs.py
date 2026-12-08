@@ -69,6 +69,7 @@ from dendro.core.versionlock_runner import (
 )
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
+from dendro.ui.appimage_dialog import AppImageManagerDialog, start_appimage_refresh
 from dendro.ui.config_drift_dialog import ConfigDriftDialog
 from dendro.ui.downgrade_dialog import (
     DowngradePackageDialog,
@@ -1605,6 +1606,24 @@ class MainWindowDialogsMixin:
     def _open_flatpak_dialog(self) -> None:
         dialog_cls = _mw_hook("FlatpakInventoryDialog", FlatpakInventoryDialog)
         refresh_fn = _mw_hook("start_flatpak_refresh", start_flatpak_refresh)
+        dialog = dialog_cls(self)
+        try:
+            refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _open_appimage_dialog(self) -> None:
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        if not environment.supports_appimage_management:
+            self.status_bar.showMessage(
+                environment.feature_unavailable(tr("AppImage management")),
+                6000,
+            )
+            return
+        dialog_cls = _mw_hook("AppImageManagerDialog", AppImageManagerDialog)
+        refresh_fn = _mw_hook("start_appimage_refresh", start_appimage_refresh)
         dialog = dialog_cls(self)
         try:
             refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))

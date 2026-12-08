@@ -262,6 +262,7 @@ class MainWindow(
         self._tray_action_upgrade: QAction | None = None
         self._tray_action_system_upgrade: QAction | None = None
         self._tray_action_flatpak: QAction | None = None
+        self._tray_action_appimage: QAction | None = None
         self._tray_action_manifest: QAction | None = None
         self._tray_action_quit: QAction | None = None
         self._active_repo_dialog: RepoManagerDialog | None = None
@@ -334,6 +335,7 @@ class MainWindow(
         self.host_mode_banner = HostModeBanner()
         self.host_mode_banner.configure(self.host_environment)
         self.host_mode_banner.flatpak_requested.connect(self._open_flatpak_dialog)
+        self.host_mode_banner.appimage_requested.connect(self._open_appimage_dialog)
         root_layout.addWidget(self.host_mode_banner)
 
         self.offline_banner = OfflineUpdateBanner()
@@ -739,6 +741,7 @@ class MainWindow(
         self.header.advisories_clicked.connect(self._open_advisories_dialog)
         self.header.groups_clicked.connect(self._open_groups_dialog)
         self.header.flatpak_clicked.connect(self._open_flatpak_dialog)
+        self.header.appimage_clicked.connect(self._open_appimage_dialog)
         self.header.open_rpm_clicked.connect(self._open_local_rpm_dialog)
         self.header.repos_clicked.connect(self._open_repo_dialog)
         self.header.kernels_clicked.connect(self._open_kernel_cleanup_dialog)
@@ -926,6 +929,13 @@ class MainWindow(
             self._tray_action_flatpak = tray_menu.addAction(tr("Manage Flatpaks"))
             if self._tray_action_flatpak is not None:
                 self._tray_action_flatpak.triggered.connect(self._open_flatpak_dialog)
+        if (
+            self.host_environment.is_immutable_host
+            and self.host_environment.supports_appimage_management
+        ):
+            self._tray_action_appimage = tray_menu.addAction(tr("Manage AppImages"))
+            if self._tray_action_appimage is not None:
+                self._tray_action_appimage.triggered.connect(self._open_appimage_dialog)
 
         self._tray_action_manifest = tray_menu.addAction(tr("Export System Manifest…"))
         if self._tray_action_manifest is not None:
@@ -1116,6 +1126,8 @@ class MainWindow(
             self._tray_action_system_upgrade.setText(tr("System Release Upgrade…"))
         if self._tray_action_flatpak is not None:
             self._tray_action_flatpak.setText(tr("Manage Flatpaks"))
+        if self._tray_action_appimage is not None:
+            self._tray_action_appimage.setText(tr("Manage AppImages"))
         if self._tray_action_manifest is not None:
             self._tray_action_manifest.setText(tr("Export System Manifest…"))
         if self._tray_action_quit is not None:

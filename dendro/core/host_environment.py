@@ -389,6 +389,11 @@ class HostEnvironment:
         return not self.is_flatpak
 
     @property
+    def supports_appimage_management(self) -> bool:
+        """User-space AppImage discovery, inspection, integration, and updates."""
+        return not self.is_flatpak
+
+    @property
     def supports_host_reboot_control(self) -> bool:
         """System reboot prompt and trigger via ``org.freedesktop.login1``.
 

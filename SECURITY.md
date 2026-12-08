@@ -113,6 +113,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Any bypass allowing scheduled `network_updates.py` checks to mutate host packages silently or bypass `QNetworkInformation` metered-connection deferral when enabled.
    - Injection of Kickstart directives, TOML keys, control characters, or accidental leakage of secrets/credentials/machine IDs in `dendro/core/system_manifest.py` exports.
    - Any code path in `dendro/core/rpmostree_status.py` performing privileged mutations, invoking root-privileged `bootc status`, connecting to `rpm-ostree` transaction sockets, or trusting caller environment variables for host capability gating.
+   - Any bypass in `dendro/core/appimage_elf.py`, `dendro/core/appimage_inventory.py`, `dendro/core/appimage_updater.py`, or `dendro/core/appimage_workers.py` executing untrusted AppImage binaries during inspection/desktop integration, allowing non-HTTPS downloads or redirects, skipping `.zsync` SHA-1 / SHA-256 / ELF verification prior to `os.replace`, scanning system directories (`/usr`, `/etc`, `/opt`), or invoking root-privileged `am` instead of user-space `appman`/`app-manager`.
 
 ### Out of Scope / Non-Vulnerabilities
 
