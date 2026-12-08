@@ -13,8 +13,8 @@ readonly PYTHON_ARCHIVE='python-standalone.tar.gz'
 readonly APPIMAGETOOL='appimagetool-x86_64.AppImage'
 readonly APPIMAGE_RUNTIME='runtime-x86_64'
 
-readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.15.2%2B20261124-x86_64-unknown-linux-gnu-install_only.tar.gz'
-readonly PYTHON_SHA256='9fbcb18c390909c3f30542d097a14443bee7a5c678d4b06b5b63cc7a9af624d3'
+readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.15.2%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz'
+readonly PYTHON_SHA256='cf892429024476896c5493734be893cef607b0e71b76dde28a84dbad83b1d574'
 # Pin an immutable appimagetool release rather than its moving `continuous`
 # asset so a release build remains reproducible and the recorded hash remains
 # meaningful.

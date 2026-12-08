@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -163,7 +163,7 @@ def evaluate_current_release_support(
     Per ``os-release(5)``, ``SUPPORT_END`` specifies the first day on which
     support is *not* provided, so ``today >= support_end`` indicates EOL.
     """
-    active_today = today if today is not None else date.today()
+    active_today = today if today is not None else datetime.now(UTC).astimezone().date()
     parsed_date = current.support_end_date
 
     if current.is_rawhide and parsed_date is None and not current.is_archived_upstream:

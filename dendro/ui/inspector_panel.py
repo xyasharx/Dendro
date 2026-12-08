@@ -671,7 +671,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             if vbar is not None
             else 0
         )
-        return max(0, max(vbar_w, pm_extent))
+        return max(0, vbar_w, pm_extent)
 
     def _chrome_width_overhead(self) -> int:
         margins = self.contentsMargins()

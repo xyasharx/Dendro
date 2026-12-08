@@ -131,10 +131,14 @@ def _effective_runtime(
     else:
         hooked_cls = _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
         if hooked_cls is _DEFAULT_DNF5_DAEMON_CLIENT:
-            factory = lambda: hooked_cls(  # noqa: E731
-                flatpak_detector=lambda: in_flatpak,
-                environment_detector=lambda: effective_env,
-            )
+
+            def _create_client() -> Dnf5DaemonClient:
+                return hooked_cls(
+                    flatpak_detector=lambda: in_flatpak,
+                    environment_detector=lambda: effective_env,
+                )
+
+            factory = _create_client
         else:
             factory = hooked_cls
     return in_flatpak, effective_env, dnf_bin_fn, cli_hooked, factory

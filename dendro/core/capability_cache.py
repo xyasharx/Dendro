@@ -141,7 +141,9 @@ class SQLiteCapabilityCache:
                     exc_info=True,
                 )
 
-    def _disable_disk_cache(self, operation: str) -> None:
+    def _disable_disk_cache(
+        self, operation: str, exc: BaseException | None = None
+    ) -> None:
         """Switch permanently to L1 after a disk-cache failure in this process."""
         with self._lock:
             was_enabled = self._disk_cache_enabled
@@ -151,7 +153,7 @@ class SQLiteCapabilityCache:
             LOGGER.warning(
                 "Capability cache %s failed; disabling persistent caching for this process.",
                 operation,
-                exc_info=True,
+                exc_info=exc,
             )
 
     def get(self, cap_name: str) -> tuple[bool, str] | None:
@@ -186,8 +188,8 @@ class SQLiteCapabilityCache:
                 with self._lock:
                     self._memory_cache[cap_name] = result
                 return result
-        except (OSError, sqlite3.Error):
-            self._disable_disk_cache("read")
+        except (OSError, sqlite3.Error) as exc:
+            self._disable_disk_cache("read", exc)
         return None
 
     def set_batch(self, items: list[tuple[str, bool, str]]) -> None:
@@ -210,8 +212,8 @@ class SQLiteCapabilityCache:
                 ],
             )
             conn.commit()
-        except (OSError, sqlite3.Error):
-            self._disable_disk_cache("write")
+        except (OSError, sqlite3.Error) as exc:
+            self._disable_disk_cache("write", exc)
 
     def invalidate(self) -> None:
         """Discard provider facts and release SQLite handles after a transaction."""
@@ -226,8 +228,8 @@ class SQLiteCapabilityCache:
             conn = self._get_connection()
             conn.execute("DELETE FROM capabilities")
             conn.commit()
-        except (OSError, sqlite3.Error):
-            self._disable_disk_cache("invalidation")
+        except (OSError, sqlite3.Error) as exc:
+            self._disable_disk_cache("invalidation", exc)
             return
         self.close()
 

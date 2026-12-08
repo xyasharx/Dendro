@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
@@ -134,7 +134,11 @@ def _format_unix_timestamp(timestamp: int) -> str:
     if timestamp <= 0:
         return "—"
     try:
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        return (
+            datetime.fromtimestamp(timestamp, tz=UTC)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M:%S")
+        )
     except (OSError, OverflowError, ValueError):
         return "—"
 

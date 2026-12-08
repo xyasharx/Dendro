@@ -429,7 +429,7 @@ def qt_locale(locale: str | None = None):
     return QLocale(normalized)
 
 
-def format_number(value: int | float, *, locale: str | None = None) -> str:
+def format_number(value: float, *, locale: str | None = None) -> str:
     """Format a number according to the active locale's grouping and digits."""
     loc = qt_locale(locale)
     if isinstance(value, bool):
