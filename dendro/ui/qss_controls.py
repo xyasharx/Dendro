@@ -66,6 +66,8 @@ class QssThemeTokens(TypedDict):
     radio_image: str
     radio_muted_image: str
     chevron_image: str
+    branch_closed_image: str
+    branch_open_image: str
 
 
 def build_global_header_qss(c: dict[str, str], t: QssThemeTokens) -> str:

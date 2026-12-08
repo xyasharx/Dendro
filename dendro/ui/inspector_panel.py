@@ -1031,6 +1031,9 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     def set_theme(self, theme_choice: str) -> None:
         """Updates internal theme palette and re-renders active package views."""
         self._current_theme = theme_choice
+        pal = get_delegate_palette(theme_choice)
+        if hasattr(self, "capabilities_tree"):
+            self.capabilities_tree.set_chevron_color(pal["accent"])
         if hasattr(self, "files_model"):
             self.files_model.set_theme(theme_choice)
         if self._current_package is not None:

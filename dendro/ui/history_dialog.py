@@ -32,7 +32,6 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
-    QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -66,6 +65,7 @@ from dendro.ui.fonts import (
     style_text,
 )
 from dendro.ui.icons import theme_icon
+from dendro.ui.inspector_widgets import ChevronTreeWidget
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
@@ -152,7 +152,7 @@ class DnfHistoryDialog(QDialog):
     recent_changes_requested = pyqtSignal(object, bool)
     package_navigate_requested = pyqtSignal(str)
     reverse_preview_requested = pyqtSignal(object)
-    diff_tree: QTreeWidget
+    diff_tree: ChevronTreeWidget
 
     def __init__(
         self,
@@ -439,7 +439,7 @@ class DnfHistoryDialog(QDialog):
         self.diff_status_label.setWordWrap(True)
         detail_layout.addWidget(self.diff_status_label)
 
-        self.diff_tree = QTreeWidget()
+        self.diff_tree = ChevronTreeWidget()
         self.diff_tree.setObjectName("HistoryDiffTree")
         self.diff_tree.setAccessibleName(tr("Transaction package changes"))
         self.diff_tree.setColumnCount(len(DIFF_COLUMN_HEADERS))

@@ -241,6 +241,16 @@ QTreeView::branch:selected:!active {{
     background-color: {c["bg_hover"]};
 }}
 
+QTreeView::branch:has-children:!has-siblings:closed,
+QTreeView::branch:closed:has-children:has-siblings {{
+    border-image: none;
+{t["branch_closed_image"]}}}
+
+QTreeView::branch:open:has-children:!has-siblings,
+QTreeView::branch:open:has-children:has-siblings {{
+    border-image: none;
+{t["branch_open_image"]}}}
+
 QHeaderView::section {{
     background-color: {c["bg_surface"]};
     color: {c["text_secondary"]};
@@ -1366,6 +1376,28 @@ QTreeWidget#InspectorCapabilitiesTree::item {{
 QTreeWidget#InspectorCapabilitiesTree::item:selected {{
     background-color: {c["bg_selected"]};
     color: {c["text_primary"]};
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::branch,
+QTreeWidget#HistoryDiffTree::branch {{
+    background-color: transparent;
+    border-image: none;
+    image: none;
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::branch:hover,
+QTreeWidget#HistoryDiffTree::branch:hover {{
+    background-color: {c["bg_hover"]};
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::branch:selected,
+QTreeWidget#HistoryDiffTree::branch:selected {{
+    background-color: {c["bg_selected"]};
+}}
+
+QTreeWidget#InspectorCapabilitiesTree::branch:selected:!active,
+QTreeWidget#HistoryDiffTree::branch:selected:!active {{
+    background-color: {c["bg_hover"]};
 }}
 
 QLabel#LocalRpmSignatureNotice {{

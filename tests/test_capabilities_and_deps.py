@@ -394,6 +394,24 @@ def test_inspector_capabilities_tab_filters_emits_queries_and_retranslates(
     panel.tabs.setCurrentWidget(panel.tab_capabilities)
     assert panel.capabilities_tree.topLevelItemCount() >= 3
 
+    # Verify ChevronTreeWidget actually paints vector disclosure pixels into the branch gutter
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QImage, QPainter
+
+    first_group = panel.capabilities_tree.topLevelItem(0)
+    assert first_group is not None
+    first_idx = panel.capabilities_tree.indexFromItem(first_group)
+    branch_img = QImage(20, 24, QImage.Format.Format_ARGB32)
+    branch_img.fill(0)
+    painter = QPainter(branch_img)
+    try:
+        panel.capabilities_tree.drawBranches(painter, QRect(0, 0, 20, 24), first_idx)
+    finally:
+        painter.end()
+    assert any(
+        branch_img.pixelColor(x, y).alpha() > 0 for x in range(20) for y in range(24)
+    )
+
     emitted: list[str] = []
     panel.filter_query_requested.connect(emitted.append)
 

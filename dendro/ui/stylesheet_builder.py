@@ -40,15 +40,21 @@ _CHEVRON_MARKER_SVG = (
     'fill="none" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" '
     'stroke-linejoin="round"/></svg>'
 )
+_BRANCH_CLOSED_MARKER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" '
+    'viewBox="0 0 12 12"><path d="M4.2 2.5 L7.8 6 L4.2 9.5" '
+    'fill="none" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" '
+    'stroke-linejoin="round"/></svg>'
+)
+_BRANCH_OPEN_MARKER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" '
+    'viewBox="0 0 12 12"><path d="M2.5 4.2 L6 7.8 L9.5 4.2" '
+    'fill="none" stroke="{stroke}" stroke-width="1.8" stroke-linecap="round" '
+    'stroke-linejoin="round"/></svg>'
+)
 
 
-def _control_assets(
-    on_accent_colour: str,
-    muted_colour: str,
-    on_input_colour: str,
-    accent_colour: str,
-) -> tuple[str, str, str, str, str]:
-    """Return marker paths ``(check, muted_check, radio, muted_radio, chevron)``."""
+def _control_assets_dir() -> Path | None:
     xdg_cache = (os.environ.get("XDG_CACHE_HOME") or "").strip()
     cache_root = (
         Path(xdg_cache)
@@ -59,6 +65,33 @@ def _control_assets(
     try:
         base.mkdir(parents=True, exist_ok=True)
     except OSError:
+        return None
+    return base
+
+
+def _write_svg_asset(base: Path, name: str, template: str, stroke_colour: str) -> str:
+    target = base / f"{name}-{stroke_colour.lstrip('#')}.svg"
+    if not target.exists():
+        temporary = target.with_suffix(".tmp")
+        try:
+            temporary.write_text(
+                template.format(stroke=stroke_colour), encoding="utf-8"
+            )
+            temporary.replace(target)
+        except OSError:
+            return ""
+    return target.as_posix()
+
+
+def _control_assets(
+    on_accent_colour: str,
+    muted_colour: str,
+    on_input_colour: str,
+    accent_colour: str,
+) -> tuple[str, str, str, str, str]:
+    """Return marker paths ``(check, muted_check, radio, muted_radio, chevron)``."""
+    base = _control_assets_dir()
+    if base is None:
         return "", "", "", "", ""
     written: list[str] = []
     for name, template, stroke_colour in (
@@ -68,20 +101,28 @@ def _control_assets(
         ("radio-muted", _DOT_MARKER_SVG, muted_colour),
         ("chevron", _CHEVRON_MARKER_SVG, on_input_colour),
     ):
-        target = base / f"{name}-{stroke_colour.lstrip('#')}.svg"
-        if not target.exists():
-            temporary = target.with_suffix(".tmp")
-            try:
-                temporary.write_text(
-                    template.format(stroke=stroke_colour), encoding="utf-8"
-                )
-                temporary.replace(target)
-            except OSError:
-                continue
-        written.append(target.as_posix())
+        asset_path = _write_svg_asset(base, name, template, stroke_colour)
+        if asset_path:
+            written.append(asset_path)
     if len(written) != 5:
         return "", "", "", "", ""
     return (written[0], written[1], written[2], written[3], written[4])
+
+
+def _tree_branch_assets(accent_colour: str) -> tuple[str, str]:
+    """Return marker paths ``(branch_closed, branch_open)`` for tree disclosures."""
+    base = _control_assets_dir()
+    if base is None:
+        return "", ""
+    closed = _write_svg_asset(
+        base, "branch-closed", _BRANCH_CLOSED_MARKER_SVG, accent_colour
+    )
+    opened = _write_svg_asset(
+        base, "branch-open", _BRANCH_OPEN_MARKER_SVG, accent_colour
+    )
+    if not closed or not opened:
+        return "", ""
+    return closed, opened
 
 
 def _marker(path: str) -> str:
@@ -97,6 +138,7 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
             c["accent_text"], c["text_dim"], c["text_secondary"], c["accent"]
         )
     )
+    branch_closed_svg, branch_open_svg = _tree_branch_assets(c["accent"])
     return {
         "is_hc": is_hc,
         "is_dark": is_dark,
@@ -180,6 +222,8 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
         "radio_image": _marker(radio_svg),
         "radio_muted_image": _marker(radio_muted_svg),
         "chevron_image": _marker(chevron_svg),
+        "branch_closed_image": _marker(branch_closed_svg),
+        "branch_open_image": _marker(branch_open_svg),
     }
 
 
