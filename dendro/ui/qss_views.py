@@ -776,7 +776,8 @@ QTextBrowser#InspectorScriptletsBrowser:focus {{
 
 /* Theme-Adaptive Dialog, Drawer, Header & Inspector Semantic Labels */
 QPushButton#HeaderDangerBtn,
-QPushButton#FlatpakUninstallButton {{
+QPushButton#FlatpakUninstallButton,
+QPushButton#AppImageRemoveButton {{
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: {RADIUS_MD}px;
@@ -792,27 +793,31 @@ QWidget#HeaderContainer QPushButton#HeaderDangerBtn {{
 }}
 
 QPushButton#HeaderDangerBtn:hover,
-QPushButton#FlatpakUninstallButton:hover {{
+QPushButton#FlatpakUninstallButton:hover,
+QPushButton#AppImageRemoveButton:hover {{
     background-color: {c["badge_bg_missing"]};
     border: {t["pill_border_danger"]};
     color: {c["badge_fg_missing"]};
 }}
 
 QPushButton#HeaderDangerBtn:pressed,
-QPushButton#FlatpakUninstallButton:pressed {{
+QPushButton#FlatpakUninstallButton:pressed,
+QPushButton#AppImageRemoveButton:pressed {{
     background-color: {c["danger_bg"]};
     color: {c["danger_text"]};
 }}
 
 QPushButton#HeaderDangerBtn:disabled,
-QPushButton#FlatpakUninstallButton:disabled {{
+QPushButton#FlatpakUninstallButton:disabled,
+QPushButton#AppImageRemoveButton:disabled {{
     background-color: transparent;
     border: 1px solid transparent;
     color: {c["text_dim"]};
 }}
 
 QPushButton#HeaderDangerBtn:focus,
-QPushButton#FlatpakUninstallButton:focus {{
+QPushButton#FlatpakUninstallButton:focus,
+QPushButton#AppImageRemoveButton:focus {{
     border: 2px solid {c["accent"]};
     padding: {CONTROL_FOCUS_V_PADDING}px 11px;
 }}
@@ -852,12 +857,16 @@ QLabel#AIProvenanceLabel,
 QLabel#FlatpakScopeNotice,
 QLabel#FlatpakProgressSteps,
 QLabel#FlatpakSelectionHint,
+QLabel#AppImageScopeNotice,
+QLabel#AppImageProgressSteps,
+QLabel#AppImageSelectionHint,
 QLabel#HistoryCapabilityLabel,
 QLabel#HistoryStatusLabel {{
     color: {c["text_secondary"]};
 }}
 
-QLabel#FlatpakStatusLabel {{
+QLabel#FlatpakStatusLabel,
+QLabel#AppImageStatusLabel {{
     color: {c["text_primary"]};
     font-weight: 600;
 }}
@@ -1154,15 +1163,18 @@ QTableWidget QTableCornerButton::section {{
 
 /* Nine metadata columns must fit the Flatpak dialog's default width without
    cutting the last heading, so this table uses tighter cell padding. */
-QTableWidget#FlatpakInventoryTable::item {{
+QTableWidget#FlatpakInventoryTable::item,
+QTableWidget#AppImageInventoryTable::item {{
     padding: 6px 7px;
 }}
 
-QTableWidget#FlatpakInventoryTable QHeaderView::section {{
+QTableWidget#FlatpakInventoryTable QHeaderView::section,
+QTableWidget#AppImageInventoryTable QHeaderView::section {{
     padding: 8px 7px;
 }}
 
-QLabel#FlatpakSectionTitle {{
+QLabel#FlatpakSectionTitle,
+QLabel#AppImageSectionTitle {{
     color: {c["text_primary"]};
     font-weight: 600;
 }}
@@ -1177,7 +1189,8 @@ QTableWidget#FlatpakRemoteAppsTable QHeaderView::section {{
     padding: 7px 8px;
 }}
 
-QTabWidget#FlatpakWorkspaceTabs::pane {{
+QTabWidget#FlatpakWorkspaceTabs::pane,
+QTabWidget#AppImageWorkspaceTabs::pane {{
     border: none;
     margin-top: 4px;
 }}

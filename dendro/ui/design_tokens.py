@@ -72,9 +72,9 @@ CONTROL_FOCUS_PRIMARY_H_PADDING: Final[int] = 15
 # Compact Header Toolbar Controls: 1px border + 3px v-pad + 26px min = 34px
 TOOLBAR_MIN_CONTENT_HEIGHT: Final[int] = 26
 TOOLBAR_V_PADDING: Final[int] = 3
-TOOLBAR_H_PADDING: Final[int] = 10
+TOOLBAR_H_PADDING: Final[int] = 6
 TOOLBAR_FOCUS_V_PADDING: Final[int] = 2
-TOOLBAR_FOCUS_H_PADDING: Final[int] = 9
+TOOLBAR_FOCUS_H_PADDING: Final[int] = 5
 
 # -----------------------------------------------------------------------------
 # Iconography & Chrome Dimensions

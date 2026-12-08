@@ -148,6 +148,7 @@ QPushButton:disabled {{
 QPushButton#ApplyButton,
 QPushButton#FlatpakUpdateButton,
 QPushButton#FlatpakAddRemoteButton,
+QPushButton#AppImageUpdateButton,
 QPushButton#AdvisoryOpenButton {{
     background-color: {c["accent"]};
     color: {c["accent_text"]};
@@ -204,6 +205,7 @@ QPushButton#DangerButton:disabled {{
 QPushButton#ApplyButton:hover,
 QPushButton#FlatpakUpdateButton:hover,
 QPushButton#FlatpakAddRemoteButton:hover,
+QPushButton#AppImageUpdateButton:hover,
 QPushButton#AdvisoryOpenButton:hover {{
     background-color: {c["accent_hover"]};
     border-color: {c["accent_hover"]};
@@ -213,6 +215,7 @@ QPushButton#AdvisoryOpenButton:hover {{
 QPushButton#ApplyButton:pressed,
 QPushButton#FlatpakUpdateButton:pressed,
 QPushButton#FlatpakAddRemoteButton:pressed,
+QPushButton#AppImageUpdateButton:pressed,
 QPushButton#AdvisoryOpenButton:pressed {{
     background-color: {c["accent"]};
     border-color: {c["accent"]};
@@ -222,6 +225,7 @@ QPushButton#AdvisoryOpenButton:pressed {{
 QPushButton#ApplyButton:focus,
 QPushButton#FlatpakUpdateButton:focus,
 QPushButton#FlatpakAddRemoteButton:focus,
+QPushButton#AppImageUpdateButton:focus,
 QPushButton#AdvisoryOpenButton:focus {{
     border: 2px solid {c["focus_solid_border"]};
     padding: {CONTROL_FOCUS_V_PADDING}px {CONTROL_FOCUS_PRIMARY_H_PADDING}px;
@@ -231,6 +235,7 @@ QPushButton#AdvisoryOpenButton:focus {{
 QPushButton#ApplyButton:hover:focus,
 QPushButton#FlatpakUpdateButton:hover:focus,
 QPushButton#FlatpakAddRemoteButton:hover:focus,
+QPushButton#AppImageUpdateButton:hover:focus,
 QPushButton#AdvisoryOpenButton:hover:focus {{
     background-color: {c["accent_hover"]};
     border: 2px solid {c["focus_solid_border"]};
@@ -241,6 +246,7 @@ QPushButton#AdvisoryOpenButton:hover:focus {{
 QPushButton#ApplyButton:disabled,
 QPushButton#FlatpakUpdateButton:disabled,
 QPushButton#FlatpakAddRemoteButton:disabled,
+QPushButton#AppImageUpdateButton:disabled,
 QPushButton#AdvisoryOpenButton:disabled {{
     background-color: {c["bg_hover"]};
     border: {t["btn_disabled_border"]};
@@ -351,7 +357,14 @@ QPushButton#FlatpakCleanUnusedButton,
 QPushButton#FlatpakMasksButton,
 QPushButton#FlatpakHistoryButton,
 QPushButton#FlatpakRepairButton,
-QPushButton#FlatpakCancelButton {{
+QPushButton#FlatpakCancelButton,
+QPushButton#AppImageCheckButton,
+QPushButton#AppImageAddButton,
+QPushButton#AppImageUpdateAllButton,
+QPushButton#AppImageExecButton,
+QPushButton#AppImageDesktopButton,
+QPushButton#AppImageInspectButton,
+QPushButton#AppImageCancelButton {{
     background-color: {t["btn_bg"]};
     border: {t["btn_border"]};
     border-radius: {RADIUS_MD}px;
@@ -381,7 +394,14 @@ QPushButton#FlatpakCleanUnusedButton:hover,
 QPushButton#FlatpakMasksButton:hover,
 QPushButton#FlatpakHistoryButton:hover,
 QPushButton#FlatpakRepairButton:hover,
-QPushButton#FlatpakCancelButton:hover {{
+QPushButton#FlatpakCancelButton:hover,
+QPushButton#AppImageCheckButton:hover,
+QPushButton#AppImageAddButton:hover,
+QPushButton#AppImageUpdateAllButton:hover,
+QPushButton#AppImageExecButton:hover,
+QPushButton#AppImageDesktopButton:hover,
+QPushButton#AppImageInspectButton:hover,
+QPushButton#AppImageCancelButton:hover {{
     background-color: {c["bg_hover"]};
     border: {t["toolbar_btn_border"]};
     color: {c["text_primary"]};
@@ -393,7 +413,14 @@ QPushButton#FlatpakCleanUnusedButton:focus,
 QPushButton#FlatpakMasksButton:focus,
 QPushButton#FlatpakHistoryButton:focus,
 QPushButton#FlatpakRepairButton:focus,
-QPushButton#FlatpakCancelButton:focus {{
+QPushButton#FlatpakCancelButton:focus,
+QPushButton#AppImageCheckButton:focus,
+QPushButton#AppImageAddButton:focus,
+QPushButton#AppImageUpdateAllButton:focus,
+QPushButton#AppImageExecButton:focus,
+QPushButton#AppImageDesktopButton:focus,
+QPushButton#AppImageInspectButton:focus,
+QPushButton#AppImageCancelButton:focus {{
     border: 2px solid {c["accent"]};
     color: {c["text_primary"]};
     padding: {CONTROL_FOCUS_V_PADDING}px 11px;
@@ -418,7 +445,14 @@ QPushButton#FlatpakCleanUnusedButton:pressed,
 QPushButton#FlatpakMasksButton:pressed,
 QPushButton#FlatpakHistoryButton:pressed,
 QPushButton#FlatpakRepairButton:pressed,
-QPushButton#FlatpakCancelButton:pressed {{
+QPushButton#FlatpakCancelButton:pressed,
+QPushButton#AppImageCheckButton:pressed,
+QPushButton#AppImageAddButton:pressed,
+QPushButton#AppImageUpdateAllButton:pressed,
+QPushButton#AppImageExecButton:pressed,
+QPushButton#AppImageDesktopButton:pressed,
+QPushButton#AppImageInspectButton:pressed,
+QPushButton#AppImageCancelButton:pressed {{
     background-color: {c["bg_selected"]};
 }}
 
@@ -427,7 +461,14 @@ QPushButton#FlatpakCleanUnusedButton:disabled,
 QPushButton#FlatpakMasksButton:disabled,
 QPushButton#FlatpakHistoryButton:disabled,
 QPushButton#FlatpakRepairButton:disabled,
-QPushButton#FlatpakCancelButton:disabled {{
+QPushButton#FlatpakCancelButton:disabled,
+QPushButton#AppImageCheckButton:disabled,
+QPushButton#AppImageAddButton:disabled,
+QPushButton#AppImageUpdateAllButton:disabled,
+QPushButton#AppImageExecButton:disabled,
+QPushButton#AppImageDesktopButton:disabled,
+QPushButton#AppImageInspectButton:disabled,
+QPushButton#AppImageCancelButton:disabled {{
     background-color: {c["bg_input"]};
     border: {t["btn_disabled_border"]};
     color: {c["text_dim"]};

@@ -74,6 +74,7 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = [
+    "dendro.core.appimage_workers",
     "dendro.core.dbus_transport",
     "dendro.core.dnf5daemon",
     "dendro.core.dnf5daemon_queries",

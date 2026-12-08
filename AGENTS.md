@@ -32,6 +32,10 @@ change.
 │   ├── main.py                    # CLI entry point (--version, -d debug, Qt startup)
 │   ├── locales/                   # Shipped JSON message catalogs (8 files, package data)
 │   ├── core/                      # Domain logic, bindings, D-Bus, models, gates
+│   │   ├── appimage_elf.py        # Pure-Python Type-1/2 AppImage ELF, .upd_info & desktop parser
+│   │   ├── appimage_inventory.py  # User-space AppImage directory scan, preferences & worker
+│   │   ├── appimage_updater.py    # HTTPS .zsync/GitHub update checker, atomic updater & integration
+│   │   ├── appimage_workers.py    # QThreadPool workers for AppImage checks, updates & SHA-256 digests
 │   │   ├── appstream_catalog.py   # Streaming defusedxml AppStream catalog indexing & query API
 │   │   ├── backend.py             # Compatibility facade for RPM/DNF backend symbols
 │   │   ├── backend_parsers.py     # Pure parsers for RPM/DNF CLI and daemon outputs
@@ -102,6 +106,7 @@ change.
 │   │   └── worker_lifecycle.py    # Shutdown-safe QRunnable base (teardown no-op)
 │   └── ui/                        # PyQt6 UI layer (never blocks event loop)
 │       ├── advisory_dialog.py     # Security advisory list & detail pane
+│       ├── appimage_dialog.py     # Isolated user-space AppImage companion manager window
 │       ├── config_drift_dialog.py # Read-only .rpmnew/.rpmsave drift inspector & unified diff viewer
 │       ├── delegates.py           # Tree rendering & status delegates
 │       ├── design_tokens.py       # Canonical HIG spatial grid, radii, control heights & icon tokens
