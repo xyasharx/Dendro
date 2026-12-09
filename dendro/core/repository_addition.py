@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request
+from urllib.request import Request, build_opener
 
 from PyQt6.QtCore import (
     QObject,
@@ -447,7 +447,8 @@ def _download_repository_configuration(
     )
     deadline = _monotonic() + NETWORK_TOTAL_TIMEOUT_SECONDS
     opener = build_strict_https_opener(
-        _HTTPSOnlyRedirectHandler(cancellation, deadline=deadline)
+        _HTTPSOnlyRedirectHandler(cancellation, deadline=deadline),
+        opener_builder=build_opener,
     )
     try:
         with opener.open(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:

@@ -72,6 +72,7 @@ change.
 │   │   ├── flatpak_uninstall.py   # Per-user uninstall (data-deletion option)
 │   │   ├── flatpak_versions.py    # Available-version queries
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
+│   │   ├── http_utils.py          # Shared strict-HTTPS redirect handler & bounded stream helpers
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup
 │   │   ├── mark_runner.py         # Polkit-authorized pkexec runner for dendro-mark-helper
 │   │   ├── metadata_codecs.py     # Bounded zlib/xz/zstd decompression & YAML AppStream codecs
@@ -134,6 +135,7 @@ change.
 │       ├── main_window_actions.py # MainWindow mixin for filters, navigation, batches & clipboard
 │       ├── main_window_dialogs.py # MainWindow mixin for settings, manifest, RPM, repo & tool dialogs
 │       ├── main_window_inspector.py # MainWindow mixin for inspector & dependency queries
+│       ├── main_window_maintenance_dialogs.py # MainWindow mixin for Comps, kernels, versionlock & drift
 │       ├── main_window_queries.py # MainWindow mixin for update scheduling, package & OSTree queries
 │       ├── main_window_transactions.py # MainWindow mixin for DNF5 transactions & drawer callbacks
 │       ├── manifest_export_dialog.py # Reproducible JSON/TOML/Kickstart manifest export dialog

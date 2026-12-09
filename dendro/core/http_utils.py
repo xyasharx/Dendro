@@ -192,9 +192,11 @@ class HttpsOnlyRedirectHandler(HTTPRedirectHandler):
 
 def build_strict_https_opener(
     redirect_handler: HttpsOnlyRedirectHandler,
+    *,
+    opener_builder: Callable[..., OpenerDirector] = build_opener,
 ) -> OpenerDirector:
     """Construct a TLS-verified HTTPS opener using the system CA store."""
-    return build_opener(
+    return opener_builder(
         redirect_handler,
         HTTPSHandler(context=ssl.create_default_context()),
     )
