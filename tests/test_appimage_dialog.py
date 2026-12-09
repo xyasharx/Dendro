@@ -387,7 +387,7 @@ def test_appimage_update_check_worker_short_circuits_github_on_rate_limit(
         "dendro.core.appimage_workers.check_appimage_update", _fake_check
     )
 
-    worker = AppImageUpdateCheckWorker((gh_a, gh_b, direct_c))
+    worker = AppImageUpdateCheckWorker((gh_a, gh_b, direct_c), ExternalAppImageTools())
     checked_results: list[AppImageUpdateCheckResult] = []
     rate_limit_events: list[GitHubRateLimitInfo] = []
     finished_batches: list[list[AppImageUpdateCheckResult]] = []
@@ -480,7 +480,7 @@ def test_appimage_dialog_rate_limit_banner_and_github_pat_controls(
     QApplication.processEvents()
 
     assert dialog.rate_limit_banner.isHidden() is False
-    assert dialog.table.item(0, 6).text() == "Rate limited"
+    assert dialog.table.item(0, 5).text() == "Rate limited"
 
     # Configure Token… navigates directly to Scan Directories and Tools tab
     dialog.rate_limit_config_btn.click()
