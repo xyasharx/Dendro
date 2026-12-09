@@ -14,6 +14,7 @@ Optional Personal Access Tokens are stored in the desktop Secret Service
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -30,23 +31,25 @@ from urllib.parse import urlsplit
 _HAS_JEEPNEY = False
 if TYPE_CHECKING:
     from jeepney import DBusAddress, Message, MessageType, new_method_call
+    from jeepney.bus_messages import MatchRule, message_bus
     from jeepney.io.blocking import open_dbus_connection
-    from jeepney.wrappers import DBusErrorResponse, MatchRule
-else:
-    try:
-        from jeepney import DBusAddress, Message, MessageType, new_method_call
-        from jeepney.io.blocking import open_dbus_connection
-        from jeepney.wrappers import DBusErrorResponse, MatchRule
+    from jeepney.wrappers import DBusErrorResponse
+elif importlib.util.find_spec("jeepney") is not None:
+    from jeepney import DBusAddress, Message, MessageType, new_method_call
+    from jeepney.bus_messages import MatchRule, message_bus
+    from jeepney.io.blocking import open_dbus_connection
+    from jeepney.wrappers import DBusErrorResponse
 
-        _HAS_JEEPNEY = True
-    except ImportError:  # pragma: no cover - optional fallback in minimal test envs
-        DBusAddress = Any
-        Message = Any
-        MessageType = None
-        MatchRule = Any
-        new_method_call = None
-        open_dbus_connection = None
-        DBusErrorResponse = RuntimeError
+    _HAS_JEEPNEY = True
+else:  # pragma: no cover - optional fallback in minimal test envs
+    DBusAddress = Any
+    Message = Any
+    MessageType = None
+    MatchRule = Any
+    message_bus = None
+    new_method_call = None
+    open_dbus_connection = None
+    DBusErrorResponse = RuntimeError
 
 GITHUB_API_HOST: Final[str] = "api.github.com"
 GITHUB_API_VERSION: Final[str] = "2026-03-10"
@@ -476,9 +479,21 @@ def _complete_secret_prompt(conn: Any, prompt_path: str) -> tuple[bool, Any]:
         member="Completed",
         type=MessageType.signal,
     )
-    with conn.filter(rule) as signals:
-        _dbus_call(conn, prompt_addr, "Prompt", "s", ("",))
-        sig_msg = conn.recv_until_filtered(signals, timeout=_SECRET_PROMPT_TIMEOUT_S)
+    with contextlib.suppress(OSError, TimeoutError, DBusErrorResponse):
+        conn.send_and_get_reply(
+            message_bus.AddMatch(rule), timeout=_SECRET_DBUS_TIMEOUT_S
+        )
+    try:
+        with conn.filter(rule) as signals:
+            _dbus_call(conn, prompt_addr, "Prompt", "s", ("",))
+            sig_msg = conn.recv_until_filtered(
+                signals, timeout=_SECRET_PROMPT_TIMEOUT_S
+            )
+    finally:
+        with contextlib.suppress(OSError, TimeoutError, DBusErrorResponse):
+            conn.send_and_get_reply(
+                message_bus.RemoveMatch(rule), timeout=_SECRET_DBUS_TIMEOUT_S
+            )
     dismissed, result = sig_msg.body
     return bool(dismissed), result
 
