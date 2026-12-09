@@ -256,6 +256,7 @@ def test_normalize_rpm_cli_path_handles_file_uris_and_rejects_bad_inputs(
 def test_desktop_entry_advertises_rpm_mime_and_file_arg() -> None:
     desktop = Path("data/io.github.xyasharx.Dendro.desktop").read_text(encoding="utf-8")
     assert "Exec=dendro %f" in desktop
+    assert "Icon=dendro" in desktop
     assert "application/x-rpm" in desktop
     assert "application/x-redhat-package-manager" in desktop
 

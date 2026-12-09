@@ -66,8 +66,8 @@ modules:
         exec python3 -m dendro "$@"
         EOF
       - chmod 0755 /app/bin/dendro
-      # A sandbox cannot safely claim a host-local RPM MIME handler.
-      - sed -e '/^MimeType=/d' -e 's/[[:space:]]*%[fFuU]$//' data/io.github.xyasharx.Dendro.desktop > io.github.xyasharx.Dendro.desktop
+      # A sandbox cannot safely claim a host-local RPM MIME handler, and Flatpak exports icons prefixed with the app ID.
+      - sed -e '/^MimeType=/d' -e 's/[[:space:]]*%[fFuU]$//' -e 's/^Icon=.*/Icon=io.github.xyasharx.Dendro/' data/io.github.xyasharx.Dendro.desktop > io.github.xyasharx.Dendro.desktop
       - install -Dm0644 io.github.xyasharx.Dendro.desktop /app/share/applications/io.github.xyasharx.Dendro.desktop
       - install -Dm0644 data/io.github.xyasharx.Dendro.metainfo.xml /app/share/metainfo/io.github.xyasharx.Dendro.metainfo.xml
       - install -Dm0644 data/icons/128x128/io.github.xyasharx.Dendro.png /app/share/icons/hicolor/128x128/apps/io.github.xyasharx.Dendro.png
