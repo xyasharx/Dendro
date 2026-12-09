@@ -51,7 +51,6 @@ DESKTOP_SESSION_DIRS: Final[tuple[str, ...]] = (
 )
 DESKTOP_PORTAL_AUTOSTART_DIRS: Final[tuple[str, ...]] = (
     "/usr/share/xdg-desktop-portal",
-    "/etc/xdg/autostart",
     "/usr/share/dbus-1/services",
     "/usr/share/kservices5",
     "/usr/share/kservices6",

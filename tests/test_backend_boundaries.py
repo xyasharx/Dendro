@@ -2614,9 +2614,7 @@ def test_remote_worker_forwards_supplements_for_pattern_searches(monkeypatch):
         def close(self):
             pass
 
-    worker = backend.RemotePackageSearchWorker(
-        "opaque-langpack", search_mode="patterns", client_factory=Daemon
-    )
+    worker = backend.RemotePackageSearchWorker("opaque-langpack", client_factory=Daemon)
     completed = []
     worker.signals.remote_search_finished.connect(
         lambda query, packages: completed.extend(packages)

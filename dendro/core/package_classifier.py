@@ -1119,7 +1119,7 @@ class ProductionTaxonomyEngine:
                 "pillar_system",
                 "desktop_addons",
                 ClassificationEvidence.RPM_MANIFEST,
-                "RPM manifest ships XDG desktop portal, autostart, or shell-addon integration",
+                "RPM manifest ships XDG desktop portal, KServices, or shell-addon integration",
             )
         if (
             context.name in context.appstream.addon_packages
