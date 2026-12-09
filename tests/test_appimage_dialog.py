@@ -178,6 +178,7 @@ def test_appimage_dialog_layout_columns_tab_label_and_metadata_editor(
     dialog = AppImageManagerDialog()
     qtbot.addWidget(dialog)
     dialog.show()
+    dialog.resize(1260, 760)
     QApplication.processEvents()
 
     # Issue #5: no single '&' mnemonic creating 'Scan Directories_Tools' on KDE
@@ -241,8 +242,10 @@ def test_appimage_dialog_layout_columns_tab_label_and_metadata_editor(
     dialog._on_inventory_loaded(dialog._request_serial, inventory)
     QApplication.processEvents()
 
-    # Columns expand beyond the old 260px cap when dialog has room
-    assert dialog.table.columnWidth(5) > 260 or dialog.table.columnWidth(0) > 120
+    # Columns expand beyond the old 260px cap when dialog has room and Size does not eat surplus
+    assert dialog.table.columnWidth(5) > 260
+    assert dialog.table.columnWidth(0) > 120
+    assert dialog.table.columnWidth(7) < dialog.table.columnWidth(5)
 
     # Issue #4: Metadata dialog shows full un-truncated paths and saves custom URL + channel
     meta = _AppImageMetadataDialog(entry, dialog._thread_pool, dialog)
