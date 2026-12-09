@@ -10,8 +10,10 @@ reviewable and prevents UI/category drift.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import IntEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from dendro.core.ecosystems import (
@@ -151,6 +153,30 @@ _COMPANION_SUBPACKAGE_SUFFIXES: Final[tuple[str, ...]] = (
     "-base",
 )
 
+_SRPM_COMPANION_SUFFIXES: Final[tuple[str, ...]] = (
+    *_COMPANION_SUBPACKAGE_SUFFIXES,
+    "-config",
+    "-schemas",
+    "-branding",
+)
+
+_PAIRABLE_COMPANION_CATEGORIES: Final[frozenset[str]] = frozenset(
+    {
+        "systemd_services",
+        "fonts",
+        "themes",
+        "locales",
+        "media_plugins",
+        "graphics_drivers",
+        "firmware",
+        "reference_data",
+        "system_data",
+        "security_pkgs",
+        "devel",
+        "gui_toolkits",
+    }
+)
+
 _DOCS_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:documentation|manual|user guide|help files|reference guide)\b",
     re.IGNORECASE,
@@ -264,6 +290,36 @@ class _DesktopEvidence:
     desktop_entry_categories: frozenset[str] = frozenset()
 
 
+class _SignalTier(IntEnum):
+    """Explicit signal-strength hierarchy for multi-signal candidate scoring."""
+
+    EXPLICIT_POLICY = 60
+    APPSTREAM_DESKTOP = 50
+    CORE_SYSTEM_POLICY = 45
+    VERIFIED_RPM_MANIFEST = 40
+    FALLBACK_POLICY = 35
+    SRPM_SIBLING = 30
+    BUNDLED_MANIFEST = 25
+    FEDORA_COMPS = 20
+    NAME_AND_SUMMARY = 10
+
+
+@dataclass(frozen=True, slots=True)
+class SrpmSiblingRole:
+    """Verified Pass-1 primary role for an installed sibling RPM."""
+
+    package_name: str
+    archetype: PackageArchetype
+    parent_pillar: str
+    primary_category: str
+    sub_category: str | None = None
+
+
+_EMPTY_SRPM_SIBLINGS: Final[Mapping[tuple[str, str], tuple[SrpmSiblingRole, ...]]] = (
+    MappingProxyType({})
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _ClassificationContext:
     name: str
@@ -289,6 +345,9 @@ class _ClassificationContext:
     requires: tuple[str, ...] = ()
     requirement_names: frozenset[str] = frozenset()
     ecosystem_matches: tuple[_EcosystemMatch, ...] | None = None
+    srpm_sibling_roles: Mapping[tuple[str, str], tuple[SrpmSiblingRole, ...]] = field(
+        default_factory=lambda: _EMPTY_SRPM_SIBLINGS
+    )
 
     @property
     def appstream_types(self) -> frozenset[str]:
@@ -355,6 +414,9 @@ class ProductionTaxonomyEngine:
         epoch: str = "",
         version: str = "",
         release: str = "",
+        srpm_sibling_roles: (
+            Mapping[tuple[str, str], tuple[SrpmSiblingRole, ...]] | None
+        ) = None,
     ) -> ClassificationDecision:
         """Return a deterministic category and transparent evidence source.
 
@@ -450,13 +512,18 @@ class ProductionTaxonomyEngine:
             source_name=_extract_source_package_name(source_rpm),
             requires=req_tuple,
             requirement_names=_extract_requirement_names(req_tuple),
+            srpm_sibling_roles=(
+                srpm_sibling_roles
+                if srpm_sibling_roles is not None
+                else _EMPTY_SRPM_SIBLINGS
+            ),
         )
         context = replace(
             context,
             ecosystem_matches=cls._compute_ecosystem_matches(context),
         )
 
-        resolution = cls._resolve_archetype(context)
+        resolution, role_candidates = cls._resolve_roles(context)
         subcategory = cls._resolve_subcategory(resolution, context)
         validate_classification_path(
             resolution.parent_pillar, resolution.primary_category, subcategory
@@ -501,37 +568,6 @@ class ProductionTaxonomyEngine:
             f"XDG:{category}" for category, _ in functional_categories
         )
         leaf_rationale = cls._leaf_rationale(resolution, context, subcategory)
-        # These two independently evaluated rules are intentionally a bounded
-        # first slice: they are not a complete enumeration of all rule matches.
-        role_candidates = [
-            RoleCandidate(
-                resolution.rule,
-                resolution.archetype.name.lower(),
-                resolution.primary_category,
-                resolution.evidence.value,
-                resolution.rationale,
-            )
-        ]
-        for rule_name, rule in (
-            ("desktop", cls._desktop_rule),
-            ("service_and_security_manifest", cls._service_and_security_manifest_rule),
-        ):
-            if resolution.rule == rule_name:
-                continue
-            candidate = rule(context)
-            if candidate is not None and (
-                candidate.archetype,
-                candidate.primary_category,
-            ) != (resolution.archetype, resolution.primary_category):
-                role_candidates.append(
-                    RoleCandidate(
-                        rule_name,
-                        candidate.archetype.name.lower(),
-                        candidate.primary_category,
-                        candidate.evidence.value,
-                        candidate.rationale,
-                    )
-                )
         return ClassificationDecision(
             primary_category=resolution.primary_category,
             sub_category=subcategory,
@@ -564,7 +600,7 @@ class ProductionTaxonomyEngine:
             flags=flags,
             functional_categories=functional_categories,
             leaf_rationale=leaf_rationale,
-            role_candidates=tuple(role_candidates),
+            role_candidates=role_candidates,
         )
 
     @staticmethod
@@ -707,24 +743,63 @@ class ProductionTaxonomyEngine:
             desktop_entry_categories=frozenset(desktop_entry_categories),
         )
 
+    @staticmethod
+    def _candidate_tier(
+        rule_name: str, evidence: ClassificationEvidence
+    ) -> _SignalTier:
+        if rule_name == "manual_override":
+            return _SignalTier.EXPLICIT_POLICY
+        if rule_name == "core_system":
+            if evidence == ClassificationEvidence.APPSTREAM:
+                return _SignalTier.APPSTREAM_DESKTOP
+            return _SignalTier.CORE_SYSTEM_POLICY
+        if rule_name == "fallback_role_policy":
+            return _SignalTier.FALLBACK_POLICY
+        if rule_name == "srpm_sibling":
+            return _SignalTier.SRPM_SIBLING
+        if rule_name == "subpackage_pairing":
+            return (
+                _SignalTier.SRPM_SIBLING
+                if evidence == ClassificationEvidence.APPSTREAM
+                else _SignalTier.NAME_AND_SUMMARY
+            )
+        if rule_name == "bundled_ecosystem":
+            return _SignalTier.BUNDLED_MANIFEST
+        return {
+            ClassificationEvidence.MANUAL_OVERRIDE: _SignalTier.EXPLICIT_POLICY,
+            ClassificationEvidence.APPSTREAM: _SignalTier.APPSTREAM_DESKTOP,
+            ClassificationEvidence.DESKTOP_ENTRY: _SignalTier.APPSTREAM_DESKTOP,
+            ClassificationEvidence.RPM_MANIFEST: _SignalTier.VERIFIED_RPM_MANIFEST,
+            ClassificationEvidence.COMPS: _SignalTier.FEDORA_COMPS,
+            ClassificationEvidence.NAME_HEURISTIC: _SignalTier.NAME_AND_SUMMARY,
+            ClassificationEvidence.INSUFFICIENT_METADATA: _SignalTier.NAME_AND_SUMMARY,
+        }[evidence]
+
     @classmethod
-    def _resolve_archetype(
+    def _resolve_roles(
         cls, context: _ClassificationContext
-    ) -> _ArchetypeResolution:
+    ) -> tuple[_ArchetypeResolution, tuple[RoleCandidate, ...]]:
+        scored: list[tuple[_SignalTier, int, _ArchetypeResolution]] = []
         override = PACKAGE_TAXONOMY_OVERRIDES.get(context.name)
         if override is not None:
             archetype, pillar, primary, sub_category, rationale = override
-            return _ArchetypeResolution(
-                archetype,
-                pillar,
-                primary,
-                ClassificationEvidence.MANUAL_OVERRIDE,
-                rationale,
-                sub_category,
-                "manual_override",
+            scored.append(
+                (
+                    _SignalTier.EXPLICIT_POLICY,
+                    0,
+                    _ArchetypeResolution(
+                        archetype,
+                        pillar,
+                        primary,
+                        ClassificationEvidence.MANUAL_OVERRIDE,
+                        rationale,
+                        sub_category,
+                        "manual_override",
+                    ),
+                )
             )
 
-        for resolver in (
+        resolvers = (
             cls._core_system_rule,
             cls._hardware_manifest_rule,
             cls._desktop_rule,
@@ -740,26 +815,68 @@ class ProductionTaxonomyEngine:
             cls._system_data_rule,
             cls._hardware_and_security_name_rule,
             cls._fallback_role_policy_rule,
+            cls._srpm_sibling_rule,
             cls._bundled_ecosystem_rule,
             cls._subpackage_pairing_rule,
             cls._comps_rule,
             cls._summary_fallback_rule,
-        ):
-            result = resolver(context)
-            if result is not None:
-                return replace(
-                    result,
-                    rule=resolver.__name__.removeprefix("_").removesuffix("_rule"),
-                )
-
-        return _ArchetypeResolution(
-            PackageArchetype.UNCLASSIFIED,
-            "pillar_maintenance",
-            "unclassified",
-            ClassificationEvidence.INSUFFICIENT_METADATA,
-            cls._unclassified_rationale(context),
-            rule="unclassified",
         )
+        for rank, resolver in enumerate(resolvers, start=1):
+            result = resolver(context)
+            if result is None:
+                continue
+            rule_name = resolver.__name__.removeprefix("_").removesuffix("_rule")
+            tagged = replace(result, rule=rule_name)
+            tier = cls._candidate_tier(rule_name, tagged.evidence)
+            scored.append((tier, rank, tagged))
+
+        if not scored:
+            fallback = _ArchetypeResolution(
+                PackageArchetype.UNCLASSIFIED,
+                "pillar_maintenance",
+                "unclassified",
+                ClassificationEvidence.INSUFFICIENT_METADATA,
+                cls._unclassified_rationale(context),
+                rule="unclassified",
+            )
+            return fallback, (
+                RoleCandidate(
+                    fallback.rule,
+                    fallback.archetype.name.lower(),
+                    fallback.primary_category,
+                    fallback.evidence.value,
+                    fallback.rationale,
+                ),
+            )
+
+        scored.sort(key=lambda item: (-int(item[0]), item[1]))
+        deduplicated: list[_ArchetypeResolution] = []
+        seen_roles: set[tuple[PackageArchetype, str]] = set()
+        for _tier, _rank, candidate in scored:
+            role_key = (candidate.archetype, candidate.primary_category)
+            if role_key in seen_roles:
+                continue
+            seen_roles.add(role_key)
+            deduplicated.append(candidate)
+
+        winner = deduplicated[0]
+        role_candidates = tuple(
+            RoleCandidate(
+                candidate.rule,
+                candidate.archetype.name.lower(),
+                candidate.primary_category,
+                candidate.evidence.value,
+                candidate.rationale,
+            )
+            for candidate in deduplicated
+        )
+        return winner, role_candidates
+
+    @classmethod
+    def _resolve_archetype(
+        cls, context: _ClassificationContext
+    ) -> _ArchetypeResolution:
+        return cls._resolve_roles(context)[0]
 
     @staticmethod
     def _resolution(
@@ -1892,6 +2009,113 @@ class ProductionTaxonomyEngine:
             rationale,
         )
 
+    @staticmethod
+    def _companion_role_for_parent(
+        archetype: PackageArchetype,
+        parent_pillar: str,
+        primary_category: str,
+        sub_category: str | None = None,
+    ) -> tuple[PackageArchetype, str, str, str | None] | None:
+        if archetype == PackageArchetype.DESKTOP_APP:
+            return (
+                PackageArchetype.DESKTOP_ADDON,
+                "pillar_system",
+                "desktop_addons",
+                None,
+            )
+        if archetype in {
+            PackageArchetype.CLI_UTILITY,
+            PackageArchetype.SHARED_LIBRARY,
+            PackageArchetype.ECOSYSTEM_RUNTIME,
+        } or (
+            archetype == PackageArchetype.CORE_SYSTEM
+            and primary_category == "fedora_core"
+        ):
+            return (
+                PackageArchetype.SYSTEM_DATA,
+                "pillar_system",
+                "system_data",
+                None,
+            )
+        if primary_category in _PAIRABLE_COMPANION_CATEGORIES:
+            return (archetype, parent_pillar, primary_category, sub_category)
+        return None
+
+    @classmethod
+    def _srpm_sibling_rule(
+        cls, context: _ClassificationContext
+    ) -> _ArchetypeResolution | None:
+        """Pair companion subpackages with verified Pass-1 ``SOURCERPM`` siblings."""
+        if (
+            not context.source_rpm
+            or not context.srpm_sibling_roles
+            or not context.name.endswith(_SRPM_COMPANION_SUFFIXES)
+        ):
+            return None
+        key = (context.source_rpm.casefold(), context.vendor.strip().casefold())
+        siblings = tuple(
+            sibling
+            for sibling in context.srpm_sibling_roles.get(key, ())
+            if sibling.package_name.lower() != context.name
+        )
+        if not siblings:
+            return None
+
+        # Prefer siblings whose exact package name is a dash-delimited prefix
+        # of this subpackage (longest prefix wins for multi-app SRPMs).
+        stem_matches: list[tuple[int, SrpmSiblingRole]] = [
+            (len(sibling.package_name), sibling)
+            for sibling in siblings
+            if context.name.startswith(f"{sibling.package_name.lower()}-")
+        ]
+        if stem_matches:
+            max_prefix = max(length for length, _sibling in stem_matches)
+            candidate_siblings = tuple(
+                sibling for length, sibling in stem_matches if length == max_prefix
+            )
+        else:
+            primary_siblings = tuple(
+                sibling
+                for sibling in siblings
+                if sibling.archetype
+                not in {
+                    PackageArchetype.SHARED_LIBRARY,
+                    PackageArchetype.DEVELOPMENT_SDK,
+                }
+            )
+            candidate_siblings = primary_siblings or siblings
+
+        mapped: list[
+            tuple[SrpmSiblingRole, tuple[PackageArchetype, str, str, str | None]]
+        ] = []
+        for sibling in candidate_siblings:
+            role = cls._companion_role_for_parent(
+                sibling.archetype,
+                sibling.parent_pillar,
+                sibling.primary_category,
+                sibling.sub_category,
+            )
+            if role is not None:
+                mapped.append((sibling, role))
+
+        if not mapped:
+            return None
+
+        distinct_targets = {role for _sibling, role in mapped}
+        if len(distinct_targets) != 1:
+            # Siblings disagree on the companion role; abstain rather than guess.
+            return None
+
+        anchor, (archetype, pillar, primary, sub_category) = mapped[0]
+        return cls._resolution(
+            archetype,
+            pillar,
+            primary,
+            ClassificationEvidence.RPM_MANIFEST,
+            f"Companion subpackage paired via SOURCERPM with verified sibling '{anchor.package_name}'",
+            sub_category,
+        )
+
     @classmethod
     def _subpackage_pairing_rule(
         cls, context: _ClassificationContext
@@ -1924,22 +2148,6 @@ class ProductionTaxonomyEngine:
         console_pkgs = getattr(appstream, "console_packages", ())
         localization_pkgs = getattr(appstream, "localization_packages", ())
         icon_theme_pkgs = getattr(appstream, "icon_theme_packages", ())
-        pairable_categories = frozenset(
-            {
-                "systemd_services",
-                "fonts",
-                "themes",
-                "locales",
-                "media_plugins",
-                "graphics_drivers",
-                "firmware",
-                "reference_data",
-                "system_data",
-                "security_pkgs",
-                "devel",
-                "gui_toolkits",
-            }
-        )
 
         for base in candidates:
             comp_types = {
@@ -2033,7 +2241,7 @@ class ProductionTaxonomyEngine:
                         ClassificationEvidence.NAME_HEURISTIC,
                         f"Companion subpackage paired with desktop application '{base}'",
                     )
-                if primary in pairable_categories:
+                if primary in _PAIRABLE_COMPANION_CATEGORIES:
                     return cls._resolution(
                         archetype,
                         pillar,
@@ -2053,7 +2261,7 @@ class ProductionTaxonomyEngine:
             for spec in FALLBACK_PACKAGE_ROLE_SPECS:
                 if (
                     base in spec.exact_package_names
-                    and spec.category_id in pairable_categories
+                    and spec.category_id in _PAIRABLE_COMPANION_CATEGORIES
                 ):
                     return cls._resolution(
                         spec.archetype,
@@ -2073,16 +2281,25 @@ class ProductionTaxonomyEngine:
         summary = context.summary.strip()
         if not summary:
             return None
+        matches: list[tuple[PackageArchetype, str, str, str]] = []
         for pattern, archetype, pillar, primary, rationale in _SUMMARY_ROLE_PATTERNS:
             if pattern.search(summary):
-                return cls._resolution(
-                    archetype,
-                    pillar,
-                    primary,
-                    ClassificationEvidence.NAME_HEURISTIC,
-                    rationale,
-                )
-        return None
+                matches.append((archetype, pillar, primary, rationale))
+        if not matches:
+            return None
+        distinct_roles = {
+            (archetype, primary) for archetype, _p, primary, _r in matches
+        }
+        if len(distinct_roles) != 1:
+            return None
+        archetype, pillar, primary, rationale = matches[0]
+        return cls._resolution(
+            archetype,
+            pillar,
+            primary,
+            ClassificationEvidence.NAME_HEURISTIC,
+            rationale,
+        )
 
     @classmethod
     def _unclassified_rationale(cls, context: _ClassificationContext) -> str:
@@ -2287,5 +2504,6 @@ __all__ = (
     "PACKAGE_TAXONOMY_OVERRIDES",
     "PackageRoleSpec",
     "ProductionTaxonomyEngine",
+    "SrpmSiblingRole",
     "package_role_policy_integrity_errors",
 )

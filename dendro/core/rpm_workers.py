@@ -16,9 +16,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any
 
 from PyQt6.QtCore import pyqtSlot
@@ -36,6 +38,7 @@ from dendro.core.package_anatomy import (
 from dendro.core.package_classifier import (
     FEDORA_SYSTEM_ROOT_PILLARS,
     ProductionTaxonomyEngine,
+    SrpmSiblingRole,
 )
 from dendro.core.package_metadata import (
     AppStreamCatalog,
@@ -80,7 +83,11 @@ from dendro.core.rpm_inspection import (
     read_rpm_size_bytes,
     rpm,
 )
-from dendro.core.taxonomy import TaxonomyInputScope
+from dendro.core.taxonomy import (
+    ClassificationEvidence,
+    PackageArchetype,
+    TaxonomyInputScope,
+)
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 LOGGER = logging.getLogger(__name__)
@@ -178,6 +185,100 @@ class _RawInstalledRpmRecord:
     desktop_entry_files: list[str]
 
 
+def _classify_raw_record(
+    record: _RawInstalledRpmRecord,
+    *,
+    appstream: AppStreamCatalog,
+    comps: FedoraCompsCatalog,
+    engine_cls: Any,
+    srpm_sibling_roles: (
+        Mapping[tuple[str, str], tuple[SrpmSiblingRole, ...]] | None
+    ) = None,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "name": record.name,
+        "summary": record.summary,
+        "description": record.description,
+        "anatomy": record.anatomy,
+        "desktop_entry_files": record.desktop_entry_files,
+        "provides": record.provides,
+        "appstream": appstream,
+        "comps": comps,
+        "vendor": record.vendor,
+        "packager": record.packager,
+        "source_rpm": record.source_rpm,
+        "requires": record.requires,
+        "input_scope": TaxonomyInputScope.INSTALLED_MANIFEST,
+        "architecture": record.arch,
+        "epoch": record.epoch,
+        "version": record.version,
+        "release": record.release,
+    }
+    if srpm_sibling_roles is not None:
+        kwargs["srpm_sibling_roles"] = srpm_sibling_roles
+    return engine_cls.classify(**kwargs)
+
+
+def _extract_srpm_sibling_anchor(
+    record: _RawInstalledRpmRecord, decision: Any
+) -> SrpmSiblingRole | None:
+    if not record.source_rpm.strip():
+        return None
+    if getattr(decision, "primary_category", "unclassified") == "unclassified":
+        return None
+    evidence = getattr(decision, "evidence", None)
+    if evidence not in {
+        ClassificationEvidence.MANUAL_OVERRIDE,
+        ClassificationEvidence.APPSTREAM,
+        ClassificationEvidence.DESKTOP_ENTRY,
+        ClassificationEvidence.RPM_MANIFEST,
+    }:
+        return None
+    role_candidates = getattr(decision, "role_candidates", ())
+    winning = role_candidates[0] if role_candidates else None
+    winning_rule = getattr(winning, "rule", "")
+    if winning_rule in {
+        "fallback_role_policy",
+        "bundled_ecosystem",
+        "subpackage_pairing",
+        "srpm_sibling",
+        "comps",
+        "summary_fallback",
+        "unclassified",
+    }:
+        return None
+    arch_name = str(getattr(winning, "archetype", "")).upper()
+    try:
+        archetype = PackageArchetype[arch_name]
+    except KeyError:
+        return None
+    return SrpmSiblingRole(
+        package_name=record.name,
+        archetype=archetype,
+        parent_pillar=decision.parent_pillar,
+        primary_category=decision.primary_category,
+        sub_category=decision.sub_category,
+    )
+
+
+def _is_weak_or_unclassified_decision(decision: Any) -> bool:
+    if getattr(decision, "primary_category", "unclassified") == "unclassified":
+        return True
+    role_candidates = getattr(decision, "role_candidates", ())
+    winning_rule = getattr(role_candidates[0], "rule", "") if role_candidates else ""
+    if winning_rule in {"core_system", "manual_override", "fallback_role_policy"}:
+        return False
+    if winning_rule in {"bundled_ecosystem", "summary_fallback"}:
+        return True
+    evidence = getattr(decision, "evidence", None)
+    if winning_rule == "subpackage_pairing":
+        return evidence != ClassificationEvidence.APPSTREAM
+    return evidence in {
+        ClassificationEvidence.COMPS,
+        ClassificationEvidence.NAME_HEURISTIC,
+    }
+
+
 def _build_classified_package_info(
     *,
     name: str,
@@ -205,27 +306,29 @@ def _build_classified_package_info(
     protected_pkgs: set[str],
     engine_cls: Any,
     fields_fn: Any,
+    decision: Any = None,
 ) -> PackageInfo:
     has_real_deps = _has_real_dependencies(requires)
-    decision = engine_cls.classify(
-        name=name,
-        summary=summary,
-        description=description,
-        anatomy=anatomy,
-        desktop_entry_files=desktop_entry_files,
-        provides=provides,
-        appstream=appstream,
-        comps=comps,
-        vendor=vendor,
-        packager=packager,
-        source_rpm=source_rpm,
-        requires=requires,
-        input_scope=TaxonomyInputScope.INSTALLED_MANIFEST,
-        architecture=arch,
-        epoch=epoch,
-        version=version,
-        release=release,
-    )
+    if decision is None:
+        decision = engine_cls.classify(
+            name=name,
+            summary=summary,
+            description=description,
+            anatomy=anatomy,
+            desktop_entry_files=desktop_entry_files,
+            provides=provides,
+            appstream=appstream,
+            comps=comps,
+            vendor=vendor,
+            packager=packager,
+            source_rpm=source_rpm,
+            requires=requires,
+            input_scope=TaxonomyInputScope.INSTALLED_MANIFEST,
+            architecture=arch,
+            epoch=epoch,
+            version=version,
+            release=release,
+        )
     return PackageInfo(
         name=name,
         version=version,
@@ -508,6 +611,16 @@ class PackageQueryWorker(ShutdownSafeRunnable):
         appstream: AppStreamCatalog,
         comps: FedoraCompsCatalog,
     ) -> list[PackageInfo]:
+        return self._classify_installed_records(raw_records, appstream, comps)
+
+    def _classify_installed_records(
+        self,
+        raw_records: list[_RawInstalledRpmRecord],
+        appstream: AppStreamCatalog,
+        comps: FedoraCompsCatalog,
+    ) -> list[PackageInfo]:
+        if not raw_records:
+            return []
         protected_fn = _backend_hook(
             "get_system_protected_packages", get_system_protected_packages
         )
@@ -517,8 +630,54 @@ class PackageQueryWorker(ShutdownSafeRunnable):
         )
         protected_pkgs = protected_fn()
 
-        packages: list[PackageInfo] = []
+        # Pass 1: classify all records independently and collect verified SRPM anchors.
+        decisions: list[Any] = []
+        srpm_map: dict[tuple[str, str], list[SrpmSiblingRole]] = {}
         for record in raw_records:
+            if self._is_cancelled.is_set():
+                return []
+            decision = _classify_raw_record(
+                record,
+                appstream=appstream,
+                comps=comps,
+                engine_cls=engine_cls,
+            )
+            decisions.append(decision)
+            anchor = _extract_srpm_sibling_anchor(record, decision)
+            if anchor is not None:
+                key = (
+                    record.source_rpm.strip().casefold(),
+                    record.vendor.strip().casefold(),
+                )
+                srpm_map.setdefault(key, []).append(anchor)
+
+        # Pass 2: re-evaluate weak/unclassified companions using the read-only SOURCERPM graph.
+        if srpm_map:
+            srpm_sibling_roles = MappingProxyType(
+                {key: tuple(anchors) for key, anchors in srpm_map.items()}
+            )
+            for idx, (record, decision) in enumerate(
+                zip(raw_records, decisions, strict=True)
+            ):
+                if self._is_cancelled.is_set():
+                    return []
+                src = record.source_rpm.strip()
+                if not src:
+                    continue
+                key = (src.casefold(), record.vendor.strip().casefold())
+                if key in srpm_sibling_roles and _is_weak_or_unclassified_decision(
+                    decision
+                ):
+                    decisions[idx] = _classify_raw_record(
+                        record,
+                        appstream=appstream,
+                        comps=comps,
+                        engine_cls=engine_cls,
+                        srpm_sibling_roles=srpm_sibling_roles,
+                    )
+
+        packages: list[PackageInfo] = []
+        for record, decision in zip(raw_records, decisions, strict=True):
             if self._is_cancelled.is_set():
                 return []
             packages.append(
@@ -548,6 +707,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     protected_pkgs=protected_pkgs,
                     engine_cls=engine_cls,
                     fields_fn=fields_fn,
+                    decision=decision,
                 )
             )
         return packages
@@ -560,14 +720,6 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             raise RuntimeError(
                 flatpak_read_only_unavailable("Installed-package browsing")
             )
-        protected_fn = _backend_hook(
-            "get_system_protected_packages", get_system_protected_packages
-        )
-        engine_cls = _backend_hook("ProductionTaxonomyEngine", ProductionTaxonomyEngine)
-        fields_fn = _backend_hook(
-            "classification_package_fields", classification_package_fields
-        )
-        protected_pkgs = protected_fn()
         record_separator = "\x1e"
         field_separator = "\x1f"
         list_separator = "\x07"
@@ -602,7 +754,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
         if proc.returncode != 0:
             raise RuntimeError(f"RPM query failed: {proc.stderr}")
 
-        packages: list[PackageInfo] = []
+        raw_records: list[_RawInstalledRpmRecord] = []
         for raw_record in proc.stdout.split(record_separator):
             if self._is_cancelled.is_set():
                 return []
@@ -728,37 +880,32 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                 if not owned_desktop_files and not anatomy.provided_desktop_ids:
                     anatomy.has_desktop_file = False
 
-            packages.append(
-                _build_classified_package_info(
+            raw_records.append(
+                _RawInstalledRpmRecord(
                     name=name,
                     version=ver,
                     release=rel,
                     arch=arch,
                     epoch=epoch,
+                    group=group,
                     summary=summary,
                     description=description,
-                    license_str=license_str,
+                    license=license_str,
                     url=url,
                     packager=packager,
                     vendor=vendor,
                     build_time=build_time,
                     install_time=inst_time,
-                    group=group,
                     size_bytes=size_bytes,
                     source_rpm=source_rpm,
                     provides=raw_provs,
                     requires=raw_reqs,
                     anatomy=anatomy,
                     desktop_entry_files=owned_desktop_files,
-                    appstream=appstream,
-                    comps=comps,
-                    protected_pkgs=protected_pkgs,
-                    engine_cls=engine_cls,
-                    fields_fn=fields_fn,
                 )
             )
 
-        return packages
+        return self._classify_installed_records(raw_records, appstream, comps)
 
 
 __all__ = (

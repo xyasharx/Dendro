@@ -2624,3 +2624,198 @@ def test_remote_worker_forwards_supplements_for_pattern_searches(monkeypatch):
     assert "enhances" in captured_attrs[0]
     assert len(completed) == 1
     assert completed[0].primary_category == "locales"
+
+
+def test_installed_inventory_two_pass_srpm_sibling_graph_native_and_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native librpm and CLI rpm -qa both run two-pass SOURCERPM sibling pairing."""
+    fake_rpm_tags = SimpleNamespace(
+        RPMTAG_NAME="name",
+        RPMTAG_VERSION="version",
+        RPMTAG_RELEASE="release",
+        RPMTAG_ARCH="arch",
+        RPMTAG_EPOCH="epoch",
+        RPMTAG_GROUP="group",
+        RPMTAG_SUMMARY="summary",
+        RPMTAG_DESCRIPTION="description",
+        RPMTAG_LICENSE="license",
+        RPMTAG_URL="url",
+        RPMTAG_PACKAGER="packager",
+        RPMTAG_VENDOR="vendor",
+        RPMTAG_BUILDTIME="buildtime",
+        RPMTAG_INSTALLTIME="installtime",
+        RPMTAG_LONGSIZE="longsize",
+        RPMTAG_SIZE="size",
+        RPMTAG_PROVIDENAME="provides",
+        RPMTAG_REQUIRENAME="requires",
+        RPMTAG_DIRNAMES="dirnames",
+        RPMTAG_BASENAMES="basenames",
+        RPMTAG_DIRINDEXES="dirindexes",
+        RPMTAG_FILEMODES="filemodes",
+        RPMTAG_SOURCERPM="sourcerpm",
+    )
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(backend, "get_system_protected_packages", lambda: set())
+    appstream = backend.AppStreamCatalog(load_catalog=False)
+    comps = backend.FedoraCompsCatalog(load_comps=False)
+
+    daemon_header = {
+        "name": "suite-daemon",
+        "epoch": 0,
+        "version": "1.0",
+        "release": "1.fc44",
+        "arch": "x86_64",
+        "group": "System Environment/Daemons",
+        "summary": "Suite daemon",
+        "description": "Daemon service",
+        "license": "MIT",
+        "url": "https://example.org",
+        "packager": "Fedora Project",
+        "vendor": "Fedora Project",
+        "buildtime": 1700000000,
+        "installtime": 1700000100,
+        "longsize": 4096,
+        "dirnames": ["/usr/lib/systemd/system/"],
+        "basenames": ["suite.service"],
+        "dirindexes": [0],
+        "filemodes": [0o100644],
+        "provides": [],
+        "requires": [],
+        "sourcerpm": "suite-1.0-1.fc44.src.rpm",
+    }
+    companion_header = {
+        "name": "suite-data",
+        "epoch": 0,
+        "version": "1.0",
+        "release": "1.fc44",
+        "arch": "noarch",
+        "group": "Unspecified",
+        "summary": "Shared assets",
+        "description": "Companion data",
+        "license": "MIT",
+        "url": "https://example.org",
+        "packager": "Fedora Project",
+        "vendor": "Fedora Project",
+        "buildtime": 1700000000,
+        "installtime": 1700000100,
+        "longsize": 2048,
+        "dirnames": ["/usr/share/doc/suite-data/"],
+        "basenames": ["README"],
+        "dirindexes": [0],
+        "filemodes": [0o100644],
+        "provides": [],
+        "requires": [],
+        "sourcerpm": "suite-1.0-1.fc44.src.rpm",
+    }
+    foreign_header = {
+        **companion_header,
+        "name": "suite-foreign-data",
+        "vendor": "ThirdParty",
+    }
+
+    classify_calls: list[str] = []
+    real_classify = backend.ProductionTaxonomyEngine.classify
+
+    def spy_classify(**kwargs):
+        classify_calls.append(kwargs["name"])
+        return real_classify(**kwargs)
+
+    monkeypatch.setattr(backend, "HAS_NATIVE_RPM", True)
+    monkeypatch.setattr(
+        backend,
+        "rpm",
+        SimpleNamespace(
+            TransactionSet=lambda: SimpleNamespace(
+                dbMatch=lambda: [daemon_header, companion_header, foreign_header]
+            ),
+            **vars(fake_rpm_tags),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(backend.ProductionTaxonomyEngine, "classify", spy_classify)
+
+    worker = backend.PackageQueryWorker()
+    native_pkgs = {
+        pkg.name: pkg for pkg in worker._query_native_librpm(appstream, comps)
+    }
+    assert native_pkgs["suite-daemon"].primary_category == "systemd_services"
+    assert native_pkgs["suite-data"].primary_category == "systemd_services"
+    assert (
+        native_pkgs["suite-data"].classification_role_candidates[0]["rule"]
+        == "srpm_sibling"
+    )
+    assert native_pkgs["suite-foreign-data"].primary_category == "unclassified"
+    # Strong Pass-1 anchor (suite-daemon) is classified once; weak sibling with
+    # a matching vendor SRPM key (suite-data) is re-evaluated in Pass 2.
+    assert classify_calls.count("suite-daemon") == 1
+    assert classify_calls.count("suite-data") == 2
+    assert classify_calls.count("suite-foreign-data") == 1
+
+    # Now verify identical two-pass SOURCERPM behavior on the `rpm -qa` CLI fallback.
+    daemon_row = "\x1f".join(
+        [
+            "suite-daemon",
+            "0",
+            "1.0",
+            "1.fc44",
+            "x86_64",
+            "System Environment/Daemons",
+            "4096",
+            "MIT",
+            "https://example.org",
+            "Fedora Project",
+            "Fedora Project",
+            "1700000000",
+            "1700000100",
+            "Suite daemon",
+            "Daemon service",
+            "suite-1.0-1.fc44.src.rpm",
+            "/usr/lib/systemd/system/\x07",
+            "",
+            "",
+            "/usr/lib/systemd/system/suite.service\x07",
+            f"{0o100644}\x07",
+        ]
+    )
+    companion_row = "\x1f".join(
+        [
+            "suite-data",
+            "0",
+            "1.0",
+            "1.fc44",
+            "noarch",
+            "Unspecified",
+            "2048",
+            "MIT",
+            "https://example.org",
+            "Fedora Project",
+            "Fedora Project",
+            "1700000000",
+            "1700000100",
+            "Shared assets",
+            "Companion data",
+            "suite-1.0-1.fc44.src.rpm",
+            "/usr/share/doc/suite-data/\x07",
+            "",
+            "",
+            "/usr/share/doc/suite-data/README\x07",
+            f"{0o100644}\x07",
+        ]
+    )
+    foreign_row = companion_row.replace("suite-data", "suite-foreign-data").replace(
+        "Fedora Project\x1f1700000000", "ThirdParty\x1f1700000000"
+    )
+    monkeypatch.setattr(
+        backend.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout="\x1e".join([daemon_row, companion_row, foreign_row]) + "\x1e",
+            stderr="",
+        ),
+    )
+    cli_pkgs = {pkg.name: pkg for pkg in worker._query_cli_subprocess(appstream, comps)}
+    assert cli_pkgs["suite-daemon"].primary_category == "systemd_services"
+    assert cli_pkgs["suite-data"].primary_category == "systemd_services"
+    assert cli_pkgs["suite-foreign-data"].primary_category == "unclassified"

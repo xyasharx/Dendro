@@ -224,3 +224,127 @@ def test_conflicting_summary_hints_are_not_overridden_by_web_app_type():
     result = classify(appstream, summary="PDF viewer and image editor")
     assert result.sub_category == "user_apps"
     assert "does not establish" in result.leaf_rationale
+
+
+def test_multi_signal_scorer_surfaces_all_competing_candidates_and_abstains_on_summary_conflict():
+    from dendro.core.taxonomy import ClassificationEvidence
+
+    appstream = AppStreamCatalog(load_catalog=False)
+    comps = FedoraCompsCatalog(load_comps=False)
+    comps._record_group_package("development-tools", "python3-mytool")
+
+    anatomy = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/mytool", "/usr/lib/systemd/system/mytool.service"],
+        ["python3dist(mytool)", "libmytool.so.1()(64bit)"],
+        file_modes=[stat.S_IFREG | 0o755, stat.S_IFREG | 0o644],
+    )
+    decision = ProductionTaxonomyEngine.classify(
+        "python3-mytool",
+        anatomy=anatomy,
+        provides=["python3dist(mytool)", "libmytool.so.1()(64bit)"],
+        appstream=appstream,
+        comps=comps,
+    )
+    assert decision.primary_category == "systemd_services"
+    assert decision.evidence == ClassificationEvidence.RPM_MANIFEST
+    candidate_rules = [candidate.rule for candidate in decision.role_candidates]
+    assert candidate_rules == [
+        "service_and_security_manifest",
+        "ecosystem",
+        "cli",
+        "shared_library",
+        "comps",
+    ]
+
+    conflicting_summary = ProductionTaxonomyEngine.classify(
+        "opaque-summary-pkg",
+        summary="TrueType font and development files",
+        appstream=appstream,
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert conflicting_summary.primary_category == "unclassified"
+    assert conflicting_summary.evidence == ClassificationEvidence.INSUFFICIENT_METADATA
+
+
+def test_srpm_sibling_rule_pairs_verified_vendor_siblings_and_abstains_on_conflict():
+    from types import MappingProxyType
+
+    from dendro.core.package_classifier import SrpmSiblingRole
+    from dendro.core.taxonomy import ClassificationEvidence, PackageArchetype
+
+    appstream = AppStreamCatalog(load_catalog=False)
+    comps = FedoraCompsCatalog(load_comps=False)
+    srpm_map = MappingProxyType(
+        {
+            ("suite-1.0-1.fc44.src.rpm", "fedora project"): (
+                SrpmSiblingRole(
+                    package_name="suite-gui",
+                    archetype=PackageArchetype.DESKTOP_APP,
+                    parent_pillar="pillar_apps",
+                    primary_category="user_apps",
+                ),
+                SrpmSiblingRole(
+                    package_name="suite-libs",
+                    archetype=PackageArchetype.SHARED_LIBRARY,
+                    parent_pillar="pillar_libs",
+                    primary_category="c_libs",
+                ),
+            ),
+            ("split-1.0-1.fc44.src.rpm", "fedora project"): (
+                SrpmSiblingRole(
+                    package_name="split-app",
+                    archetype=PackageArchetype.DESKTOP_APP,
+                    parent_pillar="pillar_apps",
+                    primary_category="user_apps",
+                ),
+                SrpmSiblingRole(
+                    package_name="split-daemon",
+                    archetype=PackageArchetype.SYSTEM_DAEMON,
+                    parent_pillar="pillar_system",
+                    primary_category="systemd_services",
+                ),
+            ),
+        }
+    )
+
+    paired = ProductionTaxonomyEngine.classify(
+        "suite-data",
+        source_rpm="suite-1.0-1.fc44.src.rpm",
+        vendor="Fedora Project",
+        appstream=appstream,
+        comps=comps,
+        srpm_sibling_roles=srpm_map,
+    )
+    assert paired.primary_category == "desktop_addons"
+    assert paired.evidence == ClassificationEvidence.RPM_MANIFEST
+    assert paired.role_candidates[0].rule == "srpm_sibling"
+
+    mismatched_vendor = ProductionTaxonomyEngine.classify(
+        "suite-data",
+        source_rpm="suite-1.0-1.fc44.src.rpm",
+        vendor="ThirdParty",
+        appstream=appstream,
+        comps=comps,
+        srpm_sibling_roles=srpm_map,
+    )
+    assert mismatched_vendor.primary_category == "unclassified"
+
+    stem_matched = ProductionTaxonomyEngine.classify(
+        "split-daemon-config",
+        source_rpm="split-1.0-1.fc44.src.rpm",
+        vendor="Fedora Project",
+        appstream=appstream,
+        comps=comps,
+        srpm_sibling_roles=srpm_map,
+    )
+    assert stem_matched.primary_category == "systemd_services"
+
+    ambiguous = ProductionTaxonomyEngine.classify(
+        "split-common",
+        source_rpm="split-1.0-1.fc44.src.rpm",
+        vendor="Fedora Project",
+        appstream=appstream,
+        comps=comps,
+        srpm_sibling_roles=srpm_map,
+    )
+    assert ambiguous.primary_category == "unclassified"
