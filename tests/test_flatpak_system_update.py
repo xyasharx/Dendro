@@ -393,7 +393,10 @@ def _result(version: tuple[int, int, int], summary: str = _CHANGED):
 
 def test_worker_reports_success_without_advisory_on_recommended_version() -> None:
     worker = fsu.FlatpakSystemUpdateWorker(
-        7, _entry(), gate=None, action=lambda: _result((1, 18, 4))
+        7,
+        _entry(),
+        gate=None,
+        action=lambda: _result(fsu.SYSTEM_RECOMMENDED_VERSION),
     )
 
     succeeded, failed = _collect(worker)
@@ -412,7 +415,7 @@ def test_worker_adds_advisory_for_an_older_but_supported_version() -> None:
     assert succeeded[0][0] == 3
     assert succeeded[0][1].startswith(_CHANGED)
     assert "1.16.6" in succeeded[0][1]
-    assert "1.18.4" in succeeded[0][1]
+    assert fsu.format_version(fsu.SYSTEM_RECOMMENDED_VERSION) in succeeded[0][1]
 
 
 def test_worker_reports_flatpak_error_detail() -> None:

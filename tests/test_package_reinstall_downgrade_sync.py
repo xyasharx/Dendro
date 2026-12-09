@@ -774,7 +774,7 @@ def test_queued_upgrade_and_distro_sync_preserve_target_repo_constraints(qapp) -
     model = DependencyTreeModel()
     pkg_upgrade = _installed_pkg("ripgrep", "14.1.0", "1.fc44", has_update=True)
     pkg_sync = _installed_pkg("helix", "25.01", "1.fc44")
-    model.load_packages([pkg_upgrade, pkg_sync])
+    model.set_packages([pkg_upgrade, pkg_sync])
 
     assert model.set_package_queue_state(
         model.index(0, 0),

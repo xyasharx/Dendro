@@ -4175,7 +4175,18 @@ def test_list_packages_fd_passes_interactive_and_advisory_filters() -> None:
     )
     assert fd_call[4][0]["interactive"] is True
 
-    rec_transport = RecordingTransport()
+    class _AdvisoryTransport(RecordingTransport):
+        def call(self, path, interface, method, signatures, arguments, **kwargs):
+            if interface == ADVISORY_INTERFACE and method == "list":
+                self.calls.append(
+                    (path, interface, method, tuple(signatures), tuple(arguments))
+                )
+                return ([],)
+            return super().call(
+                path, interface, method, signatures, arguments, **kwargs
+            )
+
+    rec_transport = _AdvisoryTransport()
     adv_client = Dnf5DaemonClient(
         transport=rec_transport,
         flatpak_detector=lambda: False,
