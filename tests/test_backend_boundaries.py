@@ -2627,9 +2627,34 @@ def test_remote_worker_forwards_supplements_for_pattern_searches(monkeypatch):
 
 
 def test_installed_inventory_two_pass_srpm_sibling_graph_native_and_cli(
-    monkeypatch: pytest.MonkeyPatch, fake_rpm_tags
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native librpm and CLI rpm -qa both run two-pass SOURCERPM sibling pairing."""
+    fake_rpm_tags = SimpleNamespace(
+        RPMTAG_NAME="name",
+        RPMTAG_VERSION="version",
+        RPMTAG_RELEASE="release",
+        RPMTAG_ARCH="arch",
+        RPMTAG_EPOCH="epoch",
+        RPMTAG_GROUP="group",
+        RPMTAG_SUMMARY="summary",
+        RPMTAG_DESCRIPTION="description",
+        RPMTAG_LICENSE="license",
+        RPMTAG_URL="url",
+        RPMTAG_PACKAGER="packager",
+        RPMTAG_VENDOR="vendor",
+        RPMTAG_BUILDTIME="buildtime",
+        RPMTAG_INSTALLTIME="installtime",
+        RPMTAG_LONGSIZE="longsize",
+        RPMTAG_SIZE="size",
+        RPMTAG_PROVIDENAME="provides",
+        RPMTAG_REQUIRENAME="requires",
+        RPMTAG_DIRNAMES="dirnames",
+        RPMTAG_BASENAMES="basenames",
+        RPMTAG_DIRINDEXES="dirindexes",
+        RPMTAG_FILEMODES="filemodes",
+        RPMTAG_SOURCERPM="sourcerpm",
+    )
     monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
     monkeypatch.setattr(backend, "get_system_protected_packages", lambda: set())
     appstream = backend.AppStreamCatalog(load_catalog=False)

@@ -231,7 +231,7 @@ def test_multi_signal_scorer_surfaces_all_competing_candidates_and_abstains_on_s
 
     appstream = AppStreamCatalog(load_catalog=False)
     comps = FedoraCompsCatalog(load_comps=False)
-    comps._package_groups["python3-mytool"] = ["development-tools"]
+    comps._record_group_package("development-tools", "python3-mytool")
 
     anatomy = PackagePhysicalAnatomy.from_file_paths(
         ["/usr/bin/mytool", "/usr/lib/systemd/system/mytool.service"],
