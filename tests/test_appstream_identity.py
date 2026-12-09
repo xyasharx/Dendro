@@ -8,7 +8,7 @@ from dendro.core.appstream_catalog import AppStreamCatalog, AppStreamComponent
 from dendro.core.package_anatomy import PackagePhysicalAnatomy
 from dendro.core.package_classifier import ProductionTaxonomyEngine
 from dendro.core.package_metadata import FedoraCompsCatalog
-from dendro.core.taxonomy import TaxonomyInputScope
+from dendro.core.taxonomy import ClassificationEvidence, TaxonomyInputScope
 
 
 def _classify(catalog: AppStreamCatalog, repo: str, name: str = "example"):
@@ -174,3 +174,32 @@ def test_native_pool_component_marks_host_metainfo():
     record = catalog.components_for_package("example")[0]
     assert record.from_installed_metainfo
     assert _classify(catalog, "repo-a").primary_category == "unclassified"
+
+
+def test_appstream_launchable_service_resolves_systemd_services(
+    tmp_path: Path,
+) -> None:
+    xml_path = tmp_path / "svc.xml"
+    xml_path.write_text(
+        '<components origin="repo-a" architecture="x86_64">'
+        '<component type="generic">'
+        "  <id>org.example.Service</id>"
+        "  <pkgname>opaque-svc</pkgname>"
+        '  <launchable type="service">opaque.service</launchable>'
+        "</component>"
+        "</components>",
+        encoding="utf-8",
+    )
+    catalog = AppStreamCatalog(
+        catalog_dirs=[str(tmp_path)], metainfo_dirs=[], use_native_pool=False
+    )
+    comp = catalog.components_for_package("opaque-svc")[0]
+    assert comp.launchable_services == ("opaque.service",)
+    decision = ProductionTaxonomyEngine.classify(
+        "opaque-svc",
+        anatomy=PackagePhysicalAnatomy(),
+        appstream=catalog,
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert decision.primary_category == "systemd_services"
+    assert decision.evidence == ClassificationEvidence.APPSTREAM

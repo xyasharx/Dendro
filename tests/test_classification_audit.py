@@ -414,3 +414,66 @@ def test_inferred_low_risk_role_does_not_prove_removal_safety(kwargs):
     assert "LOW" not in result.title
     assert "does not establish removal safety" in result.description
     assert "transaction plan" in result.description
+
+
+def test_audit_record_preserves_linktos_flags_and_weak_deps_in_roundtrip(monkeypatch):
+    record = PackageClassificationRecord.from_json_mapping(
+        {
+            "name": "symlink-cli",
+            "file_paths": ["/usr/bin/symlink-cli", "/usr/libexec/symlink-cli-real"],
+            "file_modes": [0o120777, 0o100755],
+            "file_linktos": ["/usr/libexec/symlink-cli-real", ""],
+            "file_flags": [0, 0],
+            "supplements": ["(parent and langpacks-en)"],
+            "enhances": ["modalias(pci:v00008086d*)"],
+            "input_scope": "installed_manifest",
+        }
+    )
+    serialized = record.to_json_mapping()
+    assert serialized["file_linktos"] == ["/usr/libexec/symlink-cli-real", ""]
+    assert serialized["file_flags"] == [0, 0]
+    assert serialized["supplements"] == ["(parent and langpacks-en)"]
+    assert serialized["enhances"] == ["modalias(pci:v00008086d*)"]
+    decision = record.classify(
+        appstream=AppStreamCatalog(load_catalog=False),
+        comps=FedoraCompsCatalog(load_comps=False),
+    )
+    assert decision.primary_category == "cli_tools"
+
+    tool = _load_audit_tool()
+    row = (
+        tool._FIELD_SEPARATOR.join(
+            (
+                "symlink-cli",
+                "x86_64",
+                "symlink-cli-1-1.src.rpm",
+                "Symlink tool",
+                "Description",
+                "Fedora Project",
+                "Packager",
+                f"/usr/bin{tool._LIST_SEPARATOR}/usr/libexec{tool._LIST_SEPARATOR}",
+                f"symlink-cli{tool._LIST_SEPARATOR}symlink-cli-real{tool._LIST_SEPARATOR}",
+                f"symlink-cli = 1-1{tool._LIST_SEPARATOR}",
+                "",
+                f"/usr/bin/symlink-cli{tool._LIST_SEPARATOR}/usr/libexec/symlink-cli-real{tool._LIST_SEPARATOR}",
+                f"{0o120777}{tool._LIST_SEPARATOR}{0o100755}{tool._LIST_SEPARATOR}",
+                f"/usr/libexec/symlink-cli-real{tool._LIST_SEPARATOR}{tool._LIST_SEPARATOR}",
+                f"0{tool._LIST_SEPARATOR}0{tool._LIST_SEPARATOR}",
+                f"(other and langpacks-fr){tool._LIST_SEPARATOR}",
+                f"modalias(pci:v000010DEd*){tool._LIST_SEPARATOR}",
+            )
+        )
+        + tool._RECORD_SEPARATOR
+    )
+    monkeypatch.setattr(tool.shutil, "which", lambda _cmd: "/usr/bin/rpm")
+    monkeypatch.setattr(
+        tool.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=row, stderr=""),
+    )
+    records = list(tool._iter_installed_rpm_database())
+    assert len(records) == 1
+    assert records[0].file_linktos == ("/usr/libexec/symlink-cli-real", "")
+    assert records[0].file_flags == (0, 0)
+    assert records[0].supplements == ("(other and langpacks-fr)",)
+    assert records[0].enhances == ("modalias(pci:v000010DEd*)",)

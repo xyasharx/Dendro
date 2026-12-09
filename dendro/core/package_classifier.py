@@ -398,15 +398,21 @@ class ProductionTaxonomyEngine:
             if hasattr(appstream, "components_for_package")
             else ()
         )
-        compulsory_desktops = (
-            appstream.compulsory_desktops_for_package(
+        if hasattr(appstream, "pkg_compulsory_desktops") and hasattr(
+            appstream, "components_for_package"
+        ):
+            desktops = set(appstream.pkg_compulsory_desktops.get(name.lower(), ()))
+            for comp in appstream_components:
+                desktops.update(comp.compulsory_for_desktops)
+            compulsory_desktops = tuple(sorted(desktops))
+        elif hasattr(appstream, "compulsory_desktops_for_package"):
+            compulsory_desktops = appstream.compulsory_desktops_for_package(
                 name,
                 metainfo_files=anatomy.provided_metainfo_files,
                 desktop_ids=desktop_files,
             )
-            if hasattr(appstream, "compulsory_desktops_for_package")
-            else ()
-        )
+        else:
+            compulsory_desktops = ()
         has_manifest_desktop = anatomy.has_desktop_file or bool(
             anatomy.provided_desktop_ids
         )
@@ -510,6 +516,8 @@ class ProductionTaxonomyEngine:
             ("desktop", cls._desktop_rule),
             ("service_and_security_manifest", cls._service_and_security_manifest_rule),
         ):
+            if resolution.rule == rule_name:
+                continue
             candidate = rule(context)
             if candidate is not None and (
                 candidate.archetype,
@@ -880,6 +888,36 @@ class ProductionTaxonomyEngine:
                 ClassificationEvidence.RPM_MANIFEST,
                 rationale,
             )
+        if (
+            anatomy.has_audio_dir
+            and not context.desktop.has_gui_launcher
+            and not anatomy.has_user_bin
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.HARDWARE_DRIVER,
+                "pillar_hardware",
+                "audio_sound",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest ships PipeWire, WirePlumber, ALSA, or sound-server architecture",
+            )
+        if (
+            (anatomy.has_modalias_supplements or anatomy.provides_modalias)
+            and not context.desktop.has_gui_launcher
+            and not anatomy.has_user_bin
+            and not anatomy.exported_sonames
+            and not anatomy.has_hardware_support_dir
+            and not anatomy.has_dbus_system_service_dir
+            and not anatomy.verified_service_unit_paths
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.HARDWARE_DRIVER,
+                "pillar_hardware",
+                "kernel_modules",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM metadata binds package to hardware modalias probes",
+            )
         if name in appstream.driver_packages or "driver" in context.appstream_types:
             return cls._resolution(
                 PackageArchetype.HARDWARE_DRIVER,
@@ -976,7 +1014,34 @@ class ProductionTaxonomyEngine:
                 ClassificationEvidence.RPM_MANIFEST,
                 "RPM manifest registers systemd-sysusers service account metadata",
             )
-        if name in appstream.service_packages or "service" in context.appstream_types:
+        if (
+            anatomy.has_dbus_system_service_dir
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.SYSTEM_DAEMON,
+                "pillar_system",
+                "systemd_services",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest installs a D-Bus system activation service",
+            )
+        if (
+            anatomy.has_dbus_system_conf_dir
+            and not anatomy.has_user_bin
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.SYSTEM_DAEMON,
+                "pillar_system",
+                "systemd_services",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest installs system D-Bus policy configuration",
+            )
+        if (
+            name in appstream.service_packages
+            or "service" in context.appstream_types
+            or any(comp.launchable_services for comp in context.appstream_components)
+        ):
             return cls._resolution(
                 PackageArchetype.SYSTEM_DAEMON,
                 "pillar_system",
@@ -991,6 +1056,22 @@ class ProductionTaxonomyEngine:
                 "systemd_services",
                 ClassificationEvidence.APPSTREAM,
                 "AppStream declares a system D-Bus service",
+            )
+        if (
+            not cls._looks_like_development_package(context)
+            and not anatomy.has_user_bin
+            and (
+                anatomy.has_security_data_dir
+                or anatomy.has_polkit_dir
+                or anatomy.has_pam_dir
+            )
+        ):
+            return cls._resolution(
+                PackageArchetype.CORE_SYSTEM,
+                "pillar_system",
+                "security_pkgs",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest installs authentication, PAM, Polkit, PKCS#11, or cryptographic trust policy",
             )
         if (
             not cls._looks_like_development_package(context)
@@ -1026,6 +1107,19 @@ class ProductionTaxonomyEngine:
                 "desktop_addons",
                 ClassificationEvidence.RPM_MANIFEST,
                 rationale,
+            )
+        if (
+            context.anatomy.has_desktop_portal_or_autostart_dir
+            and not context.anatomy.has_user_bin
+            and not context.anatomy.exported_sonames
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.DESKTOP_ADDON,
+                "pillar_system",
+                "desktop_addons",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest ships XDG desktop portal, KServices, or shell-addon integration",
             )
         if (
             context.name in context.appstream.addon_packages
@@ -1228,7 +1322,11 @@ class ProductionTaxonomyEngine:
         cls, context: _ClassificationContext
     ) -> _ArchetypeResolution | None:
         anatomy, name, appstream = context.anatomy, context.name, context.appstream
-        if name in appstream.font_packages or "font" in context.appstream_types:
+        if (
+            name in appstream.font_packages
+            or "font" in context.appstream_types
+            or any(comp.provided_fonts for comp in context.appstream_components)
+        ):
             return cls._resolution(
                 PackageArchetype.STATIC_ASSET,
                 "pillar_libs",
@@ -1290,13 +1388,13 @@ class ProductionTaxonomyEngine:
                 ClassificationEvidence.APPSTREAM,
                 "AppStream declares a localization component",
             )
-        if anatomy.has_locales_dir:
+        if anatomy.has_dictionary_dir or anatomy.has_langpack_supplements:
             return cls._resolution(
                 PackageArchetype.STATIC_ASSET,
                 "pillar_libs",
                 "locales",
                 ClassificationEvidence.RPM_MANIFEST,
-                "RPM manifest ships localization assets",
+                "RPM manifest ships spelling dictionaries or langpack localization supplements",
             )
         if name.startswith(("glibc-langpack-", "langpacks-")) or "-langpack-" in name:
             return cls._resolution(
@@ -1305,6 +1403,20 @@ class ProductionTaxonomyEngine:
                 "locales",
                 ClassificationEvidence.NAME_HEURISTIC,
                 "Package name identifies a language pack",
+            )
+        if anatomy.has_locales_dir and not (
+            anatomy.has_system_data_dir
+            or anatomy.has_reference_data_dir
+            or anatomy.has_gui_data_dir
+            or anatomy.has_systemd_config_dir
+            or anatomy.has_hardware_support_dir
+        ):
+            return cls._resolution(
+                PackageArchetype.STATIC_ASSET,
+                "pillar_libs",
+                "locales",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest ships localization assets",
             )
         return None
 
@@ -1328,6 +1440,23 @@ class ProductionTaxonomyEngine:
                 "system_data",
                 ClassificationEvidence.RPM_MANIFEST,
                 "RPM manifest ships system-wide metadata or configuration data",
+            )
+        if (
+            not anatomy.has_user_bin
+            and not anatomy.exported_sonames
+            and not cls._looks_like_development_package(context)
+            and (
+                anatomy.has_gui_data_dir
+                or anatomy.has_systemd_config_dir
+                or anatomy.has_hardware_support_dir
+            )
+        ):
+            return cls._resolution(
+                PackageArchetype.SYSTEM_DATA,
+                "pillar_system",
+                "system_data",
+                ClassificationEvidence.RPM_MANIFEST,
+                "RPM manifest ships system configuration, GSettings/dconf, or hardware-support rules",
             )
         return None
 
@@ -1515,12 +1644,6 @@ class ProductionTaxonomyEngine:
             and not anatomy.ecosystem_ids
             and not ProductionTaxonomyEngine._looks_like_development_package(context)
         )
-        python_cap = anatomy.provides_python_dist or requires_python_abi
-        python_path = anatomy.has_python_runtime
-        rust_cap = anatomy.provides_rust_crate
-        jvm_cap = anatomy.provides_jvm_artifact
-        jvm_path = anatomy.has_jvm_dir or anatomy.has_jar_files
-        nodejs_cap = anatomy.provides_nodejs_pkg
 
         candidate_ids = (
             set(anatomy.ecosystem_capability_ids)
@@ -1528,14 +1651,8 @@ class ProductionTaxonomyEngine:
             | anatomy.ecosystem_bundled_ids
             | name_ids
         )
-        if python_cap or python_path:
+        if requires_python_abi:
             candidate_ids.add("python")
-        if rust_cap:
-            candidate_ids.add("rust")
-        if jvm_cap or jvm_path:
-            candidate_ids.add("jvm")
-        if nodejs_cap:
-            candidate_ids.add("nodejs")
         if not candidate_ids:
             return ()
 
@@ -1544,19 +1661,11 @@ class ProductionTaxonomyEngine:
             eid = spec.identifier
             if eid not in candidate_ids:
                 continue
-            has_capability = eid in anatomy.ecosystem_capability_ids
+            has_capability = eid in anatomy.ecosystem_capability_ids or (
+                eid == "python" and requires_python_abi
+            )
             has_path = eid in anatomy.ecosystem_path_ids
             has_bundled = eid in anatomy.ecosystem_bundled_ids
-            if eid == "python":
-                has_capability = has_capability or python_cap
-                has_path = has_path or python_path
-            elif eid == "rust":
-                has_capability = has_capability or rust_cap
-            elif eid == "jvm":
-                has_capability = has_capability or jvm_cap
-                has_path = has_path or jvm_path
-            elif eid == "nodejs":
-                has_capability = has_capability or nodejs_cap
             has_name = eid in name_ids
             matches.append(
                 _EcosystemMatch(spec, has_capability, has_path, has_name, has_bundled)
@@ -1678,6 +1787,19 @@ class ProductionTaxonomyEngine:
                 ClassificationEvidence.RPM_MANIFEST,
                 "RPM capabilities export dynamic ELF shared-object libraries",
             )
+        if (
+            any(comp.provided_libraries for comp in context.appstream_components)
+            and not context.desktop.has_gui_launcher
+            and not context.anatomy.has_user_bin
+            and not cls._looks_like_development_package(context)
+        ):
+            return cls._resolution(
+                PackageArchetype.SHARED_LIBRARY,
+                "pillar_libs",
+                "c_libs",
+                ClassificationEvidence.APPSTREAM,
+                "AppStream declares exported shared library interfaces",
+            )
         return None
 
     @classmethod
@@ -1720,15 +1842,42 @@ class ProductionTaxonomyEngine:
             spec.sub_category,
         )
 
+    @staticmethod
+    def _lookup_comps_domain(
+        comps: FedoraCompsCatalog, package_name: str, architecture: str
+    ) -> str | None:
+        get_domain = getattr(comps, "get_domain_for_package", None)
+        if not callable(get_domain):
+            return None
+        if architecture:
+            try:
+                return get_domain(package_name, architecture=architecture)
+            except TypeError:
+                return get_domain(package_name)
+        return get_domain(package_name)
+
+    @staticmethod
+    def _lookup_comps_conflicts(
+        comps: FedoraCompsCatalog, package_name: str, architecture: str
+    ) -> tuple[str, ...]:
+        get_conflicts = getattr(comps, "get_conflicting_domains_for_package", None)
+        if not callable(get_conflicts):
+            return ()
+        if architecture:
+            try:
+                return tuple(get_conflicts(package_name, architecture=architecture))
+            except TypeError:
+                return tuple(get_conflicts(package_name))
+        return tuple(get_conflicts(package_name))
+
     @classmethod
     def _comps_rule(
         cls, context: _ClassificationContext
     ) -> _ArchetypeResolution | None:
         """Use Fedora Comps group membership as an auxiliary fallback domain."""
-        get_domain = getattr(context.comps, "get_domain_for_package", None)
-        if not callable(get_domain):
-            return None
-        domain = get_domain(context.name)
+        domain = cls._lookup_comps_domain(
+            context.comps, context.name, context.architecture
+        )
         if not domain:
             return None
         resolution = _COMPS_DOMAIN_RESOLUTIONS.get(domain)
@@ -1775,6 +1924,22 @@ class ProductionTaxonomyEngine:
         console_pkgs = getattr(appstream, "console_packages", ())
         localization_pkgs = getattr(appstream, "localization_packages", ())
         icon_theme_pkgs = getattr(appstream, "icon_theme_packages", ())
+        pairable_categories = frozenset(
+            {
+                "systemd_services",
+                "fonts",
+                "themes",
+                "locales",
+                "media_plugins",
+                "graphics_drivers",
+                "firmware",
+                "reference_data",
+                "system_data",
+                "security_pkgs",
+                "devel",
+                "gui_toolkits",
+            }
+        )
 
         for base in candidates:
             comp_types = {
@@ -1868,20 +2033,7 @@ class ProductionTaxonomyEngine:
                         ClassificationEvidence.NAME_HEURISTIC,
                         f"Companion subpackage paired with desktop application '{base}'",
                     )
-                if primary in {
-                    "systemd_services",
-                    "fonts",
-                    "themes",
-                    "locales",
-                    "media_plugins",
-                    "graphics_drivers",
-                    "firmware",
-                    "reference_data",
-                    "system_data",
-                    "security_pkgs",
-                    "devel",
-                    "gui_toolkits",
-                }:
+                if primary in pairable_categories:
                     return cls._resolution(
                         archetype,
                         pillar,
@@ -1889,6 +2041,27 @@ class ProductionTaxonomyEngine:
                         ClassificationEvidence.NAME_HEURISTIC,
                         f"Companion subpackage paired with '{base}'",
                         sub_category,
+                    )
+            if base in DEFAULT_FEDORA_CORE_PACKAGES:
+                return cls._resolution(
+                    PackageArchetype.SYSTEM_DATA,
+                    "pillar_system",
+                    "system_data",
+                    ClassificationEvidence.NAME_HEURISTIC,
+                    f"Companion subpackage paired with Fedora base package '{base}'",
+                )
+            for spec in FALLBACK_PACKAGE_ROLE_SPECS:
+                if (
+                    base in spec.exact_package_names
+                    and spec.category_id in pairable_categories
+                ):
+                    return cls._resolution(
+                        spec.archetype,
+                        spec.parent_pillar,
+                        spec.category_id,
+                        ClassificationEvidence.NAME_HEURISTIC,
+                        f"Companion subpackage paired with '{base}'",
+                        spec.sub_category,
                     )
         return None
 
@@ -1913,16 +2086,14 @@ class ProductionTaxonomyEngine:
 
     @classmethod
     def _unclassified_rationale(cls, context: _ClassificationContext) -> str:
-        get_conflicts = getattr(
-            context.comps, "get_conflicting_domains_for_package", None
+        conflicts = cls._lookup_comps_conflicts(
+            context.comps, context.name, context.architecture
         )
-        if callable(get_conflicts):
-            conflicts = get_conflicts(context.name)
-            if conflicts:
-                return (
-                    "Comps groups indicate conflicting domains "
-                    f"({', '.join(conflicts)}) without establishing a primary role"
-                )
+        if conflicts:
+            return (
+                "Comps groups indicate conflicting domains "
+                f"({', '.join(conflicts)}) without establishing a primary role"
+            )
         manifest_ecosystems = tuple(
             match
             for match in cls._ecosystem_matches(context)

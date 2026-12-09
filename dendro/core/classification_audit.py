@@ -50,8 +50,12 @@ class PackageClassificationRecord:
     basenames: tuple[str, ...] = ()
     file_paths: tuple[str, ...] = ()
     file_modes: tuple[int | None, ...] = ()
+    file_linktos: tuple[str, ...] = ()
+    file_flags: tuple[int | None, ...] = ()
     provides: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
+    supplements: tuple[str, ...] = ()
+    enhances: tuple[str, ...] = ()
     architecture: str = ""
     source_rpm: str = ""
     repository: str = ""
@@ -92,12 +96,28 @@ class PackageClassificationRecord:
             "file_paths",
             "provides",
             "requires",
+            "supplements",
+            "enhances",
         ):
             object.__setattr__(
                 self,
                 field_name,
                 _normalise_text_sequence(getattr(self, field_name), field_name),
             )
+        if isinstance(self.file_linktos, (str, bytes)) or not isinstance(
+            self.file_linktos, Sequence
+        ):
+            raise ClassificationAuditInputError(
+                "file_linktos must be an array of strings"
+            )
+        object.__setattr__(
+            self,
+            "file_linktos",
+            tuple(
+                _normalise_optional_text(item, "file_linktos")
+                for item in self.file_linktos
+            ),
+        )
         if not isinstance(self.file_modes, (list, tuple)) or any(
             mode is not None
             and (
@@ -111,6 +131,19 @@ class PackageClassificationRecord:
                 "file_modes must be an array of RPM modes or null"
             )
         object.__setattr__(self, "file_modes", tuple(self.file_modes))
+        if not isinstance(self.file_flags, (list, tuple)) or any(
+            flag is not None
+            and (
+                isinstance(flag, bool)
+                or not isinstance(flag, int)
+                or not 0 <= flag <= 0xFFFFFFFF
+            )
+            for flag in self.file_flags
+        ):
+            raise ClassificationAuditInputError(
+                "file_flags must be an array of RPM file flags or null"
+            )
+        object.__setattr__(self, "file_flags", tuple(self.file_flags))
         try:
             scope = TaxonomyInputScope(self.input_scope)
         except (TypeError, ValueError) as exc:
@@ -133,8 +166,12 @@ class PackageClassificationRecord:
             "basenames",
             "file_paths",
             "file_modes",
+            "file_linktos",
+            "file_flags",
             "provides",
             "requires",
+            "supplements",
+            "enhances",
             "architecture",
             "source_rpm",
             "repository",
@@ -157,8 +194,12 @@ class PackageClassificationRecord:
             basenames=raw.get("basenames", ()),
             file_paths=raw.get("file_paths", ()),
             file_modes=raw.get("file_modes", ()),
+            file_linktos=raw.get("file_linktos", ()),
+            file_flags=raw.get("file_flags", ()),
             provides=raw.get("provides", ()),
             requires=raw.get("requires", ()),
+            supplements=raw.get("supplements", ()),
+            enhances=raw.get("enhances", ()),
             architecture=raw.get("architecture", ""),
             source_rpm=raw.get("source_rpm", ""),
             repository=raw.get("repository", ""),
@@ -188,6 +229,14 @@ class PackageClassificationRecord:
             mapping["file_paths"] = list(self.file_paths)
         if self.file_modes:
             mapping["file_modes"] = list(self.file_modes)
+        if self.file_linktos:
+            mapping["file_linktos"] = list(self.file_linktos)
+        if self.file_flags:
+            mapping["file_flags"] = list(self.file_flags)
+        if self.supplements:
+            mapping["supplements"] = list(self.supplements)
+        if self.enhances:
+            mapping["enhances"] = list(self.enhances)
         return mapping
 
     def classify(
@@ -204,12 +253,18 @@ class PackageClassificationRecord:
                 self.provides,
                 dirnames=self.directories,
                 file_modes=self.file_modes,
+                file_linktos=self.file_linktos or None,
+                file_flags=self.file_flags or None,
+                supplements=self.supplements,
+                enhances=self.enhances,
             )
         else:
             anatomy = PackagePhysicalAnatomy.from_manifest_data(
                 self.directories,
                 self.provides,
                 self.basenames,
+                supplements=self.supplements,
+                enhances=self.enhances,
             )
         # Saved corpora keep host desktop lookups disabled by default so results
         # stay portable across machines; ``--with-system-catalogs`` explicitly

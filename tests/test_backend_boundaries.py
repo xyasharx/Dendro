@@ -2581,3 +2581,46 @@ def test_remote_worker_classifies_with_candidate_repository_identity(monkeypatch
             "version": "3",
             "release": "4",
         }
+
+
+def test_remote_worker_forwards_supplements_for_pattern_searches(monkeypatch):
+    monkeypatch.setattr(backend, "is_running_in_flatpak", lambda: False)
+    monkeypatch.setattr(
+        backend.AppStreamCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_catalog=False)),
+    )
+    monkeypatch.setattr(
+        backend.FedoraCompsCatalog,
+        "get_instance",
+        classmethod(lambda cls: cls(load_comps=False)),
+    )
+    captured_attrs: list[object] = []
+
+    class Daemon:
+        def list_packages_fd(self, **kwargs):
+            captured_attrs.append(kwargs.get("package_attrs"))
+            return (
+                {
+                    "name": "opaque-langpack",
+                    "version": "1",
+                    "release": "1",
+                    "arch": "noarch",
+                    "repo_id": "fedora",
+                    "supplements": ["(opaque and langpacks-nl)"],
+                },
+            )
+
+        def close(self):
+            pass
+
+    worker = backend.RemotePackageSearchWorker("opaque-langpack", client_factory=Daemon)
+    completed = []
+    worker.signals.remote_search_finished.connect(
+        lambda query, packages: completed.extend(packages)
+    )
+    worker.run()
+    assert "supplements" in captured_attrs[0]
+    assert "enhances" in captured_attrs[0]
+    assert len(completed) == 1
+    assert completed[0].primary_category == "locales"

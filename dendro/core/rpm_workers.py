@@ -28,7 +28,11 @@ from dendro.core.backend_parsers import (
     classification_package_fields,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
-from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
+from dendro.core.package_anatomy import (
+    parse_rpm_file_flags,
+    parse_rpm_file_modes,
+    split_rpm_file_paths,
+)
 from dendro.core.package_classifier import (
     FEDORA_SYSTEM_ROOT_PILLARS,
     ProductionTaxonomyEngine,
@@ -76,6 +80,7 @@ from dendro.core.rpm_inspection import (
     read_rpm_size_bytes,
     rpm,
 )
+from dendro.core.taxonomy import TaxonomyInputScope
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 LOGGER = logging.getLogger(__name__)
@@ -215,6 +220,11 @@ def _build_classified_package_info(
         packager=packager,
         source_rpm=source_rpm,
         requires=requires,
+        input_scope=TaxonomyInputScope.INSTALLED_MANIFEST,
+        architecture=arch,
+        epoch=epoch,
+        version=version,
+        release=release,
     )
     return PackageInfo(
         name=name,
@@ -571,7 +581,11 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             f"[%{{PROVIDENAME}}{list_separator}]{field_separator}"
             f"[%{{REQUIRENAME}}{list_separator}]{field_separator}"
             f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{field_separator}"
-            f"[%{{FILEMODES}}{list_separator}]{record_separator}"
+            f"[%{{FILEMODES}}{list_separator}]{field_separator}"
+            f"[%{{FILELINKTOS}}{list_separator}]{field_separator}"
+            f"[%{{FILEFLAGS}}{list_separator}]{field_separator}"
+            f"[%{{SUPPLEMENTS}}{list_separator}]{field_separator}"
+            f"[%{{ENHANCES}}{list_separator}]{record_separator}"
         )
         cmd = ["rpm", "-qa", "--queryformat", query_format]
 
@@ -596,7 +610,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                 continue
 
             parts = raw_record.split(field_separator)
-            if len(parts) not in (20, 21):
+            if len(parts) not in (20, 21, 25):
                 raise RuntimeError(
                     "RPM query returned a malformed package record; refusing to display a partial inventory."
                 )
@@ -623,7 +637,11 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                 raw_reqs_field,
                 raw_base_field,
             ) = parts[:20]
-            raw_modes_field = parts[20] if len(parts) == 21 else ""
+            raw_modes_field = parts[20] if len(parts) >= 21 else ""
+            raw_linktos_field = parts[21] if len(parts) == 25 else ""
+            raw_flags_field = parts[22] if len(parts) == 25 else ""
+            raw_supplements_field = parts[23] if len(parts) == 25 else ""
+            raw_enhances_field = parts[24] if len(parts) == 25 else ""
             if name in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
                 continue
             if not all((name, ver, rel, arch)):
@@ -656,6 +674,20 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             raw_provs = [p for p in raw_provs_field.split(list_separator) if p]
             raw_reqs = [r for r in raw_reqs_field.split(list_separator) if r]
             raw_files = split_rpm_file_paths(raw_base_field, list_separator)
+            raw_linktos = (
+                split_rpm_file_paths(raw_linktos_field, list_separator)
+                if raw_linktos_field
+                else None
+            )
+            raw_flags = (
+                parse_rpm_file_flags(raw_flags_field, list_separator)
+                if raw_flags_field
+                else None
+            )
+            raw_supplements = [
+                s for s in raw_supplements_field.split(list_separator) if s
+            ]
+            raw_enhances = [e for e in raw_enhances_field.split(list_separator) if e]
 
             if any(file_path.startswith("/") for file_path in raw_files):
                 anatomy = PackagePhysicalAnatomy.from_file_paths(
@@ -663,11 +695,19 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     raw_provs,
                     dirnames=raw_dirs,
                     file_modes=parse_rpm_file_modes(raw_modes_field, list_separator),
+                    file_linktos=raw_linktos,
+                    file_flags=raw_flags,
+                    supplements=raw_supplements,
+                    enhances=raw_enhances,
                 )
                 owned_desktop_files = sorted(anatomy.provided_desktop_ids)
             else:
                 anatomy = PackagePhysicalAnatomy.from_manifest_data(
-                    raw_dirs, raw_provs, raw_files
+                    raw_dirs,
+                    raw_provs,
+                    raw_files,
+                    supplements=raw_supplements,
+                    enhances=raw_enhances,
                 )
                 has_apps_dir = any(
                     desktop_file_id_from_path(

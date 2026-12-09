@@ -18,7 +18,11 @@ from dendro.core.backend_parsers import (
     RPM_PACKAGE_NAME_PATTERN,
     _classify_local_rpm_manifest,
 )
-from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
+from dendro.core.package_anatomy import (
+    parse_rpm_file_flags,
+    parse_rpm_file_modes,
+    split_rpm_file_paths,
+)
 from dendro.core.package_classifier import DEFAULT_SYSTEM_ROOT_PILLARS
 from dendro.core.package_metadata import PackagePhysicalAnatomy
 from dendro.core.package_types import (
@@ -644,10 +648,14 @@ def inspect_local_rpm_file(
         size = 0
         raw_reqs: list[str] = []
         raw_provs: list[str] = []
+        raw_supplements: list[str] = []
+        raw_enhances: list[str] = []
         raw_dirs: list[str] = []
         raw_basenames: list[str] = []
         mapped_file_paths: list[str] = []
         mapped_file_modes: list[int | None] = []
+        mapped_file_linktos: list[str] = []
+        mapped_file_flags: list[int | None] = []
         is_installed = False
         installed_ver = ""
         native_caps: PackageCapabilities | None = None
@@ -689,6 +697,28 @@ def inspect_local_rpm_file(
                         _decode_rpm_str(p)
                         for p in (hdr[rpm_mod.RPMTAG_PROVIDENAME] or [])
                     ]
+                    supplements_tag = getattr(rpm_mod, "RPMTAG_SUPPLEMENTS", None)
+                    try:
+                        raw_supplements = (
+                            [
+                                _decode_rpm_str(s)
+                                for s in (hdr[supplements_tag] or [])
+                                if s
+                            ]
+                            if supplements_tag is not None
+                            else []
+                        )
+                    except (KeyError, IndexError, TypeError):
+                        raw_supplements = []
+                    enhances_tag = getattr(rpm_mod, "RPMTAG_ENHANCES", None)
+                    try:
+                        raw_enhances = (
+                            [_decode_rpm_str(e) for e in (hdr[enhances_tag] or []) if e]
+                            if enhances_tag is not None
+                            else []
+                        )
+                    except (KeyError, IndexError, TypeError):
+                        raw_enhances = []
                     raw_dirs = (
                         [
                             _decode_rpm_str(directory)
@@ -719,6 +749,27 @@ def inspect_local_rpm_file(
                         )
                     except (KeyError, IndexError, TypeError, ValueError):
                         raw_modes = []
+                    linkto_tag = getattr(rpm_mod, "RPMTAG_FILELINKTOS", None)
+                    try:
+                        raw_linktos = (
+                            [
+                                _decode_rpm_str(target)
+                                for target in (hdr[linkto_tag] or [])
+                            ]
+                            if linkto_tag is not None
+                            else []
+                        )
+                    except (KeyError, IndexError, TypeError):
+                        raw_linktos = []
+                    flag_tag = getattr(rpm_mod, "RPMTAG_FILEFLAGS", None)
+                    try:
+                        raw_flags = (
+                            [int(flag) for flag in (hdr[flag_tag] or [])]
+                            if flag_tag is not None
+                            else []
+                        )
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        raw_flags = []
                     if (
                         raw_dirs
                         and raw_basenames
@@ -740,6 +791,16 @@ def inspect_local_rpm_file(
                                 if len(raw_modes) == len(raw_basenames)
                                 else None
                             )
+                            mapped_file_linktos.append(
+                                raw_linktos[index]
+                                if len(raw_linktos) == len(raw_basenames)
+                                else ""
+                            )
+                            mapped_file_flags.append(
+                                raw_flags[index]
+                                if len(raw_flags) == len(raw_basenames)
+                                else None
+                            )
                     elif hasattr(rpm_mod, "RPMTAG_OLDFILENAMES"):
                         try:
                             old_paths = [
@@ -752,6 +813,16 @@ def inspect_local_rpm_file(
                                     mapped_file_modes.append(
                                         raw_modes[index]
                                         if len(raw_modes) == len(old_paths)
+                                        else None
+                                    )
+                                    mapped_file_linktos.append(
+                                        raw_linktos[index]
+                                        if len(raw_linktos) == len(old_paths)
+                                        else ""
+                                    )
+                                    mapped_file_flags.append(
+                                        raw_flags[index]
+                                        if len(raw_flags) == len(old_paths)
                                         else None
                                     )
                         except (KeyError, IndexError, TypeError):
@@ -798,10 +869,18 @@ def inspect_local_rpm_file(
                     raw_provs,
                     dirnames=raw_dirs,
                     file_modes=mapped_file_modes,
+                    file_linktos=mapped_file_linktos or None,
+                    file_flags=mapped_file_flags or None,
+                    supplements=raw_supplements,
+                    enhances=raw_enhances,
                 )
             else:
                 anatomy = PackagePhysicalAnatomy.from_manifest_data(
-                    raw_dirs, raw_provs, raw_basenames
+                    raw_dirs,
+                    raw_provs,
+                    raw_basenames,
+                    supplements=raw_supplements,
+                    enhances=raw_enhances,
                 )
             if classify_fn is _classify_local_rpm_manifest:
                 classification = classify_fn(
@@ -815,6 +894,11 @@ def inspect_local_rpm_file(
                     anatomy=anatomy,
                     source_rpm=source_rpm,
                     requires=raw_reqs,
+                    supplements=raw_supplements,
+                    enhances=raw_enhances,
+                    architecture=arch,
+                    version=ver,
+                    release=rel,
                 )
             else:
                 classification = classify_fn(
@@ -858,7 +942,11 @@ def inspect_local_rpm_file(
         f"[%{{BASENAMES}}{list_separator}]{field_separator}"
         f"[%{{REQUIRENAME}}{list_separator}]{field_separator}"
         f"%|FILENAMES?{{[%{{FILENAMES}}{list_separator}]}}:{{[%{{OLDFILENAMES}}{list_separator}]}}|{field_separator}"
-        f"[%{{FILEMODES}}{list_separator}]{record_separator}"
+        f"[%{{FILEMODES}}{list_separator}]{field_separator}"
+        f"[%{{FILELINKTOS}}{list_separator}]{field_separator}"
+        f"[%{{FILEFLAGS}}{list_separator}]{field_separator}"
+        f"[%{{SUPPLEMENTS}}{list_separator}]{field_separator}"
+        f"[%{{ENHANCES}}{list_separator}]{record_separator}"
     )
     try:
         proc = subprocess.run(
@@ -906,7 +994,7 @@ def inspect_local_rpm_file(
                 "rpm package-header query returned an unexpected number of records."
             )
     parts = raw_header.split(field_separator)
-    if len(parts) not in (14, 15):
+    if len(parts) not in (14, 15, 19):
         records = [line for line in proc.stdout.splitlines() if line.strip()]
         if len(records) > 1 and record_separator not in proc.stdout:
             return fail(
@@ -929,7 +1017,11 @@ def inspect_local_rpm_file(
         raw_reqs_field,
         raw_files_field,
     ) = parts[:14]
-    raw_modes_field = parts[14] if len(parts) == 15 else ""
+    raw_modes_field = parts[14] if len(parts) >= 15 else ""
+    raw_linktos_field = parts[15] if len(parts) == 19 else ""
+    raw_flags_field = parts[16] if len(parts) == 19 else ""
+    raw_supplements_field = parts[17] if len(parts) == 19 else ""
+    raw_enhances_field = parts[18] if len(parts) == 19 else ""
     summary = " ".join(summary.split())
     desc = desc.strip()
     lic = " ".join(lic.split())
@@ -957,6 +1049,20 @@ def inspect_local_rpm_file(
     raw_basenames = [item for item in raw_basenames_field.split(list_separator) if item]
     raw_reqs = [item for item in raw_reqs_field.split(list_separator) if item]
     raw_file_paths = split_rpm_file_paths(raw_files_field, list_separator)
+    fallback_linktos = (
+        split_rpm_file_paths(raw_linktos_field, list_separator)
+        if raw_linktos_field
+        else None
+    )
+    fallback_flags = (
+        parse_rpm_file_flags(raw_flags_field, list_separator)
+        if raw_flags_field
+        else None
+    )
+    raw_supplements = [
+        item for item in raw_supplements_field.split(list_separator) if item
+    ]
+    raw_enhances = [item for item in raw_enhances_field.split(list_separator) if item]
 
     try:
         provides_proc = subprocess.run(
@@ -991,8 +1097,15 @@ def inspect_local_rpm_file(
             raw_basenames,
             file_paths=raw_file_paths or None,
             file_modes=parse_rpm_file_modes(raw_modes_field, list_separator),
+            file_linktos=fallback_linktos,
+            file_flags=fallback_flags,
             source_rpm=source_rpm,
             requires=raw_reqs,
+            supplements=raw_supplements,
+            enhances=raw_enhances,
+            architecture=arch,
+            version=ver,
+            release=rel,
         )
     else:
         classification = classify_fn(

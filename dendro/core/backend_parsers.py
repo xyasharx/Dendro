@@ -315,9 +315,16 @@ def _classify_local_rpm_manifest(
     *,
     file_paths: Sequence[str] | None = None,
     file_modes: Sequence[int | None] | None = None,
+    file_linktos: Sequence[str] | None = None,
+    file_flags: Sequence[int | None] | None = None,
     anatomy: PackagePhysicalAnatomy | None = None,
     source_rpm: str = "",
     requires: Sequence[str] = (),
+    supplements: Sequence[str] = (),
+    enhances: Sequence[str] = (),
+    architecture: str = "",
+    version: str = "",
+    release: str = "",
 ) -> ClassificationDecision | None:
     """Classify a local RPM without letting taxonomy failure hide its header."""
     if anatomy is None:
@@ -327,12 +334,18 @@ def _classify_local_rpm_manifest(
                 provides,
                 dirnames=directories,
                 file_modes=file_modes,
+                file_linktos=file_linktos,
+                file_flags=file_flags,
+                supplements=supplements,
+                enhances=enhances,
             )
         else:
             anatomy = PackagePhysicalAnatomy.from_manifest_data(
                 directories,
                 provides,
                 basenames,
+                supplements=supplements,
+                enhances=enhances,
             )
     try:
         return ProductionTaxonomyEngine.classify(
@@ -345,6 +358,9 @@ def _classify_local_rpm_manifest(
             source_rpm=source_rpm,
             requires=requires,
             input_scope=TaxonomyInputScope.LOCAL_RPM_MANIFEST,
+            architecture=architecture,
+            version=version,
+            release=release,
         )
     except Exception:
         LOGGER.warning(

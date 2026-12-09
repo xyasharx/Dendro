@@ -82,6 +82,35 @@ class CompsMembership:
             or self.basearchonly.casefold() not in {"", "false", "0", "no"}
         )
 
+    def matches_architecture(self, architecture: str) -> bool:
+        """Return whether a verified package architecture satisfies arch constraints."""
+        if not self.has_unverified_arch_restriction:
+            return True
+        arch = architecture.strip().casefold()
+        if not arch:
+            return False
+        if (
+            self.basearchonly.casefold() not in {"", "false", "0", "no"}
+            and arch == "noarch"
+        ):
+            return False
+        for raw_allowed in (
+            self.group_arch,
+            self.packagelist_arch,
+            self.comps_arch,
+            self.package_arch,
+        ):
+            if not raw_allowed:
+                continue
+            allowed = {
+                token.strip().casefold()
+                for token in raw_allowed.split(",")
+                if token.strip()
+            }
+            if allowed and arch not in allowed:
+                return False
+        return True
+
 
 class FedoraCompsCatalog:
     """Thread-safe, auxiliary index of Fedora Comps group membership."""
@@ -89,7 +118,7 @@ class FedoraCompsCatalog:
     _instance: FedoraCompsCatalog | None = None
     _lock = threading.Lock()
 
-    # Verified against Fedora 44 comps-f44.xml.in and taxonomy_registry.py.
+    # Verified against Fedora 44/45 comps-f45.xml.in and taxonomy_registry.py.
     # Broad mixed groups such as ``standard`` or desktop-spin metapackages are
     # intentionally omitted so CLI utilities, docs, or themes are not forced
     # into critical system risk.
@@ -97,10 +126,15 @@ class FedoraCompsCatalog:
         "core": "fedora_core",
         "base": "fedora_core",
         "critical-path-base": "fedora_core",
+        "critical-path-anaconda": "fedora_core",
+        "workstation-ostree-support": "fedora_core",
+        "server-product": "fedora_core",
         "system-tools": "cli_tools",
         "security-lab": "cli_tools",
+        "container-management": "cli_tools",
         "development-tools": "devel",
         "c-development": "devel",
+        "d-development": "devel",
         "rpm-development-tools": "devel",
         "buildsys-build": "devel",
         "critical-path-build": "devel",
@@ -127,6 +161,10 @@ class FedoraCompsCatalog:
         "fonts": "fonts",
         "legacy-fonts": "fonts",
         "input-methods": "desktop_addons",
+        "window-managers": "desktop_addons",
+        "swaywm": "desktop_addons",
+        "compiz": "desktop_addons",
+        "desktop-accessibility": "desktop_addons",
         "guest-agents": "systemd_services",
         "guest-desktop-agents": "systemd_services",
         "networkmanager-submodules": "systemd_services",
@@ -145,6 +183,7 @@ class FedoraCompsCatalog:
         "smb-server": "systemd_services",
         "sql-server": "systemd_services",
         "tomcat": "systemd_services",
+        "virtualization-headless": "systemd_services",
         "web-server": "systemd_services",
         "headless-management": "systemd_services",
     }
@@ -353,12 +392,14 @@ class FedoraCompsCatalog:
 
         repomd_patterns = (
             "/var/cache/libdnf5/*/repodata/repomd.xml",
+            "/var/cache/dnf5daemon-server/*/repodata/repomd.xml",
             "/var/cache/dnf/*/repodata/repomd.xml",
             "/var/cache/rpm-ostree/repomd/*/repomd.xml",
             os.path.expanduser("~/.cache/libdnf5/*/repodata/repomd.xml"),
         )
         comps_patterns = (
             "/var/cache/libdnf5/*/repodata/*comps*.xml*",
+            "/var/cache/dnf5daemon-server/*/repodata/*comps*.xml*",
             "/var/cache/dnf/*/repodata/*comps*.xml*",
             "/var/cache/rpm-ostree/repomd/*/*comps*.xml*",
             os.path.expanduser("~/.cache/libdnf5/*/repodata/*comps*.xml*"),
@@ -403,7 +444,9 @@ class FedoraCompsCatalog:
                 for path in comps_by_dir.get(cache_dir, ()):
                     with suppress(OSError):
                         mtime = max(mtime, os.path.getmtime(path))
-            is_libdnf5 = 1 if "libdnf5" in cache_dir else 0
+            is_libdnf5 = (
+                1 if ("libdnf5" in cache_dir or "dnf5daemon-server" in cache_dir) else 0
+            )
             score = (mtime, is_libdnf5, cache_dir)
             existing = best_dir_by_repoid.get(repoid)
             if existing is None or score > existing:
@@ -439,42 +482,53 @@ class FedoraCompsCatalog:
                 return
 
         files = self._discover_local_comps_files()
+        has_repo_comps = any(
+            not path.startswith("/usr/lib/sysimage/libdnf5/comps_groups/")
+            for path in files
+        )
         fingerprint = (
             _metadata_fingerprint(files) if use_daemon is None and files else None
         )
-        if fingerprint is not None and self._load_from_json_cache(fingerprint):
-            self._loaded = True
-            return
+        loaded_from_cache = fingerprint is not None and self._load_from_json_cache(
+            fingerprint
+        )
+        if not loaded_from_cache:
+            reported_unsupported_codecs: set[str] = set()
 
-        reported_unsupported_codecs: set[str] = set()
-
-        for file_path in files:
-            try:
-                with open_compressed_xml_metadata(file_path) as stream:
-                    self._index_comps_stream(stream, source_name=file_path)
-            except UnsupportedMetadataCompression as exc:
-                reason = str(exc)
-                if reason not in reported_unsupported_codecs:
-                    LOGGER.info(
-                        "Skipping Fedora Comps metadata %s: %s", file_path, reason
+            for file_path in files:
+                try:
+                    with open_compressed_xml_metadata(file_path) as stream:
+                        self._index_comps_stream(stream, source_name=file_path)
+                except UnsupportedMetadataCompression as exc:
+                    reason = str(exc)
+                    if reason not in reported_unsupported_codecs:
+                        LOGGER.info(
+                            "Skipping Fedora Comps metadata %s: %s", file_path, reason
+                        )
+                        reported_unsupported_codecs.add(reason)
+                except _COMPS_XML_PARSE_ERRORS:
+                    LOGGER.warning(
+                        "Could not parse Fedora Comps metadata %s; skipping that file.",
+                        file_path,
+                        exc_info=True,
                     )
-                    reported_unsupported_codecs.add(reason)
-            except _COMPS_XML_PARSE_ERRORS:
-                LOGGER.warning(
-                    "Could not parse Fedora Comps metadata %s; skipping that file.",
-                    file_path,
-                    exc_info=True,
+
+            if fingerprint is not None and self._package_groups:
+                self._save_to_json_cache(fingerprint)
+
+        if use_daemon is None and not has_repo_comps:
+            if self._package_groups:
+                self.ensure_daemon_groups(
+                    scope="all",
+                    load_system_repo=True,
+                    load_available_repos=True,
                 )
-
-        if fingerprint is not None and self._package_groups:
-            self._save_to_json_cache(fingerprint)
-
-        if use_daemon is None and not self._package_groups:
-            self.ensure_daemon_groups(
-                scope="installed",
-                load_system_repo=True,
-                load_available_repos=False,
-            )
+            else:
+                self.ensure_daemon_groups(
+                    scope="installed",
+                    load_system_repo=True,
+                    load_available_repos=False,
+                )
 
         self._loaded = True
 
@@ -791,10 +845,18 @@ class FedoraCompsCatalog:
             entries = self._package_memberships.get(package_name.lower(), set())
             return tuple(sorted(entries, key=astuple))
 
-    def get_conflicting_domains_for_package(self, package_name: str) -> tuple[str, ...]:
+    def get_conflicting_domains_for_package(
+        self, package_name: str, *, architecture: str = ""
+    ) -> tuple[str, ...]:
         """Return equally strongest possible domains, if they conflict."""
         with self._instance_lock:
             entries = self._package_memberships.get(package_name.lower(), set())
+            if architecture:
+                entries = {
+                    entry
+                    for entry in entries
+                    if entry.matches_architecture(architecture)
+                }
             domains = {
                 domain
                 for entry in entries
@@ -817,9 +879,31 @@ class FedoraCompsCatalog:
             groups = self._package_groups.get(package_name.lower())
             return tuple(sorted(groups)) if groups else ()
 
-    def get_domain_for_package(self, package_name: str) -> str | None:
+    def get_domain_for_package(
+        self, package_name: str, *, architecture: str = ""
+    ) -> str | None:
+        pkg = package_name.lower()
         with self._instance_lock:
-            return self.package_to_comps.get(package_name.lower())
+            direct = self.package_to_comps.get(pkg)
+            if direct is not None or not architecture:
+                return direct
+            entries = self._package_memberships.get(pkg, set())
+            matching = [
+                (entry, domain)
+                for entry in entries
+                if entry.matches_architecture(architecture)
+                and (domain := self.COMPS_GROUP_MAP.get(entry.group_id))
+            ]
+            if not matching:
+                return None
+            domains = {domain for _entry, domain in matching}
+            highest = max(self._DOMAIN_PRIORITY.get(domain, 0) for domain in domains)
+            strongest = {
+                domain
+                for domain in domains
+                if self._DOMAIN_PRIORITY.get(domain, 0) == highest
+            }
+            return next(iter(strongest)) if len(strongest) == 1 else None
 
     def load_local_comps_groups(self, *, lang: str = "") -> tuple[Any, ...]:
         """Parse full ``DnfCompsGroup`` metadata from local Comps XML caches."""

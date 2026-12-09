@@ -56,6 +56,7 @@ class AppStreamComponent:
     source_pkgname: str = ""
     categories: tuple[str, ...] = ()
     launchable_desktop_ids: tuple[str, ...] = ()
+    launchable_services: tuple[str, ...] = ()
     compulsory_for_desktops: tuple[str, ...] = ()
     provided_dbus_system: tuple[str, ...] = ()
     provided_dbus_user: tuple[str, ...] = ()
@@ -82,6 +83,7 @@ def _build_component(
     source_pkgname: str,
     categories: tuple[str, ...],
     launchable_desktop_ids: tuple[str, ...],
+    launchable_services: tuple[str, ...] = (),
     compulsory_for_desktops: tuple[str, ...],
     provided: Mapping[str, tuple[str, ...]],
     metainfo_filename: str = "",
@@ -96,6 +98,7 @@ def _build_component(
         source_pkgname=source_pkgname,
         categories=categories,
         launchable_desktop_ids=launchable_desktop_ids,
+        launchable_services=launchable_services,
         compulsory_for_desktops=compulsory_for_desktops,
         provided_dbus_system=provided.get("provided_dbus_system", ()),
         provided_dbus_user=provided.get("provided_dbus_user", ()),
@@ -204,6 +207,7 @@ class AppStreamCatalog:
         "pkgnames",
         "categories",
         "launchable_desktop_ids",
+        "launchable_services",
         "compulsory_for_desktops",
         "provided_dbus_system",
         "provided_dbus_user",
@@ -263,7 +267,7 @@ class AppStreamCatalog:
         if load_catalog:
             self._load_catalog()
 
-    _CACHE_VERSION: Final[int] = 2
+    _CACHE_VERSION: Final[int] = 3
     _IGNORED_COMPONENT_CHILDREN: Final[frozenset[str]] = frozenset(
         {
             "agreement",
@@ -573,6 +577,7 @@ class AppStreamCatalog:
                     source_pkgname=str_vals["source_pkgname"],
                     categories=tuple_vals["categories"],
                     launchable_desktop_ids=tuple_vals["launchable_desktop_ids"],
+                    launchable_services=tuple_vals["launchable_services"],
                     compulsory_for_desktops=tuple_vals["compulsory_for_desktops"],
                     provided=tuple_vals,
                     metainfo_filename=str_vals["metainfo_filename"],
@@ -653,7 +658,9 @@ class AppStreamCatalog:
             source_pkgname = str(cpt.get_source_pkgname() or "").strip().lower()
             categories = _unique_clean_strings(cpt.get_categories() or (), lower=True)
             compulsory = _unique_clean_strings(cpt.get_compulsory_for_desktops() or ())
-            desktop_ids = self._gi_launchable_desktop_ids(appstream_mod, cpt)
+            desktop_ids, service_launchables = self._gi_launchable_values(
+                appstream_mod, cpt
+            )
             provided = self._gi_provided_values(appstream_mod, cpt)
             get_origin = getattr(cpt, "get_origin", None)
             try:
@@ -681,6 +688,7 @@ class AppStreamCatalog:
                 source_pkgname=source_pkgname,
                 categories=categories,
                 launchable_desktop_ids=desktop_ids,
+                launchable_services=service_launchables,
                 compulsory_for_desktops=compulsory,
                 provided=provided,
                 catalog_origin=origin,
@@ -705,16 +713,21 @@ class AppStreamCatalog:
         return _unique_clean_strings(names, lower=True)
 
     @staticmethod
-    def _gi_launchable_desktop_ids(appstream_mod: Any, cpt: Any) -> tuple[str, ...]:
-        desktop_kind = getattr(
-            getattr(appstream_mod, "LaunchableKind", None), "DESKTOP_ID", None
-        )
+    def _gi_launchable_values(
+        appstream_mod: Any, cpt: Any
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        launchable_kind = getattr(appstream_mod, "LaunchableKind", None)
+        desktop_kind = getattr(launchable_kind, "DESKTOP_ID", None)
+        service_kind = getattr(launchable_kind, "SERVICE", None)
         desktop_ids: list[str] = []
+        services: list[str] = []
         for launchable in cpt.get_launchables() or ():
-            if desktop_kind is not None and launchable.get_kind() != desktop_kind:
-                continue
-            desktop_ids.extend(launchable.get_entries() or ())
-        return _unique_clean_strings(desktop_ids)
+            kind = launchable.get_kind()
+            if service_kind is not None and kind == service_kind:
+                services.extend(launchable.get_entries() or ())
+            elif desktop_kind is None or kind == desktop_kind:
+                desktop_ids.extend(launchable.get_entries() or ())
+        return _unique_clean_strings(desktop_ids), _unique_clean_strings(services)
 
     @staticmethod
     def _gi_provided_values(appstream_mod: Any, cpt: Any) -> dict[str, tuple[str, ...]]:
@@ -891,6 +904,11 @@ class AppStreamCatalog:
             for child in _children(component, "launchable")
             if (child.get("type") or "").strip().lower() == "desktop-id"
         )
+        launchable_services = _unique_clean_strings(
+            child.text
+            for child in _children(component, "launchable")
+            if (child.get("type") or "").strip().lower() == "service"
+        )
         provided = self._xml_provided_values(_first_child(component, "provides"))
         record = _build_component(
             component_id=component_id,
@@ -899,6 +917,7 @@ class AppStreamCatalog:
             source_pkgname=source_pkgname,
             categories=categories,
             launchable_desktop_ids=launchable_desktop_ids,
+            launchable_services=launchable_services,
             compulsory_for_desktops=compulsory,
             provided=provided,
             metainfo_filename=metainfo_filename,
@@ -1009,6 +1028,7 @@ class AppStreamCatalog:
             compulsory = ()
 
         launchable_desktop_ids: tuple[str, ...] = ()
+        launchable_services: tuple[str, ...] = ()
         raw_launchable = doc.get("Launchable")
         if isinstance(raw_launchable, Mapping):
             raw_desktop_ids = raw_launchable.get("desktop-id")
@@ -1018,6 +1038,13 @@ class AppStreamCatalog:
                 launchable_desktop_ids = _unique_clean_strings(raw_desktop_ids)
             elif isinstance(raw_desktop_ids, str):
                 launchable_desktop_ids = _unique_clean_strings((raw_desktop_ids,))
+            raw_services = raw_launchable.get("service")
+            if isinstance(raw_services, Sequence) and not isinstance(
+                raw_services, (str, bytes)
+            ):
+                launchable_services = _unique_clean_strings(raw_services)
+            elif isinstance(raw_services, str):
+                launchable_services = _unique_clean_strings((raw_services,))
 
         provided = self._yaml_provided_values(doc.get("Provides"))
         record = _build_component(
@@ -1027,6 +1054,7 @@ class AppStreamCatalog:
             source_pkgname=source_pkgname,
             categories=categories,
             launchable_desktop_ids=launchable_desktop_ids,
+            launchable_services=launchable_services,
             compulsory_for_desktops=compulsory,
             provided=provided,
             catalog_origin=catalog_origin,
