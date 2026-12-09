@@ -975,7 +975,9 @@ class AppImageManagerDialog(QDialog):
     def _refresh_token_status_label(self) -> None:
         if self._token_backend == "keyring":
             self.github_token_status_label.setText(
-                tr("Token stored securely in your desktop keyring (5,000 req/hr limit).")
+                tr(
+                    "Token stored securely in your desktop keyring (5,000 req/hr limit)."
+                )
             )
         elif self._token_backend == "file":
             self.github_token_status_label.setText(
@@ -1575,9 +1577,7 @@ class AppImageManagerDialog(QDialog):
             tr("ghp_… or github_pat_… (optional, raises limit 60 → 5,000/hr)")
         )
         self.github_token_reveal_btn.setText(
-            tr("Hide")
-            if self.github_token_reveal_btn.isChecked()
-            else tr("Show")
+            tr("Hide") if self.github_token_reveal_btn.isChecked() else tr("Show")
         )
         self.github_token_reveal_btn.setToolTip(
             tr("Show or hide the entered GitHub Personal Access Token")
@@ -1863,9 +1863,7 @@ class AppImageManagerDialog(QDialog):
         self.progress_steps_label.setVisible(False)
         outdated = len(self._outdated_entries())
         rate_limited_count = sum(
-            1
-            for res in self._check_results.values()
-            if res.status == "rate_limited"
+            1 for res in self._check_results.values() if res.status == "rate_limited"
         )
         error_count = sum(
             1 for res in self._check_results.values() if res.status == "error"

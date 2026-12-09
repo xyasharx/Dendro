@@ -773,19 +773,14 @@ def fetch_github_rate_limit(
     )
     now_epoch = int(time.time())
     default_limit = 5000 if authenticated else 60
-    limit = int(
-        core.get("limit") or (hdr_info.limit if hdr_info else default_limit)
-    )
+    limit = int(core.get("limit") or (hdr_info.limit if hdr_info else default_limit))
     remaining = int(
         core.get("remaining")
         if core.get("remaining") is not None
         else (hdr_info.remaining if hdr_info else limit)
     )
-    used = int(
-        core.get("used")
-        if core.get("used") is not None
-        else max(0, limit - remaining)
-    )
+    raw_used = core.get("used")
+    used = int(raw_used if raw_used is not None else max(0, limit - remaining))
     reset_epoch = int(
         core.get("reset")
         if core.get("reset") is not None

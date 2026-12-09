@@ -67,10 +67,8 @@ def _make_github_entry(tmp_path: Path) -> AppImageEntry:
 
 
 def test_validate_github_token_format_and_storage_permissions(tmp_path: Path) -> None:
-    assert (
-        validate_github_token_format("  ghp_1234567890abcdef  ")
-        == "ghp_1234567890abcdef"
-    )
+    cleaned = validate_github_token_format("  ghp_1234567890abcdef  ")
+    assert cleaned == "ghp_1234567890abcdef"
     assert (
         validate_github_token_format("Bearer github_pat_11ABCDEF0123456789")
         == "github_pat_11ABCDEF0123456789"

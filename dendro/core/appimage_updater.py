@@ -385,9 +385,7 @@ _ALL_ARCH_TOKENS: Final[tuple[str, ...]] = tuple(
 
 
 def _fetch_github_json(api_url: str, *, token: str | None = None) -> Any:
-    effective_token = (
-        token.strip() if token is not None else load_github_token().token
-    )
+    effective_token = token.strip() if token is not None else load_github_token().token
     authenticated = bool(effective_token)
     cached = get_cached_github_etag(api_url, authenticated=authenticated)
     cached_etag = cached[0] if cached is not None else ""
