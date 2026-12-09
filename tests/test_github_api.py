@@ -137,6 +137,283 @@ def test_jeepney_secret_service_imports_when_installed() -> None:
         assert github_api._HAS_JEEPNEY is False
 
 
+def test_secret_service_keepassxc_read_alias_prompt_and_unlock_flow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import contextlib
+    from collections import deque
+
+    import dendro.core.github_api as github_api
+
+    if not github_api._HAS_JEEPNEY:
+        class _FakeMsgType:
+            method_call = 1
+            method_return = 2
+            error = 3
+            signal = 4
+
+        class _FakeHeader:
+            def __init__(
+                self,
+                message_type: int,
+                path: str = "",
+                interface: str = "",
+                member: str = "",
+            ) -> None:
+                self.message_type = message_type
+                self.fields = {
+                    1: path,
+                    2: interface,
+                    3: member,
+                }
+
+        class _FakeMessage:
+            def __init__(
+                self,
+                header: _FakeHeader,
+                body: tuple[Any, ...] = (),
+            ) -> None:
+                self.header = header
+                self.body = body
+
+        class _FakeAddr:
+            def __init__(
+                self,
+                object_path: str,
+                bus_name: str | None = None,
+                interface: str | None = None,
+            ) -> None:
+                self.object_path = object_path
+                self.bus_name = bus_name
+                self.interface = interface
+
+        class _FakeMatchRule:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+            def serialise(self) -> str:
+                return ",".join(f"{k}={v!r}" for k, v in self.kwargs.items())
+
+        class _FakeBus:
+            @staticmethod
+            def AddMatch(rule: _FakeMatchRule) -> _FakeMessage:
+                return _FakeMessage(
+                    _FakeHeader(
+                        _FakeMsgType.method_call,
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "AddMatch",
+                    ),
+                    (rule.serialise(),),
+                )
+
+            @staticmethod
+            def RemoveMatch(rule: _FakeMatchRule) -> _FakeMessage:
+                return _FakeMessage(
+                    _FakeHeader(
+                        _FakeMsgType.method_call,
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "RemoveMatch",
+                    ),
+                    (rule.serialise(),),
+                )
+
+        def _fake_new_call(
+            addr: _FakeAddr,
+            method: str,
+            signature: str | None = None,
+            body: tuple[Any, ...] = (),
+        ) -> _FakeMessage:
+            return _FakeMessage(
+                _FakeHeader(
+                    _FakeMsgType.method_call,
+                    addr.object_path,
+                    addr.interface or "",
+                    method,
+                ),
+                body,
+            )
+
+        monkeypatch.setattr(github_api, "DBusAddress", _FakeAddr)
+        monkeypatch.setattr(github_api, "MessageType", _FakeMsgType)
+        monkeypatch.setattr(github_api, "MatchRule", _FakeMatchRule)
+        monkeypatch.setattr(github_api, "message_bus", _FakeBus)
+        monkeypatch.setattr(github_api, "new_method_call", _fake_new_call)
+        fields_path = 1
+        fields_iface = 2
+        fields_member = 3
+    else:
+        from jeepney import HeaderFields
+
+        fields_path = HeaderFields.path
+        fields_iface = HeaderFields.interface
+        fields_member = HeaderFields.member
+
+    def _make_reply(body: tuple[Any, ...]) -> Any:
+        if github_api._HAS_JEEPNEY:
+            from jeepney import Endianness, Header
+
+            hdr = Header(
+                Endianness.little,
+                github_api.MessageType.method_return,
+                0,
+                1,
+                0,
+                1,
+                {},
+            )
+            return github_api.Message(hdr, body)
+        hdr = type(
+            "_H", (), {"message_type": github_api.MessageType.method_return}
+        )()
+        return type("_R", (), {"header": hdr, "body": body})()
+
+    def _make_signal(path: str, body: tuple[Any, ...]) -> Any:
+        if github_api._HAS_JEEPNEY:
+            from jeepney import Endianness, Header, HeaderFields
+
+            hdr = Header(
+                Endianness.little,
+                github_api.MessageType.signal,
+                0,
+                1,
+                0,
+                1,
+                {
+                    HeaderFields.path: path,
+                    HeaderFields.interface: "org.freedesktop.Secret.Prompt",
+                    HeaderFields.member: "Completed",
+                },
+            )
+            return github_api.Message(hdr, body)
+        return type("_S", (), {"body": body})()
+
+    calls: list[tuple[str, str, str, tuple[Any, ...]]] = []
+    stored_secret: dict[str, bytes] = {}
+    prompt_results: dict[str, tuple[bool, Any]] = {}
+    dismiss_unlock = {"value": False}
+    item_path = "/org/freedesktop/secrets/collection/Passwords/item1"
+    coll_path = "/org/freedesktop/secrets/collection/Passwords"
+
+    class _FakeConn:
+        def __init__(self, **_kw: Any) -> None:
+            self._active_queues: list[deque[Any]] = []
+
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        @contextlib.contextmanager
+        def filter(self, _rule: Any) -> Any:
+            q: deque[Any] = deque(maxlen=1)
+            self._active_queues.append(q)
+            try:
+                yield q
+            finally:
+                self._active_queues.remove(q)
+
+        def recv_until_filtered(
+            self, q: deque[Any], timeout: float | None = None
+        ) -> Any:
+            assert timeout is not None and timeout > 0
+            return q.popleft()
+
+        def send_and_get_reply(self, msg: Any, timeout: float | None = None) -> Any:
+            fields = msg.header.fields
+            path = str(fields.get(fields_path, ""))
+            iface = str(fields.get(fields_iface, ""))
+            member = str(fields.get(fields_member, ""))
+            calls.append((path, iface, member, tuple(msg.body)))
+
+            if iface == "org.freedesktop.DBus" and member in {
+                "AddMatch",
+                "RemoveMatch",
+            }:
+                return _make_reply(())
+            if member == "OpenSession":
+                return _make_reply((("s", ""), "/org/freedesktop/secrets/session/s1"))
+            if member == "Close":
+                return _make_reply(())
+            if member == "ReadAlias":
+                return _make_reply((coll_path,))
+            if member == "Unlock":
+                targets = list(msg.body[0])
+                if dismiss_unlock["value"]:
+                    p_path = "/org/freedesktop/secrets/prompt/unlock1"
+                    prompt_results[p_path] = (True, ("ao", []))
+                    return _make_reply(([], p_path))
+                if targets == [item_path]:
+                    p_path = "/org/freedesktop/secrets/prompt/unlock_item"
+                    prompt_results[p_path] = (False, ("ao", [item_path]))
+                    return _make_reply(([], p_path))
+                return _make_reply((targets, "/"))
+            if member == "CreateItem":
+                assert path == coll_path
+                _props, secret_struct, _replace = msg.body
+                stored_secret[item_path] = bytes(secret_struct[2])
+                p_path = "/org/freedesktop/secrets/prompt/create1"
+                prompt_results[p_path] = (False, ("o", item_path))
+                return _make_reply(("/", p_path))
+            if member == "Prompt":
+                dismissed, res = prompt_results[path]
+                self._active_queues[-1].append(_make_signal(path, (dismissed, res)))
+                return _make_reply(())
+            if member == "SearchItems":
+                found = [item_path] if item_path in stored_secret else []
+                return _make_reply(([], found))
+            if member == "GetSecrets":
+                return _make_reply(
+                    (
+                        {
+                            item_path: (
+                                "/org/freedesktop/secrets/session/s1",
+                                b"",
+                                stored_secret[item_path],
+                                "text/plain; charset=utf-8",
+                            )
+                        },
+                    )
+                )
+            if member == "Delete":
+                stored_secret.pop(path, None)
+                return _make_reply(("/",))
+            raise AssertionError(f"Unexpected D-Bus call: {iface}.{member} on {path}")
+
+    token_file = tmp_path / "cfg" / "dendro" / "github_pat"
+    saved = save_github_token(
+        "ghp_keepassxc_1234567890",
+        dbus_connector=_FakeConn,
+        token_file=token_file,
+    )
+    assert saved.backend == "keyring"
+    assert not token_file.exists()
+    assert stored_secret[item_path] == b"ghp_keepassxc_1234567890"
+    assert any(c[2] == "AddMatch" for c in calls)
+    assert any(c[2] == "RemoveMatch" for c in calls)
+
+    loaded = load_github_token(dbus_connector=_FakeConn, token_file=token_file)
+    assert loaded.backend == "keyring"
+    assert loaded.token == "ghp_keepassxc_1234567890"
+
+    clear_github_token(dbus_connector=_FakeConn, token_file=token_file)
+    assert item_path not in stored_secret
+
+    # Dismissing Unlock must abort BEFORE CreateItem (no second prompt) and fall back to file
+    calls.clear()
+    dismiss_unlock["value"] = True
+    fallback = save_github_token(
+        "ghp_dismissed_1234567890",
+        dbus_connector=_FakeConn,
+        token_file=token_file,
+    )
+    assert fallback.backend == "file"
+    assert not any(c[2] == "CreateItem" for c in calls)
+    assert token_file.is_file()
+
+
 def test_github_headers_and_host_scoped_authorization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
