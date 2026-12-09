@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1554" width="100%" height="100%" role="img" aria-labelledby="title" aria-describedby="description">
-  <title id="title">Dendro evidence-driven RPM and Flatpak architecture</title>
-  <desc id="description">Dendro's PyQt6 interface uses standardized HIG design tokens, RPM, AppStream, Comps, and DNF5 evidence for conservative classification, multi-repository/version install selection, versionlock rules, install-reason marking, config drift diffs, running-kernel-safe kernel cleanup, and Flatpak masks, history, and repair under kernel-verified Fedora host guardrails.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1760" width="100%" height="100%" role="img" aria-labelledby="title" aria-describedby="description">
+  <title id="title">Dendro evidence-driven RPM, Flatpak, and AppImage architecture</title>
+  <desc id="description">Dendro's PyQt6 interface uses standardized HIG design tokens, Packages and System header dropdowns, a multi-signal RPM/AppStream/Comps/SOURCERPM taxonomy engine, multi-repo DNF5 5.4.9.0 transactions, versionlock rules, install-reason marking, config drift diffs, running-kernel-safe kernel cleanup, and separate user-space Flatpak and AppImage companion scopes under kernel-verified Fedora host guardrails.</desc>
 
   <defs>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -34,17 +34,17 @@
     </style>
   </defs>
 
-  <rect width="1200" height="1554" rx="8" class="canvas"/>
-  <rect x="12" y="12" width="1176" height="1530" rx="7" class="frame"/>
+  <rect width="1200" height="1760" rx="8" class="canvas"/>
+  <rect x="12" y="12" width="1176" height="1736" rx="7" class="frame"/>
 
   <!-- Header -->
   <g transform="translate(30, 26)">
     <text x="0" y="18" class="title">Dendro — Evidence-Driven RPM &amp; Lifecycle Architecture</text>
-    <text x="0" y="38" class="subtitle">Manifest-first classification, host-environment guardrails, typed DNF5 &amp; Offline authority, and a separate Flatpak scope</text>
+    <text x="0" y="38" class="subtitle">Manifest-first classification, host-environment guardrails, typed DNF5 &amp; Offline authority, and separate Flatpak &amp; AppImage scopes</text>
 
     <g transform="translate(856, 0)">
       <rect width="76" height="23" rx="4" class="pill"/>
-      <text x="38" y="15" text-anchor="middle" class="code">v2.25.0</text>
+      <text x="38" y="15" text-anchor="middle" class="code">v2.26.0</text>
       <rect x="85" width="103" height="23" rx="4" class="pill"/>
       <text x="136" y="15" text-anchor="middle" class="code">Fedora 44+</text>
       <rect x="197" width="87" height="23" rx="4" class="pill"/>
@@ -59,17 +59,17 @@
 
     <g transform="translate(14, 29)">
       <rect width="268" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">MainWindow, Tray &amp; HIG Tokens</text>
-      <text x="10" y="35" class="card-copy">Workarea-clamped UI, close-to-tray,</text>
-      <text x="10" y="49" class="card-copy">8-locale live i18n &amp; 4px/8px HIG tokens</text>
-      <text x="10" y="65" class="code">main_window · design_tokens · themes</text>
+      <text x="10" y="18" class="card-title">MainWindow, Icons &amp; HIG Tokens</text>
+      <text x="10" y="35" class="card-copy">Workarea-clamped UI, checkout/bundle</text>
+      <text x="10" y="49" class="card-copy">icons, tray, 8-locale i18n &amp; HIG tokens</text>
+      <text x="10" y="65" class="code">main_window · icons · design_tokens</text>
     </g>
 
     <g transform="translate(295, 29)">
       <rect width="272" height="75" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Header, Sidebar &amp; Comps Groups</text>
-      <text x="10" y="35" class="card-copy">Nested desktop facets, scope chip, F1 help,</text>
-      <text x="10" y="49" class="card-copy">segmented pills &amp; Fedora Comps groups</text>
+      <text x="10" y="18" class="card-title">Header Menus, Sidebar &amp; Comps</text>
+      <text x="10" y="35" class="card-copy">Packages &amp; System dropdowns, scope</text>
+      <text x="10" y="49" class="card-copy">chip, F1 help, facets &amp; Comps groups</text>
       <text x="10" y="65" class="code">header.py · sidebar · groups_dialog.py</text>
     </g>
 
@@ -144,8 +144,8 @@
     <g transform="translate(14, 30)">
       <rect width="262" height="102" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">PackagePhysicalAnatomy</text>
-      <text x="10" y="35" class="card-copy">Combines RPM file, mode &amp; capability facts</text>
-      <text x="10" y="49" class="card-copy">with scoped desktop &amp; catalog evidence</text>
+      <text x="10" y="35" class="card-copy">Combines RPM file, symlink/ghost, mode</text>
+      <text x="10" y="49" class="card-copy">&amp; capability facts with scoped catalogs</text>
       <text x="10" y="65" class="code">package_anatomy.py · package_metadata.py</text>
       <text x="10" y="82" class="code">AppStream origin and Comps provenance</text>
       <text x="10" y="96" class="code">Host desktop files: installed manifests only</text>
@@ -164,8 +164,8 @@
     <g transform="translate(564, 30)">
       <rect width="288" height="102" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">ProductionTaxonomyEngine</text>
-      <text x="10" y="35" class="card-copy">Resolves physical role before domain;</text>
-      <text x="10" y="49" class="card-copy">uses constrained policy only for opaque RPMs</text>
+      <text x="10" y="35" class="card-copy">Multi-signal role scorer &amp; two-pass</text>
+      <text x="10" y="49" class="card-copy">SOURCERPM sibling graph; abstains safely</text>
       <text x="10" y="65" class="code">package_classifier.py</text>
       <text x="10" y="82" class="code">manifest evidence wins over package policy</text>
       <text x="10" y="96" class="code">ambiguous desktop domains stay at parent</text>
@@ -236,18 +236,18 @@
 
     <g transform="translate(686, 29)">
       <rect width="214" height="72" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Helpers</text>
-      <text x="10" y="35" class="card-copy">Multi-repo install, notes, cache,</text>
-      <text x="10" y="49" class="card-copy">versionlock &amp; mark runners</text>
-      <text x="10" y="64" class="code">dnf5daemon · versionlock · mark</text>
+      <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Workers</text>
+      <text x="10" y="35" class="card-copy">Per-repo install/upgrade/sync,</text>
+      <text x="10" y="49" class="card-copy">Advisory, History &amp; WorkerScope</text>
+      <text x="10" y="64" class="code">dnf5daemon · http_utils · WorkerScope</text>
     </g>
 
     <g transform="translate(910, 29)">
       <rect width="216" height="72" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">Verify, Drift &amp; OSTree</text>
-      <text x="10" y="35" class="card-copy">rpm -V (LC_ALL=C), .rpmnew/.rpmsave</text>
-      <text x="10" y="49" class="card-copy">diffs, UTC logs &amp; jeepney OSTree</text>
-      <text x="10" y="64" class="code">config_drift · ShutdownSafeRunnable</text>
+      <text x="10" y="35" class="card-copy">rpm -V, .rpmnew/.rpmsave diffs,</text>
+      <text x="10" y="49" class="card-copy">ChevronTreeWidget &amp; jeepney OSTree</text>
+      <text x="10" y="64" class="code">config_drift · inspector_widgets</text>
     </g>
 
     <!-- Row 2: Lifecycle, schedule, restart & export -->
@@ -285,8 +285,8 @@
   </g>
 
   <path d="M600 820 L600 846" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="454" y="827" width="292" height="17" rx="3" class="pill"/>
-  <text x="600" y="839" text-anchor="middle" class="connector">Capability-gated work (RPM, OSTree, DNF, Flatpak)</text>
+  <rect x="444" y="827" width="312" height="17" rx="3" class="pill"/>
+  <text x="600" y="839" text-anchor="middle" class="connector">Capability-gated work (RPM, OSTree, DNF, Flatpak, AppImage)</text>
 
   <!-- Layer 4B: Flatpak (separate scope) -->
   <g transform="translate(30, 848)">
@@ -296,7 +296,7 @@
     <g transform="translate(14, 29)">
       <rect width="214" height="84" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">Flatpak workspace</text>
-      <text x="10" y="35" class="card-copy">Header &#8220;Flatpak&#8221; button opens a</text>
+      <text x="10" y="35" class="card-copy">System menu &#8220;Flatpak&#8221; opens a</text>
       <text x="10" y="49" class="card-copy">separate window; never mixed into</text>
       <text x="10" y="63" class="card-copy">the RPM package tree or DNF plan</text>
       <text x="10" y="77" class="code">dendro/ui/flatpak_dialog.py</text>
@@ -332,8 +332,8 @@
     <g transform="translate(910, 29)">
       <rect width="216" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">System ops, ETA &amp; cancel</text>
-      <text x="10" y="35" class="card-copy">Flatpak system Polkit (1.16.4+),</text>
-      <text x="10" y="49" class="card-copy">operation gate, streaming speed/</text>
+      <text x="10" y="35" class="card-copy">Polkit (1.16.4+, 1.18.6+ rec.,</text>
+      <text x="10" y="49" class="card-copy">1.19+ --bytes), streaming speed/</text>
       <text x="10" y="63" class="card-copy">progress &amp; cancellable runs</text>
       <text x="10" y="77" class="code-green">flatpak_system_* · progress · cancel</text>
     </g>
@@ -344,20 +344,70 @@
   </g>
 
   <path d="M600 1026 L600 1052" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="484" y="1033" width="232" height="17" rx="3" class="pill"/>
-  <text x="600" y="1045" text-anchor="middle" class="connector">Kernel &amp; VFS capability classification</text>
+  <rect x="498" y="1033" width="204" height="17" rx="3" class="pill"/>
+  <text x="600" y="1045" text-anchor="middle" class="connector">Isolated user-space companion scope</text>
 
-  <!-- Layer 4C: Host Environment & Capability Guardrails -->
+  <!-- Layer 4C: AppImage Companion Manager (user-space scope) -->
   <g transform="translate(30, 1054)">
     <rect width="1140" height="178" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">4C. HOST ENVIRONMENT &amp; CAPABILITY GUARDRAILS — ORDERED KERNEL / VFS PRECEDENCE</text>
+    <text x="14" y="18" class="layer-title">4C. APPIMAGE COMPANION MANAGER — USER-SPACE SCOPE</text>
+
+    <g transform="translate(14, 29)">
+      <rect width="268" height="84" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">AppImage companion UI</text>
+      <text x="10" y="35" class="card-copy">System menu opens a dedicated window;</text>
+      <text x="10" y="49" class="card-copy">installs local AppImages, inspects metadata</text>
+      <text x="10" y="63" class="card-copy">&amp; never mixes with RPM or DNF5 plans</text>
+      <text x="10" y="77" class="code">dendro/ui/appimage_dialog.py</text>
+    </g>
+
+    <g transform="translate(295, 29)">
+      <rect width="272" height="84" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Pure-Python ELF inspector</text>
+      <text x="10" y="35" class="card-copy">Type 1/2 ELF, PT_LOAD uruntime, SquashFS/</text>
+      <text x="10" y="49" class="card-copy">DwarFS/ISO payloads, .upd_info, .sha256_sig</text>
+      <text x="10" y="63" class="card-copy">&amp; AppMan slugs without running binaries</text>
+      <text x="10" y="77" class="code-green">appimage_elf · appimage_inventory</text>
+    </g>
+
+    <g transform="translate(580, 29)">
+      <rect width="272" height="84" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Verified HTTPS &amp; .zsync updater</text>
+      <text x="10" y="35" class="card-copy">Strict HTTPS redirects, SHA-1/SHA-256 &amp;</text>
+      <text x="10" y="49" class="card-copy">ELF checks before atomic os.replace();</text>
+      <text x="10" y="63" class="card-copy">custom URLs, pre-releases &amp; WorkerScope</text>
+      <text x="10" y="77" class="code">appimage_updater · http_utils</text>
+    </g>
+
+    <g transform="translate(865, 29)">
+      <rect width="261" height="84" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Desktop &amp; tool integration</text>
+      <text x="10" y="35" class="card-copy">User ~/.local/share/applications</text>
+      <text x="10" y="49" class="card-copy">launchers, chmod +x, plus fixed-argv</text>
+      <text x="10" y="63" class="card-copy">AppManager / appman / updatetool</text>
+      <text x="10" y="77" class="code-green">~/Applications · ~/.local/bin</text>
+    </g>
+
+    <rect x="14" y="123" width="1112" height="44" rx="4" class="host"/>
+    <text x="26" y="140" class="card-copy">User-space boundary: scans only user-owned directories (excluding /usr, /etc, and system paths); runs cleanly on Atomic &amp; bootc hosts.</text>
+    <text x="26" y="156" class="card-copy">Never executes untrusted binaries during inspection or updates; disabled inside Flatpak sandboxes without flatpak-spawn --host.</text>
+  </g>
+
+  <path d="M600 1232 L600 1258" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="484" y="1239" width="232" height="17" rx="3" class="pill"/>
+  <text x="600" y="1251" text-anchor="middle" class="connector">Kernel &amp; VFS capability classification</text>
+
+  <!-- Layer 4D: Host Environment & Capability Guardrails -->
+  <g transform="translate(30, 1260)">
+    <rect width="1140" height="178" rx="5" class="layer"/>
+    <text x="14" y="18" class="layer-title">4D. HOST ENVIRONMENT &amp; CAPABILITY GUARDRAILS — ORDERED KERNEL / VFS PRECEDENCE</text>
 
     <g transform="translate(14, 29)">
       <rect width="214" height="84" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">1. Flatpak sandbox</text>
       <text x="10" y="35" class="card-copy">/.flatpak-info present: talks only</text>
       <text x="10" y="49" class="card-copy">to org.rpm.dnf.v0; no host rpmdb,</text>
-      <text x="10" y="63" class="card-copy">Flatpak CLI, logind, or helper</text>
+      <text x="10" y="63" class="card-copy">Flatpak, AppImage, logind, or helper</text>
       <text x="10" y="77" class="code">FLATPAK_SANDBOX</text>
     </g>
 
@@ -374,8 +424,8 @@
       <rect width="214" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">3. Fedora Atomic / OSTree</text>
       <text x="10" y="35" class="card-copy">/run/ostree-booted or /ostree:</text>
-      <text x="10" y="49" class="card-copy">RPM + rpmostree1 + Flatpak;</text>
-      <text x="10" y="63" class="card-copy">blocks DNF5 even on usroverlay</text>
+      <text x="10" y="49" class="card-copy">RPM + rpmostree1 + Flatpak +</text>
+      <text x="10" y="63" class="card-copy">AppImage; blocks DNF5 on usroverlay</text>
       <text x="10" y="77" class="code-green">ATOMIC_OSTREE</text>
     </g>
 
@@ -383,8 +433,8 @@
       <rect width="214" height="84" rx="4" class="card-amber"/>
       <text x="10" y="18" class="card-title">4. Read-only /usr &amp; bootc</text>
       <text x="10" y="35" class="card-copy">composefs bootc or ro /usr:</text>
-      <text x="10" y="49" class="card-copy">RPM, rpm -V &amp; Flatpak; blocks</text>
-      <text x="10" y="63" class="card-copy">DNF5, logind &amp; helper (usr-overlay)</text>
+      <text x="10" y="49" class="card-copy">RPM, rpm -V, Flatpak &amp; AppImage;</text>
+      <text x="10" y="63" class="card-copy">blocks DNF5, logind &amp; helper</text>
       <text x="10" y="77" class="code-amber">READ_ONLY_USR · bootc_composefs</text>
     </g>
 
@@ -392,8 +442,8 @@
       <rect width="216" height="84" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">5. Traditional Fedora</text>
       <text x="10" y="35" class="card-copy">Booted mutable host: full RPM,</text>
-      <text x="10" y="49" class="card-copy">DNF5 Offline/Upgrade, needs-</text>
-      <text x="10" y="63" class="card-copy">restarting, logind, helper &amp; Flatpak</text>
+      <text x="10" y="49" class="card-copy">DNF5 Offline/Upgrade, Flatpak,</text>
+      <text x="10" y="63" class="card-copy">AppImage, logind &amp; helpers</text>
       <text x="10" y="77" class="code">TRADITIONAL_FEDORA</text>
     </g>
 
@@ -403,12 +453,12 @@
     <text x="26" y="156" class="card-copy">mountinfo &amp; /sysroot/composefs run before statvfs('/usr'); env vars and os-release never unlock privileged gates.</text>
   </g>
 
-  <path d="M600 1232 L600 1258" class="line-blue" marker-end="url(#arrow-blue)"/>
-  <rect x="496" y="1239" width="208" height="17" rx="3" class="pill"/>
-  <text x="600" y="1251" text-anchor="middle" class="connector">Enforced Fedora host boundaries</text>
+  <path d="M600 1438 L600 1464" class="line-blue" marker-end="url(#arrow-blue)"/>
+  <rect x="496" y="1445" width="208" height="17" rx="3" class="pill"/>
+  <text x="600" y="1457" text-anchor="middle" class="connector">Enforced Fedora host boundaries</text>
 
   <!-- Layer 5 -->
-  <g transform="translate(30, 1260)">
+  <g transform="translate(30, 1466)">
     <rect width="1140" height="232" rx="5" class="layer"/>
     <text x="14" y="18" class="layer-title">5. FEDORA HOST BOUNDARIES — READ-ONLY INSPECTION &amp; TYPED TRANSACTION AUTHORITY</text>
 
@@ -442,8 +492,8 @@
     <g transform="translate(686, 29)">
       <rect width="214" height="84" rx="4" class="card"/>
       <text x="10" y="18" class="card-title">dnf5daemon, logind &amp; Polkit</text>
-      <text x="10" y="35" class="card-copy">Typed plans, keys, Offline,</text>
-      <text x="10" y="49" class="card-copy">comps.Group, system_upgrade &amp;</text>
+      <text x="10" y="35" class="card-copy">repo_ids, list_fd, Advisory, History,</text>
+      <text x="10" y="49" class="card-copy">Offline, system_upgrade &amp;</text>
       <text x="10" y="63" class="card-copy">confirmed Reboot(True) on host</text>
       <text x="10" y="77" class="code">org.rpm.dnf.v0 · login1</text>
     </g>
@@ -477,5 +527,5 @@
     </g>
   </g>
 
-  <text x="600" y="1520" text-anchor="middle" class="subtitle">Dendro Architecture Blueprint • GPL-3.0-or-later • Evidence-first classification and kernel-verified host boundaries</text>
+  <text x="600" y="1726" text-anchor="middle" class="subtitle">Dendro Architecture Blueprint • GPL-3.0-or-later • Evidence-first classification and kernel-verified host boundaries</text>
 </svg>

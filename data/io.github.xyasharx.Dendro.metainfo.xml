@@ -50,6 +50,18 @@
   </languages>
   
   <releases>
+    <release version="2.26.0" date="2026-12-09">
+      <description>
+        <p>User-space AppImage companion manager, streamlined header dropdowns, new Dendro icon, and stronger taxonomy and DNF5/Flatpak alignment:</p>
+        <ul>
+          <li>Add an isolated user-space AppImage Companion Manager with ELF/AppManager/appman inspection, verified HTTPS .zsync and GitHub Releases updates, pre-release opt-in, custom update URLs, and desktop launcher integration.</li>
+          <li>Declutter the top toolbar by organizing secondary tools into Packages and System dropdown menus and restore crisp tree disclosure chevrons in the Capabilities and History views.</li>
+          <li>Upgrade package classification with a multi-signal role scorer, two-pass SOURCERPM sibling graph, and refined FHS/symlink/ghost/Comps/AppStream signals.</li>
+          <li>Align DNF5 5.4.9.0 per-repo upgrade/distro-sync, interactive list_fd, Advisory.list filters, daemon-first History.list diffs, and Flatpak 1.18.6+/1.19+ exact-byte queries.</li>
+          <li>Refresh the Dendro application icon across desktop, packaging, and web assets, prefer checkout/bundle icons over stale host theme caches, and harden dialog worker lifecycle and shared HTTPS helpers.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.25.0" date="2026-12-06">
       <description>
         <p>Power-user DNF5 controls, Flatpak maintenance tools, running-kernel-safe cleanup, and unified HIG design tokens:</p>

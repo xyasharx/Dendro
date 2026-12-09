@@ -2,7 +2,7 @@
 
 Instructions for AI coding agents working in **Dendro** (`io.github.xyasharx.Dendro`), a native PyQt6 graphical package manager and dependency tree explorer for Fedora Linux (Python 3.12+, Fedora 44+, targeting `dnf5daemon-server >= 5.2.17`).
 
-This file describes the project as of **2.25.0**. It is not a changelog: it states the
+This file describes the project as of **2.26.0**. It is not a changelog: it states the
 invariants an agent must not break and the commands that prove they hold. When the code
 and this file disagree, the code is right and this file is a bug — fix it in the same
 change.
@@ -185,7 +185,7 @@ change.
 │   ├── dendro-versionlock-helper.py # Root helper for /etc/dnf/versionlock.toml add/exclude/delete/clear
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
-└── tests/                         # 88 test files; unit & headless Qt (fake D-Bus)
+└── tests/                         # 90 test files; unit & headless Qt (fake D-Bus)
 ```
 
 

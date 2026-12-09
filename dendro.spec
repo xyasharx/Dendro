@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.25.0
+Version:        2.26.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -170,6 +170,13 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
 
 %changelog
+* Wed Dec 09 2026 Dendro maintainers <yashar@duck.com> - 2.26.0-1
+- Add isolated user-space AppImage Companion Manager with pure-Python ELF/SquashFS/DwarFS/AppManager/appman metadata inspection, verified HTTPS .zsync and GitHub Releases updates, pre-release channel control, custom update URLs, and .desktop launcher integration.
+- Declutter the header toolbar by grouping secondary tools into Packages and System dropdown menus while keeping everyday workbench actions on a single row.
+- Upgrade package classification with a multi-signal role scorer, two-pass SOURCERPM sibling graph, improved FHS/symlink/ghost signals, and scoped Comps/AppStream metadata.
+- Align DNF5 5.4.9.0 repo_ids (upgrade/distro-sync), interactive list_fd, Advisory.list filters, daemon-first History.list diffs, and Flatpak 1.18.6+/1.19+ exact-byte listings.
+- Refresh the Dendro brand icon across app, packaging, and website assets, prioritize checkout/bundle icons over stale host themes, fix tree disclosure chevrons, harden dialog worker shutdown and shared HTTPS helpers, and update Python 3.15.2 / TZ-aware UTC handling.
+
 * Sun Dec 06 2026 Dendro maintainers <yashar@duck.com> - 2.25.0-1
 - Add DNF5 versionlock management (/etc/dnf/versionlock.toml via constrained Polkit helper), read-only RPM config drift (.rpmnew/.rpmsave) scanning and unified diffing, and DNF5 install-reason marking (user/dependency/weak via libdnf5).
 - Add multi-repository and multi-version install selection, transaction notes/comments, granular cache cleanup controls, running-kernel-safe kernel cleanup, and optional close-to-tray behavior.
