@@ -768,17 +768,18 @@ def test_header_button_gating_and_mainwindow_system_upgrade_wiring(
     header.system_upgrade_requested.connect(lambda: emitted.append(True))
 
     header.configure_host_environment(HostEnvironment.traditional())
-    assert header.system_upgrade_btn.isHidden() is False
-    header.system_upgrade_btn.click()
+    assert header.system_upgrade_action in header.system_menu.actions()
+    assert header.system_upgrade_action.isVisible() is True
+    header.system_upgrade_action.trigger()
     assert emitted == [True]
 
     header.configure_host_environment(HostEnvironment.flatpak())
-    assert header.system_upgrade_btn.isHidden() is False
+    assert header.system_upgrade_action.isVisible() is True
 
     header.configure_host_environment(
         HostEnvironment(kind=HostEnvironmentKind.ATOMIC_OSTREE, ostree_booted=True)
     )
-    assert header.system_upgrade_btn.isHidden() is True
+    assert header.system_upgrade_action.isVisible() is False
 
     # MainWindowTransactionsMixin gating & forced offline routing
     import dendro.ui.main_window as main_win_mod

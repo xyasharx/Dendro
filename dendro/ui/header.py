@@ -1,9 +1,9 @@
 # dendro/ui/header.py
 """
 Top toolbar header container:
-Features an integrated search bar with a shortcut hint chip, dedicated update review pill,
-direct 1-click system upgrade action, orphan cleanup action, grouped secondary tool cluster,
-Preferences access, inspector toggle, and primary CTA controls.
+Houses a compact search bar with inline remote-search and filter-reference actions,
+contextual update/orphan chips, grouped Packages & System dropdown menus,
+inspector toggle, Preferences button, and primary transaction CTA controls.
 Uses Dendro-bundled SVG icons, falling back to FreeDesktop theme icons; no font emoji glyphs.
 """
 
@@ -37,9 +37,11 @@ from PyQt6.QtWidgets import (
     QLayout,
     QLayoutItem,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -992,12 +994,7 @@ class HeaderBar(QWidget):
         if not hasattr(self, "sidebar_toggle_btn"):
             return
         icon_btn_w = max(28, self.fontMetrics().height() + 12)
-        for btn_name in (
-            "sidebar_toggle_btn",
-            "reload_btn",
-            "open_rpm_btn",
-            "settings_btn",
-        ):
+        for btn_name in ("sidebar_toggle_btn", "settings_btn"):
             btn = getattr(self, btn_name, None)
             if btn is not None:
                 btn.setMinimumWidth(icon_btn_w)
@@ -1205,138 +1202,171 @@ class HeaderBar(QWidget):
         self.refresh_live_btn.clicked.connect(self.refresh_updates_clicked.emit)
 
         # ---------------------------------------------------------------------
-        # 3. Secondary Tool Actions (Individually Wrappable)
+        # 3. Grouped Dropdown Menus & Workbench Controls
         # ---------------------------------------------------------------------
-        self.reload_btn = QPushButton()
-        reload_icon = app_icon("header-reload", "view-refresh")
-        if not reload_icon.isNull():
-            self.reload_btn.setIcon(reload_icon)
-        else:
-            self.reload_btn.setText("R")
-        self.reload_btn.setObjectName("HeaderIconBtn")
-        self.reload_btn.setAccessibleName(tr("Reload"))
-        self.reload_btn.setToolTip(
-            tr("Reload and re-index system RPM database (Ctrl+R)")
+        self.packages_btn = QToolButton(self)
+        self.packages_btn.setObjectName("HeaderMenuBtn")
+        self.packages_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.packages_btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
-        self.reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reload_btn.clicked.connect(self.reload_clicked.emit)
-
-        self.history_btn = QPushButton(tr("History"))
-        history_icon = app_icon(
-            "header-history", "document-open-recent", "view-history"
+        self.packages_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.packages_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.packages_btn.setText(tr("Packages"))
+        self.packages_btn.setToolTip(
+            tr("Software groups, repositories, local .rpm files, Flatpak, and AppImage")
         )
-        if not history_icon.isNull():
-            self.history_btn.setIcon(history_icon)
-        self.history_btn.setObjectName("HeaderToolBtn")
-        self.history_btn.setToolTip(tr("View past DNF package transactions (Ctrl+H)"))
-        self.history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.history_btn.clicked.connect(self.history_clicked.emit)
-
-        # Security advisories for installed packages with a pending fix.
-        self.advisories_btn = QPushButton(tr("Security"))
-        advisory_icon = app_icon("header-advisories", "security-high", "dialog-warning")
-        if not advisory_icon.isNull():
-            self.advisories_btn.setIcon(advisory_icon)
-        self.advisories_btn.setObjectName("HeaderToolBtn")
-        self.advisories_btn.setToolTip(
-            tr("Show security advisories that affect installed packages")
-        )
-        self.advisories_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.advisories_btn.clicked.connect(self.advisories_clicked.emit)
-
-        self.groups_btn = QPushButton(tr("Groups"))
-        groups_icon = app_icon(
+        packages_icon = app_icon(
             "header-groups", "applications-other", "system-software-install"
         )
-        if not groups_icon.isNull():
-            self.groups_btn.setIcon(groups_icon)
-        self.groups_btn.setObjectName("HeaderToolBtn")
-        self.groups_btn.setToolTip(
+        if not packages_icon.isNull():
+            self.packages_btn.setIcon(packages_icon)
+
+        self.packages_menu = QMenu(tr("Packages"), self.packages_btn)
+        self.packages_menu.setToolTipsVisible(True)
+
+        self.groups_action = QAction(packages_icon, tr("Groups…"), self.packages_menu)
+        self.groups_action.setToolTip(
             tr(
                 "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
             )
         )
-        self.groups_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.groups_btn.clicked.connect(self.groups_clicked.emit)
+        self.groups_action.triggered.connect(self.groups_clicked.emit)
+        self.packages_menu.addAction(self.groups_action)
 
-        self.repos_btn = QPushButton(tr("Repos"))
-        self.repos_btn.setIcon(
-            app_icon("header-repos", "system-software-install", "software-properties")
+        self.repos_action = QAction(
+            app_icon("header-repos", "system-software-install", "software-properties"),
+            tr("Repositories…"),
+            self.packages_menu,
         )
-        self.repos_btn.setObjectName("HeaderToolBtn")
-        self.repos_btn.setToolTip(
+        self.repos_action.setToolTip(
             tr("Manage software repositories, RPM Fusion & COPR channels")
         )
-        self.repos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.repos_btn.clicked.connect(self.repos_clicked.emit)
+        self.repos_action.triggered.connect(self.repos_clicked.emit)
+        self.packages_menu.addAction(self.repos_action)
 
-        self.kernels_btn = QPushButton(tr("Kernels"))
-        self.kernels_btn.setIcon(
-            app_icon("header-kernels", "computer", "applications-system")
+        self.open_rpm_action = QAction(
+            app_icon("header-open_rpm", "document-open", "application-x-rpm"),
+            tr("Open Local .rpm…"),
+            self.packages_menu,
         )
-        self.kernels_btn.setObjectName("HeaderToolBtn")
-        self.kernels_btn.setToolTip(
-            tr(
-                "Inspect installed Linux kernels and safely remove older unused releases"
-            )
-        )
-        self.kernels_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.kernels_btn.clicked.connect(self.kernels_clicked.emit)
+        self.open_rpm_action.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
+        self.open_rpm_action.triggered.connect(self.open_rpm_clicked.emit)
+        self.packages_menu.addAction(self.open_rpm_action)
 
-        self.flatpak_btn = QPushButton(tr("Flatpak"))
-        self.flatpak_btn.setIcon(
+        self.packages_menu.addSeparator()
+
+        self.flatpak_action = QAction(
             app_icon(
                 "header-flatpak", "application-x-flatpak", "system-software-install"
-            )
+            ),
+            tr("Flatpak Apps…"),
+            self.packages_menu,
         )
-        self.flatpak_btn.setObjectName("HeaderToolBtn")
-        self.flatpak_btn.setToolTip(
+        self.flatpak_action.setToolTip(
             tr(
                 "View Flatpak apps and runtimes (separate from RPM packages; update or uninstall user and system apps)"
             )
         )
-        self.flatpak_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.flatpak_btn.clicked.connect(self.flatpak_clicked.emit)
+        self.flatpak_action.triggered.connect(self.flatpak_clicked.emit)
+        self.packages_menu.addAction(self.flatpak_action)
 
-        self.appimage_btn = QPushButton(tr("AppImage"))
-        self.appimage_btn.setIcon(
-            app_icon("header-appimage", "application-x-executable")
+        self.appimage_action = QAction(
+            app_icon("header-appimage", "application-x-executable"),
+            tr("AppImage Manager…"),
+            self.packages_menu,
         )
-        self.appimage_btn.setObjectName("HeaderToolBtn")
-        self.appimage_btn.setToolTip(
+        self.appimage_action.setToolTip(
             tr(
                 "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
             )
         )
-        self.appimage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.appimage_btn.clicked.connect(self.appimage_clicked.emit)
+        self.appimage_action.triggered.connect(self.appimage_clicked.emit)
+        self.packages_menu.addAction(self.appimage_action)
 
-        self.system_upgrade_btn = QPushButton(tr("OS Upgrade…"))
-        os_upgrade_icon = app_icon(
-            "header-upgrade", "system-software-update", "software-update-available"
+        self.packages_btn.setMenu(self.packages_menu)
+
+        self.system_btn = QToolButton(self)
+        self.system_btn.setObjectName("HeaderMenuBtn")
+        self.system_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.system_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.system_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.system_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.system_btn.setText(tr("System"))
+        self.system_btn.setToolTip(
+            tr(
+                "Security advisories, transaction history, installed kernels, database reload, and OS upgrade"
+            )
         )
-        if not os_upgrade_icon.isNull():
-            self.system_upgrade_btn.setIcon(os_upgrade_icon)
-        self.system_upgrade_btn.setObjectName("HeaderToolBtn")
-        self.system_upgrade_btn.setToolTip(
+        system_icon = app_icon("header-kernels", "computer", "applications-system")
+        if not system_icon.isNull():
+            self.system_btn.setIcon(system_icon)
+
+        self.system_menu = QMenu(tr("System"), self.system_btn)
+        self.system_menu.setToolTipsVisible(True)
+
+        self.advisories_action = QAction(
+            app_icon("header-advisories", "security-high", "dialog-warning"),
+            tr("Security Advisories…"),
+            self.system_menu,
+        )
+        self.advisories_action.setToolTip(
+            tr("Show security advisories that affect installed packages")
+        )
+        self.advisories_action.triggered.connect(self.advisories_clicked.emit)
+        self.system_menu.addAction(self.advisories_action)
+
+        self.history_action = QAction(
+            app_icon("header-history", "document-open-recent", "view-history"),
+            tr("Transaction History…"),
+            self.system_menu,
+        )
+        self.history_action.setToolTip(
+            tr("View past DNF package transactions (Ctrl+H)")
+        )
+        self.history_action.triggered.connect(self.history_clicked.emit)
+        self.system_menu.addAction(self.history_action)
+
+        self.kernels_action = QAction(
+            system_icon,
+            tr("Installed Kernels…"),
+            self.system_menu,
+        )
+        self.kernels_action.setToolTip(
+            tr(
+                "Inspect installed Linux kernels and safely remove older unused releases"
+            )
+        )
+        self.kernels_action.triggered.connect(self.kernels_clicked.emit)
+        self.system_menu.addAction(self.kernels_action)
+
+        self.system_menu.addSeparator()
+
+        self.reload_action = QAction(
+            app_icon("header-reload", "view-refresh"),
+            tr("Reload Database"),
+            self.system_menu,
+        )
+        self.reload_action.setToolTip(
+            tr("Reload and re-index system RPM database (Ctrl+R)")
+        )
+        self.reload_action.triggered.connect(self.reload_clicked.emit)
+        self.system_menu.addAction(self.reload_action)
+
+        self.system_upgrade_action = QAction(
+            app_icon(
+                "header-upgrade", "system-software-update", "software-update-available"
+            ),
+            tr("OS Upgrade…"),
+            self.system_menu,
+        )
+        self.system_upgrade_action.setToolTip(
             tr("Upgrade to a newer Fedora system release via DNF5 (Ctrl+Shift+U)")
         )
-        self.system_upgrade_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.system_upgrade_btn.clicked.connect(self.system_upgrade_requested.emit)
+        self.system_upgrade_action.triggered.connect(self.system_upgrade_requested.emit)
+        self.system_menu.addAction(self.system_upgrade_action)
 
-        self.open_rpm_btn = QPushButton()
-        open_rpm_icon = app_icon(
-            "header-open_rpm", "document-open", "application-x-rpm"
-        )
-        if not open_rpm_icon.isNull():
-            self.open_rpm_btn.setIcon(open_rpm_icon)
-        else:
-            self.open_rpm_btn.setText("O")
-        self.open_rpm_btn.setObjectName("HeaderIconBtn")
-        self.open_rpm_btn.setAccessibleName(tr("Open RPM"))
-        self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
-        self.open_rpm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.open_rpm_btn.clicked.connect(self.open_rpm_clicked.emit)
+        self.system_btn.setMenu(self.system_menu)
 
         self.settings_btn = QPushButton()
         settings_icon = app_icon(
@@ -1406,17 +1436,9 @@ class HeaderBar(QWidget):
         main_layout.addWidget(self.queue_security_updates_btn)
         main_layout.addWidget(self.refresh_live_btn)
         main_layout.addWidget(self.clean_orphans_btn)
-        main_layout.addWidget(self.reload_btn)
-        main_layout.addWidget(self.history_btn)
-        main_layout.addWidget(self.advisories_btn)
-        main_layout.addWidget(self.groups_btn)
-        main_layout.addWidget(self.repos_btn)
-        main_layout.addWidget(self.kernels_btn)
-        main_layout.addWidget(self.flatpak_btn)
-        main_layout.addWidget(self.appimage_btn)
-        main_layout.addWidget(self.system_upgrade_btn)
+        main_layout.addWidget(self.packages_btn)
+        main_layout.addWidget(self.system_btn)
         main_layout.addWidget(self.inspector_btn)
-        main_layout.addWidget(self.open_rpm_btn)
         main_layout.addWidget(self.settings_btn)
         main_layout.addWidget(sep)
         main_layout.addWidget(self.discard_btn)
@@ -1431,17 +1453,9 @@ class HeaderBar(QWidget):
             self.queue_security_updates_btn,
             self.refresh_live_btn,
             self.clean_orphans_btn,
-            self.reload_btn,
-            self.history_btn,
-            self.advisories_btn,
-            self.groups_btn,
-            self.repos_btn,
-            self.kernels_btn,
-            self.flatpak_btn,
-            self.appimage_btn,
-            self.system_upgrade_btn,
+            self.packages_btn,
+            self.system_btn,
             self.inspector_btn,
-            self.open_rpm_btn,
             self.settings_btn,
             self.discard_btn,
             self.apply_btn,
@@ -1714,19 +1728,30 @@ class HeaderBar(QWidget):
             (self.upgrade_context_btn, None),
             (self.queue_security_updates_btn, "Queue Security Updates Only"),
             (self.refresh_live_btn, "Check Mirrors"),
-            (self.history_btn, "History"),
-            (self.advisories_btn, "Security"),
-            (self.groups_btn, "Groups"),
-            (self.repos_btn, "Repos"),
-            (self.kernels_btn, "Kernels"),
-            (self.flatpak_btn, "Flatpak"),
-            (self.appimage_btn, "AppImage"),
-            (self.system_upgrade_btn, "OS Upgrade…"),
+            (self.packages_btn, "Packages"),
+            (self.system_btn, "System"),
             (self.inspector_btn, "Details"),
             (self.discard_btn, "Discard"),
         ):
             if message is not None:
                 button.setText(tr(message))
+
+        self.packages_menu.setTitle(tr("Packages"))
+        self.system_menu.setTitle(tr("System"))
+
+        for action, message in (
+            (self.groups_action, "Groups…"),
+            (self.repos_action, "Repositories…"),
+            (self.open_rpm_action, "Open Local .rpm…"),
+            (self.flatpak_action, "Flatpak Apps…"),
+            (self.appimage_action, "AppImage Manager…"),
+            (self.advisories_action, "Security Advisories…"),
+            (self.history_action, "Transaction History…"),
+            (self.kernels_action, "Installed Kernels…"),
+            (self.reload_action, "Reload Database"),
+            (self.system_upgrade_action, "OS Upgrade…"),
+        ):
+            action.setText(tr(message))
 
         # Tooltips, accessible names, and the search field's own text.
         self.sidebar_toggle_btn.setAccessibleName(tr("Toggle category sidebar"))
@@ -1744,47 +1769,55 @@ class HeaderBar(QWidget):
                 "Expire cached repository metadata and query mirrors for the latest updates"
             )
         )
-        self.reload_btn.setAccessibleName(tr("Reload"))
-        self.reload_btn.setToolTip(
+        self.packages_btn.setToolTip(
+            tr("Software groups, repositories, local .rpm files, Flatpak, and AppImage")
+        )
+        self.system_btn.setToolTip(
+            tr(
+                "Security advisories, transaction history, installed kernels, database reload, and OS upgrade"
+            )
+        )
+        self.reload_action.setToolTip(
             tr("Reload and re-index system RPM database (Ctrl+R)")
         )
-        self.history_btn.setToolTip(tr("View past DNF package transactions (Ctrl+H)"))
-        self.advisories_btn.setToolTip(
+        self.history_action.setToolTip(
+            tr("View past DNF package transactions (Ctrl+H)")
+        )
+        self.advisories_action.setToolTip(
             tr("Show security advisories that affect installed packages")
         )
-        self.groups_btn.setToolTip(
+        self.groups_action.setToolTip(
             tr(
                 "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
             )
         )
-        self.repos_btn.setToolTip(
+        self.repos_action.setToolTip(
             tr("Manage software repositories, RPM Fusion & COPR channels")
         )
-        self.kernels_btn.setToolTip(
+        self.kernels_action.setToolTip(
             tr(
                 "Inspect installed Linux kernels and safely remove older unused releases"
             )
         )
-        self.flatpak_btn.setToolTip(
+        self.flatpak_action.setToolTip(
             tr(
                 "View Flatpak apps and runtimes (separate from RPM packages; update or uninstall user and system apps)"
             )
         )
         if not self._host_environment.supports_appimage_management:
-            self.appimage_btn.setToolTip(
+            self.appimage_action.setToolTip(
                 tr("User-space AppImage management is unavailable inside Flatpak.")
             )
         else:
-            self.appimage_btn.setToolTip(
+            self.appimage_action.setToolTip(
                 tr(
                     "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
                 )
             )
-        self.system_upgrade_btn.setToolTip(
+        self.system_upgrade_action.setToolTip(
             tr("Upgrade to a newer Fedora system release via DNF5 (Ctrl+Shift+U)")
         )
-        self.open_rpm_btn.setAccessibleName(tr("Open RPM"))
-        self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
+        self.open_rpm_action.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
         self.settings_btn.setAccessibleName(tr("Settings"))
         self.settings_btn.setToolTip(tr("Preferences and About Dendro (Ctrl+,)"))
         self.inspector_btn.setToolTip(
@@ -1859,9 +1892,9 @@ class HeaderBar(QWidget):
             self.queue_security_updates_btn.setVisible(False)
             self.refresh_live_btn.setVisible(False)
             self.clean_orphans_btn.setVisible(False)
-            self.system_upgrade_btn.setVisible(False)
+            self.system_upgrade_action.setVisible(False)
         else:
-            self.system_upgrade_btn.setVisible(True)
+            self.system_upgrade_action.setVisible(True)
             self.apply_btn.setToolTip(
                 tr(
                     "Resolve, review, and apply queued package actions through the DNF5 daemon"
@@ -1869,21 +1902,27 @@ class HeaderBar(QWidget):
             )
 
         if not environment.supports_dnf_cli_queries and not environment.is_flatpak:
-            self.history_btn.setToolTip(environment.feature_unavailable("DNF history"))
+            self.history_action.setToolTip(
+                environment.feature_unavailable("DNF history")
+            )
+        else:
+            self.history_action.setToolTip(
+                tr("View past DNF package transactions (Ctrl+H)")
+            )
         if environment.is_flatpak:
-            self.open_rpm_btn.setEnabled(False)
-            self.open_rpm_btn.setToolTip(
+            self.open_rpm_action.setEnabled(False)
+            self.open_rpm_action.setToolTip(
                 tr("Opening local .rpm files is unavailable inside Flatpak.")
             )
-            self.appimage_btn.setEnabled(False)
-            self.appimage_btn.setToolTip(
+            self.appimage_action.setEnabled(False)
+            self.appimage_action.setToolTip(
                 tr("User-space AppImage management is unavailable inside Flatpak.")
             )
         else:
-            self.open_rpm_btn.setEnabled(True)
-            self.open_rpm_btn.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
-            self.appimage_btn.setEnabled(True)
-            self.appimage_btn.setToolTip(
+            self.open_rpm_action.setEnabled(True)
+            self.open_rpm_action.setToolTip(tr("Open local .rpm package file (Ctrl+O)"))
+            self.appimage_action.setEnabled(True)
+            self.appimage_action.setToolTip(
                 tr(
                     "Manage user-space AppImages (separate from RPM packages; inspect, integrate, and update)"
                 )
@@ -1892,26 +1931,32 @@ class HeaderBar(QWidget):
             _title, repo_reason = environment.dnf5_daemon_unavailable(
                 tr("manage DNF5 repositories")
             )
-            self.repos_btn.setToolTip(repo_reason)
+            self.repos_action.setToolTip(repo_reason)
             _title, kernels_reason = environment.dnf5_daemon_unavailable(
                 tr("inspect installed Linux kernels")
             )
-            self.kernels_btn.setToolTip(kernels_reason)
+            self.kernels_action.setToolTip(kernels_reason)
             _title, advisory_reason = environment.dnf5_daemon_unavailable(
                 tr("read security advisories")
             )
-            self.advisories_btn.setToolTip(advisory_reason)
+            self.advisories_action.setToolTip(advisory_reason)
             _title, groups_reason = environment.dnf5_daemon_unavailable(
                 tr("browse Fedora Comps groups")
             )
-            self.groups_btn.setToolTip(groups_reason)
+            self.groups_action.setToolTip(groups_reason)
         else:
-            self.kernels_btn.setToolTip(
+            self.repos_action.setToolTip(
+                tr("Manage software repositories, RPM Fusion & COPR channels")
+            )
+            self.kernels_action.setToolTip(
                 tr(
                     "Inspect installed Linux kernels and safely remove older unused releases"
                 )
             )
-            self.groups_btn.setToolTip(
+            self.advisories_action.setToolTip(
+                tr("Show security advisories that affect installed packages")
+            )
+            self.groups_action.setToolTip(
                 tr(
                     "Browse Fedora Comps groups and software collections to install or remove package stacks (Ctrl+G)"
                 )

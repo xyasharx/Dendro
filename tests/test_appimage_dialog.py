@@ -30,20 +30,21 @@ from dendro.ui.host_dialogs import HostModeBanner
 def test_header_and_banner_expose_appimage_companion_safely(qtbot) -> None:
     header = HeaderBar()
     qtbot.addWidget(header)
-    assert header.appimage_btn.text() == "AppImage"
-    assert header.appimage_btn.isEnabled() is True
+    assert header.appimage_action in header.packages_menu.actions()
+    assert header.appimage_action.text() == "AppImage Manager…"
+    assert header.appimage_action.isEnabled() is True
 
     clicked = {"count": 0}
     header.appimage_clicked.connect(
         lambda: clicked.__setitem__("count", clicked["count"] + 1)
     )
-    header.appimage_btn.click()
+    header.appimage_action.trigger()
     assert clicked["count"] == 1
 
     # Flatpak sandbox disables host AppImage management cleanly
     header.configure_host_environment(HostEnvironment.flatpak())
-    assert header.appimage_btn.isEnabled() is False
-    assert "Flatpak" in header.appimage_btn.toolTip()
+    assert header.appimage_action.isEnabled() is False
+    assert "Flatpak" in header.appimage_action.toolTip()
 
     # Atomic host banner exposes Manage AppImages alongside Manage Flatpaks
     banner = HostModeBanner()

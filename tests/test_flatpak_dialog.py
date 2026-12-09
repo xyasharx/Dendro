@@ -222,12 +222,13 @@ def test_header_button_emits_flatpak_request_and_is_labelled_separately(qtbot) -
     requests: list[bool] = []
     header.flatpak_clicked.connect(lambda: requests.append(True))
 
-    header.flatpak_btn.click()
+    header.flatpak_action.trigger()
 
     assert requests == [True]
-    assert header.flatpak_btn.text() == "Flatpak"
-    assert "separate from RPM packages" in header.flatpak_btn.toolTip()
-    assert "read-only" not in header.flatpak_btn.toolTip()
+    assert header.flatpak_action in header.packages_menu.actions()
+    assert header.flatpak_action.text() == "Flatpak Apps…"
+    assert "separate from RPM packages" in header.flatpak_action.toolTip()
+    assert "read-only" not in header.flatpak_action.toolTip()
 
 
 def test_main_window_opens_flatpak_dialog_with_one_refresh(monkeypatch) -> None:

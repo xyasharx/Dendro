@@ -419,22 +419,25 @@ def test_header_groups_button_and_shortcut(qtbot, monkeypatch, tmp_path: Path) -
     header.show()
     QApplication.processEvents()
 
-    assert header.groups_btn.text() == "Groups"
+    assert header.packages_btn.text() == "Packages"
+    assert header.system_btn.text() == "System"
+    assert header.groups_action in header.packages_menu.actions()
+    assert header.groups_action.text() == "Groups…"
     assert header.heightForWidth(1280) <= 58
-    assert not header.reload_btn.text()
+    assert not header.sidebar_toggle_btn.text()
     assert not header.settings_btn.text()
-    assert header.reload_btn.accessibleName()
+    assert header.sidebar_toggle_btn.accessibleName()
     assert header.settings_btn.accessibleName()
 
     clicked: list[bool] = []
     header.groups_clicked.connect(lambda: clicked.append(True))
-    header.groups_btn.click()
+    header.groups_action.trigger()
     assert clicked == [True]
 
     header.configure_host_environment(
         HostEnvironment(kind=HostEnvironmentKind.UNBOOTED_CONTAINER)
     )
-    assert "systemd" in header.groups_btn.toolTip().lower()
+    assert "systemd" in header.groups_action.toolTip().lower()
 
     opened: list[bool] = []
     monkeypatch.setattr(
