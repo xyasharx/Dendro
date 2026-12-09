@@ -201,6 +201,8 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 
 %changelog
 * Wed Dec 09 2026 Dendro maintainers <yashar@duck.com> - 2.26.1-1
+- Add optional GitHub Personal Access Token support, ETag 304 revalidation, live /rate_limit quota checks, and rate-limit countdown banners to the AppImage Companion Manager across all 7 locales.
+- Harden desktop Secret Service PAT storage using jeepney.bus_messages AddMatch/RemoveMatch, ReadAlias("default")/CreateCollection, unlock-before-delete, and prompt timeout dismissal, with a 0600 file fallback.
 - Load installed hicolor PNG/SVG files directly in resolve_application_icon() before QIcon.fromTheme() so system trays and windows receive fresh pixmaps instead of stale cached theme icons.
 - Switch desktop entry Icon= to dendro (installing dendro.{png,svg} alongside io.github.xyasharx.Dendro.{png,svg}) to bypass legacy launcher/taskbar icon caches and user overrides for upgrading users.
 - Add RPM %%posttrans/%%postun hicolor mtime/cache refresh and one-time per-version KDE KIconLoader session D-Bus refresh via jeepney.
