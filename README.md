@@ -50,6 +50,18 @@ builds a privileged `dnf` command line to make a transaction happen.
 Flatpak apps and runtimes are managed in a separate window and never mixed into
 the RPM tree. See [Flatpak](#flatpak-apps-and-runtimes).
 
+> **Up-to-date & security-first stack:** Dendro is actively maintained against
+> the latest upstream releases, APIs, and security practices across every layer
+> it builds on — **Fedora** (44+ / Rawhide & Atomic), **DNF5**
+> (`dnf5daemon-server` & `libdnf5`), **`librpm`** (including **RPM 6** 64-bit
+> metadata and OpenPGP v6 key verification), **Python 3.12+** (with current
+> CPython & dependencies in the AppImage), **Qt 6 / PyQt6**, **`jeepney`**,
+> **`defusedxml`**, **AppStream 1.0**, and **Flatpak**. Keeping the codebase and
+> its underlying libraries as current as possible — alongside Polkit privilege
+> separation, HTTPS-only repository validation, SHA-256-pinned AppImage inputs,
+> and CI static and security checks (`ruff`, `mypy`, `bandit`, and CodeQL) —
+> gives users modern Fedora features with strong day-to-day security.
+
 <div align="center">
   <img src="data/screenshots/main_window.webp" alt="Dendro showing the package tree, category sidebar, and package inspector" width="100%">
 </div>

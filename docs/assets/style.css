@@ -418,6 +418,65 @@ figcaption {
   text-align: center;
 }
 
+/* --- Modern & security-focused stack callout ---------------------------- */
+
+.stack-section {
+  padding-top: 3rem;
+}
+
+.stack-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 1.5rem;
+}
+
+.stack-card h2 {
+  font-size: 1.125rem;
+  margin-bottom: 0.45rem;
+}
+
+.stack-intro {
+  color: var(--text-secondary);
+  font-size: 0.9375rem;
+  max-width: 66ch;
+  text-wrap: pretty;
+}
+
+.stack-pills {
+  display: grid;
+  gap: 0.55rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr));
+  list-style: none;
+  margin: 1.1rem 0 0;
+  padding: 0;
+}
+
+.stack-pills li {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.stack-pills strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.stack-pills code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0.05rem 0.3rem;
+}
+
 /* --- Sections ----------------------------------------------------------- */
 
 section {
