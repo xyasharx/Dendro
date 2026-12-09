@@ -758,28 +758,31 @@ def fetch_github_rate_limit(
         )
 
     resources = payload.get("resources")
-    core = resources.get("core") if isinstance(resources, dict) else None
-    if not isinstance(core, dict):
-        core = payload.get("rate") if isinstance(payload.get("rate"), dict) else {}
+    raw_core = resources.get("core") if isinstance(resources, dict) else None
+    if isinstance(raw_core, dict):
+        core: dict[str, Any] = raw_core
+    else:
+        raw_rate = payload.get("rate")
+        core = raw_rate if isinstance(raw_rate, dict) else {}
 
     hdr_info = parse_rate_limit_headers(
         resp_headers, status_code=200, authenticated=authenticated
     )
     now_epoch = int(time.time())
     default_limit = 5000 if authenticated else 60
-    limit = int(core.get("limit") or (hdr_info.limit if hdr_info else default_limit))
+    raw_limit = core.get("limit")
+    fallback_limit = hdr_info.limit if hdr_info else default_limit
+    limit = int(raw_limit or fallback_limit)
+    raw_remaining = core.get("remaining")
+    fallback_remaining = hdr_info.remaining if hdr_info else limit
     remaining = int(
-        core.get("remaining")
-        if core.get("remaining") is not None
-        else (hdr_info.remaining if hdr_info else limit)
+        raw_remaining if raw_remaining is not None else fallback_remaining
     )
     raw_used = core.get("used")
     used = int(raw_used if raw_used is not None else max(0, limit - remaining))
-    reset_epoch = int(
-        core.get("reset")
-        if core.get("reset") is not None
-        else (hdr_info.reset_epoch if hdr_info else 0)
-    )
+    raw_reset = core.get("reset")
+    fallback_reset = hdr_info.reset_epoch if hdr_info else 0
+    reset_epoch = int(raw_reset if raw_reset is not None else fallback_reset)
     info = GitHubRateLimitInfo(
         limit=limit,
         remaining=remaining,
