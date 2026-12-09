@@ -29,7 +29,6 @@ from PyQt6.QtGui import (
     QCloseEvent,
     QDragEnterEvent,
     QDropEvent,
-    QIcon,
     QKeySequence,
     QResizeEvent,
     QShortcut,
@@ -142,6 +141,7 @@ from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.header import HeaderBar
 from dendro.ui.host_dialogs import HostModeBanner, LocalRpmInstallDialog, _field_name
 from dendro.ui.i18n import install as install_locale
+from dendro.ui.icons import resolve_application_icon
 from dendro.ui.inspector_panel import PackageInspectorPanel
 from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
@@ -874,31 +874,9 @@ class MainWindow(
 
         self.tray_icon = QSystemTrayIcon(self)
 
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        app_icon: QIcon = QIcon.fromTheme("io.github.xyasharx.Dendro")
+        app_icon = QApplication.windowIcon()
         if app_icon.isNull() or not app_icon.availableSizes():
-            for icon_path in [
-                os.path.join(
-                    base_dir,
-                    "data",
-                    "icons",
-                    "256x256",
-                    "io.github.xyasharx.Dendro.png",
-                ),
-                os.path.join(
-                    base_dir,
-                    "data",
-                    "icons",
-                    "128x128",
-                    "io.github.xyasharx.Dendro.png",
-                ),
-                os.path.join(base_dir, "io.github.xyasharx.Dendro.svg"),
-                "/usr/share/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg",
-                "/usr/share/icons/hicolor/256x256/apps/io.github.xyasharx.Dendro.png",
-            ]:
-                if os.path.isfile(icon_path):
-                    app_icon = QIcon(icon_path)
-                    break
+            app_icon = resolve_application_icon()
 
         self.tray_icon.setIcon(app_icon)
         self.tray_icon.setToolTip(tr("Dendro Package Manager"))
