@@ -19,10 +19,11 @@ change.
   file list. A stale map is worse than no map, because an agent trusts it and then edits a
   module that no longer exists.
 - **Keep user state untouched:** Always isolate `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in temporary directories when running tests or CLI checks so `~/.cache/dendro/capabilities_v6.db` and user config are never mutated.
-- **Verify external APIs and protocol quirks against current official docs before coding:** Never assume submodule paths, method signatures, wire types, or backend behavior from memory; verify against current official documentation and real-world implementations/quirks before writing or refactoring code.
+- **Verify external APIs and protocol quirks via live web search & official docs before coding:** Before generating or refactoring code, use live web search and documentation tools to consult current official documentation and confirmed repository examples; never assume submodule paths, method signatures, wire/header formats, or backend quirks from memory, and never introduce deprecated or outdated code, packages, or solutions.
+- **Prefer modern, optimized architecture and remove obsolete code:** Prioritize the most modern, idiomatic, up-to-date architecture and optimized code for Dendro's target stack, verify real-world backend/desktop quirks (e.g., KDE vs. GNOME, KeePassXC vs. gnome-keyring), and actively remove inefficient, redundant, dead, or obsolete code.
 - **Never mask import or setup errors inside runtime fallbacks:** Gate optional dependencies explicitly (e.g., via `importlib.util.find_spec`) so broken submodule imports fail loudly when the package is installed, reserve fallback paths strictly for runtime unavailability, and add tests asserting installed dependencies import cleanly.
-- **Trace every error, timeout, cancellation, and locked/empty state end-to-end:** Audit all return branches, partial/empty responses, user-dismissed prompts, and resource cleanups, and write protocol-level tests exercising the full state machine rather than only happy paths and connection failures.
-- **Self-audit all modified files before finishing:** Before concluding or opening a PR, review every modified file and caller together for missing fields, inconsistent branches, dead code, and untested edge cases.
+- **Trace every error, timeout, cancellation, and locked/empty state end-to-end:** Audit all return branches, partial/empty responses, user-dismissed prompts, and resource cleanups across backend and UI callers, and write protocol-level tests exercising the full state machine rather than only happy paths and connection failures.
+- **Self-audit all modified files before finishing:** Before concluding or opening a PR, review every modified file and caller together for deprecated/outdated patterns, inefficient or obsolete code, missing fields, inconsistent branches, and untested edge cases.
 
 ---
 
