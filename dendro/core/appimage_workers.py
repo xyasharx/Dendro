@@ -21,6 +21,11 @@ from dendro.core.appimage_updater import (
     check_appimage_update,
     run_external_companion_update,
 )
+from dendro.core.github_api import (
+    fetch_github_rate_limit,
+    format_rate_limit_message,
+    get_cached_rate_limit,
+)
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 
@@ -71,6 +76,8 @@ class AppImageUpdateCheckSignals(QObject):
 
     progress = pyqtSignal(int, int, str)
     checked = pyqtSignal(object)
+    rate_limited = pyqtSignal(object)
+    quota_updated = pyqtSignal(object)
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -103,21 +110,47 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
     def run(self) -> None:
         total = len(self._entries)
         results: list[AppImageUpdateCheckResult] = []
+        hit_github_limit: AppImageUpdateCheckResult | None = None
         try:
             for index, entry in enumerate(self._entries, start=1):
                 if self.is_cancelled() or self._cancel_event.is_set():
                     return
                 self.signals.progress.emit(index - 1, total, entry.name)
-                result = check_appimage_update(
-                    entry,
-                    tools=self._tools,
-                    include_prereleases=self._include_prereleases,
-                    cancel_event=self._cancel_event,
+                is_github_entry = entry.update_spec is not None and (
+                    entry.update_spec.transport
+                    in {"github-releases", "gh-releases-zsync"}
                 )
+                if hit_github_limit is not None and is_github_entry:
+                    rl_info = hit_github_limit.rate_limit
+                    detail = (
+                        format_rate_limit_message(rl_info)
+                        if rl_info is not None
+                        else hit_github_limit.detail
+                    )
+                    result = AppImageUpdateCheckResult(
+                        file_path=entry.file_path,
+                        status="rate_limited",
+                        detail=detail,
+                        rate_limit=rl_info,
+                    )
+                else:
+                    result = check_appimage_update(
+                        entry,
+                        tools=self._tools,
+                        include_prereleases=self._include_prereleases,
+                        cancel_event=self._cancel_event,
+                    )
+                    if result.status == "rate_limited" and hit_github_limit is None:
+                        hit_github_limit = result
+                        if result.rate_limit is not None and not self.is_cancelled():
+                            self.signals.rate_limited.emit(result.rate_limit)
                 results.append(result)
                 if not self.is_cancelled():
                     self.signals.checked.emit(result)
             if not self.is_cancelled():
+                latest_rl = get_cached_rate_limit()
+                if latest_rl is not None:
+                    self.signals.quota_updated.emit(latest_rl)
                 self.signals.progress.emit(total, total, "")
                 self.signals.finished.emit(tuple(results))
         except InterruptedError:
@@ -282,6 +315,45 @@ class AppImageDigestWorker(ShutdownSafeRunnable):
             self.signals.computed.emit(self._file_path, digest)
 
 
+class GitHubRateLimitSignals(QObject):
+    """Signals emitted by :class:`GitHubRateLimitWorker`."""
+
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+
+class GitHubRateLimitWorker(ShutdownSafeRunnable):
+    """Test a GitHub Personal Access Token or inspect current REST API quota."""
+
+    def __init__(self, token: str | None = None) -> None:
+        super().__init__()
+        self.signals = GitHubRateLimitSignals()
+        self._token = token
+        self._cancel_event = threading.Event()
+        self.setAutoDelete(True)
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        try:
+            result = fetch_github_rate_limit(self._token)
+        except Exception as error:
+            if not self.is_cancelled():
+                self.signals.failed.emit(
+                    f"Could not check GitHub rate limit: {type(error).__name__}: {error}"
+                )
+            return
+        if not self.is_cancelled():
+            self.signals.completed.emit(result)
+
+
 __all__ = (
     "AppImageApplyUpdateSignals",
     "AppImageApplyUpdateWorker",
@@ -291,4 +363,6 @@ __all__ = (
     "AppImageInventoryWorker",
     "AppImageUpdateCheckSignals",
     "AppImageUpdateCheckWorker",
+    "GitHubRateLimitSignals",
+    "GitHubRateLimitWorker",
 )

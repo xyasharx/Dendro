@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
-from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot
+from PyQt6.QtCore import Qt, QThreadPool, QTimer, pyqtSlot
 from PyQt6.QtGui import QCloseEvent, QFontMetrics, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -65,8 +65,18 @@ from dendro.core.appimage_workers import (
     AppImageDigestWorker,
     AppImageInventoryWorker,
     AppImageUpdateCheckWorker,
+    GitHubRateLimitWorker,
 )
 from dendro.core.backend import format_byte_size
+from dendro.core.github_api import (
+    GitHubRateLimitCheckResult,
+    GitHubRateLimitInfo,
+    clear_github_token,
+    get_cached_rate_limit,
+    load_github_token,
+    save_github_token,
+    validate_github_token_format,
+)
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.worker_lifecycle import (
     WorkerScope,
@@ -460,12 +470,21 @@ class AppImageManagerDialog(QDialog):
         self._cancel: Callable[[], None] | None = None
         self._cancel_requested = False
         self._close_after_action = False
+        self._rate_limit_info: GitHubRateLimitInfo | None = get_cached_rate_limit()
+        self._auth_error_detail = ""
+        self._rate_limit_banner_dismissed = False
+        self._token_backend = "none"
+        self._quota_timer = QTimer(self)
+        self._quota_timer.setInterval(1000)
+        self._quota_timer.timeout.connect(self._on_quota_tick)
         self._thread_pool = QThreadPool()
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
 
         self._init_ui()
         apply_labelled_fonts(self)
         self._sync_directories_ui()
+        self._sync_github_token_ui()
+        self._update_rate_limit_views()
         self._update_controls()
 
     def _init_ui(self) -> None:
@@ -584,6 +603,58 @@ class AppImageManagerDialog(QDialog):
         self.hint_label.setVisible(False)
         layout.addWidget(self.hint_label)
 
+        self.rate_limit_banner = QFrame()
+        self.rate_limit_banner.setObjectName("AppImageRateLimitBanner")
+        self.rate_limit_banner.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        self.rate_limit_banner.setVisible(False)
+        banner_layout = QHBoxLayout(self.rate_limit_banner)
+        banner_layout.setContentsMargins(SPACE_MD, SPACE_SM, SPACE_MD, SPACE_SM)
+        banner_layout.setSpacing(SPACE_SM)
+
+        banner_text_col = QVBoxLayout()
+        banner_text_col.setContentsMargins(0, 0, 0, 0)
+        banner_text_col.setSpacing(2)
+
+        banner_title_row = QHBoxLayout()
+        banner_title_row.setContentsMargins(0, 0, 0, 0)
+        banner_title_row.setSpacing(SPACE_SM)
+
+        self.rate_limit_title_label = QLabel(tr("GitHub API Rate Limit Reached"))
+        self.rate_limit_title_label.setObjectName("AppImageRateLimitTitle")
+        self.rate_limit_title_label.setTextFormat(Qt.TextFormat.PlainText)
+        banner_title_row.addWidget(self.rate_limit_title_label)
+
+        self.rate_limit_badge = QLabel("")
+        self.rate_limit_badge.setObjectName("AppImageRateLimitBadge")
+        self.rate_limit_badge.setTextFormat(Qt.TextFormat.PlainText)
+        banner_title_row.addWidget(self.rate_limit_badge)
+        banner_title_row.addStretch(1)
+        banner_text_col.addLayout(banner_title_row)
+
+        self.rate_limit_detail_label = QLabel("")
+        self.rate_limit_detail_label.setObjectName("AppImageRateLimitDetail")
+        self.rate_limit_detail_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.rate_limit_detail_label.setWordWrap(True)
+        banner_text_col.addWidget(self.rate_limit_detail_label)
+        banner_layout.addLayout(banner_text_col, stretch=1)
+
+        banner_btn_col = QHBoxLayout()
+        banner_btn_col.setSpacing(SPACE_SM)
+        self.rate_limit_config_btn = QPushButton(tr("Configure Token…"))
+        self.rate_limit_config_btn.setObjectName("AppImageBannerConfigButton")
+        self.rate_limit_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rate_limit_config_btn.clicked.connect(self._on_configure_token_clicked)
+        self.rate_limit_dismiss_btn = QPushButton(tr("Dismiss"))
+        self.rate_limit_dismiss_btn.setObjectName("AppImageBannerDismissButton")
+        self.rate_limit_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rate_limit_dismiss_btn.clicked.connect(self._on_dismiss_rate_limit_banner)
+        banner_btn_col.addWidget(self.rate_limit_config_btn)
+        banner_btn_col.addWidget(self.rate_limit_dismiss_btn)
+        banner_layout.addLayout(banner_btn_col)
+        layout.addWidget(self.rate_limit_banner)
+
         self.tab_widget = SegmentedTabWidget(fill_tabs=False)
         self.tab_widget.setObjectName("AppImageWorkspaceTabs")
 
@@ -699,9 +770,14 @@ class AppImageManagerDialog(QDialog):
         self.tab_widget.addTab(installed_tab, tr("Installed AppImages"))
 
         # ---- Tab 1: Directories & Tools ----
-        config_tab = QWidget()
-        config_layout = QVBoxLayout(config_tab)
-        config_layout.setContentsMargins(0, SPACE_SM, 0, 0)
+        config_tab = QScrollArea()
+        config_tab.setObjectName("AppImageDirsScroll")
+        config_tab.setWidgetResizable(True)
+        config_tab.setFrameShape(QFrame.Shape.NoFrame)
+        config_content = QWidget()
+        config_content.setObjectName("AppImageDirsPage")
+        config_layout = QVBoxLayout(config_content)
+        config_layout.setContentsMargins(0, SPACE_SM, SPACE_SM, 0)
         config_layout.setSpacing(SPACE_MD)
 
         self.dirs_heading = QLabel(tr("User-Space Scan Directories"))
@@ -723,6 +799,7 @@ class AppImageManagerDialog(QDialog):
         self.dirs_list = QListWidget()
         self.dirs_list.setObjectName("AppImageDirsList")
         self.dirs_list.setAccessibleName(tr("Configured AppImage scan directories"))
+        self.dirs_list.setMinimumHeight(130)
         self.dirs_list.itemSelectionChanged.connect(self._update_controls)
         config_layout.addWidget(self.dirs_list, stretch=1)
 
@@ -743,6 +820,98 @@ class AppImageManagerDialog(QDialog):
         dir_btns.addStretch(1)
         config_layout.addLayout(dir_btns)
 
+        self.github_card = QFrame()
+        self.github_card.setObjectName("AppImageGitHubCard")
+        self.github_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        github_layout = QVBoxLayout(self.github_card)
+        github_layout.setContentsMargins(SPACE_MD, SPACE_SM, SPACE_MD, SPACE_SM)
+        github_layout.setSpacing(SPACE_SM)
+
+        self.github_heading = QLabel(tr("GitHub Personal Access Token (Optional)"))
+        self.github_heading.setObjectName("AppImageSectionTitle")
+        self.github_heading.setTextFormat(Qt.TextFormat.PlainText)
+        github_layout.addWidget(self.github_heading)
+
+        self.github_help = QLabel(
+            tr(
+                "Raises the GitHub API rate limit for AppImage update checks from 60 to "
+                "5,000 requests per hour. A fine-grained token with public read-only "
+                "access (no additional permissions) is sufficient."
+            )
+        )
+        self.github_help.setObjectName("AppImageScopeNotice")
+        self.github_help.setWordWrap(True)
+        self.github_help.setTextFormat(Qt.TextFormat.PlainText)
+        github_layout.addWidget(self.github_help)
+
+        token_row = QHBoxLayout()
+        token_row.setSpacing(SPACE_SM)
+        self.github_token_edit = QLineEdit()
+        self.github_token_edit.setObjectName("AppImageGitHubTokenEdit")
+        self.github_token_edit.setAccessibleName(tr("GitHub Personal Access Token"))
+        self.github_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.github_token_edit.setPlaceholderText(
+            tr("ghp_… or github_pat_… (optional, raises limit 60 → 5,000/hr)")
+        )
+        self.github_token_edit.textChanged.connect(self._update_controls)
+
+        self.github_token_reveal_btn = QPushButton(tr("Show"))
+        self.github_token_reveal_btn.setObjectName("AppImageTokenRevealButton")
+        self.github_token_reveal_btn.setCheckable(True)
+        self.github_token_reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_token_reveal_btn.setToolTip(
+            tr("Show or hide the entered GitHub Personal Access Token")
+        )
+        self.github_token_reveal_btn.toggled.connect(self._on_toggle_token_visibility)
+
+        self.github_token_save_btn = QPushButton(tr("Save Token"))
+        self.github_token_save_btn.setObjectName("AppImageTokenSaveButton")
+        self.github_token_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_token_save_btn.setToolTip(
+            tr("Store the GitHub token securely in your desktop keyring")
+        )
+        self.github_token_save_btn.clicked.connect(self._on_save_token_clicked)
+
+        self.github_token_test_btn = QPushButton(tr("Test Token"))
+        self.github_token_test_btn.setObjectName("AppImageTokenTestButton")
+        self.github_token_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_token_test_btn.setToolTip(
+            tr(
+                "Query GitHub /rate_limit to verify the token and check remaining requests"
+            )
+        )
+        self.github_token_test_btn.clicked.connect(self._on_test_token_clicked)
+
+        self.github_token_clear_btn = QPushButton(tr("Clear"))
+        self.github_token_clear_btn.setObjectName("AppImageTokenClearButton")
+        self.github_token_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_token_clear_btn.setToolTip(
+            tr("Remove the stored GitHub Personal Access Token")
+        )
+        self.github_token_clear_btn.clicked.connect(self._on_clear_token_clicked)
+
+        token_row.addWidget(self.github_token_edit, stretch=1)
+        token_row.addWidget(self.github_token_reveal_btn)
+        token_row.addWidget(self.github_token_save_btn)
+        token_row.addWidget(self.github_token_test_btn)
+        token_row.addWidget(self.github_token_clear_btn)
+        github_layout.addLayout(token_row)
+
+        self.github_token_status_label = QLabel("")
+        self.github_token_status_label.setObjectName("AppImageScopeNotice")
+        self.github_token_status_label.setWordWrap(True)
+        self.github_token_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        github_layout.addWidget(self.github_token_status_label)
+
+        self.github_quota_label = QLabel("")
+        self.github_quota_label.setObjectName("AppImageGitHubQuotaLabel")
+        self.github_quota_label.setProperty("quotaTone", "neutral")
+        self.github_quota_label.setWordWrap(True)
+        self.github_quota_label.setTextFormat(Qt.TextFormat.PlainText)
+        github_layout.addWidget(self.github_quota_label)
+
+        config_layout.addWidget(self.github_card)
+
         self.tools_heading = QLabel(
             tr("External User-Space Companion Tools (Optional)")
         )
@@ -756,6 +925,7 @@ class AppImageManagerDialog(QDialog):
         self.tools_summary_label.setTextFormat(Qt.TextFormat.PlainText)
         config_layout.addWidget(self.tools_summary_label)
 
+        config_tab.setWidget(config_content)
         self.tab_widget.addTab(config_tab, tr("Scan Directories and Tools"))
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tab_widget, stretch=1)
@@ -793,6 +963,351 @@ class AppImageManagerDialog(QDialog):
             ),
         ]
         self.tools_summary_label.setText("\n".join(tool_lines))
+
+    def _sync_github_token_ui(self) -> None:
+        loaded = load_github_token()
+        self._token_backend = loaded.backend
+        self.github_token_edit.blockSignals(True)
+        self.github_token_edit.setText(loaded.token)
+        self.github_token_edit.blockSignals(False)
+        self._refresh_token_status_label()
+
+    def _refresh_token_status_label(self) -> None:
+        if self._token_backend == "keyring":
+            self.github_token_status_label.setText(
+                tr("Token stored securely in your desktop keyring (5,000 req/hr limit).")
+            )
+        elif self._token_backend == "file":
+            self.github_token_status_label.setText(
+                tr(
+                    "Token stored in private user config file (0600 permissions; "
+                    "5,000 req/hr limit)."
+                )
+            )
+        else:
+            self.github_token_status_label.setText(
+                tr(
+                    "No token configured — GitHub limits unauthenticated checks to "
+                    "60 requests/hour per IP address."
+                )
+            )
+
+    def _set_quota_tone(self, tone: str) -> None:
+        if self.github_quota_label.property("quotaTone") != tone:
+            self.github_quota_label.setProperty("quotaTone", tone)
+            if (style := self.github_quota_label.style()) is not None:
+                style.unpolish(self.github_quota_label)
+                style.polish(self.github_quota_label)
+
+    def _update_rate_limit_views(self) -> None:
+        info = self._rate_limit_info
+        needs_timer = False
+
+        if self._auth_error_detail and not self._rate_limit_banner_dismissed:
+            self.rate_limit_title_label.setText(
+                tr("GitHub Personal Access Token Rejected")
+            )
+            self.rate_limit_badge.setText(tr("Token rejected"))
+            self.rate_limit_detail_label.setText(self._auth_error_detail)
+            self.rate_limit_banner.setVisible(True)
+        elif info is not None and info.rate_limited and not self._rate_limit_banner_dismissed:
+            seconds_left = info.seconds_until_reset()
+            countdown = info.format_reset_countdown()
+            local_time = info.format_reset_local_time()
+            self.rate_limit_title_label.setText(tr("GitHub API Rate Limit Reached"))
+            self.rate_limit_badge.setText(
+                tr("{remaining} / {limit} left").format(
+                    remaining=format_number(info.remaining),
+                    limit=format_number(info.limit),
+                )
+            )
+            if seconds_left > 0:
+                needs_timer = True
+                if info.secondary_limit:
+                    detail = tr(
+                        "GitHub temporarily throttled burst requests. Resets in {countdown}."
+                    ).format(countdown=countdown)
+                elif info.authenticated:
+                    detail = (
+                        tr(
+                            "Authenticated GitHub API quota exhausted ({remaining}/{limit}). "
+                            "Resets in {countdown} (at {time})."
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                            time=local_time,
+                        )
+                        if local_time
+                        else tr(
+                            "Authenticated GitHub API quota exhausted ({remaining}/{limit}). "
+                            "Resets in {countdown}."
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                        )
+                    )
+                else:
+                    detail = (
+                        tr(
+                            "Unauthenticated GitHub API quota exhausted ({remaining}/{limit} per hour). "
+                            "Resets in {countdown} (at {time}). Add a GitHub Personal Access Token "
+                            "in Scan Directories and Tools to raise the limit to 5,000 requests/hour."
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                            time=local_time,
+                        )
+                        if local_time
+                        else tr(
+                            "Unauthenticated GitHub API quota exhausted ({remaining}/{limit} per hour). "
+                            "Resets in {countdown}. Add a GitHub Personal Access Token in Scan "
+                            "Directories and Tools to raise the limit to 5,000 requests/hour."
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                        )
+                    )
+            else:
+                detail = tr(
+                    "GitHub API rate-limit window has reset — you can check for updates again."
+                )
+            self.rate_limit_detail_label.setText(detail)
+            self.rate_limit_banner.setVisible(True)
+        else:
+            self.rate_limit_banner.setVisible(False)
+
+        if info is not None:
+            seconds_left = info.seconds_until_reset()
+            countdown = info.format_reset_countdown()
+            local_time = info.format_reset_local_time()
+            if info.rate_limited or info.remaining <= 0:
+                self._set_quota_tone("warn")
+                if seconds_left > 0:
+                    needs_timer = True
+                    quota_text = (
+                        tr(
+                            "Quota exhausted: {remaining} / {limit} remaining · Resets in {countdown} (at {time})"
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                            time=local_time,
+                        )
+                        if local_time
+                        else tr(
+                            "Quota exhausted: {remaining} / {limit} remaining · Resets in {countdown}"
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                        )
+                    )
+                else:
+                    quota_text = tr(
+                        "Quota window reset — click Test Token or Check Updates to refresh."
+                    )
+            else:
+                self._set_quota_tone("ok")
+                if seconds_left > 0:
+                    needs_timer = True
+                    quota_text = (
+                        tr(
+                            "Remaining quota: {remaining} / {limit} requests · Resets in {countdown} (at {time})"
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                            time=local_time,
+                        )
+                        if local_time
+                        else tr(
+                            "Remaining quota: {remaining} / {limit} requests · Resets in {countdown}"
+                        ).format(
+                            remaining=format_number(info.remaining),
+                            limit=format_number(info.limit),
+                            countdown=countdown,
+                        )
+                    )
+                else:
+                    quota_text = tr(
+                        "Remaining quota: {remaining} / {limit} requests"
+                    ).format(
+                        remaining=format_number(info.remaining),
+                        limit=format_number(info.limit),
+                    )
+            self.github_quota_label.setText(quota_text)
+        else:
+            self._set_quota_tone("neutral")
+            self.github_quota_label.setText(
+                tr("Click Test Token to check your live GitHub API rate-limit quota.")
+            )
+
+        if needs_timer:
+            if not self._quota_timer.isActive():
+                self._quota_timer.start()
+        elif self._quota_timer.isActive():
+            self._quota_timer.stop()
+
+    @pyqtSlot()
+    def _on_quota_tick(self) -> None:
+        self._update_rate_limit_views()
+
+    def _show_rate_limit_banner(self, info: GitHubRateLimitInfo) -> None:
+        self._rate_limit_info = info
+        self._auth_error_detail = ""
+        self._rate_limit_banner_dismissed = False
+        self._update_rate_limit_views()
+
+    def _show_auth_error_banner(self, detail: str) -> None:
+        self._auth_error_detail = detail
+        self._rate_limit_banner_dismissed = False
+        self._update_rate_limit_views()
+
+    @pyqtSlot()
+    def _on_configure_token_clicked(self) -> None:
+        self.tab_widget.setCurrentIndex(1)
+        self.github_token_edit.setFocus()
+        self.github_token_edit.selectAll()
+
+    @pyqtSlot()
+    def _on_dismiss_rate_limit_banner(self) -> None:
+        self._rate_limit_banner_dismissed = True
+        self._update_rate_limit_views()
+
+    @pyqtSlot(bool)
+    def _on_toggle_token_visibility(self, checked: bool) -> None:
+        self.github_token_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        )
+        self.github_token_reveal_btn.setText(tr("Hide") if checked else tr("Show"))
+
+    @pyqtSlot()
+    def _on_save_token_clicked(self) -> None:
+        if self._pending is not None:
+            return
+        raw_token = self.github_token_edit.text()
+        try:
+            normalized = validate_github_token_format(raw_token)
+            saved = save_github_token(normalized)
+        except ValueError as err:
+            self._set_quota_tone("warn")
+            self.github_quota_label.setText(str(err))
+            return
+        except OSError as err:
+            self._set_quota_tone("warn")
+            self.github_quota_label.setText(
+                tr("Could not save GitHub token: {detail}").format(detail=str(err))
+            )
+            return
+        self._token_backend = saved.backend
+        self._auth_error_detail = ""
+        self._rate_limit_info = None
+        self._rate_limit_banner_dismissed = True
+        self.github_token_edit.blockSignals(True)
+        self.github_token_edit.setText(normalized)
+        self.github_token_edit.blockSignals(False)
+        self._refresh_token_status_label()
+        self._update_rate_limit_views()
+        self._update_controls()
+        self._on_test_token_clicked()
+
+    @pyqtSlot()
+    def _on_test_token_clicked(self) -> None:
+        if self._pending is not None:
+            return
+        raw_token = self.github_token_edit.text().strip()
+        if raw_token:
+            try:
+                token_to_test: str | None = validate_github_token_format(raw_token)
+            except ValueError as err:
+                self._set_quota_tone("warn")
+                self.github_quota_label.setText(str(err))
+                return
+        else:
+            token_to_test = ""
+
+        self._request_serial += 1
+        serial = self._request_serial
+        self._pending = "test_github_token"
+        self._cancel_requested = False
+        self._set_quota_tone("neutral")
+        self.github_quota_label.setText(tr("Checking GitHub API rate-limit status…"))
+
+        worker = GitHubRateLimitWorker(token_to_test)
+        self._cancel = worker.cancel
+        connect_scoped_signal(
+            self,
+            worker.signals.completed,
+            self._on_rate_limit_test_completed,
+            serial,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_rate_limit_test_failed,
+            serial,
+            worker=worker,
+        )
+        start_scoped_worker(self, self._thread_pool, worker)
+        self._update_controls()
+
+    @pyqtSlot(int, object)
+    def _on_rate_limit_test_completed(self, serial: int, result: object) -> None:
+        if serial != self._request_serial or not isinstance(
+            result, GitHubRateLimitCheckResult
+        ):
+            return
+        self._pending = None
+        self._cancel = None
+        self._cancel_requested = False
+
+        if result.rate_limit is not None:
+            self._rate_limit_info = result.rate_limit
+        if result.status == "invalid_token":
+            self._auth_error_detail = result.detail
+            self._rate_limit_banner_dismissed = False
+            self._update_rate_limit_views()
+            self._set_quota_tone("warn")
+            self.github_quota_label.setText(result.detail)
+        elif result.status == "error":
+            self._set_quota_tone("warn")
+            self.github_quota_label.setText(result.detail)
+        else:
+            self._auth_error_detail = ""
+            if result.rate_limit is not None and not result.rate_limit.rate_limited:
+                self._rate_limit_banner_dismissed = True
+            self._update_rate_limit_views()
+        self._update_controls()
+
+    @pyqtSlot(int, str)
+    def _on_rate_limit_test_failed(self, serial: int, detail: str) -> None:
+        if serial != self._request_serial:
+            return
+        self._pending = None
+        self._cancel = None
+        self._cancel_requested = False
+        self._set_quota_tone("warn")
+        self.github_quota_label.setText(detail)
+        self._update_controls()
+
+    @pyqtSlot()
+    def _on_clear_token_clicked(self) -> None:
+        if self._pending is not None:
+            return
+        clear_github_token()
+        self._token_backend = "none"
+        self._auth_error_detail = ""
+        self._rate_limit_info = None
+        self._rate_limit_banner_dismissed = True
+        self.github_token_edit.clear()
+        self._refresh_token_status_label()
+        self._update_rate_limit_views()
+        self._update_controls()
 
     def _selected_entry(self) -> AppImageEntry | None:
         row = self.table.currentRow()
@@ -884,6 +1399,15 @@ class AppImageManagerDialog(QDialog):
         self.reset_dirs_btn.setEnabled(not busy)
         self.prerelease_checkbox.setEnabled(not busy)
 
+        has_entered_token = bool(self.github_token_edit.text().strip())
+        self.github_token_edit.setEnabled(not busy)
+        self.github_token_reveal_btn.setEnabled(not busy)
+        self.github_token_save_btn.setEnabled(not busy and has_entered_token)
+        self.github_token_test_btn.setEnabled(not busy)
+        self.github_token_clear_btn.setEnabled(
+            not busy and (self._token_backend != "none" or has_entered_token)
+        )
+
         was_hint_visible = self.hint_label.isVisible()
         if selected is not None and on_installed:
             if selected_check is not None and selected_check.detail:
@@ -934,6 +1458,8 @@ class AppImageManagerDialog(QDialog):
                     upd_text = tr("Update ready ({ver})").format(
                         ver=check.available_version
                     )
+                elif check.status == "rate_limited":
+                    upd_text = tr("Rate limited")
                 elif check.status == "error":
                     upd_text = tr("Check error")
                 else:
@@ -1030,9 +1556,47 @@ class AppImageManagerDialog(QDialog):
         self.add_dir_btn.setText(tr("Add Folder…"))
         self.remove_dir_btn.setText(tr("Remove Folder"))
         self.reset_dirs_btn.setText(tr("Reset Defaults"))
+        self.rate_limit_config_btn.setText(tr("Configure Token…"))
+        self.rate_limit_dismiss_btn.setText(tr("Dismiss"))
+        self.github_heading.setText(tr("GitHub Personal Access Token (Optional)"))
+        self.github_help.setText(
+            tr(
+                "Raises the GitHub API rate limit for AppImage update checks from 60 to "
+                "5,000 requests per hour. A fine-grained token with public read-only "
+                "access (no additional permissions) is sufficient."
+            )
+        )
+        self.github_token_edit.setAccessibleName(tr("GitHub Personal Access Token"))
+        self.github_token_edit.setPlaceholderText(
+            tr("ghp_… or github_pat_… (optional, raises limit 60 → 5,000/hr)")
+        )
+        self.github_token_reveal_btn.setText(
+            tr("Hide")
+            if self.github_token_reveal_btn.isChecked()
+            else tr("Show")
+        )
+        self.github_token_reveal_btn.setToolTip(
+            tr("Show or hide the entered GitHub Personal Access Token")
+        )
+        self.github_token_save_btn.setText(tr("Save Token"))
+        self.github_token_save_btn.setToolTip(
+            tr("Store the GitHub token securely in your desktop keyring")
+        )
+        self.github_token_test_btn.setText(tr("Test Token"))
+        self.github_token_test_btn.setToolTip(
+            tr(
+                "Query GitHub /rate_limit to verify the token and check remaining requests"
+            )
+        )
+        self.github_token_clear_btn.setText(tr("Clear"))
+        self.github_token_clear_btn.setToolTip(
+            tr("Remove the stored GitHub Personal Access Token")
+        )
         self.tools_heading.setText(tr("External User-Space Companion Tools (Optional)"))
         self.close_btn.setText(tr("Close"))
         self._sync_directories_ui()
+        self._refresh_token_status_label()
+        self._update_rate_limit_views()
         if self._entries:
             self._populate_table()
         self._update_controls()
@@ -1216,6 +1780,20 @@ class AppImageManagerDialog(QDialog):
         )
         connect_scoped_signal(
             self,
+            worker.signals.rate_limited,
+            self._on_worker_rate_limited,
+            serial,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.quota_updated,
+            self._on_worker_quota_updated,
+            serial,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
             worker.signals.finished,
             self._on_checks_finished,
             serial,
@@ -1248,8 +1826,27 @@ class AppImageManagerDialog(QDialog):
         ):
             return
         self._check_results[result.file_path] = result
+        if result.status == "rate_limited" and result.rate_limit is not None:
+            self._show_rate_limit_banner(result.rate_limit)
+        elif result.auth_error:
+            self._show_auth_error_banner(result.detail)
         self._populate_table()
         self._update_controls()
+
+    @pyqtSlot(int, object)
+    def _on_worker_rate_limited(self, serial: int, info: object) -> None:
+        if serial != self._request_serial or not isinstance(info, GitHubRateLimitInfo):
+            return
+        self._show_rate_limit_banner(info)
+
+    @pyqtSlot(int, object)
+    def _on_worker_quota_updated(self, serial: int, info: object) -> None:
+        if serial != self._request_serial or not isinstance(info, GitHubRateLimitInfo):
+            return
+        self._rate_limit_info = info
+        if not info.rate_limited and not self._auth_error_detail:
+            self._rate_limit_banner_dismissed = True
+        self._update_rate_limit_views()
 
     @pyqtSlot(int, object)
     def _on_checks_finished(self, serial: int, _results: object) -> None:
@@ -1261,13 +1858,39 @@ class AppImageManagerDialog(QDialog):
         self.progress_bar.setVisible(False)
         self.progress_steps_label.setVisible(False)
         outdated = len(self._outdated_entries())
-        if outdated > 0:
+        rate_limited_count = sum(
+            1
+            for res in self._check_results.values()
+            if res.status == "rate_limited"
+        )
+        error_count = sum(
+            1 for res in self._check_results.values() if res.status == "error"
+        )
+        if outdated > 0 and rate_limited_count > 0:
+            self.status_label.setText(
+                tr(
+                    "{count} update(s) available; remaining GitHub checks were rate-limited."
+                ).format(count=format_number(outdated))
+            )
+        elif outdated > 0:
             self.status_label.setText(
                 tr_plural(
                     "{count} AppImage update available.",
                     "{count} AppImage updates available.",
                     outdated,
                 ).format(count=format_number(outdated))
+            )
+        elif rate_limited_count > 0:
+            self.status_label.setText(
+                tr(
+                    "GitHub API rate limit reached — add a Personal Access Token or wait for reset."
+                )
+            )
+        elif error_count > 0:
+            self.status_label.setText(
+                tr(
+                    "Finished checking AppImages with {count} error(s) — select a row for details."
+                ).format(count=format_number(error_count))
             )
         else:
             self.status_label.setText(tr("All checked AppImages are up to date."))
@@ -1547,6 +2170,8 @@ class AppImageManagerDialog(QDialog):
             self._fit_table_columns()
 
     def _shutdown_workers(self) -> None:
+        if self._quota_timer.isActive():
+            self._quota_timer.stop()
         if self._cancel is not None:
             self._cancel()
             self._cancel = None

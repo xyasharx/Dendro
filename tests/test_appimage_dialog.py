@@ -289,3 +289,249 @@ def test_appimage_dialog_layout_columns_tab_label_and_metadata_editor(
 
     meta.close()
     dialog.close()
+
+
+def test_appimage_update_check_worker_short_circuits_github_on_rate_limit(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    import time
+
+    from dendro.core.appimage_updater import AppImageUpdateCheckResult
+    from dendro.core.appimage_workers import AppImageUpdateCheckWorker
+    from dendro.core.github_api import GitHubRateLimitInfo
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+
+    gh_a = AppImageEntry(
+        name="Alpha",
+        file_path=str(tmp_path / "Alpha-1.0.0-x86_64.AppImage"),
+        directory=str(tmp_path),
+        version="1.0.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=100,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=parse_update_info(
+            "gh-releases-zsync|org|alpha|latest|Alpha-*.AppImage.zsync"
+        ),
+        raw_update_info="gh-releases-zsync|org|alpha|latest|Alpha-*.AppImage.zsync",
+    )
+    gh_b = AppImageEntry(
+        name="Beta",
+        file_path=str(tmp_path / "Beta-1.0.0-x86_64.AppImage"),
+        directory=str(tmp_path),
+        version="1.0.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=100,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=parse_update_info("https://github.com/org/beta"),
+        raw_update_info="https://github.com/org/beta",
+    )
+    direct_c = AppImageEntry(
+        name="Gamma",
+        file_path=str(tmp_path / "Gamma-1.0.0-x86_64.AppImage"),
+        directory=str(tmp_path),
+        version="1.0.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=100,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=parse_update_info("zsync|https://cdn.example.org/gamma.zsync"),
+        raw_update_info="zsync|https://cdn.example.org/gamma.zsync",
+    )
+
+    calls: list[str] = []
+    rl_info = GitHubRateLimitInfo(
+        limit=60,
+        remaining=0,
+        used=60,
+        reset_epoch=int(time.time()) + 300,
+        authenticated=False,
+        rate_limited=True,
+    )
+
+    def _fake_check(entry: AppImageEntry, **_kw: object) -> AppImageUpdateCheckResult:
+        calls.append(entry.name)
+        if entry.name == "Alpha":
+            return AppImageUpdateCheckResult(
+                file_path=entry.file_path,
+                status="rate_limited",
+                detail="GitHub rate limit reached.",
+                rate_limit=rl_info,
+            )
+        if entry.name == "Gamma":
+            return AppImageUpdateCheckResult(
+                file_path=entry.file_path,
+                status="up_to_date",
+                detail="Up to date.",
+            )
+        raise AssertionError(f"GitHub entry {entry.name} should have been short-circuited")
+
+    monkeypatch.setattr("dendro.core.appimage_workers.check_appimage_update", _fake_check)
+
+    worker = AppImageUpdateCheckWorker((gh_a, gh_b, direct_c))
+    checked_results: list[AppImageUpdateCheckResult] = []
+    rate_limit_events: list[GitHubRateLimitInfo] = []
+    finished_batches: list[list[AppImageUpdateCheckResult]] = []
+
+    worker.signals.checked.connect(checked_results.append)
+    worker.signals.rate_limited.connect(rate_limit_events.append)
+    worker.signals.finished.connect(finished_batches.append)
+    worker.run()
+
+    assert calls == ["Alpha", "Gamma"]
+    assert len(rate_limit_events) == 1
+    assert len(checked_results) == 3
+    by_path = {r.file_path: r for r in checked_results}
+    assert by_path[gh_a.file_path].status == "rate_limited"
+    assert by_path[gh_b.file_path].status == "rate_limited"
+    assert by_path[direct_c.file_path].status == "up_to_date"
+    assert len(finished_batches) == 1
+
+
+def test_appimage_dialog_rate_limit_banner_and_github_pat_controls(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    import time
+
+    from PyQt6.QtWidgets import QLineEdit
+
+    from dendro.core.appimage_updater import AppImageUpdateCheckResult
+    from dendro.core.github_api import (
+        GitHubRateLimitCheckResult,
+        GitHubRateLimitInfo,
+        load_github_token,
+        reset_github_api_state,
+    )
+    from dendro.core.i18n import set_active_locale
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    reset_github_api_state()
+
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+
+    spec = parse_update_info(
+        "gh-releases-zsync|xyasharx|Dendro|latest|Dendro-*x86_64.AppImage.zsync"
+    )
+    entry = AppImageEntry(
+        name="Dendro",
+        file_path=str(tmp_path / "Dendro-2.26.0-x86_64.AppImage"),
+        directory=str(tmp_path),
+        version="2.26.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=52 * 1024 * 1024,
+        executable=True,
+        signed_elf=True,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=spec,
+        raw_update_info=spec.raw_info if spec else "",
+    )
+    inventory = AppImageInventory(
+        entries=(entry,),
+        scan_dirs=(str(tmp_path),),
+        tools=ExternalAppImageTools(),
+    )
+    dialog._on_inventory_loaded(dialog._request_serial, inventory)
+
+    rl_info = GitHubRateLimitInfo(
+        limit=60,
+        remaining=0,
+        used=60,
+        reset_epoch=int(time.time()) + 420,
+        authenticated=False,
+        rate_limited=True,
+    )
+    dialog._on_single_checked(
+        dialog._request_serial,
+        AppImageUpdateCheckResult(
+            file_path=entry.file_path,
+            status="rate_limited",
+            detail="GitHub unauthenticated API limit reached.",
+            rate_limit=rl_info,
+        ),
+    )
+    dialog._on_checks_finished(dialog._request_serial, [])
+    QApplication.processEvents()
+
+    assert dialog.rate_limit_banner.isHidden() is False
+    assert dialog.table.item(0, 6).text() == "Rate limited"
+
+    # Configure Token… navigates directly to Scan Directories and Tools tab
+    dialog.rate_limit_config_btn.click()
+    assert dialog.tab_widget.currentIndex() == 1
+
+    # Dismiss hides the banner cleanly
+    dialog.rate_limit_dismiss_btn.click()
+    assert dialog.rate_limit_banner.isHidden() is True
+
+    # Reveal toggle flips EchoMode cleanly
+    assert dialog.github_token_edit.echoMode() == QLineEdit.EchoMode.Password
+    dialog.github_token_reveal_btn.click()
+    assert dialog.github_token_edit.echoMode() == QLineEdit.EchoMode.Normal
+    dialog.github_token_reveal_btn.click()
+    assert dialog.github_token_edit.echoMode() == QLineEdit.EchoMode.Password
+
+    # Save Token stores PAT securely and runs live /rate_limit test worker
+    valid_info = GitHubRateLimitInfo(
+        limit=5000,
+        remaining=4998,
+        used=2,
+        reset_epoch=int(time.time()) + 1800,
+        authenticated=True,
+        rate_limited=False,
+    )
+    monkeypatch.setattr(
+        "dendro.core.appimage_workers.fetch_github_rate_limit",
+        lambda token=None: GitHubRateLimitCheckResult(
+            status="valid",
+            detail="Token valid — 4,998 / 5,000 requests remaining.",
+            rate_limit=valid_info,
+            authenticated=True,
+        ),
+    )
+
+    dialog.github_token_edit.setText("ghp_dialog_test_1234567890")
+    dialog.github_token_save_btn.click()
+    qtbot.waitUntil(lambda: dialog._pending is None, timeout=5000)
+
+    assert load_github_token().token == "ghp_dialog_test_1234567890"
+    assert "4,998" in dialog.github_quota_label.text()
+    assert "5,000" in dialog.github_quota_label.text()
+
+    # Clear removes stored PAT and resets quota display
+    dialog.github_token_clear_btn.click()
+    assert load_github_token().token == ""
+    assert dialog.github_token_edit.text() == ""
+
+    # Retranslate cleanly updates new GitHub PAT / rate-limit UI strings
+    try:
+        set_active_locale("de")
+        dialog.retranslate()
+        assert dialog.github_token_save_btn.text() != "Save Token"
+    finally:
+        set_active_locale("en")
+        dialog.retranslate()
+
+    dialog.close()

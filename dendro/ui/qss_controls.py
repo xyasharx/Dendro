@@ -366,7 +366,13 @@ QPushButton#AppImageUpdateAllButton,
 QPushButton#AppImageExecButton,
 QPushButton#AppImageDesktopButton,
 QPushButton#AppImageInspectButton,
-QPushButton#AppImageCancelButton {{
+QPushButton#AppImageCancelButton,
+QPushButton#AppImageTokenSaveButton,
+QPushButton#AppImageTokenTestButton,
+QPushButton#AppImageTokenClearButton,
+QPushButton#AppImageTokenRevealButton,
+QPushButton#AppImageBannerConfigButton,
+QPushButton#AppImageBannerDismissButton {{
     background-color: {t["btn_bg"]};
     border: {t["btn_border"]};
     border-radius: {RADIUS_MD}px;
@@ -439,7 +445,13 @@ QPushButton#AppImageUpdateAllButton:hover,
 QPushButton#AppImageExecButton:hover,
 QPushButton#AppImageDesktopButton:hover,
 QPushButton#AppImageInspectButton:hover,
-QPushButton#AppImageCancelButton:hover {{
+QPushButton#AppImageCancelButton:hover,
+QPushButton#AppImageTokenSaveButton:hover,
+QPushButton#AppImageTokenTestButton:hover,
+QPushButton#AppImageTokenClearButton:hover,
+QPushButton#AppImageTokenRevealButton:hover,
+QPushButton#AppImageBannerConfigButton:hover,
+QPushButton#AppImageBannerDismissButton:hover {{
     background-color: {c["bg_hover"]};
     border: {t["toolbar_btn_border"]};
     color: {c["text_primary"]};
@@ -458,7 +470,13 @@ QPushButton#AppImageUpdateAllButton:focus,
 QPushButton#AppImageExecButton:focus,
 QPushButton#AppImageDesktopButton:focus,
 QPushButton#AppImageInspectButton:focus,
-QPushButton#AppImageCancelButton:focus {{
+QPushButton#AppImageCancelButton:focus,
+QPushButton#AppImageTokenSaveButton:focus,
+QPushButton#AppImageTokenTestButton:focus,
+QPushButton#AppImageTokenClearButton:focus,
+QPushButton#AppImageTokenRevealButton:focus,
+QPushButton#AppImageBannerConfigButton:focus,
+QPushButton#AppImageBannerDismissButton:focus {{
     border: 2px solid {c["accent"]};
     color: {c["text_primary"]};
     padding: {CONTROL_FOCUS_V_PADDING}px 11px;
@@ -490,7 +508,13 @@ QPushButton#AppImageUpdateAllButton:pressed,
 QPushButton#AppImageExecButton:pressed,
 QPushButton#AppImageDesktopButton:pressed,
 QPushButton#AppImageInspectButton:pressed,
-QPushButton#AppImageCancelButton:pressed {{
+QPushButton#AppImageCancelButton:pressed,
+QPushButton#AppImageTokenSaveButton:pressed,
+QPushButton#AppImageTokenTestButton:pressed,
+QPushButton#AppImageTokenClearButton:pressed,
+QPushButton#AppImageTokenRevealButton:pressed,
+QPushButton#AppImageBannerConfigButton:pressed,
+QPushButton#AppImageBannerDismissButton:pressed {{
     background-color: {c["bg_selected"]};
 }}
 
@@ -506,7 +530,13 @@ QPushButton#AppImageUpdateAllButton:disabled,
 QPushButton#AppImageExecButton:disabled,
 QPushButton#AppImageDesktopButton:disabled,
 QPushButton#AppImageInspectButton:disabled,
-QPushButton#AppImageCancelButton:disabled {{
+QPushButton#AppImageCancelButton:disabled,
+QPushButton#AppImageTokenSaveButton:disabled,
+QPushButton#AppImageTokenTestButton:disabled,
+QPushButton#AppImageTokenClearButton:disabled,
+QPushButton#AppImageTokenRevealButton:disabled,
+QPushButton#AppImageBannerConfigButton:disabled,
+QPushButton#AppImageBannerDismissButton:disabled {{
     background-color: {c["bg_input"]};
     border: {t["btn_disabled_border"]};
     color: {c["text_dim"]};
