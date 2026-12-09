@@ -1010,7 +1010,11 @@ class AppImageManagerDialog(QDialog):
             self.rate_limit_badge.setText(tr("Token rejected"))
             self.rate_limit_detail_label.setText(self._auth_error_detail)
             self.rate_limit_banner.setVisible(True)
-        elif info is not None and info.rate_limited and not self._rate_limit_banner_dismissed:
+        elif (
+            info is not None
+            and info.rate_limited
+            and not self._rate_limit_banner_dismissed
+        ):
             seconds_left = info.seconds_until_reset()
             countdown = info.format_reset_countdown()
             local_time = info.format_reset_local_time()

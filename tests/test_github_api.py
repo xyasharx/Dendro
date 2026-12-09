@@ -220,7 +220,9 @@ def test_parse_rate_limit_headers_primary_secondary_and_non_rate_403() -> None:
 
 def test_etag_cache_stores_and_resets_cleanly() -> None:
     url = "https://api.github.com/repos/example/sample/releases/latest"
-    store_cached_github_etag(url, authenticated=True, etag='"e1"', payload={"tag_name": "v1"})
+    store_cached_github_etag(
+        url, authenticated=True, etag='"e1"', payload={"tag_name": "v1"}
+    )
     cached = get_cached_github_etag(url, authenticated=True)
     assert cached == ('"e1"', {"tag_name": "v1"})
     assert get_cached_github_etag(url, authenticated=False) is None
@@ -285,7 +287,11 @@ def test_fetch_github_rate_limit_handles_ok_401_and_403() -> None:
 
     def _opener_401(url: str, **_kw: Any) -> Any:
         raise urllib.error.HTTPError(
-            url, 401, "Unauthorized", Message(), io.BytesIO(b'{"message":"Bad credentials"}')
+            url,
+            401,
+            "Unauthorized",
+            Message(),
+            io.BytesIO(b'{"message":"Bad credentials"}'),
         )
 
     res_401 = fetch_github_rate_limit("ghp_badtoken123456", open_url=_opener_401)
@@ -299,7 +305,11 @@ def test_fetch_github_rate_limit_handles_ok_401_and_403() -> None:
         hdrs["x-ratelimit-used"] = "60"
         hdrs["x-ratelimit-reset"] = str(future_reset)
         raise urllib.error.HTTPError(
-            url, 403, "Forbidden", hdrs, io.BytesIO(b'{"message":"API rate limit exceeded"}')
+            url,
+            403,
+            "Forbidden",
+            hdrs,
+            io.BytesIO(b'{"message":"API rate limit exceeded"}'),
         )
 
     res_403 = fetch_github_rate_limit("", open_url=_opener_403)
@@ -403,10 +413,16 @@ def test_appimage_updater_uses_pat_etag_304_and_reports_rate_limit_and_401(
         err_hdrs["x-ratelimit-used"] = "60"
         err_hdrs["x-ratelimit-reset"] = str(future_reset)
         raise urllib.error.HTTPError(
-            url, 403, "Forbidden", err_hdrs, io.BytesIO(b'{"message":"API rate limit exceeded"}')
+            url,
+            403,
+            "Forbidden",
+            err_hdrs,
+            io.BytesIO(b'{"message":"API rate limit exceeded"}'),
         )
 
-    monkeypatch.setattr("dendro.core.appimage_updater._open_https", _opener_rate_limited)
+    monkeypatch.setattr(
+        "dendro.core.appimage_updater._open_https", _opener_rate_limited
+    )
     limited = check_appimage_update(entry)
     assert limited.status == "rate_limited"
     assert limited.rate_limit is not None
@@ -417,7 +433,11 @@ def test_appimage_updater_uses_pat_etag_304_and_reports_rate_limit_and_401(
     # HTTP 401 surfaces auth_error=True cleanly.
     def _opener_401(url: str, **_kw: Any) -> Any:
         raise urllib.error.HTTPError(
-            url, 401, "Unauthorized", Message(), io.BytesIO(b'{"message":"Bad credentials"}')
+            url,
+            401,
+            "Unauthorized",
+            Message(),
+            io.BytesIO(b'{"message":"Bad credentials"}'),
         )
 
     monkeypatch.setattr("dendro.core.appimage_updater._open_https", _opener_401)

@@ -24,24 +24,29 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
-try:
+_HAS_JEEPNEY = False
+if TYPE_CHECKING:
     from jeepney import DBusAddress, Message, MessageType, new_method_call
     from jeepney.io.blocking import open_dbus_connection
     from jeepney.wrappers import DBusErrorResponse, MatchRule
+else:
+    try:
+        from jeepney import DBusAddress, Message, MessageType, new_method_call
+        from jeepney.io.blocking import open_dbus_connection
+        from jeepney.wrappers import DBusErrorResponse, MatchRule
 
-    _HAS_JEEPNEY = True
-except ImportError:  # pragma: no cover - optional fallback in minimal test envs
-    DBusAddress = Any  # type: ignore[assignment,misc]
-    Message = Any  # type: ignore[assignment,misc]
-    MessageType = None  # type: ignore[assignment]
-    MatchRule = Any  # type: ignore[assignment,misc]
-    new_method_call = None  # type: ignore[assignment]
-    open_dbus_connection = None  # type: ignore[assignment]
-    DBusErrorResponse = RuntimeError  # type: ignore[assignment,misc]
-    _HAS_JEEPNEY = False
+        _HAS_JEEPNEY = True
+    except ImportError:  # pragma: no cover - optional fallback in minimal test envs
+        DBusAddress = Any
+        Message = Any
+        MessageType = None
+        MatchRule = Any
+        new_method_call = None
+        open_dbus_connection = None
+        DBusErrorResponse = RuntimeError
 
 GITHUB_API_HOST: Final[str] = "api.github.com"
 GITHUB_API_VERSION: Final[str] = "2026-03-10"
@@ -234,7 +239,7 @@ def validate_github_token_format(raw_token: str) -> str:
         raise ValueError("Enter a GitHub Personal Access Token.")
     if not _TOKEN_CHAR_RE.fullmatch(cleaned):
         raise ValueError(
-            "GitHub Personal Access Token must be 10–255 printable ASCII characters without spaces."
+            "GitHub Personal Access Token must be 10-255 printable ASCII characters without spaces."
         )
     return cleaned
 
@@ -313,11 +318,7 @@ def parse_rate_limit_headers(
     )
     is_rate_limit_status = status_code == 429 or (
         status_code == 403
-        and (
-            remaining == 0
-            or retry_after is not None
-            or mentions_rate_limit
-        )
+        and (remaining == 0 or retry_after is not None or mentions_rate_limit)
     )
 
     if (
@@ -361,7 +362,9 @@ def parse_rate_limit_headers(
     )
 
 
-def format_rate_limit_message(info: GitHubRateLimitInfo, *, now: float | None = None) -> str:
+def format_rate_limit_message(
+    info: GitHubRateLimitInfo, *, now: float | None = None
+) -> str:
     """Build a clear, user-facing message with ``x-ratelimit-reset`` countdown."""
     countdown = info.format_reset_countdown(now=now)
     local_time = info.format_reset_local_time()
@@ -443,7 +446,8 @@ def _delete_private_token_file(path: Path) -> None:
 def _should_attempt_keyring() -> bool:
     if not _HAS_JEEPNEY or open_dbus_connection is None:
         return False
-    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() in {"offscreen", "minimal"}:
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if platform in {"offscreen", "minimal"}:
         return False
     return bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip())
 
@@ -520,15 +524,17 @@ def _unlock_secret_objects(conn: Any, paths: list[str]) -> list[str]:
         dismissed, result = _complete_secret_prompt(conn, str(prompt_path))
         if dismissed:
             return []
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], list):
+        if (
+            isinstance(result, tuple)
+            and len(result) == 2
+            and isinstance(result[1], list)
+        ):
             return [str(p) for p in result[1]]
     return [str(p) for p in unlocked]
 
 
 def _keyring_load_token(dbus_connector: Callable[..., Any]) -> str | None:
-    with dbus_connector(
-        bus="SESSION", enable_fds=False, auth_timeout=1.0
-    ) as conn:
+    with dbus_connector(bus="SESSION", enable_fds=False, auth_timeout=1.0) as conn:
         svc = DBusAddress(
             _SECRET_SERVICE_PATH,
             bus_name=_SECRET_BUS_NAME,
@@ -558,9 +564,7 @@ def _keyring_load_token(dbus_connector: Callable[..., Any]) -> str | None:
 
 
 def _keyring_save_token(token: str, dbus_connector: Callable[..., Any]) -> None:
-    with dbus_connector(
-        bus="SESSION", enable_fds=False, auth_timeout=1.0
-    ) as conn:
+    with dbus_connector(bus="SESSION", enable_fds=False, auth_timeout=1.0) as conn:
         session_path = _open_secret_session(conn)
         try:
             _unlock_secret_objects(conn, [_SECRET_DEFAULT_COLLECTION_PATH])
@@ -597,9 +601,7 @@ def _keyring_save_token(token: str, dbus_connector: Callable[..., Any]) -> None:
 
 
 def _keyring_delete_token(dbus_connector: Callable[..., Any]) -> None:
-    with dbus_connector(
-        bus="SESSION", enable_fds=False, auth_timeout=1.0
-    ) as conn:
+    with dbus_connector(bus="SESSION", enable_fds=False, auth_timeout=1.0) as conn:
         svc = DBusAddress(
             _SECRET_SERVICE_PATH,
             bus_name=_SECRET_BUS_NAME,
@@ -770,7 +772,10 @@ def fetch_github_rate_limit(
         resp_headers, status_code=200, authenticated=authenticated
     )
     now_epoch = int(time.time())
-    limit = int(core.get("limit") or (hdr_info.limit if hdr_info else (5000 if authenticated else 60)))
+    default_limit = 5000 if authenticated else 60
+    limit = int(
+        core.get("limit") or (hdr_info.limit if hdr_info else default_limit)
+    )
     remaining = int(
         core.get("remaining")
         if core.get("remaining") is not None

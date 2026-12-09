@@ -379,9 +379,13 @@ def test_appimage_update_check_worker_short_circuits_github_on_rate_limit(
                 status="up_to_date",
                 detail="Up to date.",
             )
-        raise AssertionError(f"GitHub entry {entry.name} should have been short-circuited")
+        raise AssertionError(
+            f"GitHub entry {entry.name} should have been short-circuited"
+        )
 
-    monkeypatch.setattr("dendro.core.appimage_workers.check_appimage_update", _fake_check)
+    monkeypatch.setattr(
+        "dendro.core.appimage_workers.check_appimage_update", _fake_check
+    )
 
     worker = AppImageUpdateCheckWorker((gh_a, gh_b, direct_c))
     checked_results: list[AppImageUpdateCheckResult] = []
