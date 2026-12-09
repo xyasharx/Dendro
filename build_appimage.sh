@@ -64,8 +64,8 @@ download_verified() {
     local destination=$2
     local expected_sha256=$3
 
-    curl --fail --location --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
-        --output "$destination" "$url"
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+        --retry 5 --retry-delay 2 --output "$destination" "$url"
     printf '%s  %s\n' "$expected_sha256" "$destination" | sha256sum --check --status
 }
 
@@ -226,10 +226,17 @@ for size in 128x128 256x256 512x512; do
     install -Dm0644 \
         "data/icons/${size}/io.github.xyasharx.Dendro.png" \
         "$APPDIR/usr/share/icons/hicolor/${size}/apps/io.github.xyasharx.Dendro.png"
+    install -Dm0644 \
+        "data/icons/${size}/io.github.xyasharx.Dendro.png" \
+        "$APPDIR/usr/share/icons/hicolor/${size}/apps/dendro.png"
 done
 install -Dm0644 \
     io.github.xyasharx.Dendro.svg \
     "$APPDIR/usr/share/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg"
+install -Dm0644 \
+    io.github.xyasharx.Dendro.svg \
+    "$APPDIR/usr/share/icons/hicolor/scalable/apps/dendro.svg"
+install -Dm0644 data/icons/256x256/io.github.xyasharx.Dendro.png "$APPDIR/dendro.png"
 install -Dm0644 data/icons/128x128/io.github.xyasharx.Dendro.png "$APPDIR/io.github.xyasharx.Dendro.png"
 install -Dm0644 data/icons/128x128/io.github.xyasharx.Dendro.png "$APPDIR/.DirIcon"
 

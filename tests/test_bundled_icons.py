@@ -14,8 +14,10 @@ from dendro.ui import icons
 from dendro.ui.icon_data import ICON_SVGS
 from dendro.ui.icons import (
     APPLICATION_ICON_NAME,
+    DESKTOP_ICON_NAME,
     app_icon,
     bundled_icon,
+    notify_desktop_icon_cache_if_upgraded,
     resolve_application_icon,
 )
 
@@ -179,10 +181,41 @@ def test_resolve_application_icon_prefers_appdir_bundle_over_theme(
     assert any(size.width() == 256 for size in resolved.availableSizes())
 
 
+def test_resolve_application_icon_prefers_installed_hicolor_over_theme(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Installed system packages should load hicolor pixmaps directly over theme."""
+    import shutil
+
+    sys_hicolor = tmp_path / "usr" / "share" / "icons" / "hicolor"
+    target = sys_hicolor / "128x128" / "apps"
+    target.mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "data" / "icons" / "128x128" / f"{APPLICATION_ICON_NAME}.png",
+        target / f"{DESKTOP_ICON_NAME}.png",
+    )
+    fake_site_pkg = tmp_path / "site-packages" / "dendro"
+    fake_site_pkg.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        icons.QIcon,
+        "fromTheme",
+        staticmethod(lambda _name: (_ for _ in ()).throw(AssertionError("unexpected"))),
+    )
+    resolved = resolve_application_icon(
+        package_dir=fake_site_pkg,
+        appdir="",
+        system_icon_dirs=(sys_hicolor,),
+    )
+    assert not resolved.isNull()
+    assert resolved.name() == ""
+    assert any(size.width() == 128 for size in resolved.availableSizes())
+
+
 def test_resolve_application_icon_falls_back_to_theme_when_installed(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Installed packages without checkout assets resolve via the icon theme."""
+    """Installed packages without checkout or system hicolor assets fall back to theme."""
     fake_site_pkg = tmp_path / "site-packages" / "dendro"
     fake_site_pkg.mkdir(parents=True)
     themed_icon = bundled_icon("header-search")
@@ -193,6 +226,68 @@ def test_resolve_application_icon_falls_back_to_theme_when_installed(
         return themed_icon
 
     monkeypatch.setattr(icons.QIcon, "fromTheme", staticmethod(fake_from_theme))
-    resolved = resolve_application_icon(package_dir=fake_site_pkg, appdir="")
+    resolved = resolve_application_icon(
+        package_dir=fake_site_pkg,
+        appdir="",
+        system_icon_dirs=(),
+    )
     assert seen == [APPLICATION_ICON_NAME]
     assert resolved is themed_icon
+
+
+def test_notify_desktop_icon_cache_if_upgraded_emits_once_per_version(
+    monkeypatch,
+) -> None:
+    """KIconLoader refresh fires once per version upgrade in non-headless sessions."""
+
+    class _FakeSettings:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+            self.synced = False
+
+        def value(self, key: str, default: str = "", **_kwargs: object) -> str:
+            return self.store.get(key, default)
+
+        def setValue(self, key: str, val: str) -> None:
+            self.store[key] = val
+
+        def sync(self) -> None:
+            self.synced = True
+
+    fake_settings = _FakeSettings()
+    calls: list[bool] = []
+    monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
+
+    assert (
+        notify_desktop_icon_cache_if_upgraded(
+            "2.26.1",
+            settings_factory=lambda _org, _app: fake_settings,
+            emitter=lambda: calls.append(True) or True,
+        )
+        is True
+    )
+    assert calls == [True]
+    assert fake_settings.synced is True
+
+    # Subsequent launches on the same version skip D-Bus notification.
+    assert (
+        notify_desktop_icon_cache_if_upgraded(
+            "2.26.1",
+            settings_factory=lambda _org, _app: fake_settings,
+            emitter=lambda: calls.append(True) or True,
+        )
+        is False
+    )
+    assert calls == [True]
+
+    # Headless sessions never broadcast or mutate settings.
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    assert (
+        notify_desktop_icon_cache_if_upgraded(
+            "2.27.0",
+            settings_factory=lambda _org, _app: fake_settings,
+            emitter=lambda: calls.append(True) or True,
+        )
+        is False
+    )
+    assert calls == [True]

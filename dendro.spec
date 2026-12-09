@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.26.0
+Version:        2.26.1
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -107,12 +107,38 @@ install -Dpm 0644 data/io.github.xyasharx.Dendro.metainfo.xml \
 for size in 128x128 256x256 512x512; do
     install -Dpm 0644 "data/icons/${size}/io.github.xyasharx.Dendro.png" \
         "%{buildroot}%{_datadir}/icons/hicolor/${size}/apps/io.github.xyasharx.Dendro.png"
+    install -Dpm 0644 "data/icons/${size}/io.github.xyasharx.Dendro.png" \
+        "%{buildroot}%{_datadir}/icons/hicolor/${size}/apps/dendro.png"
 done
 install -Dpm 0644 io.github.xyasharx.Dendro.svg \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
+install -Dpm 0644 io.github.xyasharx.Dendro.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 # Translation catalogs ship inside the installed dendro package under
 # %%{python3_sitelib}/dendro/locales/ via %%pyproject_save_files.
+
+%posttrans
+# Bump hicolor theme mtime so KDE KIconLoader and GTK icon caches invalidate
+# stale icons on upgrade, even on KDE-only spins.
+/usr/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+if [ -x /usr/bin/gtk-update-icon-cache ]; then
+    /usr/bin/gtk-update-icon-cache --quiet %{_datadir}/icons/hicolor &>/dev/null || :
+fi
+if [ -x /usr/bin/update-desktop-database ]; then
+    /usr/bin/update-desktop-database -q %{_datadir}/applications &>/dev/null || :
+fi
+
+%postun
+if [ "$1" -eq 0 ]; then
+    /usr/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+    if [ -x /usr/bin/gtk-update-icon-cache ]; then
+        /usr/bin/gtk-update-icon-cache --quiet %{_datadir}/icons/hicolor &>/dev/null || :
+    fi
+    if [ -x /usr/bin/update-desktop-database ]; then
+        /usr/bin/update-desktop-database -q %{_datadir}/applications &>/dev/null || :
+    fi
+fi
 
 %check
 bash -n data/dendro.bash
@@ -165,11 +191,20 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/applications/io.github.xyasharx.Dendro.desktop
 %{_metainfodir}/io.github.xyasharx.Dendro.metainfo.xml
 %{_datadir}/icons/hicolor/128x128/apps/io.github.xyasharx.Dendro.png
+%{_datadir}/icons/hicolor/128x128/apps/dendro.png
 %{_datadir}/icons/hicolor/256x256/apps/io.github.xyasharx.Dendro.png
+%{_datadir}/icons/hicolor/256x256/apps/dendro.png
 %{_datadir}/icons/hicolor/512x512/apps/io.github.xyasharx.Dendro.png
+%{_datadir}/icons/hicolor/512x512/apps/dendro.png
 %{_datadir}/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg
+%{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Wed Dec 09 2026 Dendro maintainers <yashar@duck.com> - 2.26.1-1
+- Load installed hicolor PNG/SVG files directly in resolve_application_icon() before QIcon.fromTheme() so system trays and windows receive fresh pixmaps instead of stale cached theme icons.
+- Switch desktop entry Icon= to dendro (installing dendro.{png,svg} alongside io.github.xyasharx.Dendro.{png,svg}) to bypass legacy launcher/taskbar icon caches and user overrides for upgrading users.
+- Add RPM %%posttrans/%%postun hicolor mtime/cache refresh and one-time per-version KDE KIconLoader session D-Bus refresh via jeepney.
+
 * Wed Dec 09 2026 Dendro maintainers <yashar@duck.com> - 2.26.0-1
 - Add isolated user-space AppImage Companion Manager with pure-Python ELF/SquashFS/DwarFS/AppManager/appman metadata inspection, verified HTTPS .zsync and GitHub Releases updates, pre-release channel control, custom update URLs, and .desktop launcher integration.
 - Declutter the header toolbar by grouping secondary tools into Packages and System dropdown menus while keeping everyday workbench actions on a single row.

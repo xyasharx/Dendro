@@ -50,6 +50,16 @@
   </languages>
   
   <releases>
+    <release version="2.26.1" date="2026-12-09">
+      <description>
+        <p>Cache-proof application icon loading and desktop icon cache invalidation:</p>
+        <ul>
+          <li>Load installed hicolor PNG/SVG application icons directly before falling back to QIcon.fromTheme() so system trays and windows receive fresh pixmaps instead of stale cached icons.</li>
+          <li>Switch the desktop launcher icon name to dendro (installing dendro icons alongside io.github.xyasharx.Dendro) to bypass stale launcher and taskbar icon caches on upgrade.</li>
+          <li>Refresh hicolor theme mtimes and icon caches on RPM upgrade and broadcast a one-time per-version KDE KIconLoader D-Bus refresh on startup.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.26.0" date="2026-12-09">
       <description>
         <p>User-space AppImage companion manager, streamlined header dropdowns, new Dendro icon, and stronger taxonomy and DNF5/Flatpak alignment:</p>

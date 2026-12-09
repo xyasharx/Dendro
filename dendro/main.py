@@ -319,7 +319,10 @@ def main() -> int:
 
     try:
         from dendro.core.worker_lifecycle import WeakBoundSlot
-        from dendro.ui.icons import resolve_application_icon
+        from dendro.ui.icons import (
+            notify_desktop_icon_cache_if_upgraded,
+            resolve_application_icon,
+        )
         from dendro.ui.main_window import MainWindow
     except ImportError as exc:
         print(_application_dependency_error_message(exc), file=sys.stderr)
@@ -376,7 +379,10 @@ def main() -> int:
     # Set fallback theme name without overriding the active desktop environment theme
     QIcon.setFallbackThemeName("Adwaita")
 
-    # Resolve and set global Dendro window/taskbar icon (preferring checkout/bundle assets)
+    # Best-effort once-per-version desktop icon cache refresh for running KDE sessions
+    notify_desktop_icon_cache_if_upgraded(APPLICATION_VERSION)
+
+    # Resolve and set global Dendro window/taskbar icon (preferring checkout/bundle/system assets)
     app_icon = resolve_application_icon()
     app.setWindowIcon(app_icon)
 
