@@ -504,7 +504,7 @@ sudo dnf install flatpak
 
 System-wide changes run through Flatpak's own helper, which raises the Polkit
 prompt; Dendro never handles your password. Flatpak 1.16.4 or newer is required,
-1.18.4 is recommended, and Dendro shows a notice on older versions. The Flatpak
+1.18.6 is recommended, and Dendro shows a notice on older versions. The Flatpak
 packaging targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImage.
 
 ### Adding a repository file
