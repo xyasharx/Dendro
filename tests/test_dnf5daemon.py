@@ -4170,9 +4170,9 @@ def test_list_packages_fd_passes_interactive_and_advisory_filters() -> None:
         patterns=("/tmp/demo.rpm",),
         interactive=True,
     )
-    fd_call = [
+    fd_call = next(
         c for c in transport.calls if c[1] == RPM_INTERFACE and c[2] == "list_fd"
-    ][0]
+    )
     assert fd_call[4][0]["interactive"] is True
 
     rec_transport = RecordingTransport()
@@ -4188,9 +4188,9 @@ def test_list_packages_fd_passes_interactive_and_advisory_filters() -> None:
         reference_bzs=("2400001",),
         names=("FEDORA-2026-abcdef1234",),
     )
-    adv_call = [
+    adv_call = next(
         c for c in rec_transport.calls if c[1] == ADVISORY_INTERFACE and c[2] == "list"
-    ][0]
+    )
     opts = adv_call[4][0]
     assert opts["severities"] == ("critical", "important")
     assert opts["contains_pkgs"] == ("openssl",)
