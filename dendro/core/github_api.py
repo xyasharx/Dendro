@@ -775,9 +775,7 @@ def fetch_github_rate_limit(
     limit = int(raw_limit or fallback_limit)
     raw_remaining = core.get("remaining")
     fallback_remaining = hdr_info.remaining if hdr_info else limit
-    remaining = int(
-        raw_remaining if raw_remaining is not None else fallback_remaining
-    )
+    remaining = int(raw_remaining if raw_remaining is not None else fallback_remaining)
     raw_used = core.get("used")
     used = int(raw_used if raw_used is not None else max(0, limit - remaining))
     raw_reset = core.get("reset")
