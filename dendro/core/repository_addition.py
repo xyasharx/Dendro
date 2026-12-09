@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 
 from PyQt6.QtCore import (
     QObject,
@@ -35,6 +35,12 @@ from PyQt6.QtCore import (
 
 from dendro.core.dnf5daemon import Dnf5DaemonValidationError
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.http_utils import (
+    BoundedRedirectBody,
+    HttpsOnlyRedirectHandler,
+    build_strict_https_opener,
+    read_bounded_stream,
+)
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.repository_deletion import (
     DEFAULT_HELPER_PATH,
@@ -374,54 +380,24 @@ def validate_downloaded_repository_configuration(payload: bytes) -> bytes:
     return text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 
 
-class _BoundedRedirectBody:
-    """Prevent ``HTTPRedirectHandler`` from reading an unbounded 30x body."""
-
-    def __init__(
-        self,
-        stream,  # type: ignore[no-untyped-def]
-        cancellation: threading.Event,
-        deadline: float | None,
-    ) -> None:
-        self._stream = stream
-        self._cancellation = cancellation
-        self._deadline = deadline
-
-    def read(self, amount: int | None = None) -> bytes:
-        if amount is not None:
-            return self._stream.read(amount)
-        remaining = MAX_REDIRECT_BODY_BYTES + 1
-        while remaining > 0:
-            if self._cancellation.is_set():
-                self.close()
-                raise RepositoryConfigDownloadError(
-                    "Repository download cancelled",
-                    "The repository download was cancelled.",
-                )
-            if self._deadline is not None and _monotonic() > self._deadline:
-                self.close()
-                raise RepositoryConfigDownloadError(
-                    "Repository download failed",
-                    f"The repository server did not finish sending the configuration within {NETWORK_TOTAL_TIMEOUT_SECONDS} seconds.",
-                )
-            chunk = self._stream.read(min(16 * 1024, remaining))
-            if not chunk:
-                return b""
-            remaining -= len(chunk)
-        self.close()
-        raise RepositoryConfigDownloadError(
-            "Repository download failed",
-            f"The repository redirect response exceeded {MAX_REDIRECT_BODY_BYTES // 1024} KiB.",
-        )
-
-    def close(self) -> None:
-        self._stream.close()
-
-    def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
-        return getattr(self._stream, name)
+_BoundedRedirectBody = BoundedRedirectBody
 
 
-class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
+def _repo_cancelled_error() -> RepositoryConfigDownloadError:
+    return RepositoryConfigDownloadError(
+        "Repository download cancelled",
+        "The repository download was cancelled.",
+    )
+
+
+def _repo_timeout_error() -> RepositoryConfigDownloadError:
+    return RepositoryConfigDownloadError(
+        "Repository download failed",
+        f"The repository server did not finish sending the configuration within {NETWORK_TOTAL_TIMEOUT_SECONDS} seconds.",
+    )
+
+
+class _HTTPSOnlyRedirectHandler(HttpsOnlyRedirectHandler):
     """Bound redirects to validated HTTPS targets without copying credentials."""
 
     def __init__(
@@ -430,41 +406,26 @@ class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
         *,
         deadline: float | None = None,
     ) -> None:
-        super().__init__()
-        self._cancellation = cancellation
-        self._deadline = deadline
-        self._redirect_count = 0
-
-    def http_error_302(self, request, file_pointer, code, message, headers):  # type: ignore[no-untyped-def]
-        bounded: Any = (
-            _BoundedRedirectBody(file_pointer, self._cancellation, self._deadline)
-            if file_pointer is not None
-            else None
-        )
-        return super().http_error_302(request, bounded, code, message, headers)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):  # type: ignore[no-untyped-def]
-        if self._cancellation.is_set():
-            raise RepositoryConfigDownloadError(
-                "Repository download cancelled",
-                "The repository download was cancelled.",
-            )
-        if self._deadline is not None and _monotonic() > self._deadline:
-            raise RepositoryConfigDownloadError(
-                "Repository download failed",
-                f"The repository server did not finish sending the configuration within {NETWORK_TOTAL_TIMEOUT_SECONDS} seconds.",
-            )
-        self._redirect_count += 1
-        if self._redirect_count > MAX_REDIRECTS:
-            raise RepositoryConfigDownloadError(
+        super().__init__(
+            cancellation=cancellation,
+            deadline=deadline,
+            clock=lambda: _monotonic(),
+            max_redirects=MAX_REDIRECTS,
+            max_redirect_body_bytes=MAX_REDIRECT_BODY_BYTES,
+            url_validator=validate_repository_configuration_url,
+            strip_sensitive_headers=False,
+            on_cancelled=_repo_cancelled_error,
+            on_timeout=_repo_timeout_error,
+            on_too_many_redirects=lambda: RepositoryConfigDownloadError(
                 "Repository download failed",
                 f"The repository URL redirected more than {MAX_REDIRECTS} times.",
-            )
-        validated_url = validate_repository_configuration_url(str(new_url))
-        return super().redirect_request(
-            request, file_pointer, code, message, headers, validated_url
+            ),
+            on_redirect_body_cancelled=_repo_cancelled_error,
+            on_redirect_body_timeout=_repo_timeout_error,
+            on_redirect_body_overflow=lambda: RepositoryConfigDownloadError(
+                "Repository download failed",
+                f"The repository redirect response exceeded {MAX_REDIRECT_BODY_BYTES // 1024} KiB.",
+            ),
         )
 
 
@@ -474,9 +435,7 @@ def _download_repository_configuration(
     """Download one bounded configuration on a worker thread as the user."""
     source_url = validate_repository_configuration_url(url)
     if cancellation.is_set():
-        raise RepositoryConfigDownloadError(
-            "Repository download cancelled", "The repository download was cancelled."
-        )
+        raise _repo_cancelled_error()
 
     request = Request(
         source_url,
@@ -487,7 +446,10 @@ def _download_repository_configuration(
         method="GET",
     )
     deadline = _monotonic() + NETWORK_TOTAL_TIMEOUT_SECONDS
-    opener = build_opener(_HTTPSOnlyRedirectHandler(cancellation, deadline=deadline))
+    opener = build_strict_https_opener(
+        _HTTPSOnlyRedirectHandler(cancellation, deadline=deadline),
+        opener_builder=build_opener,
+    )
     try:
         with opener.open(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
@@ -515,31 +477,20 @@ def _download_repository_configuration(
                         f"The repository configuration exceeds {MAX_REPOSITORY_CONFIGURATION_BYTES // 1024} KiB.",
                     )
 
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                if cancellation.is_set():
-                    raise RepositoryConfigDownloadError(
-                        "Repository download cancelled",
-                        "The repository download was cancelled.",
-                    )
-                if _monotonic() > deadline:
-                    raise RepositoryConfigDownloadError(
-                        "Repository download failed",
-                        f"The repository server did not finish sending the configuration within {NETWORK_TOTAL_TIMEOUT_SECONDS} seconds.",
-                    )
-                chunk = response.read(
-                    min(64 * 1024, MAX_REPOSITORY_CONFIGURATION_BYTES + 1 - total)
-                )
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_REPOSITORY_CONFIGURATION_BYTES:
-                    raise RepositoryConfigDownloadError(
-                        "Repository download failed",
-                        f"The repository configuration exceeds {MAX_REPOSITORY_CONFIGURATION_BYTES // 1024} KiB.",
-                    )
-                chunks.append(chunk)
+            payload_bytes = read_bounded_stream(
+                response,
+                max_bytes=MAX_REPOSITORY_CONFIGURATION_BYTES,
+                chunk_size=64 * 1024,
+                cancellation=cancellation,
+                deadline=deadline,
+                clock=lambda: _monotonic(),
+                on_cancelled=_repo_cancelled_error,
+                on_timeout=_repo_timeout_error,
+                on_overflow=lambda: RepositoryConfigDownloadError(
+                    "Repository download failed",
+                    f"The repository configuration exceeds {MAX_REPOSITORY_CONFIGURATION_BYTES // 1024} KiB.",
+                ),
+            )
     except RepositoryConfigDownloadError:
         raise
     except HTTPError as exc:
@@ -558,7 +509,7 @@ def _download_repository_configuration(
             f"Could not download the repository configuration over HTTPS: {exc}",
         ) from exc
 
-    payload = validate_downloaded_repository_configuration(b"".join(chunks))
+    payload = validate_downloaded_repository_configuration(payload_bytes)
     return DownloadedRepositoryConfiguration(
         source_url=final_url,
         destination_filename=repository_filename_for_url(final_url),

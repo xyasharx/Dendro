@@ -707,6 +707,17 @@ class FlatpakInventoryDialog(QDialog):
             return False
         return True
 
+    def _shutdown_workers(self) -> None:
+        scope = getattr(self, "_worker_scope", None)
+        if scope is not None:
+            scope.shutdown(wait=True, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        if not self._can_close_now():
+            return
+        self._shutdown_workers()
+        super().done(r)
+
     def accept(self) -> None:
         if self._can_close_now():
             super().accept()
@@ -719,9 +730,7 @@ class FlatpakInventoryDialog(QDialog):
         if event is None:
             return
         if self._can_close_now():
-            scope = getattr(self, "_worker_scope", None)
-            if scope is not None:
-                scope.shutdown(wait=True, timeout_ms=2000)
+            self._shutdown_workers()
             event.accept()
             return
         event.ignore()

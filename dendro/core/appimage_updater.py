@@ -17,7 +17,6 @@ import json
 import os
 import re
 import shutil
-import ssl
 import subprocess
 import tempfile
 import threading
@@ -38,6 +37,11 @@ from dendro.core.appimage_elf import (
 )
 from dendro.core.appimage_inventory import AppImageEntry, ExternalAppImageTools
 from dendro.core.flatpak_common import sanitize_stderr_excerpt
+from dendro.core.http_utils import (
+    HttpsOnlyRedirectHandler,
+    build_strict_https_opener,
+    read_bounded_stream,
+)
 from dendro.core.process_utils import get_clean_env
 
 _USER_AGENT: Final[str] = "Dendro-AppImageManager/1.0"
@@ -89,31 +93,30 @@ class AppImageUpdateCheckResult:
     via_external_tool: bool = False
 
 
-class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+def _validate_appimage_redirect_url(url: str) -> str:
+    validated = validate_https_url(url)
+    if validated is None:
+        raise AppImageError("Blocked insecure or malformed redirect URL.")
+    return validated
+
+
+class _HttpsOnlyRedirectHandler(HttpsOnlyRedirectHandler):
     """Disallow any HTTP redirect away from ``https://``."""
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved = urljoin(req.full_url, newurl)
-        if validate_https_url(resolved) is None:
-            raise AppImageError("Blocked insecure or malformed redirect URL.")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+    def __init__(self) -> None:
+        super().__init__(
+            max_redirects=10,
+            url_validator=_validate_appimage_redirect_url,
+            resolve_relative_urls=True,
+            on_too_many_redirects=lambda: AppImageError(
+                "Blocked redirect loop while contacting remote host."
+            ),
+        )
 
 
 @functools.lru_cache(maxsize=1)
 def _build_https_opener() -> urllib.request.OpenerDirector:
-    context = ssl.create_default_context()
-    return urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context),
-        _HttpsOnlyRedirectHandler(),
-    )
+    return build_strict_https_opener(_HttpsOnlyRedirectHandler())
 
 
 def _open_https(
@@ -138,17 +141,14 @@ def _open_https(
 
 
 def _read_bounded_response(response: Any, *, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = response.read(min(65536, max_bytes - total + 1))
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise AppImageError("Remote metadata response exceeded safety size limit.")
-        chunks.append(chunk)
-    return b"".join(chunks)
+    return read_bounded_stream(
+        response,
+        max_bytes=max_bytes,
+        chunk_size=65536,
+        on_overflow=lambda: AppImageError(
+            "Remote metadata response exceeded safety size limit."
+        ),
+    )
 
 
 def _read_zsync_header_text(url: str) -> str:

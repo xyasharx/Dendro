@@ -2108,19 +2108,12 @@ class ProductionTaxonomyEngine:
         return assess_package_removal_safety(pkg)
 
 
-# Backward-compatible public aliases.
-FreeDesktopTaxonomyEngine = ProductionTaxonomyEngine
-IntelligentPackageClassifier = ProductionTaxonomyEngine
-
-
 __all__ = (
     "DEFAULT_FEDORA_CORE_PACKAGES",
     "DEFAULT_SYSTEM_ROOT_PILLARS",
     "FALLBACK_PACKAGE_ROLE_SPECS",
     "FEDORA_SYSTEM_ROOT_PILLARS",
     "PACKAGE_TAXONOMY_OVERRIDES",
-    "FreeDesktopTaxonomyEngine",
-    "IntelligentPackageClassifier",
     "PackageRoleSpec",
     "ProductionTaxonomyEngine",
     "package_role_policy_integrity_errors",

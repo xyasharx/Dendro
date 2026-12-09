@@ -736,11 +736,17 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
 
 
 class DnfHistoryInfoWorker(ShutdownSafeRunnable):
-    """CLI fallback fetching per-package deltas via ``dnf5 history info --json``."""
+    """Fetch per-package transaction deltas via DNF5 daemon or ``dnf5`` CLI."""
 
-    def __init__(self, tx_id: int) -> None:
+    def __init__(
+        self,
+        tx_id: int,
+        *,
+        client_factory: Callable[[], Dnf5DaemonClient] = Dnf5DaemonClient,
+    ) -> None:
         super().__init__()
         self.tx_id = int(tx_id)
+        self._client_factory = client_factory
         self.signals = BackendSignals()
         self._is_cancelled = threading.Event()
 
@@ -757,12 +763,90 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                 tr("Invalid transaction ID for package details."),
             )
             return
-        in_flatpak, effective_env, dnf_bin_fn, cli_hooked, _client_factory = (
-            _effective_runtime(_DEFAULT_DNF5_DAEMON_CLIENT)
+        in_flatpak, effective_env, dnf_bin_fn, cli_hooked, client_factory = (
+            _effective_runtime(self._client_factory)
         )
-        if in_flatpak or (
-            not cli_hooked and not effective_env.supports_dnf_cli_queries
-        ):
+        custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+
+        if effective_env.supports_dnf5_daemon_queries or custom_client:
+            client: Any = None
+            try:
+                client = client_factory()
+                transactions = client.list_history()
+                if self._is_cancelled.is_set():
+                    return
+                match = next(
+                    (tx for tx in transactions if tx.transaction_id == self.tx_id),
+                    None,
+                )
+                if match is None and in_flatpak:
+                    all_transactions = client.list_history(limit=0)
+                    if self._is_cancelled.is_set():
+                        return
+                    match = next(
+                        (
+                            tx
+                            for tx in all_transactions
+                            if tx.transaction_id == self.tx_id
+                        ),
+                        None,
+                    )
+                if match is not None:
+                    entry = _history_entry_from_daemon_transaction(match)
+                    self.signals.history_info_loaded.emit(
+                        self.tx_id, list(entry.packages)
+                    )
+                    return
+                if in_flatpak:
+                    self.signals.error_occurred.emit(
+                        str(self.tx_id),
+                        f"Transaction #{self.tx_id} was not found in DNF5 daemon history.",
+                    )
+                    return
+            except Dnf5DaemonUnsupportedError:
+                if in_flatpak:
+                    self.signals.error_occurred.emit(
+                        str(self.tx_id),
+                        "Detailed transaction diffs require DNF5 5.4 or newer on the "
+                        "host daemon, and host CLI fallback is unavailable in Flatpak.",
+                    )
+                    return
+                if not cli_hooked and not effective_env.supports_dnf_cli_queries:
+                    self.signals.error_occurred.emit(
+                        str(self.tx_id),
+                        effective_env.feature_unavailable("Detailed transaction diffs"),
+                    )
+                    return
+            except Dnf5DaemonUnavailable:
+                if in_flatpak:
+                    self.signals.error_occurred.emit(
+                        str(self.tx_id),
+                        flatpak_read_only_unavailable("Detailed transaction diffs"),
+                    )
+                    return
+                if not cli_hooked and not effective_env.supports_dnf_cli_queries:
+                    self.signals.error_occurred.emit(
+                        str(self.tx_id),
+                        effective_env.feature_unavailable("Detailed transaction diffs"),
+                    )
+                    return
+            except Dnf5DaemonError as exc:
+                self.signals.error_occurred.emit(str(self.tx_id), exc.detail)
+                return
+            except Exception as exc:
+                self.signals.error_occurred.emit(str(self.tx_id), str(exc))
+                return
+            finally:
+                if client is not None:
+                    _close_client_quietly(client)
+
+        if in_flatpak:
+            self.signals.error_occurred.emit(
+                str(self.tx_id),
+                flatpak_read_only_unavailable("Detailed transaction diffs"),
+            )
+            return
+        if not cli_hooked and not effective_env.supports_dnf_cli_queries:
             self.signals.error_occurred.emit(
                 str(self.tx_id),
                 effective_env.feature_unavailable("Detailed transaction diffs"),

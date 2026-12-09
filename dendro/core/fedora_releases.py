@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -21,7 +20,7 @@ from datetime import UTC, date, datetime
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import Request
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -32,6 +31,12 @@ from dendro.core.host_environment import (
     SystemHostEnvironmentProbe,
     parse_os_release,
     sanitize_display_text,
+)
+from dendro.core.http_utils import (
+    BoundedRedirectBody,
+    HttpsOnlyRedirectHandler,
+    build_strict_https_opener,
+    read_bounded_stream,
 )
 from dendro.core.i18n import tr
 from dendro.core.process_utils import is_running_in_flatpak
@@ -658,75 +663,28 @@ def parse_fedora_releases_json(
     return tuple(sorted(candidates.values(), key=_target_sort_key))
 
 
-class _BoundedRedirectBody:
-    """Bound HTTP redirect bodies so oversized error pages cannot stall discovery."""
-
-    def __init__(
-        self, stream: Any, cancellation: threading.Event, deadline: float
-    ) -> None:
-        self._stream = stream
-        self._cancellation = cancellation
-        self._deadline = deadline
-
-    def read(self, amount: int | None = None) -> bytes:
-        if amount is not None:
-            return self._stream.read(amount)
-        remaining = MAX_REDIRECT_BODY_BYTES + 1
-        while remaining > 0:
-            if self._cancellation.is_set() or _monotonic() > self._deadline:
-                self.close()
-                return b""
-            chunk = self._stream.read(min(16 * 1024, remaining))
-            if not chunk:
-                return b""
-            remaining -= len(chunk)
-        self.close()
-        return b""
-
-    def close(self) -> None:
-        self._stream.close()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream, name)
+_BoundedRedirectBody = BoundedRedirectBody
 
 
-class _HTTPSOnlyRedirectHandler(HTTPRedirectHandler):
+class _HTTPSOnlyRedirectHandler(HttpsOnlyRedirectHandler):
     """Allow at most ``MAX_REDIRECTS`` HTTPS redirects without credential leakage."""
 
     def __init__(self, cancellation: threading.Event, deadline: float) -> None:
-        super().__init__()
-        self._cancellation = cancellation
-        self._deadline = deadline
-        self._redirect_count = 0
-
-    def http_error_302(self, request, file_pointer, code, message, headers):  # type: ignore[no-untyped-def]
-        bounded: Any = (
-            _BoundedRedirectBody(file_pointer, self._cancellation, self._deadline)
-            if file_pointer is not None
-            else None
+        super().__init__(
+            cancellation=cancellation,
+            deadline=deadline,
+            clock=lambda: _monotonic(),
+            max_redirects=MAX_REDIRECTS,
+            max_redirect_body_bytes=MAX_REDIRECT_BODY_BYTES,
+            strip_sensitive_headers=True,
+            on_cancelled=lambda: URLError(
+                "Release metadata request cancelled or timed out"
+            ),
+            on_timeout=lambda: URLError(
+                "Release metadata request cancelled or timed out"
+            ),
+            on_too_many_redirects=lambda: URLError("Too many HTTP redirects"),
         )
-        return super().http_error_302(request, bounded, code, message, headers)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):  # type: ignore[no-untyped-def]
-        if self._cancellation.is_set() or _monotonic() > self._deadline:
-            raise URLError("Release metadata request cancelled or timed out")
-        self._redirect_count += 1
-        if self._redirect_count > MAX_REDIRECTS:
-            raise URLError("Too many HTTP redirects")
-        parsed = urlsplit(str(new_url or ""))
-        if parsed.scheme.casefold() != "https" or not parsed.hostname:
-            raise URLError("Refusing non-HTTPS redirect")
-        if parsed.username is not None or parsed.password is not None:
-            raise URLError("Refusing redirect containing embedded credentials")
-        redirected = super().redirect_request(
-            request, file_pointer, code, message, headers, new_url
-        )
-        if redirected is not None:
-            redirected.remove_header("Authorization")
-            redirected.remove_header("Cookie")
-        return redirected
 
 
 def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) -> Any:
@@ -737,10 +695,7 @@ def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) 
 
     cancel_ev = cancellation if cancellation is not None else threading.Event()
     deadline = _monotonic() + NETWORK_TOTAL_TIMEOUT_SECONDS
-    opener = build_opener(
-        _HTTPSOnlyRedirectHandler(cancel_ev, deadline),
-        HTTPSHandler(context=ssl.create_default_context()),
-    )
+    opener = build_strict_https_opener(_HTTPSOnlyRedirectHandler(cancel_ev, deadline))
     request = Request(
         url,
         headers={
@@ -749,25 +704,26 @@ def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) 
         },
         method="GET",
     )
-    chunks: list[bytes] = []
-    total = 0
     with opener.open(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
         final_parsed = urlsplit(str(getattr(response, "geturl", lambda: url)()))
         if final_parsed.scheme.casefold() != "https":
             raise URLError("Redirected outside HTTPS")
-        while True:
-            if cancel_ev.is_set():
-                raise RuntimeError("Cancelled")
-            if _monotonic() > deadline:
-                raise TimeoutError("Timed out reading Fedora release metadata")
-            chunk = response.read(32 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_RELEASE_METADATA_BYTES:
-                raise ValueError("Fedora release metadata exceeded size limit")
-            chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+        raw_bytes = read_bounded_stream(
+            response,
+            max_bytes=MAX_RELEASE_METADATA_BYTES,
+            chunk_size=32 * 1024,
+            cancellation=cancel_ev,
+            deadline=deadline,
+            clock=lambda: _monotonic(),
+            on_cancelled=lambda: RuntimeError("Cancelled"),
+            on_timeout=lambda: TimeoutError(
+                "Timed out reading Fedora release metadata"
+            ),
+            on_overflow=lambda: ValueError(
+                "Fedora release metadata exceeded size limit"
+            ),
+        )
+    return json.loads(raw_bytes.decode("utf-8"))
 
 
 def _fetch_bodhi_releases_payload(
