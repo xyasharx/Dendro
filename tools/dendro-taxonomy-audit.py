@@ -35,7 +35,11 @@ from dendro.core.classification_audit import (
     PackageClassificationRecord,
     audit_taxonomy_records,
 )
-from dendro.core.package_anatomy import parse_rpm_file_modes, split_rpm_file_paths
+from dendro.core.package_anatomy import (
+    parse_rpm_file_flags,
+    parse_rpm_file_modes,
+    split_rpm_file_paths,
+)
 from dendro.core.package_metadata import AppStreamCatalog, FedoraCompsCatalog
 from dendro.core.taxonomy import TaxonomyInputScope
 
@@ -176,7 +180,11 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
         f"[%{{PROVIDENAME}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
         f"[%{{REQUIRENAME}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
         f"%|FILENAMES?{{[%{{FILENAMES}}{_LIST_SEPARATOR}]}}:{{[%{{OLDFILENAMES}}{_LIST_SEPARATOR}]}}|{_FIELD_SEPARATOR}"
-        f"[%{{FILEMODES}}{_LIST_SEPARATOR}]{_RECORD_SEPARATOR}"
+        f"[%{{FILEMODES}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
+        f"[%{{FILELINKTOS}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
+        f"[%{{FILEFLAGS}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
+        f"[%{{SUPPLEMENTS}}{_LIST_SEPARATOR}]{_FIELD_SEPARATOR}"
+        f"[%{{ENHANCES}}{_LIST_SEPARATOR}]{_RECORD_SEPARATOR}"
     )
     try:
         completed = subprocess.run(
@@ -204,10 +212,10 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
         if not raw_record.strip():
             continue
         fields = raw_record.split(_FIELD_SEPARATOR)
-        if len(fields) not in (12, 13):
+        if len(fields) not in (12, 13, 17):
             raise RuntimeError(
                 "rpm returned a malformed installed-package record at "
-                f"record {line_number}: expected 12 fields, found {len(fields)}"
+                f"record {line_number}: expected 12, 13, or 17 fields, found {len(fields)}"
             )
         (
             name,
@@ -223,11 +231,23 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
             requires,
             file_paths,
         ) = fields[:12]
-        file_modes = fields[12] if len(fields) == 13 else ""
+        file_modes = fields[12] if len(fields) >= 13 else ""
+        raw_linktos = fields[13] if len(fields) == 17 else ""
+        raw_flags = fields[14] if len(fields) == 17 else ""
+        raw_supplements = fields[15] if len(fields) == 17 else ""
+        raw_enhances = fields[16] if len(fields) == 17 else ""
         paths = split_rpm_file_paths(file_paths, _LIST_SEPARATOR)
         modes = parse_rpm_file_modes(file_modes, _LIST_SEPARATOR)
+        linktos = (
+            tuple(split_rpm_file_paths(raw_linktos, _LIST_SEPARATOR))
+            if raw_linktos
+            else ()
+        )
+        flags = parse_rpm_file_flags(raw_flags, _LIST_SEPARATOR) if raw_flags else ()
         if any(not path.strip() for path in paths):
             modes = ()
+            linktos = ()
+            flags = ()
         yield PackageClassificationRecord(
             name=name,
             summary=_clean_rpm_text(summary),
@@ -236,8 +256,12 @@ def _iter_installed_rpm_database() -> Iterator[PackageClassificationRecord]:
             basenames=_split_rpm_list(basenames),
             file_paths=_split_rpm_list(file_paths),
             file_modes=modes,
+            file_linktos=linktos,
+            file_flags=flags,
             provides=_split_rpm_list(provides),
             requires=_split_rpm_list(requires),
+            supplements=_split_rpm_list(raw_supplements),
+            enhances=_split_rpm_list(raw_enhances),
             architecture=architecture,
             source_rpm=_clean_rpm_text(source_rpm),
             vendor=_clean_rpm_text(vendor),

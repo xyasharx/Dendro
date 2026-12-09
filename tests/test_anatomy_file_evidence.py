@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from dendro.core.classification_audit import PackageClassificationRecord
-from dendro.core.package_anatomy import PackagePhysicalAnatomy, parse_rpm_file_modes
+from dendro.core.package_anatomy import (
+    PackagePhysicalAnatomy,
+    parse_rpm_file_flags,
+    parse_rpm_file_modes,
+)
 from dendro.core.package_classifier import ProductionTaxonomyEngine
 from dendro.core.package_metadata import AppStreamCatalog, FedoraCompsCatalog
 from dendro.core.taxonomy import TaxonomyInputScope
@@ -140,3 +144,166 @@ def test_audit_roundtrip_preserves_modes():
         comps=FedoraCompsCatalog(load_comps=False),
     )
     assert decision.primary_category == "cli_tools"
+
+
+def test_symlink_command_resolution_and_ghost_guard():
+    resolved = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/tool", "/usr/libexec/tool-real"],
+        [],
+        file_modes=[0o120777, 0o100755],
+        file_linktos=["../libexec/tool-real", ""],
+        file_flags=[0, 0],
+    )
+    assert resolved.executable_paths == {"/usr/libexec/tool-real"}
+    assert resolved.has_user_bin
+    assert classify(resolved).primary_category == "cli_tools"
+
+    external = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/tool"],
+        [],
+        file_modes=[0o120777],
+        file_linktos=["/usr/libexec/other-pkg-real"],
+    )
+    assert not external.has_user_bin
+    assert classify(external).primary_category == "unclassified"
+
+    ghost_alt = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/editor"],
+        [],
+        file_modes=[0o120777],
+        file_linktos=["/etc/alternatives/editor"],
+        file_flags=[1 << 6],
+    )
+    assert not ghost_alt.has_user_bin
+    assert classify(ghost_alt).primary_category == "unclassified"
+
+    cyclic = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/bin/a", "/usr/bin/b"],
+        [],
+        file_modes=[0o120777, 0o120777],
+        file_linktos=["b", "a"],
+    )
+    assert not cyclic.has_user_bin
+    assert parse_rpm_file_flags("0\x0764\x07", "\x07") == (0, 64)
+
+
+def test_new_fhs_directories_weak_deps_and_sonames():
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/pipewire/pipewire.conf"], []
+            )
+        ).primary_category
+        == "audio_sound"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/vulkan/icd.d/mesa.json"], []
+            )
+        ).primary_category
+        == "graphics_drivers"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/dbus-1/system-services/org.example.Daemon.service"], []
+            )
+        ).primary_category
+        == "systemd_services"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/polkit-1/actions/org.example.policy", "/usr/share/locale/fr/LC_MESSAGES/ex.mo"],
+                [],
+                file_modes=[0o100644, 0o100644],
+            )
+        ).primary_category
+        == "security_pkgs"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/glib-2.0/schemas/org.example.gschema.xml", "/usr/share/locale/fr/LC_MESSAGES/ex.mo"],
+                [],
+                file_modes=[0o100644, 0o100644],
+            )
+        ).primary_category
+        == "system_data"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/sounds/freedesktop/stereo/bell.oga"], []
+            )
+        ).primary_category
+        == "themes"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_file_paths(
+                ["/usr/share/icons/Adwaita/cursors/left_ptr"], []
+            )
+        ).primary_category
+        == "themes"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_manifest_data(
+                [], [], supplements=["modalias(pci:v00008086d*)"]
+            )
+        ).primary_category
+        == "kernel_modules"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_manifest_data(
+                [], [], enhances=["modalias(usb:v1234p5678d*)"]
+            )
+        ).primary_category
+        == "kernel_modules"
+    )
+    assert (
+        classify(
+            PackagePhysicalAnatomy.from_manifest_data(
+                [], [], supplements=["(app and langpacks-nl)"]
+            )
+        ).primary_category
+        == "locales"
+    )
+    non_lib_soname = PackagePhysicalAnatomy.from_file_paths(
+        ["/usr/lib64/libc.so.6"], ["libc.so.6()(64bit)"]
+    )
+    assert non_lib_soname.exported_sonames == ["libc.so.6()(64bit)"]
+    assert classify(non_lib_soname).primary_category == "c_libs"
+
+
+def test_native_header_extracts_linktos_flags_and_weak_deps():
+    rpm = SimpleNamespace(
+        RPMTAG_DIRNAMES=1,
+        RPMTAG_BASENAMES=2,
+        RPMTAG_DIRINDEXES=3,
+        RPMTAG_FILEMODES=4,
+        RPMTAG_FILELINKTOS=5,
+        RPMTAG_FILEFLAGS=6,
+        RPMTAG_SUPPLEMENTS=7,
+        RPMTAG_ENHANCES=8,
+    )
+    header = {
+        1: ["/usr/bin/", "/usr/libexec/"],
+        2: ["tool", "tool-real"],
+        3: [0, 1],
+        4: [0o120777, 0o100755],
+        5: ["/usr/libexec/tool-real", ""],
+        6: [0, 0],
+        7: ["(foo and langpacks-fr)"],
+        8: ["modalias(pci:v000010DEd*)"],
+    }
+    anatomy = PackagePhysicalAnatomy.from_rpm_header(
+        header, rpm_module=rpm, raw_provides=[]
+    )
+    assert anatomy.executable_paths == {"/usr/libexec/tool-real"}
+    assert anatomy.has_user_bin
+    assert anatomy.has_langpack_supplements
+    assert anatomy.has_modalias_supplements

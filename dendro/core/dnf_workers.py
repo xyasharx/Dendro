@@ -1167,9 +1167,19 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             seen_name_arches.add(name_arch)
 
             anatomy = (
-                PackagePhysicalAnatomy.from_file_paths(record.files, record.provides)
+                PackagePhysicalAnatomy.from_file_paths(
+                    record.files,
+                    record.provides,
+                    supplements=record.supplements,
+                    enhances=record.enhances,
+                )
                 if record.files
-                else PackagePhysicalAnatomy.from_manifest_data([], record.provides)
+                else PackagePhysicalAnatomy.from_manifest_data(
+                    [],
+                    record.provides,
+                    supplements=record.supplements,
+                    enhances=record.enhances,
+                )
             )
             owned_desktop_files = (
                 sorted(anatomy.provided_desktop_ids) if record.files else []
@@ -1279,13 +1289,13 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                         "url",
                         "provides",
                         "requires",
+                        "enhances",
+                        "supplements",
                         *(
                             (
                                 "requires_pre",
                                 "recommends",
                                 "suggests",
-                                "enhances",
-                                "supplements",
                                 "conflicts",
                                 "obsoletes",
                             )
