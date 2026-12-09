@@ -123,13 +123,8 @@ def test_header_bar_single_row_at_1280_and_wraps_cleanly_when_narrow(
                 header.queue_security_updates_btn,
                 header.refresh_live_btn,
                 header.clean_orphans_btn,
-                header.reload_btn,
-                header.history_btn,
-                header.advisories_btn,
-                header.repos_btn,
-                header.flatpak_btn,
-                header.appimage_btn,
-                header.system_upgrade_btn,
+                header.packages_btn,
+                header.system_btn,
                 header.settings_btn,
                 header.inspector_btn,
                 header.discard_btn,
@@ -177,6 +172,71 @@ def test_header_bar_single_row_at_1280_and_wraps_cleanly_when_narrow(
     finally:
         app.setFont(original_font)
         app.setStyleSheet(original_stylesheet)
+
+
+def test_header_dropdown_menus_reduce_clutter_and_wire_all_actions(qtbot) -> None:
+    """Secondary tools live in grouped dropdown menus and keep the bar single-row at 960px."""
+    from PyQt6.QtWidgets import QToolButton
+
+    header = HeaderBar()
+    qtbot.addWidget(header)
+    header.resize(960, header.heightForWidth(960))
+    header.show()
+    QApplication.processEvents()
+
+    # Header fits cleanly on a single row at 960px width without crowding
+    assert header.height() <= 58
+    assert (
+        header.packages_btn.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
+    )
+    assert header.system_btn.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
+    assert header.packages_menu.toolTipsVisible() is True
+    assert header.system_menu.toolTipsVisible() is True
+
+    pkg_actions = [a for a in header.packages_menu.actions() if not a.isSeparator()]
+    sys_actions = [a for a in header.system_menu.actions() if not a.isSeparator()]
+    assert pkg_actions == [
+        header.groups_action,
+        header.repos_action,
+        header.open_rpm_action,
+        header.flatpak_action,
+        header.appimage_action,
+    ]
+    assert sys_actions == [
+        header.advisories_action,
+        header.history_action,
+        header.kernels_action,
+        header.reload_action,
+        header.system_upgrade_action,
+    ]
+
+    fired: list[str] = []
+    header.groups_clicked.connect(lambda: fired.append("groups"))
+    header.repos_clicked.connect(lambda: fired.append("repos"))
+    header.open_rpm_clicked.connect(lambda: fired.append("open_rpm"))
+    header.flatpak_clicked.connect(lambda: fired.append("flatpak"))
+    header.appimage_clicked.connect(lambda: fired.append("appimage"))
+    header.advisories_clicked.connect(lambda: fired.append("advisories"))
+    header.history_clicked.connect(lambda: fired.append("history"))
+    header.kernels_clicked.connect(lambda: fired.append("kernels"))
+    header.reload_clicked.connect(lambda: fired.append("reload"))
+    header.system_upgrade_requested.connect(lambda: fired.append("os_upgrade"))
+
+    for action in (*pkg_actions, *sys_actions):
+        action.trigger()
+
+    assert fired == [
+        "groups",
+        "repos",
+        "open_rpm",
+        "flatpak",
+        "appimage",
+        "advisories",
+        "history",
+        "kernels",
+        "reload",
+        "os_upgrade",
+    ]
 
 
 def test_header_empty_space_double_click_and_drag_behavior(qtbot, monkeypatch) -> None:

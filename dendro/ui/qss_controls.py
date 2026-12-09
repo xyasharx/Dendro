@@ -381,6 +381,42 @@ QWidget#HeaderContainer QPushButton#HeaderToolBtn {{
     min-height: {TOOLBAR_MIN_CONTENT_HEIGHT}px;
 }}
 
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn {{
+    background-color: {t["toolbar_btn_bg"]};
+    border: {t["toolbar_btn_border"]};
+    border-radius: {RADIUS_MD}px;
+    color: {c["text_secondary"]};
+    padding: {TOOLBAR_V_PADDING}px 26px {TOOLBAR_V_PADDING}px {TOOLBAR_H_PADDING}px;
+    min-height: {TOOLBAR_MIN_CONTENT_HEIGHT}px;
+    icon-size: {ICON_SIZE_BUTTON}px;
+    font-weight: 600;
+}}
+
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn::menu-indicator {{
+{t["chevron_image"]}    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 8px;
+    width: 12px;
+    height: 12px;
+}}
+
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn:hover,
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn:open {{
+    background-color: {c["bg_hover"]};
+    border: {t["toolbar_btn_border"]};
+    color: {c["text_primary"]};
+}}
+
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn:focus {{
+    border: 2px solid {c["accent"]};
+    color: {c["text_primary"]};
+    padding: {TOOLBAR_FOCUS_V_PADDING}px 25px {TOOLBAR_FOCUS_V_PADDING}px {TOOLBAR_FOCUS_H_PADDING}px;
+}}
+
+QWidget#HeaderContainer QToolButton#HeaderMenuBtn:pressed {{
+    background-color: {c["bg_selected"]};
+}}
+
 /* Header Compact Icon-Only Buttons (Sidebar Toggle & Reload / RPM / Settings) */
 QPushButton#HeaderIconBtn {{
     background-color: {t["toolbar_btn_bg"]};

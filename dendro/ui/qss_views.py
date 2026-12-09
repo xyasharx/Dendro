@@ -1346,6 +1346,16 @@ QMenu::item:selected {{
     color: {c["text_primary"]};
 }}
 
+QMenu::item:disabled {{
+    color: {c["text_dim"]};
+}}
+
+QMenu::separator {{
+    height: 1px;
+    background-color: {c["border"]};
+    margin: 4px 8px;
+}}
+
 /* --------------------------------------------------------------------------
    Batch Multi-Selection Action Bar & Capabilities Tree
    -------------------------------------------------------------------------- */

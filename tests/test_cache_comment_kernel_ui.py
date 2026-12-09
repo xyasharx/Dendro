@@ -396,8 +396,9 @@ def test_kernel_cleanup_dialog_read_only_and_header_button(qtbot) -> None:
     qtbot.addWidget(header)
     clicked: list[bool] = []
     header.kernels_clicked.connect(lambda: clicked.append(True))
-    assert header.kernels_btn.text() == "Kernels"
-    header.kernels_btn.click()
+    assert header.kernels_action in header.system_menu.actions()
+    assert header.kernels_action.text() == "Installed Kernels…"
+    header.kernels_action.trigger()
     assert clicked == [True]
 
 

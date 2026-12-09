@@ -386,12 +386,13 @@ def test_header_open_rpm_button_and_flatpak_disable(qtbot) -> None:
     header.open_rpm_clicked.connect(lambda: clicks.append(True))
 
     header.configure_host_environment(HostEnvironment.traditional())
-    assert header.open_rpm_btn.isEnabled() is True
-    header.open_rpm_btn.click()
+    assert header.open_rpm_action in header.packages_menu.actions()
+    assert header.open_rpm_action.isEnabled() is True
+    header.open_rpm_action.trigger()
     assert clicks == [True]
 
     header.configure_host_environment(HostEnvironment.flatpak())
-    assert header.open_rpm_btn.isEnabled() is False
+    assert header.open_rpm_action.isEnabled() is False
 
 
 def test_batch_selection_model_bar_actions_and_drag_drop(

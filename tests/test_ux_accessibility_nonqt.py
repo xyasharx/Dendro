@@ -97,6 +97,7 @@ def test_stylesheet_covers_danger_button_and_every_focusable_control(
         "QWidget#HeaderContainer QPushButton:focus",
         "QWidget#HeaderContainer QPushButton#ApplyButton:focus",
         "QWidget#HeaderContainer QPushButton#HeaderIconBtn:focus",
+        "QWidget#HeaderContainer QToolButton#HeaderMenuBtn:focus",
         "QPushButton#HeaderToolBtn:focus",
         "QPushButton#HeaderIconBtn:focus",
         "QPushButton#SearchScopeBtn:focus",

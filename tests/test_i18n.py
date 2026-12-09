@@ -1683,14 +1683,14 @@ def test_header_drawer_and_inspector_font_change_and_retranslate() -> None:
     try:
         drawer.set_transaction_preview(["htop"], ["nano"], ["bash"])
         english_summary = drawer.summary_label.text()
-        initial_advisory_tip = header.advisories_btn.toolTip()
-        initial_repos_tip = header.repos_btn.toolTip()
-        initial_flatpak_tip = header.flatpak_btn.toolTip()
+        initial_advisory_tip = header.advisories_action.toolTip()
+        initial_repos_tip = header.repos_action.toolTip()
+        initial_flatpak_tip = header.flatpak_action.toolTip()
 
         header.retranslate()
-        assert header.advisories_btn.toolTip() == initial_advisory_tip
-        assert header.repos_btn.toolTip() == initial_repos_tip
-        assert header.flatpak_btn.toolTip() == initial_flatpak_tip
+        assert header.advisories_action.toolTip() == initial_advisory_tip
+        assert header.repos_action.toolTip() == initial_repos_tip
+        assert header.flatpak_action.toolTip() == initial_flatpak_tip
 
         set_active_locale("de")
         drawer.retranslate()
