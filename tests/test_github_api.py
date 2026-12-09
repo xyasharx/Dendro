@@ -146,6 +146,7 @@ def test_secret_service_keepassxc_read_alias_prompt_and_unlock_flow(
     import dendro.core.github_api as github_api
 
     if not github_api._HAS_JEEPNEY:
+
         class _FakeMsgType:
             method_call = 1
             method_return = 2
@@ -264,9 +265,7 @@ def test_secret_service_keepassxc_read_alias_prompt_and_unlock_flow(
                 {},
             )
             return github_api.Message(hdr, body)
-        hdr = type(
-            "_H", (), {"message_type": github_api.MessageType.method_return}
-        )()
+        hdr = type("_H", (), {"message_type": github_api.MessageType.method_return})()
         return type("_R", (), {"header": hdr, "body": body})()
 
     def _make_signal(path: str, body: tuple[Any, ...]) -> Any:
