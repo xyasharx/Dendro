@@ -1,106 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="28.5 28.5 455 455">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 8 112 112" width="128" height="128">
   <defs>
-    <!-- پس‌زمینه دارک -->
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1e1e2e"/>
-      <stop offset="100%" stop-color="#11111b"/>
+    <!-- Tile depth & obsidian-sapphire surface -->
+    <linearGradient id="d-bevel" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#090F1E"/>
+      <stop offset="20%" stop-color="#192746"/>
+      <stop offset="50%" stop-color="#223661"/>
+      <stop offset="80%" stop-color="#192746"/>
+      <stop offset="100%" stop-color="#090F1E"/>
     </linearGradient>
 
-    <!-- حاشیه نوری نئونی -->
-    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#51a2da" stop-opacity="0.6"/>
-      <stop offset="50%" stop-color="#89b4fa" stop-opacity="0.2"/>
-      <stop offset="100%" stop-color="#a6e3a1" stop-opacity="0.5"/>
+    <linearGradient id="d-bg" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#18243E"/>
+      <stop offset="52%" stop-color="#0F1729"/>
+      <stop offset="100%" stop-color="#070B15"/>
     </linearGradient>
 
-    <!-- گرادیان پکیج اصلی (Fedora Blue) -->
-    <linearGradient id="pkgTop" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#89b4fa"/>
-      <stop offset="100%" stop-color="#51a2da"/>
-    </linearGradient>
-    <linearGradient id="pkgLeft" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#3c6eb4"/>
-      <stop offset="100%" stop-color="#2a4e80"/>
-    </linearGradient>
-    <linearGradient id="pkgRight" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#2b528a"/>
-      <stop offset="100%" stop-color="#1c355a"/>
+    <radialGradient id="d-glow" gradientUnits="userSpaceOnUse" cx="64" cy="54" r="48">
+      <stop offset="0%" stop-color="#1EC28A" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#1D55A6" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070B15" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="d-tile-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#9AC2FF" stop-opacity="0.26"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.28"/>
     </linearGradient>
 
-    <!-- گرادیان شاخه‌های درختی -->
-    <linearGradient id="branchGrad1" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#89b4fa"/>
-      <stop offset="100%" stop-color="#a6e3a1"/>
-    </linearGradient>
-    <linearGradient id="branchGrad2" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#89b4fa"/>
-      <stop offset="100%" stop-color="#94e2d5"/>
+    <!-- Sculpted tree-leaf gradients -->
+    <linearGradient id="d-left" gradientUnits="userSpaceOnUse" x1="28" y1="39" x2="58" y2="82">
+      <stop offset="0%" stop-color="#7ECBFF"/>
+      <stop offset="100%" stop-color="#2460CF"/>
     </linearGradient>
 
-    <!-- افکت درخشش گره‌ها -->
-    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="8" result="blur"/>
-      <feComposite in="SourceGraphic" in2="blur" operator="over"/>
-    </filter>
+    <linearGradient id="d-right" gradientUnits="userSpaceOnUse" x1="100" y1="39" x2="70" y2="82">
+      <stop offset="0%" stop-color="#44EAA0"/>
+      <stop offset="100%" stop-color="#0D8560"/>
+    </linearGradient>
+
+    <linearGradient id="d-center" gradientUnits="userSpaceOnUse" x1="64" y1="19" x2="64" y2="90">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#87F7C1"/>
+      <stop offset="100%" stop-color="#27CB87"/>
+    </linearGradient>
+
+    <!-- Frosted isometric package root gradients -->
+    <linearGradient id="d-cube-top" gradientUnits="userSpaceOnUse" x1="50" y1="82" x2="78" y2="96">
+      <stop offset="0%" stop-color="#F2F8FF"/>
+      <stop offset="100%" stop-color="#BEDDFF"/>
+    </linearGradient>
+
+    <linearGradient id="d-cube-left" gradientUnits="userSpaceOnUse" x1="50" y1="89" x2="64" y2="106">
+      <stop offset="0%" stop-color="#78BCFF"/>
+      <stop offset="100%" stop-color="#4383DF"/>
+    </linearGradient>
+
+    <linearGradient id="d-cube-right" gradientUnits="userSpaceOnUse" x1="64" y1="89" x2="78" y2="106">
+      <stop offset="0%" stop-color="#3166C2"/>
+      <stop offset="100%" stop-color="#193D85"/>
+    </linearGradient>
+
+    <linearGradient id="d-cube-rim" gradientUnits="userSpaceOnUse" x1="64" y1="82" x2="64" y2="106">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#061229" stop-opacity="0.20"/>
+    </linearGradient>
+
+    <!-- Clips -->
+    <clipPath id="d-tile">
+      <rect x="10" y="9" width="108" height="108" rx="24" ry="24"/>
+    </clipPath>
+
+    <clipPath id="d-cube">
+      <path d="M 62.03 82.98 Q 64 82, 65.97 82.98 L 76.03 88.02 Q 78 89, 78 91.2 L 78 96.8 Q 78 99, 76.03 99.98 L 65.97 105.02 Q 64 106, 62.03 105.02 L 51.97 99.98 Q 50 99, 50 96.8 L 50 91.2 Q 50 89, 51.97 88.02 Z"/>
+    </clipPath>
   </defs>
 
-  <!-- پس‌زمینه کادر اصلی برنامه (Squircle) -->
-  <rect x="32" y="32" width="448" height="448" rx="105" fill="url(#bgGrad)"/>
-  <rect x="32" y="32" width="448" height="448" rx="105" fill="none" stroke="url(#borderGrad)" stroke-width="4"/>
+  <!-- Soft ground shadow & 3D bottom lip -->
+  <rect x="10" y="12.5" width="108" height="107.5" rx="24" ry="24" fill="#03050B" fill-opacity="0.28"/>
+  <rect x="10" y="12" width="108" height="108" rx="24" ry="24" fill="url(#d-bevel)"/>
 
-  <!-- خطوط شبکه درختی (گراف وابستگی‌ها) -->
-  <g stroke-linecap="round" stroke-linejoin="round">
-    <!-- خطوط متصل‌کننده به گره‌های ریشه -->
-    <path d="M 256 220 L 256 310" stroke="url(#branchGrad1)" stroke-width="7" stroke-dasharray="8 6" fill="black"/>
-    <path d="M 256 310 Q 190 310 140 370" fill="none" stroke="url(#branchGrad1)" stroke-width="7"/>
-    <path d="M 256 310 Q 322 310 372 370" fill="none" stroke="url(#branchGrad2)" stroke-width="7"/>
-    <path d="M 256 310 L 256 405" stroke="url(#branchGrad1)" stroke-width="7" fill="black"/>
+  <!-- Main obsidian-sapphire tile -->
+  <rect x="10" y="9" width="108" height="108" rx="24" ry="24" fill="url(#d-bg)"/>
+  <g clip-path="url(#d-tile)">
+    <circle cx="64" cy="54" r="48" fill="url(#d-glow)"/>
+  </g>
+  <rect x="10.7" y="9.7" width="106.6" height="106.6" rx="23.3" ry="23.3" fill="none" stroke="url(#d-tile-rim)" stroke-width="1.3"/>
 
-    <!-- شاخه‌های فرعی کوچک -->
-    <path d="M 140 370 L 95 420" stroke="#a6e3a1" stroke-width="5" stroke-dasharray="4 4" fill="black"/>
-    <path d="M 140 370 L 175 425" stroke="#a6e3a1" stroke-width="5" stroke-dasharray="4 4" fill="black"/>
-    <path d="M 372 370 L 337 425" stroke="#94e2d5" stroke-width="5" stroke-dasharray="4 4" fill="black"/>
-    <path d="M 372 370 L 417 420" stroke="#94e2d5" stroke-width="5" stroke-dasharray="4 4" fill="black"/>
+  <!-- Subtle elevation shadow under emblem -->
+  <g transform="translate(0, 2.4)" opacity="0.40">
+    <path d="M 62.03 82.98 Q 64 82, 65.97 82.98 L 76.03 88.02 Q 78 89, 78 91.2 L 78 96.8 Q 78 99, 76.03 99.98 L 65.97 105.02 Q 64 106, 62.03 105.02 L 51.97 99.98 Q 50 99, 50 96.8 L 50 91.2 Q 50 89, 51.97 88.02 Z" fill="#02050B"/>
+    <path d="M 56.5 80.5 C 53.5 71, 44 68, 35 60 C 27 52, 26.5 44, 28.5 39.5 C 34 37.5, 44 40, 51 50 C 55.5 56, 58 66, 58 80.5 Q 57.2 82, 56.5 80.5 Z" fill="#02050B"/>
+    <path d="M 71.5 80.5 C 74.5 71, 84 68, 93 60 C 101 52, 101.5 44, 99.5 39.5 C 94 37.5, 84 40, 77 50 C 72.5 56, 70 66, 70 80.5 Q 70.8 82, 71.5 80.5 Z" fill="#02050B"/>
+    <path d="M 64 19 C 70 22, 75 29, 75 38 C 75 48, 67 53, 67 61 L 67 88 Q 64 90, 61 88 L 61 61 C 61 53, 53 48, 53 38 C 53 29, 58 22, 64 19 Z" fill="#02050B"/>
   </g>
 
-  <!-- جعبه پکیج ایزومتریک اصلی (Root Package) -->
-  <g id="PackageBox" filter="url(#glow)">
-    <!-- وجه بالا -->
-    <polygon points="256,95 336,138 256,181 176,138" fill="url(#pkgTop)"/>
-    <!-- وجه چپ -->
-    <polygon points="176,138 256,181 256,260 176,217" fill="url(#pkgLeft)"/>
-    <!-- وجه راست -->
-    <polygon points="256,181 336,138 336,217 256,260" fill="url(#pkgRight)"/>
-    
-    <!-- خطوط نوار چسب روی کارتن پکیج -->
-    <polygon points="256,115 286,131 256,147 226,131" fill="#cdd6f4" fill-opacity="0.3"/>
-    <polygon points="246,142 256,147 256,260 246,254" fill="#cdd6f4" fill-opacity="0.2"/>
+  <!-- Isometric Package Root -->
+  <g clip-path="url(#d-cube)">
+    <polygon points="64,82 78,89 64,96 50,89" fill="url(#d-cube-top)"/>
+    <polygon points="50,89 64,96 64,106 50,99" fill="url(#d-cube-left)"/>
+    <polygon points="64,96 78,89 78,99 64,106" fill="url(#d-cube-right)"/>
+    <polyline points="50,89 64,96 78,89" fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1" stroke-linejoin="round"/>
+    <line x1="64" y1="96" x2="64" y2="106" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1"/>
+    <ellipse cx="64" cy="89" rx="5.2" ry="2.8" fill="#20C987" fill-opacity="0.34"/>
   </g>
+  <path d="M 62.03 82.98 Q 64 82, 65.97 82.98 L 76.03 88.02 Q 78 89, 78 91.2 L 78 96.8 Q 78 99, 76.03 99.98 L 65.97 105.02 Q 64 106, 62.03 105.02 L 51.97 99.98 Q 50 99, 50 96.8 L 50 91.2 Q 50 89, 51.97 88.02 Z" fill="none" stroke="url(#d-cube-rim)" stroke-width="0.9"/>
 
-  <!-- گره‌های وابستگی (Dependency Nodes) -->
-  <!-- گره مرکزی اصلی -->
-  <circle cx="256" cy="310" r="14" fill="#89b4fa" stroke="#1e1e2e" stroke-width="4"/>
-
-  <!-- گره سمت چپ (سبز زمردی) -->
-  <g filter="url(#glow)">
-    <circle cx="140" cy="370" r="18" fill="#a6e3a1" stroke="#11111b" stroke-width="5"/>
-    <circle cx="140" cy="370" r="7" fill="#11111b"/>
-  </g>
-
-  <!-- گره سمت راست (فیروزه‌ای) -->
-  <g filter="url(#glow)">
-    <circle cx="372" cy="370" r="18" fill="#94e2d5" stroke="#11111b" stroke-width="5"/>
-    <circle cx="372" cy="370" r="7" fill="#11111b"/>
-  </g>
-
-  <!-- گره پایینی (آبی روشن) -->
-  <g filter="url(#glow)">
-    <circle cx="256" cy="405" r="15" fill="#89b4fa" stroke="#11111b" stroke-width="4"/>
-  </g>
-
-  <!-- زیرگره‌های ریز انتهایی ( برگ‌های درخت ) -->
-  <circle cx="95" cy="420" r="8" fill="#a6e3a1"/>
-  <circle cx="175" cy="425" r="8" fill="#a6e3a1"/>
-  <circle cx="337" cy="425" r="8" fill="#94e2d5"/>
-  <circle cx="417" cy="420" r="8" fill="#94e2d5"/>
+  <!-- Sculpted Tree Canopy Leaves -->
+  <path d="M 56.5 80.5 C 53.5 71, 44 68, 35 60 C 27 52, 26.5 44, 28.5 39.5 C 34 37.5, 44 40, 51 50 C 55.5 56, 58 66, 58 80.5 Q 57.2 82, 56.5 80.5 Z" fill="url(#d-left)"/>
+  <path d="M 71.5 80.5 C 74.5 71, 84 68, 93 60 C 101 52, 101.5 44, 99.5 39.5 C 94 37.5, 84 40, 77 50 C 72.5 56, 70 66, 70 80.5 Q 70.8 82, 71.5 80.5 Z" fill="url(#d-right)"/>
+  <path d="M 64 19 C 70 22, 75 29, 75 38 C 75 48, 67 53, 67 61 L 67 88 Q 64 90, 61 88 L 61 61 C 61 53, 53 48, 53 38 C 53 29, 58 22, 64 19 Z" fill="url(#d-center)"/>
 </svg>
