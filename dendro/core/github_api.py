@@ -486,7 +486,9 @@ def _complete_secret_prompt(conn: Any, prompt_path: str) -> tuple[bool, Any]:
     try:
         with conn.filter(rule) as signals:
             _dbus_call(conn, prompt_addr, "Prompt", "s", ("",))
-            sig_msg = conn.recv_until_filtered(signals, timeout=_SECRET_PROMPT_TIMEOUT_S)
+            sig_msg = conn.recv_until_filtered(
+                signals, timeout=_SECRET_PROMPT_TIMEOUT_S
+            )
     finally:
         with contextlib.suppress(OSError, TimeoutError, DBusErrorResponse):
             conn.send_and_get_reply(
