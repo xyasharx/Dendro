@@ -549,4 +549,3 @@ def test_worker_dialogs_shutdown_on_accept_reject_and_respect_shared_pool(
         assert dlg._worker_scope._state.closed is True
         dlg.deleteLater()
         qapp.processEvents()
-

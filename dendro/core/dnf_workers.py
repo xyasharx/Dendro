@@ -814,9 +814,7 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
                     self.signals.error_occurred.emit(
                         str(self.tx_id),
-                        effective_env.feature_unavailable(
-                            "Detailed transaction diffs"
-                        ),
+                        effective_env.feature_unavailable("Detailed transaction diffs"),
                     )
                     return
             except Dnf5DaemonUnavailable:
@@ -829,9 +827,7 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
                     self.signals.error_occurred.emit(
                         str(self.tx_id),
-                        effective_env.feature_unavailable(
-                            "Detailed transaction diffs"
-                        ),
+                        effective_env.feature_unavailable("Detailed transaction diffs"),
                     )
                     return
             except Dnf5DaemonError as exc:
