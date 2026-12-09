@@ -72,6 +72,7 @@ from dendro.core.github_api import (
     GitHubRateLimitCheckResult,
     GitHubRateLimitInfo,
     clear_github_token,
+    format_rate_limit_message,
     get_cached_rate_limit,
     load_github_token,
     save_github_token,
@@ -1077,6 +1078,12 @@ class AppImageManagerDialog(QDialog):
                             countdown=countdown,
                         )
                     )
+            elif (
+                info.secondary_limit
+                and info.retry_after_seconds is None
+                and info.reset_epoch == 0
+            ):
+                detail = format_rate_limit_message(info)
             else:
                 detail = tr(
                     "GitHub API rate-limit window has reset — you can check for updates again."

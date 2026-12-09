@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import threading
@@ -30,26 +31,38 @@ from urllib.parse import urlsplit
 
 _HAS_JEEPNEY = False
 if TYPE_CHECKING:
-    from jeepney import DBusAddress, Message, MessageType, new_method_call
+    from jeepney import (
+        DBusAddress,
+        DBusErrorResponse,
+        Message,
+        MessageType,
+        new_method_call,
+    )
     from jeepney.bus_messages import MatchRule, message_bus
     from jeepney.io.blocking import open_dbus_connection
-    from jeepney.wrappers import DBusErrorResponse
 elif importlib.util.find_spec("jeepney") is not None:
-    from jeepney import DBusAddress, Message, MessageType, new_method_call
+    from jeepney import (
+        DBusAddress,
+        DBusErrorResponse,
+        Message,
+        MessageType,
+        new_method_call,
+    )
     from jeepney.bus_messages import MatchRule, message_bus
     from jeepney.io.blocking import open_dbus_connection
-    from jeepney.wrappers import DBusErrorResponse
 
     _HAS_JEEPNEY = True
 else:  # pragma: no cover - optional fallback in minimal test envs
     DBusAddress = Any
+    DBusErrorResponse = RuntimeError
     Message = Any
     MessageType = None
     MatchRule = Any
     message_bus = None
     new_method_call = None
     open_dbus_connection = None
-    DBusErrorResponse = RuntimeError
+
+LOGGER = logging.getLogger(__name__)
 
 GITHUB_API_HOST: Final[str] = "api.github.com"
 GITHUB_API_VERSION: Final[str] = "2026-03-10"
@@ -75,7 +88,7 @@ _SECRET_ATTRIBUTES: Final[dict[str, str]] = {
     "account": "appimage-updater",
 }
 _SECRET_DBUS_TIMEOUT_S: Final[float] = 2.0
-_SECRET_PROMPT_TIMEOUT_S: Final[float] = 10.0
+_SECRET_PROMPT_TIMEOUT_S: Final[float] = 30.0
 _MAX_ETAG_CACHE_ENTRIES: Final[int] = 256
 _MAX_GITHUB_ERROR_BYTES: Final[int] = 64 * 1024
 _TOKEN_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"^[\x21-\x7e]{10,255}$")
@@ -223,7 +236,9 @@ def store_cached_github_etag(
         return
     with _STATE_LOCK:
         key = (url, authenticated)
-        if key not in _ETAG_CACHE and len(_ETAG_CACHE) >= _MAX_ETAG_CACHE_ENTRIES:
+        if key in _ETAG_CACHE:
+            _ETAG_CACHE.pop(key, None)
+        elif len(_ETAG_CACHE) >= _MAX_ETAG_CACHE_ENTRIES:
             oldest_key = next(iter(_ETAG_CACHE))
             _ETAG_CACHE.pop(oldest_key, None)
         _ETAG_CACHE[key] = (cleaned_etag, payload)
@@ -455,14 +470,26 @@ def _dbus_call(
     conn: Any,
     address: DBusAddress,
     method: str,
-    signature: str,
-    body: tuple[Any, ...],
+    signature: str | None = None,
+    body: tuple[Any, ...] = (),
 ) -> tuple[Any, ...]:
-    msg = new_method_call(address, method, signature, body)
+    msg = new_method_call(address, method, signature or None, body)
     reply: Message = conn.send_and_get_reply(msg, timeout=_SECRET_DBUS_TIMEOUT_S)
     if reply.header.message_type == MessageType.error:
         raise DBusErrorResponse(reply)
     return tuple(reply.body)
+
+
+def _extract_prompt_object_path(result: Any) -> str:
+    """Extract an object path from a Secret Service ``Prompt.Completed`` variant."""
+    if not isinstance(result, tuple) or len(result) != 2:
+        return ""
+    value = result[1]
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and value:
+        return str(value[0])
+    return ""
 
 
 def _complete_secret_prompt(conn: Any, prompt_path: str) -> tuple[bool, Any]:
@@ -486,9 +513,14 @@ def _complete_secret_prompt(conn: Any, prompt_path: str) -> tuple[bool, Any]:
     try:
         with conn.filter(rule) as signals:
             _dbus_call(conn, prompt_addr, "Prompt", "s", ("",))
-            sig_msg = conn.recv_until_filtered(
-                signals, timeout=_SECRET_PROMPT_TIMEOUT_S
-            )
+            try:
+                sig_msg = conn.recv_until_filtered(
+                    signals, timeout=_SECRET_PROMPT_TIMEOUT_S
+                )
+            except TimeoutError:
+                with contextlib.suppress(OSError, TimeoutError, DBusErrorResponse):
+                    _dbus_call(conn, prompt_addr, "Dismiss")
+                raise
     finally:
         with contextlib.suppress(OSError, TimeoutError, DBusErrorResponse):
             conn.send_and_get_reply(
@@ -519,7 +551,7 @@ def _close_secret_session(conn: Any, session_path: str) -> None:
         interface=_SECRET_SESSION_IFACE,
     )
     with contextlib.suppress(Exception):
-        _dbus_call(conn, sess, "Close", "", ())
+        _dbus_call(conn, sess, "Close")
 
 
 def _unlock_secret_objects(conn: Any, paths: list[str]) -> list[str]:
@@ -531,17 +563,50 @@ def _unlock_secret_objects(conn: Any, paths: list[str]) -> list[str]:
         interface=_SECRET_SERVICE_IFACE,
     )
     unlocked, prompt_path = _dbus_call(conn, svc, "Unlock", "ao", (paths,))
+    resolved = [str(p) for p in unlocked]
     if prompt_path and prompt_path != "/":
         dismissed, result = _complete_secret_prompt(conn, str(prompt_path))
         if dismissed:
-            return []
+            raise RuntimeError("Keyring unlock prompt dismissed")
         if (
             isinstance(result, tuple)
             and len(result) == 2
             and isinstance(result[1], list)
         ):
-            return [str(p) for p in result[1]]
-    return [str(p) for p in unlocked]
+            resolved.extend(str(p) for p in result[1])
+    return list(dict.fromkeys(resolved))
+
+
+def _resolve_default_collection_path(conn: Any) -> str:
+    """Resolve the default Secret Service collection via ``ReadAlias('default')``."""
+    svc = DBusAddress(
+        _SECRET_SERVICE_PATH,
+        bus_name=_SECRET_BUS_NAME,
+        interface=_SECRET_SERVICE_IFACE,
+    )
+    try:
+        (alias_path,) = _dbus_call(conn, svc, "ReadAlias", "s", ("default",))
+    except DBusErrorResponse:
+        return _SECRET_DEFAULT_COLLECTION_PATH
+    alias_str = str(alias_path or "")
+    if alias_str and alias_str != "/":
+        return alias_str
+
+    props: dict[str, tuple[str, Any]] = {
+        "org.freedesktop.Secret.Collection.Label": ("s", "Default"),
+    }
+    coll_path, prompt_path = _dbus_call(
+        conn, svc, "CreateCollection", "a{sv}s", (props, "default")
+    )
+    if prompt_path and prompt_path != "/":
+        dismissed, result = _complete_secret_prompt(conn, str(prompt_path))
+        if dismissed:
+            raise RuntimeError("Keyring collection creation dismissed")
+        coll_path = _extract_prompt_object_path(result) or coll_path
+    resolved = str(coll_path or "")
+    if resolved and resolved != "/":
+        return resolved
+    return _SECRET_DEFAULT_COLLECTION_PATH
 
 
 def _keyring_load_token(dbus_connector: Callable[..., Any]) -> str | None:
@@ -562,14 +627,23 @@ def _keyring_load_token(dbus_connector: Callable[..., Any]) -> str | None:
             if not item_paths:
                 return ""
             (secrets_map,) = _dbus_call(
-                conn, svc, "GetSecrets", "aoo", (item_paths[:1], session_path)
+                conn, svc, "GetSecrets", "aoo", (item_paths, session_path)
             )
-            if not isinstance(secrets_map, dict) or item_paths[0] not in secrets_map:
+            if not isinstance(secrets_map, dict):
                 return ""
-            _sess, _params, secret_bytes, _ctype = secrets_map[item_paths[0]]
-            if isinstance(secret_bytes, bytes | bytearray):
-                return bytes(secret_bytes).decode("utf-8", errors="replace").strip()
-            return str(secret_bytes).strip()
+            for path in item_paths:
+                entry = secrets_map.get(path)
+                if not entry:
+                    continue
+                _sess, _params, secret_bytes, _ctype = entry
+                decoded = (
+                    bytes(secret_bytes).decode("utf-8", errors="replace").strip()
+                    if isinstance(secret_bytes, bytes | bytearray)
+                    else str(secret_bytes).strip()
+                )
+                if decoded:
+                    return decoded
+            return ""
         finally:
             _close_secret_session(conn, session_path)
 
@@ -578,9 +652,10 @@ def _keyring_save_token(token: str, dbus_connector: Callable[..., Any]) -> None:
     with dbus_connector(bus="SESSION", enable_fds=False, auth_timeout=1.0) as conn:
         session_path = _open_secret_session(conn)
         try:
-            _unlock_secret_objects(conn, [_SECRET_DEFAULT_COLLECTION_PATH])
+            collection_path = _resolve_default_collection_path(conn)
+            _unlock_secret_objects(conn, [collection_path])
             coll = DBusAddress(
-                _SECRET_DEFAULT_COLLECTION_PATH,
+                collection_path,
                 bus_name=_SECRET_BUS_NAME,
                 interface=_SECRET_COLLECTION_IFACE,
             )
@@ -604,7 +679,7 @@ def _keyring_save_token(token: str, dbus_connector: Callable[..., Any]) -> None:
                 dismissed, result = _complete_secret_prompt(conn, str(prompt_path))
                 if dismissed:
                     raise RuntimeError("Keyring prompt dismissed")
-                item_path = result[1] if isinstance(result, tuple) else item_path
+                item_path = _extract_prompt_object_path(result) or item_path
             if not item_path or item_path == "/":
                 raise RuntimeError("Secret Service returned empty item path")
         finally:
@@ -621,12 +696,14 @@ def _keyring_delete_token(dbus_connector: Callable[..., Any]) -> None:
         unlocked, locked = _dbus_call(
             conn, svc, "SearchItems", "a{ss}", (_SECRET_ATTRIBUTES,)
         )
-        targets = [str(p) for p in unlocked] + [str(p) for p in locked]
-        for path in targets:
+        targets = [str(p) for p in unlocked]
+        if locked:
+            targets.extend(_unlock_secret_objects(conn, [str(p) for p in locked]))
+        for path in dict.fromkeys(targets):
             item_addr = DBusAddress(
                 path, bus_name=_SECRET_BUS_NAME, interface=_SECRET_ITEM_IFACE
             )
-            (prompt_path,) = _dbus_call(conn, item_addr, "Delete", "", ())
+            (prompt_path,) = _dbus_call(conn, item_addr, "Delete")
             if prompt_path and prompt_path != "/":
                 _complete_secret_prompt(conn, str(prompt_path))
 
@@ -644,8 +721,15 @@ def load_github_token(
             kr_token = _keyring_load_token(connector)
             if kr_token:
                 return GitHubTokenLoadResult(token=kr_token, backend="keyring")
-        except (OSError, TimeoutError, DBusErrorResponse, RuntimeError, ValueError):
-            pass
+        except (
+            OSError,
+            TimeoutError,
+            DBusErrorResponse,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            LOGGER.debug("Secret Service load failed; using file fallback: %s", exc)
 
     file_token = _read_private_token_file(token_file or _default_token_file_path())
     if file_token:
@@ -671,8 +755,15 @@ def save_github_token(
             _keyring_save_token(token, connector)
             _delete_private_token_file(target_file)
             return GitHubTokenSaveResult(backend="keyring")
-        except (OSError, TimeoutError, DBusErrorResponse, RuntimeError, ValueError):
-            pass
+        except (
+            OSError,
+            TimeoutError,
+            DBusErrorResponse,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            LOGGER.debug("Secret Service save failed; using file fallback: %s", exc)
 
     _write_private_token_file(token, target_file)
     return GitHubTokenSaveResult(backend="file")
@@ -688,10 +779,17 @@ def clear_github_token(
     use_keyring = dbus_connector is not None or _should_attempt_keyring()
     connector = dbus_connector or open_dbus_connection
     if use_keyring and connector is not None:
-        with contextlib.suppress(
-            OSError, TimeoutError, DBusErrorResponse, RuntimeError, ValueError
-        ):
+        try:
             _keyring_delete_token(connector)
+        except (
+            OSError,
+            TimeoutError,
+            DBusErrorResponse,
+            RuntimeError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            LOGGER.debug("Secret Service delete skipped/failed: %s", exc)
     _delete_private_token_file(token_file or _default_token_file_path())
 
 

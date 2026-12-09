@@ -893,6 +893,7 @@ def check_appimage_update(
                         f"No compatible {entry.arch} .AppImage asset found in "
                         f"GitHub release {tag_name or spec.release_tag}."
                     ),
+                    rate_limit=get_cached_rate_limit(),
                 )
 
             app_name = str(app_asset.get("name", ""))
@@ -915,6 +916,7 @@ def check_appimage_update(
                     detail=f"Matches installed release tag ({tag_name}).",
                     expected_sha256=sha256,
                     release_tag=tag_name,
+                    rate_limit=get_cached_rate_limit(),
                 )
 
             ver_cmp = compare_appimage_versions(avail_ver, entry.version)
@@ -941,6 +943,7 @@ def check_appimage_update(
                         detail=detail,
                         expected_sha256=sha256,
                         release_tag=tag_name,
+                        rate_limit=get_cached_rate_limit(),
                     )
                 if ver_cmp == 0:
                     return AppImageUpdateCheckResult(
