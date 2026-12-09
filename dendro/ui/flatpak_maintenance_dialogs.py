@@ -94,8 +94,12 @@ class FlatpakMasksDialog(QDialog):
         self.setMinimumSize(560, 380)
 
         self._gate = operation_gate
+        self._owns_thread_pool = thread_pool is None
         self._thread_pool = thread_pool or QThreadPool()
-        self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._load_serial = 0
         self._action_serial = 0
         self._busy = False
@@ -196,8 +200,15 @@ class FlatpakMasksDialog(QDialog):
         if self._load_serial == 0:
             self.refresh_masks()
 
+    def _shutdown_workers(self) -> None:
+        self._worker_scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
     def closeEvent(self, event: QCloseEvent | None) -> None:
-        self._worker_scope.shutdown(wait=True, timeout_ms=2000)
+        self._shutdown_workers()
         super().closeEvent(event)
 
     def changeEvent(self, a0: QEvent | None) -> None:
@@ -358,8 +369,12 @@ class FlatpakHistoryDialog(QDialog):
         fit_size_to_available_geometry(self, 940, 620)
         self.setMinimumSize(700, 460)
 
+        self._owns_thread_pool = thread_pool is None
         self._thread_pool = thread_pool or QThreadPool()
-        self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._serial = 0
         self._all_entries: tuple[FlatpakHistoryEntry, ...] = ()
         self._visible_entries: list[FlatpakHistoryEntry] = []
@@ -498,8 +513,15 @@ class FlatpakHistoryDialog(QDialog):
         if self._serial == 0:
             self.refresh_history()
 
+    def _shutdown_workers(self) -> None:
+        self._worker_scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
     def closeEvent(self, event: QCloseEvent | None) -> None:
-        self._worker_scope.shutdown(wait=True, timeout_ms=2000)
+        self._shutdown_workers()
         super().closeEvent(event)
 
     def changeEvent(self, a0: QEvent | None) -> None:
@@ -671,8 +693,12 @@ class FlatpakRepairDialog(QDialog):
         fit_size_to_available_geometry(self, 780, 540)
         self.setMinimumSize(600, 420)
 
+        self._owns_thread_pool = thread_pool is None
         self._thread_pool = thread_pool or QThreadPool()
-        self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self._worker_scope = WorkerScope(
+            self,
+            thread_pool=self._thread_pool if self._owns_thread_pool else None,
+        )
         self._serial = 0
         self._active_worker: FlatpakRepairWorker | None = None
 
@@ -773,10 +799,18 @@ class FlatpakRepairDialog(QDialog):
         apply_labelled_fonts(self)
         self._sync_controls()
 
-    def closeEvent(self, event: QCloseEvent | None) -> None:
+    def _shutdown_workers(self) -> None:
         if self._active_worker is not None:
             self._active_worker.cancel()
-        self._worker_scope.shutdown(wait=True, timeout_ms=2000)
+            self._active_worker = None
+        self._worker_scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        self._shutdown_workers()
         super().closeEvent(event)
 
     def changeEvent(self, a0: QEvent | None) -> None:

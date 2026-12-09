@@ -257,7 +257,7 @@ class SystemManifestDialog(QDialog):
             self.feedback_label.setVisible(True)
             self._refresh_preview()
 
-    def closeEvent(self, event: QCloseEvent | None) -> None:
+    def _shutdown_workers(self) -> None:
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:
@@ -265,6 +265,13 @@ class SystemManifestDialog(QDialog):
         scope = getattr(self, "_worker_scope", None)
         if scope is not None:
             scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        self._shutdown_workers()
         super().closeEvent(event)
 
     def _on_manifest_loaded(self, manifest: object) -> None:

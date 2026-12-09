@@ -1305,11 +1305,18 @@ class AppImageManagerDialog(QDialog):
     def _on_tab_changed(self, _index: int) -> None:
         self._update_controls()
 
-    def closeEvent(self, a0: QCloseEvent | None) -> None:
+    def _shutdown_workers(self) -> None:
         if self._cancel is not None:
             self._cancel()
             self._cancel = None
         self._worker_scope.shutdown(wait=True, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
+    def closeEvent(self, a0: QCloseEvent | None) -> None:
+        self._shutdown_workers()
         if a0 is not None:
             a0.accept()
 

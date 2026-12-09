@@ -173,16 +173,12 @@ from dendro.core.taxonomy import (
 
 # Historical backend import compatibility aliases
 DEFAULT_FEDORA_CORE_PACKAGES = _package_classifier.DEFAULT_FEDORA_CORE_PACKAGES
-FreeDesktopTaxonomyEngine = _package_classifier.FreeDesktopTaxonomyEngine
-IntelligentPackageClassifier = _package_classifier.IntelligentPackageClassifier
 PACKAGE_TAXONOMY_OVERRIDES = _package_classifier.PACKAGE_TAXONOMY_OVERRIDES
 DESKTOP_SESSION_DIRS = _package_metadata.DESKTOP_SESSION_DIRS
 DesktopEntryMetadata = _package_metadata.DesktopEntryMetadata
 GUI_TOOLKIT_DIR_KEYWORDS = _package_metadata.GUI_TOOLKIT_DIR_KEYWORDS
 MEDIA_PLUGIN_DIR_KEYWORDS = _package_metadata.MEDIA_PLUGIN_DIR_KEYWORDS
 SystemDesktopIndex = _package_metadata.SystemDesktopIndex
-_UnsupportedMetadataCompression = _package_metadata.UnsupportedMetadataCompression
-_open_compressed_xml_metadata = _package_metadata.open_compressed_xml_metadata
 PackageArchetype = _taxonomy.PackageArchetype
 RemovalRiskLevel = _taxonomy.RemovalRiskLevel
 RemovalSafetyAssessment = _taxonomy.RemovalSafetyAssessment

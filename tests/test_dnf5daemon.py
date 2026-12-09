@@ -2908,6 +2908,7 @@ def test_parse_dnf5_history_info_json_and_history_workers(
     from dendro.core.backend import (
         DnfHistoryInfoWorker,
         DnfHistoryWorker,
+        HistoryPackageChange,
         RecentChangesWorker,
         _parse_dnf5_history_info_json,
     )
@@ -3040,6 +3041,50 @@ def test_parse_dnf5_history_info_json_and_history_workers(
     assert len(info_results) == 1
     assert info_results[0][0] == 99
     assert len(info_results[0][1]) == 2  # type: ignore[arg-type]
+
+    # DnfHistoryInfoWorker prefers Dnf5DaemonClient.list_history when available.
+    class _DaemonHistoryInfoClient:
+        def list_history(self, **kwargs: Any) -> tuple[DnfHistoryTransaction, ...]:
+            assert kwargs in ({}, {"limit": 0})
+            return (
+                DnfHistoryTransaction(
+                    transaction_id=101,
+                    command_line="dnf5 install htop",
+                    start_time=1700000200,
+                    end_time=1700000205,
+                    status="Ok",
+                    altered_count=1,
+                    actions=("Install",),
+                    packages=(
+                        HistoryPackageChange(
+                            name="htop",
+                            arch="x86_64",
+                            evr="3.3.0-1.fc45",
+                            action="Install",
+                            reason="User",
+                        ),
+                    ),
+                ),
+            )
+
+    monkeypatch.setattr("dendro.core.backend.is_running_in_flatpak", lambda: True)
+    monkeypatch.setattr(
+        "dendro.core.backend.get_host_environment",
+        lambda: HostEnvironment(kind=HostEnvironmentKind.FLATPAK_SANDBOX),
+    )
+    daemon_info_results: list[tuple[int, object]] = []
+    daemon_info_worker = DnfHistoryInfoWorker(
+        101, client_factory=_DaemonHistoryInfoClient
+    )
+    daemon_info_worker.signals.history_info_loaded.connect(
+        lambda tx_id, pkgs: daemon_info_results.append((tx_id, pkgs))
+    )
+    daemon_info_worker.run()
+    assert len(daemon_info_results) == 1
+    assert daemon_info_results[0][0] == 101
+    assert [pkg.name for pkg in daemon_info_results[0][1]] == [  # type: ignore[attr-defined]
+        "htop"
+    ]
 
     # RecentChangesWorker emits RecentChangesSummary.
     expected_summary = RecentChangesSummary()

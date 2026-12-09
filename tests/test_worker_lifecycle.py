@@ -489,3 +489,64 @@ def test_ui_windows_and_dialogs_collect_without_gc_and_leave_zero_top_levels(
         qapp.setStyleSheet(previous_stylesheet)
         qapp.setPalette(previous_palette)
         qapp.processEvents()
+
+
+def test_worker_dialogs_shutdown_on_accept_reject_and_respect_shared_pool(
+    qapp, monkeypatch, tmp_path
+) -> None:
+    """QDialog.accept()/reject() skip closeEvent(); WorkerScope must still drain."""
+    from PyQt6.QtCore import QThreadPool
+
+    from dendro.core.host_environment import HostEnvironment
+    from dendro.core.operation_gate import HostOperationGate
+    from dendro.ui.appimage_dialog import AppImageManagerDialog
+    from dendro.ui.flatpak_dialog import FlatpakInventoryDialog
+    from dendro.ui.flatpak_maintenance_dialogs import (
+        FlatpakHistoryDialog,
+        FlatpakMasksDialog,
+        FlatpakRepairDialog,
+    )
+    from dendro.ui.manifest_export_dialog import SystemManifestDialog
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    class _TrackingPool(QThreadPool):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wait_calls = 0
+
+        def waitForDone(self, msecs: int = -1) -> bool:  # type: ignore[override]
+            self.wait_calls += 1
+            return super().waitForDone(msecs)
+
+    shared_pool = _TrackingPool()
+    gate = HostOperationGate()
+
+    for factory in (
+        lambda: FlatpakMasksDialog(operation_gate=gate, thread_pool=shared_pool),
+        lambda: FlatpakHistoryDialog(thread_pool=shared_pool),
+        lambda: FlatpakRepairDialog(thread_pool=shared_pool),
+        lambda: SystemManifestDialog(
+            host_environment=HostEnvironment.traditional(),
+            thread_pool=shared_pool,
+        ),
+    ):
+        dlg = factory()
+        assert dlg._owns_thread_pool is False
+        dlg.accept()
+        assert dlg._worker_scope._state.closed is True
+        dlg.deleteLater()
+        qapp.processEvents()
+
+    assert shared_pool.wait_calls == 0
+
+    for factory in (
+        lambda: FlatpakInventoryDialog(),
+        lambda: AppImageManagerDialog(),
+    ):
+        dlg = factory()
+        dlg.reject()
+        assert dlg._worker_scope._state.closed is True
+        dlg.deleteLater()
+        qapp.processEvents()
+
