@@ -19,6 +19,10 @@ change.
   file list. A stale map is worse than no map, because an agent trusts it and then edits a
   module that no longer exists.
 - **Keep user state untouched:** Always isolate `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in temporary directories when running tests or CLI checks so `~/.cache/dendro/capabilities_v6.db` and user config are never mutated.
+- **Verify external APIs and protocol quirks against current official docs before coding:** Never assume submodule paths, method signatures, wire types, or backend behavior from memory; verify against current official documentation and real-world implementations/quirks before writing or refactoring code.
+- **Never mask import or setup errors inside runtime fallbacks:** Gate optional dependencies explicitly (e.g., via `importlib.util.find_spec`) so broken submodule imports fail loudly when the package is installed, reserve fallback paths strictly for runtime unavailability, and add tests asserting installed dependencies import cleanly.
+- **Trace every error, timeout, cancellation, and locked/empty state end-to-end:** Audit all return branches, partial/empty responses, user-dismissed prompts, and resource cleanups, and write protocol-level tests exercising the full state machine rather than only happy paths and connection failures.
+- **Self-audit all modified files before finishing:** Before concluding or opening a PR, review every modified file and caller together for missing fields, inconsistent branches, dead code, and untested edge cases.
 
 ---
 
