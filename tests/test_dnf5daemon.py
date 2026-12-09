@@ -3082,9 +3082,8 @@ def test_parse_dnf5_history_info_json_and_history_workers(
     daemon_info_worker.run()
     assert len(daemon_info_results) == 1
     assert daemon_info_results[0][0] == 101
-    assert [pkg.name for pkg in daemon_info_results[0][1]] == [  # type: ignore[attr-defined]
-        "htop"
-    ]
+    loaded_pkgs: Any = daemon_info_results[0][1]
+    assert [pkg.name for pkg in loaded_pkgs] == ["htop"]
 
     # RecentChangesWorker emits RecentChangesSummary.
     expected_summary = RecentChangesSummary()

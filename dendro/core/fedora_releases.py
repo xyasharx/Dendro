@@ -25,18 +25,18 @@ from urllib.request import Request
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from dendro.core.dnf5daemon_types import OfflineTransactionStatus, _normalise_releasever
-from dendro.core.http_utils import (
-    BoundedRedirectBody,
-    HttpsOnlyRedirectHandler,
-    build_strict_https_opener,
-    read_bounded_stream,
-)
 from dendro.core.host_environment import (
     OS_RELEASE_PATHS,
     HostEnvironmentProbe,
     SystemHostEnvironmentProbe,
     parse_os_release,
     sanitize_display_text,
+)
+from dendro.core.http_utils import (
+    BoundedRedirectBody,
+    HttpsOnlyRedirectHandler,
+    build_strict_https_opener,
+    read_bounded_stream,
 )
 from dendro.core.i18n import tr
 from dendro.core.process_utils import is_running_in_flatpak
