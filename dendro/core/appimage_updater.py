@@ -23,7 +23,7 @@ import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote, urljoin
@@ -41,6 +41,22 @@ from dendro.core.appimage_inventory import (
     save_custom_appimage_override,
 )
 from dendro.core.flatpak_common import sanitize_stderr_excerpt
+from dendro.core.github_api import (
+    GITHUB_ACCEPT_HEADER,
+    GitHubAuthError,
+    GitHubRateLimitError,
+    GitHubRateLimitInfo,
+    build_github_headers,
+    extract_github_error_message,
+    format_rate_limit_message,
+    get_cached_github_etag,
+    get_cached_rate_limit,
+    is_github_api_url,
+    load_github_token,
+    parse_rate_limit_headers,
+    record_rate_limit,
+    store_cached_github_etag,
+)
 from dendro.core.http_utils import (
     HttpsOnlyRedirectHandler,
     build_strict_https_opener,
@@ -87,7 +103,8 @@ class AppImageUpdateCheckResult:
     """Result of checking one AppImage for a newer upstream release."""
 
     file_path: str
-    status: str  # "up_to_date", "update_available", "unsupported", "error"
+    # "up_to_date", "update_available", "rate_limited", "unsupported", "error"
+    status: str
     available_version: str = ""
     detail: str = ""
     download_url: str = ""
@@ -96,6 +113,8 @@ class AppImageUpdateCheckResult:
     expected_length: int | None = None
     via_external_tool: bool = False
     release_tag: str = ""
+    rate_limit: GitHubRateLimitInfo | None = None
+    auth_error: bool = False
 
 
 _PRERELEASE_STAGE_ORDER: Final[dict[str, int]] = {
@@ -230,16 +249,24 @@ def _open_https(
     *,
     accept: str = "*/*",
     timeout: float = _HTTP_TIMEOUT_S,
+    extra_headers: dict[str, str] | None = None,
 ) -> Any:
     valid_url = validate_https_url(url)
     if valid_url is None:
         raise AppImageError("Refused non-HTTPS or malformed remote URL.")
+    headers: dict[str, str] = {
+        "User-Agent": _USER_AGENT,
+        "Accept": accept,
+    }
+    if extra_headers:
+        allow_auth = is_github_api_url(valid_url)
+        for key, value in extra_headers.items():
+            if key.lower() == "authorization" and not allow_auth:
+                continue
+            headers[key] = value
     request = urllib.request.Request(
         valid_url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Accept": accept,
-        },
+        headers=headers,
         method="GET",
     )
     opener = _build_https_opener()
@@ -358,6 +385,86 @@ _ALL_ARCH_TOKENS: Final[tuple[str, ...]] = tuple(
 )
 
 
+def _fetch_github_json(api_url: str, *, token: str | None = None) -> Any:
+    effective_token = token.strip() if token is not None else load_github_token().token
+    authenticated = bool(effective_token)
+    cached = get_cached_github_etag(api_url, authenticated=authenticated)
+    cached_etag = cached[0] if cached is not None else ""
+    req_headers = build_github_headers(effective_token, etag=cached_etag)
+
+    try:
+        with _open_https(
+            api_url,
+            accept=GITHUB_ACCEPT_HEADER,
+            timeout=_HTTP_TIMEOUT_S,
+            extra_headers=req_headers,
+        ) as response:
+            resp_headers = dict(getattr(response, "headers", {}) or {})
+            record_rate_limit(
+                parse_rate_limit_headers(
+                    resp_headers, status_code=200, authenticated=authenticated
+                )
+            )
+            payload = json.loads(
+                _read_bounded_response(
+                    response, max_bytes=_MAX_GITHUB_JSON_BYTES
+                ).decode("utf-8", errors="replace")
+            )
+            etag = resp_headers.get("ETag") or resp_headers.get("etag") or ""
+            if etag:
+                store_cached_github_etag(
+                    api_url,
+                    authenticated=authenticated,
+                    etag=str(etag),
+                    payload=payload,
+                )
+            return payload
+    except urllib.error.HTTPError as err:
+        err_headers = dict(getattr(err, "headers", {}) or {})
+        if err.code == 304 and cached is not None:
+            record_rate_limit(
+                parse_rate_limit_headers(
+                    err_headers, status_code=304, authenticated=authenticated
+                )
+            )
+            return cached[1]
+
+        raw_body = b""
+        with contextlib.suppress(OSError):
+            raw_body = err.read(64 * 1024)
+        body_msg = extract_github_error_message(raw_body)
+
+        if err.code == 401:
+            raise GitHubAuthError(
+                "GitHub Personal Access Token was rejected (HTTP 401). "
+                "Update or clear it in Scan Directories and Tools."
+            ) from err
+
+        rl_info = parse_rate_limit_headers(
+            err_headers,
+            status_code=err.code,
+            body_text=body_msg,
+            authenticated=authenticated,
+        )
+        if rl_info is not None and rl_info.rate_limited:
+            record_rate_limit(rl_info)
+            raise GitHubRateLimitError(
+                format_rate_limit_message(rl_info), rl_info
+            ) from err
+
+        if err.code == 403:
+            raise AppImageError(
+                f"GitHub denied access (HTTP 403): {body_msg or 'Forbidden.'}"
+            ) from err
+        if err.code == 404:
+            raise AppImageError(
+                "GitHub repository or release not found (HTTP 404)."
+            ) from err
+        raise AppImageError(
+            f"GitHub API returned HTTP {err.code}: {body_msg or err.reason}"
+        ) from err
+
+
 def _fetch_github_release_json(
     owner: str,
     repo: str,
@@ -365,31 +472,18 @@ def _fetch_github_release_json(
     *,
     include_prerelease: bool = False,
     tag_pattern: str = "",
+    token: str | None = None,
 ) -> dict[str, Any]:
     if tag in {"", "latest"} and not include_prerelease and not tag_pattern:
         api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-        with _open_https(
-            api_url, accept="application/vnd.github+json", timeout=_HTTP_TIMEOUT_S
-        ) as response:
-            payload = json.loads(
-                _read_bounded_response(
-                    response, max_bytes=_MAX_GITHUB_JSON_BYTES
-                ).decode("utf-8", errors="replace")
-            )
+        payload = _fetch_github_json(api_url, token=token)
         if not isinstance(payload, dict):
             raise AppImageError("Unexpected GitHub Releases response format.")
         return payload
 
     if tag in {"", "latest", "latest-pre", "latest-all"} or tag_pattern:
         api_url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=20"
-        with _open_https(
-            api_url, accept="application/vnd.github+json", timeout=_HTTP_TIMEOUT_S
-        ) as response:
-            releases = json.loads(
-                _read_bounded_response(
-                    response, max_bytes=_MAX_GITHUB_JSON_BYTES
-                ).decode("utf-8", errors="replace")
-            )
+        releases = _fetch_github_json(api_url, token=token)
         if not isinstance(releases, list):
             raise AppImageError("Unexpected GitHub Releases list format.")
         for item in releases:
@@ -409,14 +503,7 @@ def _fetch_github_release_json(
         )
 
     api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag, safe='')}"
-    with _open_https(
-        api_url, accept="application/vnd.github+json", timeout=_HTTP_TIMEOUT_S
-    ) as response:
-        payload = json.loads(
-            _read_bounded_response(response, max_bytes=_MAX_GITHUB_JSON_BYTES).decode(
-                "utf-8", errors="replace"
-            )
-        )
+    payload = _fetch_github_json(api_url, token=token)
     if not isinstance(payload, dict):
         raise AppImageError("Unexpected GitHub release payload.")
     return payload
@@ -697,6 +784,7 @@ def check_appimage_update(
                     file_path=entry.file_path,
                     status="error",
                     detail=f"No release asset matching '{spec.filename_pattern}'.",
+                    rate_limit=get_cached_rate_limit(),
                 )
 
             zsync_dl = validate_https_url(
@@ -716,14 +804,17 @@ def check_appimage_update(
                 )
                 fallback_sha256 = _resolve_release_sha256(assets, app_asset)
 
-            return _check_with_zsync_url(
-                entry,
-                zsync_dl,
-                release_tag=tag_name,
-                fallback_download_url=fallback_app_url,
-                fallback_sha256=fallback_sha256,
-                include_prerelease=effective_prerelease,
-                cancel_event=cancel_event,
+            return replace(
+                _check_with_zsync_url(
+                    entry,
+                    zsync_dl,
+                    release_tag=tag_name,
+                    fallback_download_url=fallback_app_url,
+                    fallback_sha256=fallback_sha256,
+                    include_prerelease=effective_prerelease,
+                    cancel_event=cancel_event,
+                ),
+                rate_limit=get_cached_rate_limit(),
             )
 
         if spec.transport == "github-releases":
@@ -773,14 +864,17 @@ def check_appimage_update(
                         if app_asset is not None
                         else ""
                     )
-                    return _check_with_zsync_url(
-                        entry,
-                        zsync_dl,
-                        release_tag=tag_name,
-                        fallback_download_url=fallback_app_url,
-                        fallback_sha256=fallback_sha256,
-                        include_prerelease=effective_prerelease,
-                        cancel_event=cancel_event,
+                    return replace(
+                        _check_with_zsync_url(
+                            entry,
+                            zsync_dl,
+                            release_tag=tag_name,
+                            fallback_download_url=fallback_app_url,
+                            fallback_sha256=fallback_sha256,
+                            include_prerelease=effective_prerelease,
+                            cancel_event=cancel_event,
+                        ),
+                        rate_limit=get_cached_rate_limit(),
                     )
 
             app_pattern = (
@@ -856,6 +950,7 @@ def check_appimage_update(
                         detail=f"Already on latest GitHub release ({avail_ver}).",
                         expected_sha256=sha256,
                         release_tag=tag_name,
+                        rate_limit=get_cached_rate_limit(),
                     )
             elif entry.version not in {"", "—"}:
                 return AppImageUpdateCheckResult(
@@ -868,6 +963,7 @@ def check_appimage_update(
                     ),
                     expected_sha256=sha256,
                     release_tag=tag_name,
+                    rate_limit=get_cached_rate_limit(),
                 )
 
             return AppImageUpdateCheckResult(
@@ -878,9 +974,24 @@ def check_appimage_update(
                 download_url=app_url,
                 expected_sha256=sha256,
                 release_tag=tag_name,
+                rate_limit=get_cached_rate_limit(),
             )
     except InterruptedError:
         raise
+    except GitHubRateLimitError as error:
+        return AppImageUpdateCheckResult(
+            file_path=entry.file_path,
+            status="rate_limited",
+            detail=error.detail,
+            rate_limit=error.rate_limit,
+        )
+    except GitHubAuthError as error:
+        return AppImageUpdateCheckResult(
+            file_path=entry.file_path,
+            status="error",
+            detail=error.detail,
+            auth_error=True,
+        )
     except (OSError, urllib.error.URLError, ValueError, AppImageError) as error:
         detail = (
             error.detail

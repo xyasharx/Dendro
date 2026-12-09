@@ -71,6 +71,7 @@ change.
 │   │   ├── flatpak_system_update.py   # System-wide update via Flatpak's helper
 │   │   ├── flatpak_uninstall.py   # Per-user uninstall (data-deletion option)
 │   │   ├── flatpak_versions.py    # Available-version queries
+│   │   ├── github_api.py          # GitHub REST API client, rate-limit tracking, ETag cache & PAT storage
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
 │   │   ├── http_utils.py          # Shared strict-HTTPS redirect handler & bounded stream helpers
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup

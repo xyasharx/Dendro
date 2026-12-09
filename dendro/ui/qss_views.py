@@ -281,6 +281,8 @@ QWidget#InspectorPinnedHeader {{
     border: none;
 }}
 
+QScrollArea#AppImageDirsScroll,
+QWidget#AppImageDirsPage,
 QScrollArea#InspectorPanelScroll,
 QScrollArea#SearchFilterHelpScroll,
 QScrollArea#SettingsPageScroll,
@@ -1203,6 +1205,56 @@ QTabWidget#FlatpakWorkspaceTabs::pane,
 QTabWidget#AppImageWorkspaceTabs::pane {{
     border: none;
     margin-top: 4px;
+}}
+
+QFrame#AppImageRateLimitBanner {{
+    background-color: {c["bg_card"]};
+    border: {t["card_border"]};
+    border-left: 4px solid {c["badge_fg_missing"]};
+    border-radius: {RADIUS_MD}px;
+}}
+
+QLabel#AppImageRateLimitTitle {{
+    background: transparent;
+    color: {c["text_primary"]};
+    font-weight: 700;
+}}
+
+QLabel#AppImageRateLimitDetail {{
+    background: transparent;
+    color: {c["text_secondary"]};
+}}
+
+QLabel#AppImageRateLimitBadge {{
+    background-color: {c["badge_bg_missing"]};
+    border: 1px solid {c["badge_border_missing"]};
+    border-radius: 5px;
+    color: {c["badge_fg_missing"]};
+    font-weight: 700;
+    padding: 1px 7px;
+}}
+
+QFrame#AppImageGitHubCard {{
+    background-color: {c["bg_card"]};
+    border: {t["card_border"]};
+    border-radius: {RADIUS_MD}px;
+}}
+
+QLabel#AppImageGitHubQuotaLabel {{
+    color: {c["text_secondary"]};
+    font-weight: 600;
+}}
+
+QLabel#AppImageGitHubQuotaLabel[quotaTone="ok"] {{
+    color: {c["badge_fg_installed"]};
+}}
+
+QLabel#AppImageGitHubQuotaLabel[quotaTone="warn"] {{
+    color: {c["badge_fg_missing"]};
+}}
+
+QLabel#AppImageGitHubQuotaLabel[quotaTone="neutral"] {{
+    color: {c["text_secondary"]};
 }}
 
 QTableView::indicator,
