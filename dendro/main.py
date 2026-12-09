@@ -319,6 +319,7 @@ def main() -> int:
 
     try:
         from dendro.core.worker_lifecycle import WeakBoundSlot
+        from dendro.ui.icons import resolve_application_icon
         from dendro.ui.main_window import MainWindow
     except ImportError as exc:
         print(_application_dependency_error_message(exc), file=sys.stderr)
@@ -356,6 +357,11 @@ def main() -> int:
 
     # Register standard FreeDesktop icon search paths across FHS, Flatpak, and local profiles
     icon_paths = QIcon.themeSearchPaths()
+    bundled_appdir = os.environ.get("DENDRO_APPDIR", "").strip()
+    if bundled_appdir:
+        appimage_icons = os.path.join(bundled_appdir, "usr", "share", "icons")
+        if os.path.isdir(appimage_icons) and appimage_icons not in icon_paths:
+            icon_paths.insert(0, appimage_icons)
     for search_dir in [
         "/usr/share/icons",
         "/usr/local/share/icons",
@@ -370,28 +376,8 @@ def main() -> int:
     # Set fallback theme name without overriding the active desktop environment theme
     QIcon.setFallbackThemeName("Adwaita")
 
-    # Resolve and set global Dendro window/taskbar icon
-    package_dir = os.path.dirname(os.path.abspath(__file__))
-    root_dir = os.path.dirname(package_dir)
-    app_icon: QIcon = QIcon.fromTheme("io.github.xyasharx.Dendro")
-    if app_icon.isNull() or not app_icon.availableSizes():
-        for icon_path in [
-            os.path.join(
-                root_dir, "data", "icons", "256x256", "io.github.xyasharx.Dendro.png"
-            ),
-            os.path.join(
-                root_dir, "data", "icons", "128x128", "io.github.xyasharx.Dendro.png"
-            ),
-            os.path.join(root_dir, "io.github.xyasharx.Dendro.svg"),
-            os.path.join(
-                package_dir, "data", "icons", "256x256", "io.github.xyasharx.Dendro.png"
-            ),
-            "/usr/share/icons/hicolor/scalable/apps/io.github.xyasharx.Dendro.svg",
-            "/usr/share/icons/hicolor/256x256/apps/io.github.xyasharx.Dendro.png",
-        ]:
-            if os.path.isfile(icon_path):
-                app_icon = QIcon(icon_path)
-                break
+    # Resolve and set global Dendro window/taskbar icon (preferring checkout/bundle assets)
+    app_icon = resolve_application_icon()
     app.setWindowIcon(app_icon)
 
     window = MainWindow()

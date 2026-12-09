@@ -11,7 +11,7 @@ import html
 import sys
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -51,7 +51,7 @@ from dendro.core.settings import CLOSE_TO_TRAY_PREFERENCE, get_app_settings
 from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
-from dendro.ui.icons import theme_icon
+from dendro.ui.icons import resolve_application_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import THEME_DISPLAY_OPTIONS, get_resolved_theme_key
 from dendro.ui.window_placement import fit_size_to_available_geometry
@@ -577,7 +577,7 @@ class DendroSettingsDialog(QDialog):
         # when the desktop theme does not register Dendro's icon name.
         app_icon = QApplication.windowIcon()
         if app_icon.isNull():
-            app_icon = QIcon.fromTheme("io.github.xyasharx.Dendro")
+            app_icon = resolve_application_icon()
 
         logo_pixmap = app_icon.pixmap(48, 48)
         if not logo_pixmap.isNull():
