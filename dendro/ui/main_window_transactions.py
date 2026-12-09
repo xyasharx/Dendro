@@ -347,6 +347,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 downgrades=specs.downgrades,
                 distro_syncs=specs.distro_syncs,
                 install_repo_ids=specs.install_repo_ids,
+                upgrade_repo_ids=specs.upgrade_repo_ids,
+                distro_sync_repo_ids=specs.distro_sync_repo_ids,
             )
         except Dnf5DaemonError as error:
             self._show_transaction_error(error.title, error.detail)

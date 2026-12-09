@@ -67,7 +67,7 @@ from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 # machine); "default" is the internal id of the same installation in other builds.
 SYSTEM_INSTALLATIONS: frozenset[str] = frozenset({"system", "default"})
 SYSTEM_MIN_VERSION: tuple[int, int, int] = (1, 16, 4)
-SYSTEM_RECOMMENDED_VERSION: tuple[int, int, int] = (1, 18, 4)
+SYSTEM_RECOMMENDED_VERSION: tuple[int, int, int] = (1, 18, 6)
 SYSTEM_UPDATE_TIMEOUT_SECONDS = 900  # downloads and authentication can take a while
 VERSION_PROBE_TIMEOUT_SECONDS = 10
 GATE_OWNER = "flatpak-system"

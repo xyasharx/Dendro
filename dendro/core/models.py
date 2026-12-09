@@ -277,6 +277,12 @@ class QueuedTransactionSpecs:
     install_repo_ids: Mapping[str, tuple[str, ...]] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    upgrade_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    distro_sync_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     @property
     def total_count(self) -> int:
@@ -1071,27 +1077,35 @@ class DependencyTreeModel(QAbstractItemModel):
         downgrades: list[str] = []
         distro_syncs: list[str] = []
         install_repo_ids: dict[str, tuple[str, ...]] = {}
+        upgrade_repo_ids: dict[str, tuple[str, ...]] = {}
+        distro_sync_repo_ids: dict[str, tuple[str, ...]] = {}
 
         for item in self.root_item.child_items:
             if not isinstance(item.payload, PackageInfo):
                 continue
             state = item.payload.state
+            target_repo = item.payload.queued_target_repo.strip()
             if state == PackageState.QUEUED_INSTALL:
                 spec = item.payload.transaction_spec
                 installs.append(spec)
-                target_repo = item.payload.queued_target_repo.strip()
                 if target_repo:
                     install_repo_ids[spec] = (target_repo,)
             elif state == PackageState.QUEUED_REMOVE:
                 removals.append(item.payload.transaction_spec)
             elif state == PackageState.QUEUED_UPGRADE:
-                upgrades.append(item.payload.transaction_spec)
+                spec = item.payload.transaction_spec
+                upgrades.append(spec)
+                if target_repo:
+                    upgrade_repo_ids[spec] = (target_repo,)
             elif state == PackageState.QUEUED_REINSTALL:
                 reinstalls.append(item.payload.transaction_spec)
             elif state == PackageState.QUEUED_DOWNGRADE:
                 downgrades.append(item.payload.transaction_spec)
             elif state == PackageState.QUEUED_DISTRO_SYNC:
-                distro_syncs.append(item.payload.transaction_spec)
+                spec = item.payload.transaction_spec
+                distro_syncs.append(spec)
+                if target_repo:
+                    distro_sync_repo_ids[spec] = (target_repo,)
 
         return QueuedTransactionSpecs(
             installs=tuple(installs),
@@ -1101,6 +1115,8 @@ class DependencyTreeModel(QAbstractItemModel):
             downgrades=tuple(downgrades),
             distro_syncs=tuple(distro_syncs),
             install_repo_ids=MappingProxyType(install_repo_ids),
+            upgrade_repo_ids=MappingProxyType(upgrade_repo_ids),
+            distro_sync_repo_ids=MappingProxyType(distro_sync_repo_ids),
         )
 
     def get_queued_packages(self) -> tuple[list[str], list[str], list[str]]:

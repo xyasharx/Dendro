@@ -18,7 +18,9 @@ Output format: ``flatpak list --app|--runtime --columns=...`` writes one
 tab-separated row per installed ref when stdout is not a terminal, in the
 column order requested, with no header row. The ``ref`` column holds the
 partial ref (``id/arch/branch``), so the kind comes from which listing ran.
-``--json`` and ``--bytes`` are not used because some Flatpak versions reject them.
+``--json`` and ``--bytes`` are omitted by default because Flatpak releases
+prior to 1.19.1 reject ``--bytes`` (callers targeting Flatpak 1.19.1+ can opt
+in via ``build_flatpak_list_command(..., exact_bytes=True)``).
 """
 
 from __future__ import annotations
@@ -110,11 +112,15 @@ class FlatpakInventory:
     entries: tuple[FlatpakEntry, ...]
 
 
-def build_flatpak_list_command(kind: str) -> list[str]:
+def build_flatpak_list_command(kind: str, *, exact_bytes: bool = False) -> list[str]:
     """Return the exact argv listing one kind (no shell, fixed binary)."""
     if kind not in _KINDS:
         raise ValueError(f"unknown Flatpak kind: {kind!r}")
-    return [FLATPAK_BINARY, "list", f"--{kind}", f"--columns={','.join(_COLUMNS)}"]
+    cmd = [FLATPAK_BINARY, "list", f"--{kind}"]
+    if exact_bytes:
+        cmd.append("--bytes")
+    cmd.append(f"--columns={','.join(_COLUMNS)}")
+    return cmd
 
 
 def _parse_size_bytes(text: str) -> int | None:

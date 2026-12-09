@@ -519,3 +519,16 @@ def test_remote_ls_cached_option_and_cancellable_progress_paths(
         for fd in opened_fds:
             with contextlib.suppress(OSError):
                 real_close(fd)
+
+
+def test_build_remote_ls_command_supports_cached_and_exact_bytes() -> None:
+    default_cmd = fr.build_remote_ls_command("flathub", scope="user")
+    assert "--cached" not in default_cmd
+    assert "--bytes" not in default_cmd
+
+    opt_in_cmd = fr.build_remote_ls_command(
+        "flathub", scope="system", cached=True, exact_bytes=True
+    )
+    assert "--cached" in opt_in_cmd
+    assert "--bytes" in opt_in_cmd
+    assert opt_in_cmd[-1] == "flathub"

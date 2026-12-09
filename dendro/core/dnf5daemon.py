@@ -18,7 +18,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -407,6 +407,31 @@ class Dnf5DaemonClient(
             invalid_reply_detail="The daemon did not provide a valid expiry result.",
         )
 
+    def _call_rpm_action_grouped_by_repo(
+        self,
+        session_path: str,
+        method: str,
+        raw_specs: tuple[str, ...],
+        prepared_specs: tuple[str, ...],
+        repo_ids_map: Mapping[str, tuple[str, ...]],
+    ) -> None:
+        """Invoke ``Rpm.<method>`` grouping specs by optional ``repo_ids`` constraints."""
+        if not prepared_specs:
+            return
+        groups: dict[tuple[str, ...], list[str]] = {}
+        for raw_spec, prepared_spec in zip(raw_specs, prepared_specs, strict=True):
+            repo_ids = repo_ids_map.get(raw_spec, ())
+            groups.setdefault(repo_ids, []).append(prepared_spec)
+        for repo_ids, group_specs in groups.items():
+            options: dict[str, Any] = {"repo_ids": repo_ids} if repo_ids else {}
+            self._call(
+                session_path,
+                RPM_INTERFACE,
+                method,
+                ("as", "a{sv}"),
+                (tuple(group_specs), options),
+            )
+
     def resolve(
         self,
         request: TransactionRequest,
@@ -456,29 +481,21 @@ class Dnf5DaemonClient(
                     session_path, RPM_INTERFACE, "upgrade", ("as", "a{sv}"), ((), {})
                 )
             elif request.upgrades:
-                self._call(
+                self._call_rpm_action_grouped_by_repo(
                     session_path,
-                    RPM_INTERFACE,
                     "upgrade",
-                    ("as", "a{sv}"),
-                    (request.upgrades, {}),
+                    request.upgrades,
+                    request.upgrades,
+                    request.upgrade_repo_ids,
                 )
             if install_specs:
-                install_groups: dict[tuple[str, ...], list[str]] = {}
-                for raw_spec, prepared_spec in zip(
-                    request.installs, install_specs, strict=True
-                ):
-                    repo_ids = request.install_repo_ids.get(raw_spec, ())
-                    install_groups.setdefault(repo_ids, []).append(prepared_spec)
-                for repo_ids, group_specs in install_groups.items():
-                    options: dict[str, Any] = {"repo_ids": repo_ids} if repo_ids else {}
-                    self._call(
-                        session_path,
-                        RPM_INTERFACE,
-                        "install",
-                        ("as", "a{sv}"),
-                        (tuple(group_specs), options),
-                    )
+                self._call_rpm_action_grouped_by_repo(
+                    session_path,
+                    "install",
+                    request.installs,
+                    tuple(install_specs),
+                    request.install_repo_ids,
+                )
             if request.removals:
                 self._call(
                     session_path,
@@ -506,12 +523,13 @@ class Dnf5DaemonClient(
             if request.distro_syncs:
                 # Guard strictly against empty specs: upstream Rpm.distro_sync([])
                 # triggers a whole-system distro-sync rather than per-package sync.
-                self._call(
+                # DNF5 5.4.9.0+ honours repo_ids here; older daemons ignore unknown options.
+                self._call_rpm_action_grouped_by_repo(
                     session_path,
-                    RPM_INTERFACE,
                     "distro_sync",
-                    ("as", "a{sv}"),
-                    (request.distro_syncs, {}),
+                    request.distro_syncs,
+                    request.distro_syncs,
+                    request.distro_sync_repo_ids,
                 )
 
             effective_allow_erasing = bool(allow_erasing or request.allow_erasing)

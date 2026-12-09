@@ -543,9 +543,11 @@ def _is_effective_removal(item: TransactionItem, inbound_names: set[str]) -> boo
     return item.name.casefold() not in inbound_names
 
 
-def _normalise_install_repo_ids(
+def _normalise_spec_repo_ids(
     raw: Mapping[str, Sequence[str]] | None,
-    installs: tuple[str, ...],
+    specs: tuple[str, ...],
+    *,
+    action: str = "install",
 ) -> Mapping[str, tuple[str, ...]]:
     if not raw:
         return MappingProxyType({})
@@ -554,21 +556,34 @@ def _normalise_install_repo_ids(
             tr("Invalid repository selection"),
             tr("Per-package repository constraints must be a mapping."),
         )
-    install_set = set(installs)
+    spec_set = set(specs)
     normalised: dict[str, tuple[str, ...]] = {}
     for spec, repo_values in raw.items():
-        clean_spec = _normalise_specs((spec,), "install")[0]
-        if clean_spec not in install_set:
-            raise Dnf5DaemonValidationError(
-                tr("Invalid repository selection"),
+        clean_spec = _normalise_specs((spec,), action)[0]
+        if clean_spec not in spec_set:
+            detail = (
                 tr(
                     "Repository constraints may only be set for packages queued for installation."
-                ),
+                )
+                if action == "install"
+                else (
+                    f"Repository constraints for {action} may only be set for "
+                    "queued packages."
+                )
             )
-        if _looks_like_local_rpm(clean_spec):
             raise Dnf5DaemonValidationError(
                 tr("Invalid repository selection"),
-                tr("Local RPM file installations cannot be scoped to a repository."),
+                detail,
+            )
+        if _looks_like_local_rpm(clean_spec):
+            detail = (
+                tr("Local RPM file installations cannot be scoped to a repository.")
+                if action == "install"
+                else f"Local RPM {action} requests cannot be scoped to a repository."
+            )
+            raise Dnf5DaemonValidationError(
+                tr("Invalid repository selection"),
+                detail,
             )
         if isinstance(repo_values, (str, bytes)) or not isinstance(
             repo_values, Sequence
@@ -583,6 +598,13 @@ def _normalise_install_repo_ids(
         if cleaned_repos:
             normalised[clean_spec] = cleaned_repos
     return MappingProxyType(normalised)
+
+
+def _normalise_install_repo_ids(
+    raw: Mapping[str, Sequence[str]] | None,
+    installs: tuple[str, ...],
+) -> Mapping[str, tuple[str, ...]]:
+    return _normalise_spec_repo_ids(raw, installs, action="install")
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +622,12 @@ class TransactionRequest:
     system_upgrade_mode: str = "distrosync"
     allow_erasing: bool = False
     install_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    upgrade_repo_ids: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    distro_sync_repo_ids: Mapping[str, tuple[str, ...]] = field(
         default_factory=lambda: MappingProxyType({})
     )
 
@@ -697,7 +725,15 @@ class TransactionRequest:
                 ).format(conflicts=", ".join(conflicts)),
             )
 
-        install_repo_ids = _normalise_install_repo_ids(self.install_repo_ids, installs)
+        install_repo_ids = _normalise_spec_repo_ids(
+            self.install_repo_ids, installs, action="install"
+        )
+        upgrade_repo_ids = _normalise_spec_repo_ids(
+            self.upgrade_repo_ids, upgrades, action="upgrade"
+        )
+        distro_sync_repo_ids = _normalise_spec_repo_ids(
+            self.distro_sync_repo_ids, distro_syncs, action="distro-sync"
+        )
 
         object.__setattr__(self, "installs", installs)
         object.__setattr__(self, "removals", removals)
@@ -709,6 +745,8 @@ class TransactionRequest:
         object.__setattr__(self, "system_upgrade_mode", upgrade_mode)
         object.__setattr__(self, "allow_erasing", bool(self.allow_erasing))
         object.__setattr__(self, "install_repo_ids", install_repo_ids)
+        object.__setattr__(self, "upgrade_repo_ids", upgrade_repo_ids)
+        object.__setattr__(self, "distro_sync_repo_ids", distro_sync_repo_ids)
 
     @classmethod
     def from_values(
@@ -725,15 +763,21 @@ class TransactionRequest:
         system_upgrade_mode: str = "distrosync",
         allow_erasing: bool = False,
         install_repo_ids: Mapping[str, Sequence[str]] | None = None,
+        upgrade_repo_ids: Mapping[str, Sequence[str]] | None = None,
+        distro_sync_repo_ids: Mapping[str, Sequence[str]] | None = None,
     ) -> TransactionRequest:
-        normalised_repo_ids: dict[str, tuple[str, ...]] = {}
-        if install_repo_ids is not None:
-            if not isinstance(install_repo_ids, Mapping):
+        def _coerce_repo_map(
+            raw_map: Mapping[str, Sequence[str]] | None,
+        ) -> dict[str, tuple[str, ...]]:
+            result: dict[str, tuple[str, ...]] = {}
+            if raw_map is None:
+                return result
+            if not isinstance(raw_map, Mapping):
                 raise Dnf5DaemonValidationError(
                     tr("Invalid repository selection"),
                     tr("Per-package repository constraints must be a mapping."),
                 )
-            for spec, repos in install_repo_ids.items():
+            for spec, repos in raw_map.items():
                 if isinstance(repos, (str, bytes)) or not isinstance(repos, Sequence):
                     raise Dnf5DaemonValidationError(
                         tr("Invalid repository selection"),
@@ -741,7 +785,9 @@ class TransactionRequest:
                             "Each package repository constraint must be a sequence of IDs."
                         ),
                     )
-                normalised_repo_ids[spec] = tuple(repos)
+                result[spec] = tuple(repos)
+            return result
+
         return cls(
             tuple(installs),
             tuple(removals),
@@ -753,7 +799,9 @@ class TransactionRequest:
             system_upgrade_releasever,
             system_upgrade_mode,
             bool(allow_erasing),
-            normalised_repo_ids,
+            _coerce_repo_map(install_repo_ids),
+            _coerce_repo_map(upgrade_repo_ids),
+            _coerce_repo_map(distro_sync_repo_ids),
         )
 
 
