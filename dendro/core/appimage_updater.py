@@ -35,7 +35,11 @@ from dendro.core.appimage_elf import (
     sanitize_metadata_text,
     validate_https_url,
 )
-from dendro.core.appimage_inventory import AppImageEntry, ExternalAppImageTools
+from dendro.core.appimage_inventory import (
+    AppImageEntry,
+    ExternalAppImageTools,
+    save_custom_appimage_override,
+)
 from dendro.core.flatpak_common import sanitize_stderr_excerpt
 from dendro.core.http_utils import (
     HttpsOnlyRedirectHandler,
@@ -91,6 +95,108 @@ class AppImageUpdateCheckResult:
     expected_sha256: str = ""
     expected_length: int | None = None
     via_external_tool: bool = False
+    release_tag: str = ""
+
+
+_PRERELEASE_STAGE_ORDER: Final[dict[str, int]] = {
+    "dev": 0,
+    "snapshot": 1,
+    "nightly": 2,
+    "canary": 3,
+    "alpha": 4,
+    "a": 4,
+    "beta": 5,
+    "b": 5,
+    "pre": 6,
+    "preview": 6,
+    "rc": 7,
+}
+_PRERELEASE_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[-_.+])(alpha|beta|rc|pre|preview|dev|nightly|canary|snapshot)(?:[-_.]?\d+)?(?:$|[-_.+])",
+    re.IGNORECASE,
+)
+_CORE_VERSION_RE: Final[re.Pattern[str]] = re.compile(
+    r"^v?(?P<core>\d+(?:\.\d+)*)(?:[-_.](?P<pre>[A-Za-z0-9._-]+))?$"
+)
+_PRE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z]+)|(\d+)")
+
+
+def is_prerelease_version(version_str: str) -> bool:
+    """Return True if ``version_str`` carries an alpha/beta/rc/nightly qualifier."""
+    cleaned = version_str.strip()
+    if not cleaned:
+        return False
+    return bool(_PRERELEASE_LABEL_RE.search(cleaned))
+
+
+def _parse_version_key(
+    version_str: str,
+) -> tuple[tuple[int, ...], int, tuple[tuple[int, int, str], ...]] | None:
+    cleaned = version_str.strip()
+    if not cleaned or cleaned in {"—", "-", "UNKNOWN", "unknown"}:
+        return None
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0].strip()
+    if "+" in cleaned:
+        cleaned = cleaned.split("+", 1)[0].strip()
+    match = _CORE_VERSION_RE.match(cleaned)
+    if match is None:
+        return None
+    core_nums = tuple(int(part) for part in match.group("core").split("."))
+    raw_pre = (match.group("pre") or "").strip()
+    if not raw_pre:
+        return (core_nums, 1, ())
+
+    tokens: list[tuple[int, int, str]] = []
+    for sub in re.split(r"[-_.]", raw_pre):
+        if not sub:
+            continue
+        for tok in _PRE_TOKEN_RE.finditer(sub):
+            alpha_part, num_part = tok.groups()
+            if num_part is not None:
+                tokens.append((0, int(num_part), ""))
+            elif alpha_part is not None:
+                lower = alpha_part.lower()
+                if lower in _PRERELEASE_STAGE_ORDER:
+                    tokens.append((1, _PRERELEASE_STAGE_ORDER[lower], lower))
+                else:
+                    tokens.append((2, 0, lower))
+    if not tokens:
+        return (core_nums, 1, ())
+
+    # Purely numeric post-release suffix (e.g. "3.1.1-2") ranks >= base "3.1.1",
+    # whereas alpha/beta/rc prereleases rank strictly below final release (0 < 1).
+    has_pre_stage = any(
+        kind == 1 or (kind == 2 and label in _PRERELEASE_STAGE_ORDER)
+        for kind, _val, label in tokens
+    )
+    is_final = 0 if has_pre_stage else 1
+    return (core_nums, is_final, tuple(tokens))
+
+
+def compare_appimage_versions(ver_a: str, ver_b: str) -> int | None:
+    """Compare two AppImage version strings (SemVer + pre-release aware).
+
+    Returns ``-1`` if ``ver_a < ver_b``, ``0`` if equal, ``1`` if ``ver_a > ver_b``,
+    or ``None`` if either string is non-numeric / unparseable.
+    """
+    parsed_a = _parse_version_key(ver_a)
+    parsed_b = _parse_version_key(ver_b)
+    if parsed_a is None or parsed_b is None:
+        return None
+    core_a, final_a, pre_a = parsed_a
+    core_b, final_b, pre_b = parsed_b
+
+    max_len = max(len(core_a), len(core_b))
+    padded_a = core_a + (0,) * (max_len - len(core_a))
+    padded_b = core_b + (0,) * (max_len - len(core_b))
+    if padded_a != padded_b:
+        return -1 if padded_a < padded_b else 1
+    if final_a != final_b:
+        return -1 if final_a < final_b else 1
+    if pre_a != pre_b:
+        return -1 if pre_a < pre_b else 1
+    return 0
 
 
 def _validate_appimage_redirect_url(url: str) -> str:
@@ -240,8 +346,27 @@ def parse_zsync_header(header_text: str, *, base_url: str) -> ZsyncMetadata:
     )
 
 
-def _fetch_github_release_json(owner: str, repo: str, tag: str) -> dict[str, Any]:
-    if tag in {"", "latest"}:
+_ARCH_ALIASES: Final[dict[str, tuple[str, ...]]] = {
+    "x86_64": ("x86_64", "x86-64", "amd64", "x64"),
+    "aarch64": ("aarch64", "arm64"),
+    "i386": ("i386", "i686", "x86", "ia32"),
+    "armhf": ("armhf", "armv7l", "arm32"),
+    "riscv64": ("riscv64",),
+}
+_ALL_ARCH_TOKENS: Final[tuple[str, ...]] = tuple(
+    tok for aliases in _ARCH_ALIASES.values() for tok in aliases
+)
+
+
+def _fetch_github_release_json(
+    owner: str,
+    repo: str,
+    tag: str,
+    *,
+    include_prerelease: bool = False,
+    tag_pattern: str = "",
+) -> dict[str, Any]:
+    if tag in {"", "latest"} and not include_prerelease and not tag_pattern:
         api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
         with _open_https(
             api_url, accept="application/vnd.github+json", timeout=_HTTP_TIMEOUT_S
@@ -255,8 +380,8 @@ def _fetch_github_release_json(owner: str, repo: str, tag: str) -> dict[str, Any
             raise AppImageError("Unexpected GitHub Releases response format.")
         return payload
 
-    if tag in {"latest-pre", "latest-all"}:
-        api_url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
+    if tag in {"", "latest", "latest-pre", "latest-all"} or tag_pattern:
+        api_url = f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=20"
         with _open_https(
             api_url, accept="application/vnd.github+json", timeout=_HTTP_TIMEOUT_S
         ) as response:
@@ -270,10 +395,18 @@ def _fetch_github_release_json(owner: str, repo: str, tag: str) -> dict[str, Any
         for item in releases:
             if not isinstance(item, dict) or item.get("draft"):
                 continue
-            if tag == "latest-pre" and not item.get("prerelease"):
+            is_pre = bool(item.get("prerelease"))
+            if tag == "latest-pre" and not is_pre:
+                continue
+            if tag in {"", "latest"} and not include_prerelease and is_pre:
+                continue
+            release_tag = str(item.get("tag_name") or "")
+            if tag_pattern and not fnmatch.fnmatchcase(release_tag, tag_pattern):
                 continue
             return item
-        raise AppImageError(f"No matching GitHub release found for '{tag}'.")
+        raise AppImageError(
+            f"No matching GitHub release found for '{tag_pattern or tag or 'latest'}'."
+        )
 
     api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{quote(tag, safe='')}"
     with _open_https(
@@ -330,6 +463,99 @@ def _match_release_asset(
     return None
 
 
+def _asset_matches_arch_score(asset_name: str, entry_arch: str) -> int:
+    name_l = asset_name.lower()
+    arch_l = entry_arch.lower()
+    aliases = _ARCH_ALIASES.get(arch_l, (arch_l,) if arch_l and arch_l != "—" else ())
+    has_matching = any(
+        re.search(rf"(?:^|[-_.]){re.escape(tok)}(?:$|[-_.])", name_l) for tok in aliases
+    )
+    if has_matching:
+        return 100
+    other_tokens = tuple(tok for tok in _ALL_ARCH_TOKENS if tok not in aliases)
+    has_other = any(
+        re.search(rf"(?:^|[-_.]){re.escape(tok)}(?:$|[-_.])", name_l)
+        for tok in other_tokens
+    )
+    if has_other:
+        return -100
+    return 0
+
+
+def _select_best_asset(
+    assets: list[dict[str, Any]],
+    entry: AppImageEntry,
+    *,
+    suffix: str,
+    pattern: str = "",
+) -> dict[str, Any] | None:
+    if pattern:
+        matched = _match_release_asset(assets, pattern)
+        if matched is not None:
+            return matched
+
+    entry_slug = re.sub(r"[^a-z0-9]+", "", entry.name.lower())
+    best_asset: dict[str, Any] | None = None
+    best_score = -999
+    for asset in assets:
+        name = str(asset.get("name", ""))
+        name_l = name.lower()
+        if not name_l.endswith(suffix):
+            continue
+        score = _asset_matches_arch_score(name, entry.arch)
+        if score < 0:
+            continue
+        asset_slug = re.sub(r"[^a-z0-9]+", "", name_l)
+        if entry_slug and entry_slug in asset_slug:
+            score += 20
+        if "debug" in name_l or "dbg" in name_l:
+            score -= 10
+        if score > best_score:
+            best_score = score
+            best_asset = asset
+    return best_asset
+
+
+def _resolve_release_sha256(
+    assets: list[dict[str, Any]],
+    app_asset: dict[str, Any],
+) -> str:
+    sha256 = _extract_sha256_from_github_asset(app_asset)
+    if sha256:
+        return sha256
+    appimage_name = str(app_asset.get("name", ""))
+    checksum_asset = _match_release_asset(
+        assets, f"{appimage_name}.sha256"
+    ) or _match_release_asset(assets, "SHA256SUMS*")
+    if checksum_asset is not None:
+        cs_url = validate_https_url(str(checksum_asset.get("browser_download_url", "")))
+        if cs_url is not None:
+            try:
+                with _open_https(cs_url, timeout=10.0) as cs_resp:
+                    cs_text = _read_bounded_response(
+                        cs_resp, max_bytes=_MAX_CHECKSUM_ASSET_BYTES
+                    ).decode("utf-8", errors="replace")
+                return _parse_checksum_asset_for_file(cs_text, appimage_name)
+            except (OSError, urllib.error.URLError, AppImageError):
+                pass
+    return ""
+
+
+def _normalize_release_version(release_tag: str, asset_filename: str = "") -> str:
+    inferred_ver = ""
+    if asset_filename:
+        _, inferred_ver, _ = infer_name_version_arch(asset_filename)
+    cleaned_tag = release_tag.strip()
+    if "@" in cleaned_tag:
+        cleaned_tag = cleaned_tag.split("@", 1)[0].strip()
+    normalized_tag = cleaned_tag.lstrip("vV").strip()
+    if normalized_tag.lower() in {"", "continuous", "nightly", "latest", "edge"}:
+        avail_ver_raw = inferred_ver or normalized_tag or "Newer build"
+    else:
+        avail_ver_raw = normalized_tag or inferred_ver or "Newer build"
+    return sanitize_metadata_text(avail_ver_raw, max_length=48)
+
+
 def _check_with_zsync_url(
     entry: AppImageEntry,
     zsync_url: str,
@@ -337,6 +563,7 @@ def _check_with_zsync_url(
     release_tag: str = "",
     fallback_download_url: str = "",
     fallback_sha256: str = "",
+    include_prerelease: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> AppImageUpdateCheckResult:
     header_text = _read_zsync_header_text(zsync_url)
@@ -360,6 +587,7 @@ def _check_with_zsync_url(
             expected_sha1=meta.sha1,
             expected_sha256=fallback_sha256,
             expected_length=meta.length,
+            release_tag=release_tag,
         )
 
     download_url = meta.download_url or fallback_download_url
@@ -370,15 +598,30 @@ def _check_with_zsync_url(
             detail="Remote .zsync header did not include a downloadable HTTPS URL.",
         )
 
-    inferred_ver = ""
-    if meta.filename:
-        _, inferred_ver, _ = infer_name_version_arch(meta.filename)
-    normalized_tag = release_tag.lstrip("v").strip()
-    if normalized_tag.lower() in {"", "continuous", "nightly", "latest", "edge"}:
-        avail_ver_raw = inferred_ver or normalized_tag or "Newer build"
-    else:
-        avail_ver_raw = normalized_tag or inferred_ver or "Newer build"
-    avail_ver = sanitize_metadata_text(avail_ver_raw, max_length=48)
+    avail_ver = _normalize_release_version(release_tag, meta.filename)
+    ver_cmp = compare_appimage_versions(avail_ver, entry.version)
+    if ver_cmp is not None and ver_cmp < 0:
+        if is_prerelease_version(entry.version) and not include_prerelease:
+            detail = (
+                f"Installed pre-release ({entry.version}) is newer than latest stable "
+                f"({avail_ver}). Enable pre-releases to check beta/RC builds."
+            )
+        else:
+            detail = (
+                f"Installed version ({entry.version}) is newer than upstream "
+                f"({avail_ver})."
+            )
+        return AppImageUpdateCheckResult(
+            file_path=entry.file_path,
+            status="up_to_date",
+            available_version=avail_ver,
+            detail=detail,
+            expected_sha1=meta.sha1,
+            expected_sha256=fallback_sha256,
+            expected_length=meta.length,
+            release_tag=release_tag,
+        )
+
     return AppImageUpdateCheckResult(
         file_path=entry.file_path,
         status="update_available",
@@ -388,6 +631,7 @@ def _check_with_zsync_url(
         expected_sha1=meta.sha1,
         expected_sha256=fallback_sha256,
         expected_length=meta.length,
+        release_tag=release_tag,
     )
 
 
@@ -395,6 +639,7 @@ def check_appimage_update(
     entry: AppImageEntry,
     *,
     tools: ExternalAppImageTools | None = None,
+    include_prereleases: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> AppImageUpdateCheckResult:
     """Check whether a newer upstream release exists for ``entry``."""
@@ -403,7 +648,7 @@ def check_appimage_update(
         return AppImageUpdateCheckResult(
             file_path=entry.file_path,
             status="unsupported",
-            detail="No embedded Type 2 .upd_info update locator.",
+            detail="No embedded .upd_info or custom update locator configured.",
         )
 
     if not spec.supported_builtin:
@@ -415,15 +660,28 @@ def check_appimage_update(
             detail=spec.reason or "Update transport is not supported built-in.",
         )
 
+    effective_prerelease = (
+        entry.prerelease_enabled
+        if entry.prerelease_enabled is not None
+        else include_prereleases
+    )
+
     try:
         if spec.transport == "zsync":
             return _check_with_zsync_url(
-                entry, spec.zsync_url, cancel_event=cancel_event
+                entry,
+                spec.zsync_url,
+                include_prerelease=effective_prerelease,
+                cancel_event=cancel_event,
             )
 
         if spec.transport == "gh-releases-zsync":
             release = _fetch_github_release_json(
-                spec.owner, spec.repo, spec.release_tag
+                spec.owner,
+                spec.repo,
+                spec.release_tag,
+                include_prerelease=effective_prerelease,
+                tag_pattern=spec.tag_pattern,
             )
             tag_name = sanitize_metadata_text(
                 str(release.get("tag_name", "")), max_length=64
@@ -456,26 +714,7 @@ def check_appimage_update(
                     validate_https_url(str(app_asset.get("browser_download_url", "")))
                     or ""
                 )
-                fallback_sha256 = _extract_sha256_from_github_asset(app_asset)
-                if not fallback_sha256:
-                    checksum_asset = _match_release_asset(
-                        assets, f"{appimage_name}.sha256"
-                    ) or _match_release_asset(assets, "SHA256SUMS*")
-                    if checksum_asset is not None:
-                        cs_url = validate_https_url(
-                            str(checksum_asset.get("browser_download_url", ""))
-                        )
-                        if cs_url is not None:
-                            try:
-                                with _open_https(cs_url, timeout=10.0) as cs_resp:
-                                    cs_text = _read_bounded_response(
-                                        cs_resp, max_bytes=_MAX_CHECKSUM_ASSET_BYTES
-                                    ).decode("utf-8", errors="replace")
-                                fallback_sha256 = _parse_checksum_asset_for_file(
-                                    cs_text, appimage_name
-                                )
-                            except (OSError, urllib.error.URLError, AppImageError):
-                                pass
+                fallback_sha256 = _resolve_release_sha256(assets, app_asset)
 
             return _check_with_zsync_url(
                 entry,
@@ -483,7 +722,162 @@ def check_appimage_update(
                 release_tag=tag_name,
                 fallback_download_url=fallback_app_url,
                 fallback_sha256=fallback_sha256,
+                include_prerelease=effective_prerelease,
                 cancel_event=cancel_event,
+            )
+
+        if spec.transport == "github-releases":
+            release = _fetch_github_release_json(
+                spec.owner,
+                spec.repo,
+                spec.release_tag,
+                include_prerelease=effective_prerelease,
+                tag_pattern=spec.tag_pattern,
+            )
+            tag_name = sanitize_metadata_text(
+                str(release.get("tag_name", "")), max_length=64
+            )
+            raw_assets = release.get("assets", [])
+            if not isinstance(raw_assets, list):
+                raise AppImageError("GitHub release has no asset list.")
+            assets = [a for a in raw_assets if isinstance(a, dict)]
+
+            # Prefer .zsync when the release publishes one for exact SHA-1 verification.
+            zsync_pattern = (
+                spec.filename_pattern
+                if spec.filename_pattern.lower().endswith(".zsync")
+                else ""
+            )
+            zsync_asset = _select_best_asset(
+                assets, entry, suffix=".appimage.zsync", pattern=zsync_pattern
+            )
+            if zsync_asset is not None:
+                zsync_dl = validate_https_url(
+                    str(zsync_asset.get("browser_download_url", ""))
+                )
+                if zsync_dl is not None:
+                    appimage_name = str(zsync_asset.get("name", "")).removesuffix(
+                        ".zsync"
+                    )
+                    app_asset = _match_release_asset(assets, appimage_name)
+                    fallback_app_url = (
+                        validate_https_url(
+                            str(app_asset.get("browser_download_url", ""))
+                        )
+                        or ""
+                        if app_asset is not None
+                        else ""
+                    )
+                    fallback_sha256 = (
+                        _resolve_release_sha256(assets, app_asset)
+                        if app_asset is not None
+                        else ""
+                    )
+                    return _check_with_zsync_url(
+                        entry,
+                        zsync_dl,
+                        release_tag=tag_name,
+                        fallback_download_url=fallback_app_url,
+                        fallback_sha256=fallback_sha256,
+                        include_prerelease=effective_prerelease,
+                        cancel_event=cancel_event,
+                    )
+
+            app_pattern = (
+                spec.filename_pattern
+                if not spec.filename_pattern.lower().endswith(".zsync")
+                else ""
+            )
+            app_asset = _select_best_asset(
+                assets, entry, suffix=".appimage", pattern=app_pattern
+            )
+            if app_asset is None:
+                return AppImageUpdateCheckResult(
+                    file_path=entry.file_path,
+                    status="error",
+                    detail=(
+                        f"No compatible {entry.arch} .AppImage asset found in "
+                        f"GitHub release {tag_name or spec.release_tag}."
+                    ),
+                )
+
+            app_name = str(app_asset.get("name", ""))
+            app_url = validate_https_url(str(app_asset.get("browser_download_url", "")))
+            if app_url is None:
+                raise AppImageError("Release AppImage asset URL is not valid HTTPS.")
+
+            sha256 = _resolve_release_sha256(assets, app_asset)
+            avail_ver = _normalize_release_version(tag_name, app_name)
+
+            if (
+                entry.last_release_tag
+                and tag_name
+                and entry.last_release_tag == tag_name
+            ):
+                return AppImageUpdateCheckResult(
+                    file_path=entry.file_path,
+                    status="up_to_date",
+                    available_version=avail_ver,
+                    detail=f"Matches installed release tag ({tag_name}).",
+                    expected_sha256=sha256,
+                    release_tag=tag_name,
+                )
+
+            ver_cmp = compare_appimage_versions(avail_ver, entry.version)
+            if ver_cmp is not None:
+                if ver_cmp < 0:
+                    if (
+                        is_prerelease_version(entry.version)
+                        and not effective_prerelease
+                    ):
+                        detail = (
+                            f"Installed pre-release ({entry.version}) is newer than "
+                            f"latest stable ({avail_ver}). Enable pre-releases to check "
+                            "beta/RC builds."
+                        )
+                    else:
+                        detail = (
+                            f"Installed version ({entry.version}) is newer than "
+                            f"upstream ({avail_ver})."
+                        )
+                    return AppImageUpdateCheckResult(
+                        file_path=entry.file_path,
+                        status="up_to_date",
+                        available_version=avail_ver,
+                        detail=detail,
+                        expected_sha256=sha256,
+                        release_tag=tag_name,
+                    )
+                if ver_cmp == 0:
+                    return AppImageUpdateCheckResult(
+                        file_path=entry.file_path,
+                        status="up_to_date",
+                        available_version=avail_ver,
+                        detail=f"Already on latest GitHub release ({avail_ver}).",
+                        expected_sha256=sha256,
+                        release_tag=tag_name,
+                    )
+            elif entry.version not in {"", "—"}:
+                return AppImageUpdateCheckResult(
+                    file_path=entry.file_path,
+                    status="up_to_date",
+                    available_version=avail_ver,
+                    detail=(
+                        f"Upstream release tag ({tag_name or avail_ver}) could not be "
+                        f"compared numerically with installed version ({entry.version})."
+                    ),
+                    expected_sha256=sha256,
+                    release_tag=tag_name,
+                )
+
+            return AppImageUpdateCheckResult(
+                file_path=entry.file_path,
+                status="update_available",
+                available_version=avail_ver,
+                detail=f"Update ready ({avail_ver}) from {app_name}.",
+                download_url=app_url,
+                expected_sha256=sha256,
+                release_tag=tag_name,
             )
     except InterruptedError:
         raise
@@ -648,11 +1042,19 @@ def apply_appimage_update(
             _update_desktop_entry_version(
                 Path(entry.desktop_entry_path), check_result.available_version
             )
-        return (
-            f"Updated {entry.name} ({actual_sha256[:12]}… verified)."
-            if check_result.expected_sha256
-            else f"Updated {entry.name} (.zsync SHA-1 verified)."
-        )
+        with contextlib.suppress(OSError, ImportError):
+            new_st = target_path.stat()
+            save_custom_appimage_override(
+                str(target_path),
+                recorded_version=check_result.available_version or entry.version,
+                recorded_tag=check_result.release_tag,
+                recorded_stat=f"{new_st.st_size}:{new_st.st_mtime_ns}",
+            )
+        if check_result.expected_sha256:
+            return f"Updated {entry.name} ({actual_sha256[:12]}… verified)."
+        if check_result.expected_sha1:
+            return f"Updated {entry.name} (.zsync SHA-1 verified)."
+        return f"Updated {entry.name} (HTTPS ELF binary verified)."
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -930,8 +1332,10 @@ __all__ = (
     "ZsyncMetadata",
     "apply_appimage_update",
     "check_appimage_update",
+    "compare_appimage_versions",
     "install_local_appimage",
     "integrate_desktop_entry",
+    "is_prerelease_version",
     "parse_zsync_header",
     "remove_appimage",
     "remove_desktop_entry",

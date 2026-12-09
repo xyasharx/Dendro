@@ -8,6 +8,7 @@ system state.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -22,13 +23,16 @@ from dendro.core.appimage_elf import (
     DesktopIntegrationInfo,
     infer_name_version_arch,
     inspect_appimage_elf,
-    parse_update_info,
+    parse_user_update_source,
     read_app_manager_installations,
+    read_desktop_entry_file,
     sanitize_metadata_text,
     scan_user_desktop_entries,
 )
 
 APPIMAGE_SCAN_DIRS_PREFERENCE: Final[str] = "appimage/scan_dirs"
+APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE: Final[str] = "appimage/include_prereleases"
+APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE: Final[str] = "appimage/custom_overrides"
 _MAX_SCAN_DEPTH: Final[int] = 2
 _MAX_DISCOVERED_ENTRIES: Final[int] = 500
 _SKIP_DIR_NAMES: Final[frozenset[str]] = frozenset(
@@ -72,6 +76,17 @@ class ExternalAppImageTools:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomAppImageOverride:
+    """User-saved per-AppImage update source, prerelease channel, and version state."""
+
+    update_url: str = ""
+    prerelease: bool | None = None
+    recorded_version: str = ""
+    recorded_tag: str = ""
+    recorded_stat: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class AppImageEntry:
     """One discovered AppImage binary and its enriched user-space metadata."""
 
@@ -92,6 +107,10 @@ class AppImageEntry:
     update_status: str = "unchecked"
     available_version: str = ""
     update_detail: str = ""
+    prerelease_enabled: bool | None = None
+    custom_update_url: str = ""
+    last_release_tag: str = ""
+    updates_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +191,163 @@ def save_scan_directories(directories: Iterable[str]) -> tuple[str, ...]:
     settings.setValue(APPIMAGE_SCAN_DIRS_PREFERENCE, list(normalized))
     settings.sync()
     return normalized
+
+
+def _canonical_override_key(file_path: str) -> str:
+    expanded = os.path.expanduser(str(file_path).strip())
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
+
+
+def load_include_prereleases() -> bool:
+    """Return global pre-release opt-in preference from ``QSettings``."""
+    try:
+        from dendro.core.settings import get_app_settings
+    except ImportError:
+        return False
+    settings = get_app_settings()
+    raw = settings.value(APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE, False)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes"}
+
+
+def save_include_prereleases(enabled: bool) -> bool:
+    """Persist global pre-release opt-in preference to ``QSettings``."""
+    from dendro.core.settings import get_app_settings
+
+    value = bool(enabled)
+    settings = get_app_settings()
+    settings.setValue(APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE, value)
+    settings.sync()
+    return value
+
+
+def load_custom_appimage_overrides() -> dict[str, CustomAppImageOverride]:
+    """Load per-AppImage custom update sources and channel overrides from ``QSettings``."""
+    try:
+        from dendro.core.settings import get_app_settings
+    except ImportError:
+        return {}
+    settings = get_app_settings()
+    raw = settings.value(APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE, "")
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    overrides: dict[str, CustomAppImageOverride] = {}
+    for key, val in parsed.items():
+        if not isinstance(key, str) or not isinstance(val, dict):
+            continue
+        raw_pre = val.get("prerelease")
+        pre_val = raw_pre if isinstance(raw_pre, bool) else None
+        overrides[key] = CustomAppImageOverride(
+            update_url=sanitize_metadata_text(
+                str(val.get("update_url") or ""), max_length=512
+            ),
+            prerelease=pre_val,
+            recorded_version=sanitize_metadata_text(
+                str(val.get("recorded_version") or ""), max_length=48
+            ),
+            recorded_tag=sanitize_metadata_text(
+                str(val.get("recorded_tag") or ""), max_length=64
+            ),
+            recorded_stat=str(val.get("recorded_stat") or "").strip()[:64],
+        )
+    return overrides
+
+
+def _persist_custom_appimage_overrides(
+    overrides: dict[str, CustomAppImageOverride],
+) -> None:
+    try:
+        from dendro.core.settings import get_app_settings
+    except ImportError:
+        return
+    serialized: dict[str, dict[str, object]] = {}
+    for key, item in overrides.items():
+        entry: dict[str, object] = {}
+        if item.update_url:
+            entry["update_url"] = item.update_url
+        if item.prerelease is not None:
+            entry["prerelease"] = item.prerelease
+        if item.recorded_version:
+            entry["recorded_version"] = item.recorded_version
+        if item.recorded_tag:
+            entry["recorded_tag"] = item.recorded_tag
+        if item.recorded_stat:
+            entry["recorded_stat"] = item.recorded_stat
+        if entry:
+            serialized[key] = entry
+    settings = get_app_settings()
+    settings.setValue(APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE, json.dumps(serialized))
+    settings.sync()
+
+
+def save_custom_appimage_override(
+    file_path: str,
+    *,
+    update_url: str | None = None,
+    prerelease: bool | None = None,
+    update_prerelease: bool = False,
+    recorded_version: str | None = None,
+    recorded_tag: str | None = None,
+    recorded_stat: str | None = None,
+) -> CustomAppImageOverride:
+    """Create or update per-AppImage custom update metadata in ``QSettings``."""
+    overrides = load_custom_appimage_overrides()
+    key = _canonical_override_key(file_path)
+    existing = (
+        overrides.get(key) or overrides.get(file_path) or CustomAppImageOverride()
+    )
+
+    new_url = (
+        sanitize_metadata_text(update_url.strip(), max_length=512)
+        if update_url is not None
+        else existing.update_url
+    )
+    new_pre = prerelease if update_prerelease else existing.prerelease
+    new_ver = (
+        sanitize_metadata_text(recorded_version.strip(), max_length=48)
+        if recorded_version is not None
+        else existing.recorded_version
+    )
+    new_tag = (
+        sanitize_metadata_text(recorded_tag.strip(), max_length=64)
+        if recorded_tag is not None
+        else existing.recorded_tag
+    )
+    new_stat = (
+        recorded_stat.strip()[:64]
+        if recorded_stat is not None
+        else existing.recorded_stat
+    )
+
+    updated = CustomAppImageOverride(
+        update_url=new_url,
+        prerelease=new_pre,
+        recorded_version=new_ver,
+        recorded_tag=new_tag,
+        recorded_stat=new_stat,
+    )
+    if (
+        not updated.update_url
+        and updated.prerelease is None
+        and not updated.recorded_version
+        and not updated.recorded_tag
+    ):
+        overrides.pop(key, None)
+        overrides.pop(file_path, None)
+    else:
+        overrides[key] = updated
+    _persist_custom_appimage_overrides(overrides)
+    return updated
 
 
 def _resolve_user_tool(names: tuple[str, ...]) -> str:
@@ -318,6 +494,104 @@ def _iter_scan_files(
     return discovered
 
 
+def _match_custom_override(
+    file_path: Path,
+    overrides: dict[str, CustomAppImageOverride],
+) -> CustomAppImageOverride | None:
+    if not overrides:
+        return None
+    direct = overrides.get(str(file_path))
+    if direct is not None:
+        return direct
+    return overrides.get(_canonical_override_key(str(file_path)))
+
+
+def _resolve_entry_update_spec(
+    *,
+    elf_spec: AppImageUpdateSpec | None,
+    elf_raw_info: str,
+    am_record: AppManagerRecord | None,
+    desktop_info: DesktopIntegrationInfo | None,
+    custom_override: CustomAppImageOverride | None,
+) -> tuple[AppImageUpdateSpec | None, str]:
+    am_asset_pat = am_record.update_asset_pattern if am_record is not None else ""
+    am_tag_pat = am_record.update_tag_pattern if am_record is not None else ""
+
+    # 1. Explicit per-app custom link saved inside Dendro.
+    if custom_override is not None and custom_override.update_url:
+        custom_spec = parse_user_update_source(
+            custom_override.update_url,
+            asset_pattern=am_asset_pat,
+            tag_pattern=am_tag_pat,
+            source_origin="custom",
+        )
+        if custom_spec is not None:
+            return (custom_spec, custom_spec.raw_info)
+
+    # 2. Explicit custom update link in kem-a/AppManager metadata (when overriding ELF).
+    if am_record is not None and am_record.update_url:
+        is_am_override = elf_spec is None or (
+            am_record.update_url != elf_raw_info
+            and am_record.update_url != am_record.zsync_update_info
+        )
+        if is_am_override:
+            am_spec = parse_user_update_source(
+                am_record.update_url,
+                asset_pattern=am_asset_pat,
+                tag_pattern=am_tag_pat,
+                source_origin="appmanager",
+            )
+            if am_spec is not None:
+                return (am_spec, am_spec.raw_info)
+
+    # 3. Embedded Type-1 / Type-2 ELF .upd_info (unless cleared in AppManager).
+    if elf_spec is not None and not (
+        am_record is not None and am_record.update_url_cleared
+    ):
+        if am_asset_pat or am_tag_pat:
+            enriched_spec = AppImageUpdateSpec(
+                transport=elf_spec.transport,
+                raw_info=elf_spec.raw_info,
+                supported_builtin=elf_spec.supported_builtin,
+                zsync_url=elf_spec.zsync_url,
+                owner=elf_spec.owner,
+                repo=elf_spec.repo,
+                release_tag=elf_spec.release_tag,
+                filename_pattern=am_asset_pat or elf_spec.filename_pattern,
+                tag_pattern=am_tag_pat or elf_spec.tag_pattern,
+                source_origin=elf_spec.source_origin,
+                reason=elf_spec.reason,
+            )
+            return (enriched_spec, elf_raw_info)
+        return (elf_spec, elf_raw_info)
+
+    # 4. Fallback to AppManager webpage if it points to a supported GitHub repository.
+    if (
+        am_record is not None
+        and not am_record.update_url_cleared
+        and am_record.web_page
+    ):
+        web_spec = parse_user_update_source(
+            am_record.web_page,
+            asset_pattern=am_asset_pat,
+            tag_pattern=am_tag_pat,
+            source_origin="appmanager",
+        )
+        if web_spec is not None and web_spec.supported_builtin:
+            return (web_spec, web_spec.raw_info)
+
+    # 5. Legacy .desktop X-AppImage-UpdateURL.
+    if desktop_info is not None and desktop_info.update_url:
+        desktop_spec = parse_user_update_source(
+            desktop_info.update_url,
+            source_origin="desktop",
+        )
+        if desktop_spec is not None:
+            return (desktop_spec, desktop_spec.raw_info)
+
+    return (None, "")
+
+
 def scan_appimage_inventory(
     scan_dirs: Iterable[str] | None = None,
     *,
@@ -336,6 +610,7 @@ def scan_appimage_inventory(
 
     desktop_index = scan_user_desktop_entries(desktop_dir)
     app_manager_records = read_app_manager_installations(app_manager_registry)
+    custom_overrides = load_custom_appimage_overrides()
     tools = discover_external_tools()
 
     seen_inodes: set[tuple[int, int]] = set()
@@ -379,6 +654,15 @@ def scan_appimage_inventory(
             )
             desktop_info = _match_desktop_entry(candidate, desktop_index)
             am_record = _match_app_manager_record(candidate, app_manager_records)
+            if (
+                desktop_info is None
+                and am_record is not None
+                and am_record.desktop_file
+            ):
+                desktop_info = read_desktop_entry_file(Path(am_record.desktop_file))
+
+            custom_override = _match_custom_override(candidate, custom_overrides)
+            stat_sig = f"{st.st_size}:{st.st_mtime_ns}"
 
             if am_record is not None:
                 manager_source = "AppManager"
@@ -388,30 +672,59 @@ def scan_appimage_inventory(
                 manager_source = "Standalone"
 
             display_name = (
-                (desktop_info.name if desktop_info and desktop_info.name else "")
-                or (am_record.name if am_record and am_record.name else "")
+                (am_record.name if am_record and am_record.name else "")
+                or (desktop_info.name if desktop_info and desktop_info.name else "")
                 or inferred_name
             )
+            recorded_ver = (
+                custom_override.recorded_version
+                if (
+                    custom_override is not None
+                    and custom_override.recorded_version
+                    and custom_override.recorded_stat == stat_sig
+                )
+                else ""
+            )
             display_version = (
-                (desktop_info.version if desktop_info and desktop_info.version else "")
+                recorded_ver
+                or (
+                    desktop_info.version
+                    if desktop_info and desktop_info.version
+                    else ""
+                )
                 or (am_record.version if am_record and am_record.version else "")
                 or inferred_ver
                 or "—"
             )
             display_arch = elf_meta.arch or inferred_arch or "—"
 
-            update_spec = elf_meta.update_spec
-            raw_update_info = elf_meta.raw_update_info
-            if update_spec is None and am_record is not None and am_record.update_url:
-                fallback_raw = (
-                    am_record.update_url
-                    if "|" in am_record.update_url
-                    else f"zsync|{am_record.update_url}"
+            update_spec, raw_update_info = _resolve_entry_update_spec(
+                elf_spec=elf_meta.update_spec,
+                elf_raw_info=elf_meta.raw_update_info,
+                am_record=am_record,
+                desktop_info=desktop_info,
+                custom_override=custom_override,
+            )
+
+            if custom_override is not None and custom_override.prerelease is not None:
+                prerelease_enabled: bool | None = custom_override.prerelease
+            elif am_record is not None and am_record.prerelease_enabled:
+                prerelease_enabled = True
+            else:
+                prerelease_enabled = None
+
+            recorded_tag = (
+                custom_override.recorded_tag
+                if (
+                    custom_override is not None
+                    and custom_override.recorded_tag
+                    and custom_override.recorded_stat == stat_sig
                 )
-                parsed_am_spec = parse_update_info(fallback_raw)
-                if parsed_am_spec is not None:
-                    update_spec = parsed_am_spec
-                    raw_update_info = parsed_am_spec.raw_info
+                else ""
+            )
+            last_release_tag = recorded_tag or (
+                am_record.last_release_tag if am_record is not None else ""
+            )
 
             entries.append(
                 AppImageEntry(
@@ -431,6 +744,16 @@ def scan_appimage_inventory(
                     ),
                     update_spec=update_spec,
                     raw_update_info=raw_update_info,
+                    prerelease_enabled=prerelease_enabled,
+                    custom_update_url=(
+                        custom_override.update_url
+                        if custom_override is not None
+                        else ""
+                    ),
+                    last_release_tag=last_release_tag,
+                    updates_enabled=(
+                        am_record.updates_enabled if am_record is not None else True
+                    ),
                 )
             )
 
@@ -444,14 +767,21 @@ def scan_appimage_inventory(
 
 
 __all__ = (
+    "APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE",
+    "APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE",
     "APPIMAGE_SCAN_DIRS_PREFERENCE",
     "AppImageEntry",
     "AppImageInventory",
+    "CustomAppImageOverride",
     "ExternalAppImageTools",
     "default_scan_directories",
     "discover_external_tools",
+    "load_custom_appimage_overrides",
+    "load_include_prereleases",
     "load_scan_directories",
     "normalize_scan_directories",
+    "save_custom_appimage_override",
+    "save_include_prereleases",
     "save_scan_directories",
     "scan_appimage_inventory",
 )

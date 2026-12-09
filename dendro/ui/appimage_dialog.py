@@ -10,36 +10,45 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QFontMetrics
+from PyQt6.QtGui import QCloseEvent, QFontMetrics, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from dendro.core.appimage_elf import parse_user_update_source
 from dendro.core.appimage_inventory import (
     AppImageEntry,
     AppImageInventory,
     ExternalAppImageTools,
     default_scan_directories,
+    load_include_prereleases,
     load_scan_directories,
+    save_custom_appimage_override,
+    save_include_prereleases,
     save_scan_directories,
 )
 from dendro.core.appimage_updater import (
@@ -88,8 +97,12 @@ APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
     "Size",
 )
 _NAME_COLUMN = APPIMAGE_COLUMNS.index("Name")
+_VERSION_COLUMN = APPIMAGE_COLUMNS.index("Version")
 _UPDATE_COLUMN = APPIMAGE_COLUMNS.index("Update Info")
 _SIZE_COLUMN = APPIMAGE_COLUMNS.index("Size")
+_CELL_PADDING = 22
+_HEADER_LETTER_SPACING = 0.3
+_SORT_INDICATOR_WIDTH = 14
 
 
 class _SizeItem(QTableWidgetItem):
@@ -169,8 +182,21 @@ class _RemoveAppImageDialog(QDialog):
         )
 
 
+def _describe_update_origin(entry: AppImageEntry) -> str:
+    if entry.update_spec is None:
+        return tr("None detected")
+    origin = entry.update_spec.source_origin
+    if origin == "custom":
+        return tr("Custom URL (Dendro)")
+    if origin == "appmanager":
+        return tr("AppManager metadata")
+    if origin == "desktop":
+        return tr("Desktop entry (X-AppImage-UpdateURL)")
+    return tr("Embedded ELF .upd_info")
+
+
 class _AppImageMetadataDialog(QDialog):
-    """Inspect ELF headers, update transport, desktop entry, and SHA-256 digest."""
+    """Inspect ELF headers, full paths, custom update source, and SHA-256 digest."""
 
     def __init__(
         self,
@@ -180,10 +206,11 @@ class _AppImageMetadataDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("AppImage Details — {name}").format(name=entry.name))
-        fit_size_to_available_geometry(self, 640, 440)
+        fit_size_to_available_geometry(self, 740, 580)
         self._entry = entry
         self._thread_pool = thread_pool
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self.metadata_changed = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
@@ -195,8 +222,16 @@ class _AppImageMetadataDialog(QDialog):
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        form = QFormLayout()
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget(scroll)
+        form = QFormLayout(content)
+        form.setContentsMargins(0, 0, SPACE_SM, 0)
         form.setSpacing(SPACE_SM)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
 
         def _row(label_text: str, value_text: str) -> QLabel:
@@ -206,6 +241,11 @@ class _AppImageMetadataDialog(QDialog):
             val = QLabel(value_text or "—")
             val.setTextFormat(Qt.TextFormat.PlainText)
             val.setWordWrap(True)
+            val.setMinimumWidth(380)
+            val.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Minimum,
+            )
             val.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
@@ -213,7 +253,7 @@ class _AppImageMetadataDialog(QDialog):
             form.addRow(lbl, val)
             return val
 
-        _row(tr("Binary Path:"), entry.file_path)
+        self.binary_path_label = _row(tr("Binary Path:"), entry.file_path)
         _row(tr("Version:"), entry.version)
         _row(tr("Architecture:"), entry.arch)
         _row(
@@ -230,17 +270,75 @@ class _AppImageMetadataDialog(QDialog):
             tr("Present (.sha256_sig)") if entry.signed_elf else tr("None"),
         )
         _row(tr("Manager Source:"), entry.manager_source)
-        _row(
+        self.desktop_path_label = _row(
             tr("Desktop Integration:"),
             entry.desktop_entry_path or tr("Not integrated"),
         )
-        _row(
+        self.update_source_label = _row(
+            tr("Update Source:"),
+            _describe_update_origin(entry),
+        )
+        self.update_locator_label = _row(
             tr("Update Locator:"),
             entry.raw_update_info or tr("None embedded"),
         )
         self._digest_label = _row(tr("SHA-256 Digest:"), tr("Computing…"))
-        layout.addLayout(form)
-        layout.addStretch(1)
+
+        # Editable custom update source + prerelease channel controls
+        url_lbl = QLabel(tr("Custom Update URL:"))
+        url_lbl.setObjectName("LocalRpmFieldName")
+        url_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.custom_url_edit = QLineEdit()
+        self.custom_url_edit.setObjectName("AppImageCustomUrlEdit")
+        self.custom_url_edit.setPlaceholderText(
+            tr(
+                "https://github.com/owner/repo or https://.../app.zsync or gh-releases-zsync|…"
+            )
+        )
+        self.custom_url_edit.setText(entry.custom_update_url)
+        self.custom_url_edit.setClearButtonEnabled(True)
+        form.addRow(url_lbl, self.custom_url_edit)
+
+        channel_lbl = QLabel(tr("Update Channel:"))
+        channel_lbl.setObjectName("LocalRpmFieldName")
+        channel_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.channel_combo = QComboBox()
+        self.channel_combo.setObjectName("AppImageChannelCombo")
+        self.channel_combo.addItem(tr("Use global setting"), None)
+        self.channel_combo.addItem(tr("Stable releases only"), False)
+        self.channel_combo.addItem(tr("Include pre-releases (alpha, beta, RC)"), True)
+        if entry.prerelease_enabled is True:
+            self.channel_combo.setCurrentIndex(2)
+        elif entry.prerelease_enabled is False:
+            self.channel_combo.setCurrentIndex(1)
+        else:
+            self.channel_combo.setCurrentIndex(0)
+        form.addRow(channel_lbl, self.channel_combo)
+
+        edit_btns = QHBoxLayout()
+        edit_btns.setSpacing(SPACE_SM)
+        self.save_source_btn = QPushButton(tr("Save Update Settings"))
+        self.save_source_btn.setObjectName("AppImageSaveSourceButton")
+        self.save_source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_source_btn.clicked.connect(self._on_save_update_settings)
+        self.clear_source_btn = QPushButton(tr("Clear Custom URL"))
+        self.clear_source_btn.setObjectName("AppImageClearSourceButton")
+        self.clear_source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_source_btn.clicked.connect(self._on_clear_custom_url)
+        edit_btns.addWidget(self.save_source_btn)
+        edit_btns.addWidget(self.clear_source_btn)
+        edit_btns.addStretch(1)
+        form.addRow(QLabel(""), edit_btns)
+
+        self.source_feedback_label = QLabel("")
+        self.source_feedback_label.setObjectName("AppImageSelectionHint")
+        self.source_feedback_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_feedback_label.setWordWrap(True)
+        self.source_feedback_label.setVisible(False)
+        form.addRow(QLabel(""), self.source_feedback_label)
+
+        scroll.setWidget(content)
+        layout.addWidget(scroll, stretch=1)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(SPACE_SM)
@@ -257,6 +355,65 @@ class _AppImageMetadataDialog(QDialog):
 
         apply_labelled_fonts(self)
         self._start_digest()
+
+    @pyqtSlot()
+    def _on_save_update_settings(self) -> None:
+        raw_url = self.custom_url_edit.text().strip()
+        channel_choice = self.channel_combo.currentData()
+        prerelease_val: bool | None = (
+            channel_choice if isinstance(channel_choice, bool) else None
+        )
+
+        if raw_url:
+            parsed_spec = parse_user_update_source(raw_url, source_origin="custom")
+            if parsed_spec is None or not parsed_spec.supported_builtin:
+                reason = (
+                    parsed_spec.reason
+                    if parsed_spec is not None and parsed_spec.reason
+                    else tr(
+                        "Enter a valid HTTPS GitHub repository URL, .zsync URL, or gh-releases-zsync locator."
+                    )
+                )
+                self.source_feedback_label.setText(reason)
+                self.source_feedback_label.setVisible(True)
+                return
+            normalized_url = parsed_spec.raw_info
+            self.custom_url_edit.setText(normalized_url)
+            self.update_source_label.setText(tr("Custom URL (Dendro)"))
+            self.update_locator_label.setText(normalized_url)
+        else:
+            normalized_url = ""
+            self.update_source_label.setText(_describe_update_origin(self._entry))
+            self.update_locator_label.setText(
+                self._entry.raw_update_info or tr("None embedded")
+            )
+
+        save_custom_appimage_override(
+            self._entry.file_path,
+            update_url=normalized_url,
+            prerelease=prerelease_val,
+            update_prerelease=True,
+        )
+        self.metadata_changed = True
+        self.source_feedback_label.setText(
+            tr("Saved update settings. Refreshing AppImage list…")
+        )
+        self.source_feedback_label.setVisible(True)
+
+    @pyqtSlot()
+    def _on_clear_custom_url(self) -> None:
+        self.custom_url_edit.clear()
+        self.channel_combo.setCurrentIndex(0)
+        save_custom_appimage_override(
+            self._entry.file_path,
+            update_url="",
+            prerelease=None,
+            update_prerelease=True,
+        )
+        self.metadata_changed = True
+        self.update_source_label.setText(tr("Auto-detect"))
+        self.source_feedback_label.setText(tr("Cleared custom update override."))
+        self.source_feedback_label.setVisible(True)
 
     def _start_digest(self) -> None:
         worker = AppImageDigestWorker(self._entry.file_path)
@@ -292,7 +449,7 @@ class AppImageManagerDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("AppImage Applications"))
-        fit_size_to_available_geometry(self, 1020, 620)
+        fit_size_to_available_geometry(self, 1260, 760)
         self._request_serial = 0
         self._pending: str | None = None
         self._last_result = ""
@@ -314,7 +471,7 @@ class AppImageManagerDialog(QDialog):
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
-        layout.setSpacing(SPACE_MD)
+        layout.setSpacing(SPACE_SM)
 
         header_layout = QHBoxLayout()
         header_layout.setSpacing(SPACE_SM)
@@ -480,10 +637,20 @@ class AppImageManagerDialog(QDialog):
         self.inspect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.inspect_btn.setToolTip(
             tr(
-                "View ELF Type, .upd_info locator, SHA-256 digest, and desktop integration"
+                "View ELF Type, full paths, custom update source, SHA-256 digest, and desktop integration"
             )
         )
         self.inspect_btn.clicked.connect(self._on_inspect_clicked)
+
+        self.prerelease_checkbox = QCheckBox(tr("Include pre-releases"))
+        self.prerelease_checkbox.setObjectName("AppImagePrereleaseCheck")
+        self.prerelease_checkbox.setChecked(load_include_prereleases())
+        self.prerelease_checkbox.setToolTip(
+            tr(
+                "Include GitHub alpha, beta, and release-candidate builds when checking for updates"
+            )
+        )
+        self.prerelease_checkbox.toggled.connect(self._on_prerelease_toggled)
 
         action_bar.addWidget(self.add_appimage_btn)
         action_bar.addWidget(self.update_all_btn)
@@ -491,6 +658,7 @@ class AppImageManagerDialog(QDialog):
         action_bar.addWidget(self.desktop_btn)
         action_bar.addWidget(self.inspect_btn)
         action_bar.addStretch(1)
+        action_bar.addWidget(self.prerelease_checkbox)
         installed_layout.addLayout(action_bar)
 
         self.table = QTableWidget(0, len(APPIMAGE_COLUMNS))
@@ -514,14 +682,16 @@ class AppImageManagerDialog(QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
         self.table.setShowGrid(False)
-        self.table.setWordWrap(True)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setMinimumHeight(340)
         if (v_header := self.table.verticalHeader()) is not None:
             v_header.setVisible(False)
         if (h_header := self.table.horizontalHeader()) is not None:
-            h_header.setStretchLastSection(True)
+            h_header.setStretchLastSection(False)
             h_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self._row_fitter = WholeRowFitter(self.table)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self._on_inspect_clicked())
         installed_layout.addWidget(self.table, stretch=1)
@@ -586,7 +756,7 @@ class AppImageManagerDialog(QDialog):
         self.tools_summary_label.setTextFormat(Qt.TextFormat.PlainText)
         config_layout.addWidget(self.tools_summary_label)
 
-        self.tab_widget.addTab(config_tab, tr("Scan Directories & Tools"))
+        self.tab_widget.addTab(config_tab, tr("Scan Directories and Tools"))
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tab_widget, stretch=1)
 
@@ -712,7 +882,9 @@ class AppImageManagerDialog(QDialog):
             not busy and self.dirs_list.currentRow() >= 0 and len(self._scan_dirs) > 1
         )
         self.reset_dirs_btn.setEnabled(not busy)
+        self.prerelease_checkbox.setEnabled(not busy)
 
+        was_hint_visible = self.hint_label.isVisible()
         if selected is not None and on_installed:
             if selected_check is not None and selected_check.detail:
                 self.hint_label.setText(selected_check.detail)
@@ -720,8 +892,8 @@ class AppImageManagerDialog(QDialog):
             elif selected.update_spec is None:
                 self.hint_label.setText(
                     tr(
-                        "This AppImage has no embedded .upd_info locator; you can still "
-                        "toggle executable permission, integrate a desktop launcher, or remove it."
+                        "This AppImage has no embedded .upd_info locator; use Inspect Metadata… "
+                        "to add a custom GitHub/update link, toggle executable, or integrate desktop."
                     )
                 )
                 self.hint_label.setVisible(True)
@@ -729,6 +901,8 @@ class AppImageManagerDialog(QDialog):
                 self.hint_label.setVisible(False)
         else:
             self.hint_label.setVisible(False)
+        if was_hint_visible and not self.hint_label.isVisible():
+            self._row_fitter.release_cap()
 
     def _populate_table(self) -> None:
         self.table.setSortingEnabled(False)
@@ -766,6 +940,8 @@ class AppImageManagerDialog(QDialog):
                     upd_text = tr("No update info")
             elif entry.update_spec is not None:
                 upd_text = entry.update_spec.summary_label
+                if entry.prerelease_enabled is True:
+                    upd_text += tr(" [pre-release]")
             else:
                 upd_text = tr("None")
             upd_item = QTableWidgetItem(upd_text)
@@ -822,6 +998,12 @@ class AppImageManagerDialog(QDialog):
         self.add_appimage_btn.setText(tr("Add AppImage…"))
         self.update_all_btn.setText(tr("Update All"))
         self.inspect_btn.setText(tr("Inspect Metadata…"))
+        self.prerelease_checkbox.setText(tr("Include pre-releases"))
+        self.prerelease_checkbox.setToolTip(
+            tr(
+                "Include GitHub alpha, beta, and release-candidate builds when checking for updates"
+            )
+        )
         self.table.setAccessibleName(tr("Installed AppImages"))
         self.table.setHorizontalHeaderLabels(
             [
@@ -836,7 +1018,7 @@ class AppImageManagerDialog(QDialog):
             ]
         )
         self.tab_widget.setTabText(0, tr("Installed AppImages"))
-        self.tab_widget.setTabText(1, tr("Scan Directories & Tools"))
+        self.tab_widget.setTabText(1, tr("Scan Directories and Tools"))
         self.dirs_heading.setText(tr("User-Space Scan Directories"))
         self.dirs_help.setText(
             tr(
@@ -859,23 +1041,54 @@ class AppImageManagerDialog(QDialog):
         header = self.table.horizontalHeader()
         if header is None:
             return
-        font = header.font()
-        fm = QFontMetrics(font)
-        for col in range(len(APPIMAGE_COLUMNS) - 1):
+        self._row_fitter.release_cap()
+        metrics = QFontMetrics(self.table.font())
+        header_metrics = QFontMetrics(header.font())
+        needed: list[int] = []
+        for col in range(len(APPIMAGE_COLUMNS)):
+            width = 0
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, col)
+                if item is not None:
+                    width = max(width, metrics.horizontalAdvance(item.text()))
             header_item = self.table.horizontalHeaderItem(col)
-            label = (
-                header_item.text() if header_item is not None else APPIMAGE_COLUMNS[col]
-            )
-            min_w = fm.horizontalAdvance(label) + 32
-            self.table.resizeColumnToContents(col)
-            if self.table.columnWidth(col) < min_w:
-                self.table.setColumnWidth(col, min_w)
-            elif (
-                col in (_NAME_COLUMN, _UPDATE_COLUMN)
-                and self.table.columnWidth(col) > 260
-            ):
-                self.table.setColumnWidth(col, 260)
-        self.table.resizeColumnToContents(_SIZE_COLUMN)
+            if header_item is not None:
+                label = header_item.text().upper()
+                width = max(
+                    width,
+                    header_metrics.horizontalAdvance(label)
+                    + int(_HEADER_LETTER_SPACING * len(label)),
+                )
+            needed.append(width + _CELL_PADDING)
+
+        sorted_col = header.sortIndicatorSection()
+        if 0 <= sorted_col < len(needed):
+            needed[sorted_col] += _SORT_INDICATOR_WIDTH
+
+        viewport = self.table.viewport()
+        available = viewport.width() if viewport is not None else 0
+        if available > 0:
+            total = sum(needed)
+            if total < available:
+                surplus = available - total
+                upd_extra = (surplus * 45) // 100
+                name_extra = (surplus * 35) // 100
+                ver_extra = surplus - upd_extra - name_extra
+                needed[_UPDATE_COLUMN] += upd_extra
+                needed[_NAME_COLUMN] += name_extra
+                needed[_VERSION_COLUMN] += ver_extra
+            elif total > available:
+                excess = total - available
+                for col in (_UPDATE_COLUMN, _NAME_COLUMN, _VERSION_COLUMN):
+                    if excess <= 0:
+                        break
+                    floor = max(90, needed[col] // 2)
+                    give = min(excess, max(0, needed[col] - floor))
+                    needed[col] -= give
+                    excess -= give
+
+        for col, width in enumerate(needed):
+            header.resizeSection(col, width)
         self._row_fitter.fit()
 
     def show_loading(self) -> None:
@@ -943,7 +1156,7 @@ class AppImageManagerDialog(QDialog):
             self.status_label.setText(
                 tr(
                     "No AppImages found in your configured user folders. Use Add AppImage… "
-                    "or configure folders in Scan Directories & Tools."
+                    "or configure folders in Scan Directories and Tools."
                 )
             )
         else:
@@ -985,7 +1198,11 @@ class AppImageManagerDialog(QDialog):
         self.progress_steps_label.setText(tr("Checking embedded update endpoints…"))
         self.status_label.setText(tr("Checking AppImages for upstream updates…"))
 
-        worker = AppImageUpdateCheckWorker(self._entries, self._tools)
+        worker = AppImageUpdateCheckWorker(
+            self._entries,
+            self._tools,
+            include_prereleases=self.prerelease_checkbox.isChecked(),
+        )
         self._cancel = worker.cancel
         connect_scoped_signal(
             self,
@@ -1094,6 +1311,7 @@ class AppImageManagerDialog(QDialog):
             targets,
             self._tools,
             use_external_manager=use_external_manager,
+            include_prereleases=self.prerelease_checkbox.isChecked(),
         )
         self._cancel = worker.cancel
         connect_scoped_signal(
@@ -1252,6 +1470,14 @@ class AppImageManagerDialog(QDialog):
         self._last_result = tr("Removed {name}.").format(name=selected.name)
         self.start_refresh()
 
+    @pyqtSlot(bool)
+    def _on_prerelease_toggled(self, checked: bool) -> None:
+        save_include_prereleases(checked)
+        self._check_results.clear()
+        if self._entries:
+            self._populate_table()
+        self._update_controls()
+
     @pyqtSlot()
     def _on_inspect_clicked(self) -> None:
         selected = self._selected_entry()
@@ -1259,6 +1485,9 @@ class AppImageManagerDialog(QDialog):
             return
         detail_dialog = _AppImageMetadataDialog(selected, self._thread_pool, self)
         detail_dialog.exec()
+        if detail_dialog.metadata_changed:
+            self._check_results.pop(selected.file_path, None)
+            self.start_refresh()
 
     @pyqtSlot()
     def _on_add_dir_clicked(self) -> None:
@@ -1302,8 +1531,20 @@ class AppImageManagerDialog(QDialog):
         self._update_controls()
 
     @pyqtSlot(int)
-    def _on_tab_changed(self, _index: int) -> None:
+    def _on_tab_changed(self, index: int) -> None:
         self._update_controls()
+        if index == 0 and self._entries:
+            self._fit_table_columns()
+
+    def showEvent(self, a0: QShowEvent | None) -> None:
+        super().showEvent(a0)
+        if self._entries:
+            self._fit_table_columns()
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        if self.tab_widget.currentIndex() == 0:
+            self._fit_table_columns()
 
     def _shutdown_workers(self) -> None:
         if self._cancel is not None:
