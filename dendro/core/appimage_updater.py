@@ -103,7 +103,8 @@ class AppImageUpdateCheckResult:
     """Result of checking one AppImage for a newer upstream release."""
 
     file_path: str
-    status: str  # "up_to_date", "update_available", "rate_limited", "unsupported", "error"
+    # "up_to_date", "update_available", "rate_limited", "unsupported", "error"
+    status: str
     available_version: str = ""
     detail: str = ""
     download_url: str = ""

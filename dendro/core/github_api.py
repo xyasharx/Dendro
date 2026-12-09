@@ -123,11 +123,7 @@ class GitHubRateLimitInfo:
         """Format ``reset_epoch`` in the user's local wall-clock timezone (HH:MM)."""
         if self.reset_epoch <= 0:
             return ""
-        return (
-            datetime.fromtimestamp(self.reset_epoch)
-            .astimezone()
-            .strftime("%H:%M")
-        )
+        return datetime.fromtimestamp(self.reset_epoch).astimezone().strftime("%H:%M")
 
 
 @dataclass(frozen=True, slots=True)
@@ -692,9 +688,7 @@ def fetch_github_rate_limit(
     """Query ``GET https://api.github.com/rate_limit`` (zero primary quota cost)."""
     from dendro.core.appimage_updater import _open_https, _read_bounded_response
 
-    effective_token = (
-        token.strip() if token is not None else load_github_token().token
-    )
+    effective_token = token.strip() if token is not None else load_github_token().token
     if effective_token:
         try:
             effective_token = validate_github_token_format(effective_token)
