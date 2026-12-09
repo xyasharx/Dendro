@@ -215,7 +215,10 @@ def test_new_fhs_directories_weak_deps_and_sonames():
     assert (
         classify(
             PackagePhysicalAnatomy.from_file_paths(
-                ["/usr/share/polkit-1/actions/org.example.policy", "/usr/share/locale/fr/LC_MESSAGES/ex.mo"],
+                [
+                    "/usr/share/polkit-1/actions/org.example.policy",
+                    "/usr/share/locale/fr/LC_MESSAGES/ex.mo",
+                ],
                 [],
                 file_modes=[0o100644, 0o100644],
             )
@@ -225,7 +228,10 @@ def test_new_fhs_directories_weak_deps_and_sonames():
     assert (
         classify(
             PackagePhysicalAnatomy.from_file_paths(
-                ["/usr/share/glib-2.0/schemas/org.example.gschema.xml", "/usr/share/locale/fr/LC_MESSAGES/ex.mo"],
+                [
+                    "/usr/share/glib-2.0/schemas/org.example.gschema.xml",
+                    "/usr/share/locale/fr/LC_MESSAGES/ex.mo",
+                ],
                 [],
                 file_modes=[0o100644, 0o100644],
             )

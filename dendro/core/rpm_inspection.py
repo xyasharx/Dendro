@@ -713,11 +713,7 @@ def inspect_local_rpm_file(
                     enhances_tag = getattr(rpm_mod, "RPMTAG_ENHANCES", None)
                     try:
                         raw_enhances = (
-                            [
-                                _decode_rpm_str(e)
-                                for e in (hdr[enhances_tag] or [])
-                                if e
-                            ]
+                            [_decode_rpm_str(e) for e in (hdr[enhances_tag] or []) if e]
                             if enhances_tag is not None
                             else []
                         )
@@ -756,7 +752,10 @@ def inspect_local_rpm_file(
                     linkto_tag = getattr(rpm_mod, "RPMTAG_FILELINKTOS", None)
                     try:
                         raw_linktos = (
-                            [_decode_rpm_str(target) for target in (hdr[linkto_tag] or [])]
+                            [
+                                _decode_rpm_str(target)
+                                for target in (hdr[linkto_tag] or [])
+                            ]
                             if linkto_tag is not None
                             else []
                         )

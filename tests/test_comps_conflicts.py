@@ -218,7 +218,10 @@ def test_verified_architecture_unblocks_matching_comps_membership():
         )
     )
     assert catalog.get_domain_for_package("opaque-example") is None
-    assert catalog.get_domain_for_package("opaque-example", architecture="aarch64") is None
+    assert (
+        catalog.get_domain_for_package("opaque-example", architecture="aarch64")
+        is None
+    )
     assert (
         catalog.get_domain_for_package("opaque-example", architecture="x86_64")
         == "desktop_addons"
@@ -247,22 +250,33 @@ def test_verified_fedora_44_45_groups_mapped_and_mixed_groups_unmapped():
         catalog._record_group_package(group_id, "opaque-example")
         assert catalog.get_domain_for_package("opaque-example") == expected_domain
 
-    for mixed_group in ("hardware-support", "multimedia", "workstation-product", "standard"):
+    for mixed_group in (
+        "hardware-support",
+        "multimedia",
+        "workstation-product",
+        "standard",
+    ):
         catalog = FedoraCompsCatalog(load_comps=False)
         catalog._record_group_package(mixed_group, "opaque-example")
         assert catalog.get_domain_for_package("opaque-example") is None
 
 
-def test_dnf5daemon_server_cache_discovery_and_sysimage_daemon_fallback(tmp_path, monkeypatch):
-    daemon_comps = tmp_path / "var/cache/dnf5daemon-server/fedora-1234abcd/repodata/comps.xml"
+def test_dnf5daemon_server_cache_discovery_and_sysimage_daemon_fallback(
+    tmp_path, monkeypatch
+):
+    daemon_comps = (
+        tmp_path / "var/cache/dnf5daemon-server/fedora-1234abcd/repodata/comps.xml"
+    )
     daemon_comps.parent.mkdir(parents=True)
     daemon_comps.write_text("<comps/>", encoding="utf-8")
 
     monkeypatch.setattr(
         "dendro.core.comps_catalog.glob.glob",
-        lambda pattern: [str(daemon_comps)]
-        if pattern == "/var/cache/dnf5daemon-server/*/repodata/*"
-        else [],
+        lambda pattern: (
+            [str(daemon_comps)]
+            if pattern == "/var/cache/dnf5daemon-server/*/repodata/*"
+            else []
+        ),
     )
     monkeypatch.setattr(
         "dendro.core.comps_catalog.is_running_in_flatpak", lambda: False

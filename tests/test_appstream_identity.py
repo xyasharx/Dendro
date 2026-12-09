@@ -176,7 +176,9 @@ def test_native_pool_component_marks_host_metainfo():
     assert _classify(catalog, "repo-a").primary_category == "unclassified"
 
 
-def test_appstream_launchable_service_resolves_systemd_services(tmp_path: Path) -> None:
+def test_appstream_launchable_service_resolves_systemd_services(
+    tmp_path: Path,
+) -> None:
     xml_path = tmp_path / "svc.xml"
     xml_path.write_text(
         '<components origin="repo-a" architecture="x86_64">'

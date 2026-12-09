@@ -744,9 +744,7 @@ class PackagePhysicalAnatomy:
         clean_supplements = tuple(
             item.strip() for item in supplements if item and item.strip()
         )
-        clean_enhances = tuple(
-            item.strip() for item in enhances if item and item.strip()
-        )
+        clean_enhances = tuple(item.strip() for item in enhances if item and item.strip())
         self.supplements = clean_supplements
         self.enhances = clean_enhances
         for raw in clean_supplements:
@@ -947,9 +945,7 @@ class PackagePhysicalAnatomy:
         linktos_are_aligned = file_linktos is not None and len(file_linktos) == len(
             file_paths
         )
-        flags_are_aligned = file_flags is not None and len(file_flags) == len(
-            file_paths
-        )
+        flags_are_aligned = file_flags is not None and len(file_flags) == len(file_paths)
         input_modes: list[int | None] = []
         input_linktos: list[str] = []
         input_flags: list[int | None] = []
