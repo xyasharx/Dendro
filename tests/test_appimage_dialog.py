@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QFormLayout
 
-from dendro.core.appimage_elf import parse_update_info
+from dendro.core.appimage_elf import parse_update_info, parse_user_update_source
 from dendro.core.appimage_inventory import (
     AppImageEntry,
     AppImageInventory,
@@ -334,7 +334,7 @@ def test_appimage_update_check_worker_short_circuits_github_on_rate_limit(
         signed_elf=False,
         manager_source="Standalone",
         desktop_entry_path="",
-        update_spec=parse_update_info("https://github.com/org/beta"),
+        update_spec=parse_user_update_source("https://github.com/org/beta"),
         raw_update_info="https://github.com/org/beta",
     )
     direct_c = AppImageEntry(
