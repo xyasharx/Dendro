@@ -215,6 +215,7 @@ class _Dnf5QueryHost(Protocol):
         with_filenames: bool = True,
         with_binaries: bool = True,
         icase: bool = True,
+        interactive: bool = False,
         whatprovides: Sequence[str] = (),
         whatrequires: Sequence[str] = (),
         whatdepends: Sequence[str] = (),
@@ -659,6 +660,7 @@ class _Dnf5DaemonQueriesMixin:
         with_filenames: bool = True,
         with_binaries: bool = True,
         icase: bool = True,
+        interactive: bool = False,
         whatprovides: Sequence[str] = (),
         whatrequires: Sequence[str] = (),
         whatdepends: Sequence[str] = (),
@@ -681,7 +683,7 @@ class _Dnf5DaemonQueriesMixin:
             return ()
         options: dict[str, Any] = {
             "scope": scope,
-            "interactive": False,
+            "interactive": bool(interactive),
             "with_src": bool(with_src),
             "with_nevra": bool(with_nevra),
             "with_provides": bool(with_provides),
@@ -1094,6 +1096,11 @@ class _Dnf5DaemonQueriesMixin:
         refresh: bool = False,
         availability: str = "available",
         types: tuple[str, ...] = (),
+        severities: Sequence[str] = (),
+        contains_pkgs: Sequence[str] = (),
+        reference_cves: Sequence[str] = (),
+        reference_bzs: Sequence[str] = (),
+        names: Sequence[str] = (),
     ) -> tuple[SecurityAdvisory, ...]:
         """Return the security advisories that affect this system."""
         self._require_daemon_queries("read DNF5 security advisories")
@@ -1108,6 +1115,16 @@ class _Dnf5DaemonQueriesMixin:
         }
         if types:
             options["types"] = tuple(types)
+        for option_name, values in (
+            ("severities", severities),
+            ("contains_pkgs", contains_pkgs),
+            ("reference_cves", reference_cves),
+            ("reference_bzs", reference_bzs),
+            ("names", names),
+        ):
+            cleaned = tuple(str(v).strip() for v in values if str(v).strip())
+            if cleaned:
+                options[option_name] = cleaned
         response = self._with_session(
             lambda session_path: self._call(
                 session_path,

@@ -413,6 +413,15 @@ def test_worker_turns_unexpected_exceptions_into_a_failure_not_a_hang(qtbot) -> 
     assert seen == [(7, "Unexpected error while reading Flatpak: RuntimeError.")]
 
 
+def test_build_flatpak_list_command_supports_optional_exact_bytes() -> None:
+    default_cmd = build_flatpak_list_command("app")
+    assert "--bytes" not in default_cmd
+    assert default_cmd == [FLATPAK_BINARY, "list", "--app", COLUMNS_ARG]
+
+    bytes_cmd = build_flatpak_list_command("runtime", exact_bytes=True)
+    assert bytes_cmd == [FLATPAK_BINARY, "list", "--runtime", "--bytes", COLUMNS_ARG]
+
+
 @pytest.mark.skipif(
     not os.path.isfile(FLATPAK_BINARY), reason="flatpak is not installed"
 )

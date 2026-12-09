@@ -4111,3 +4111,89 @@ def test_old_kernel_removal_does_not_trigger_false_critical_alert_when_running_k
     assert running_plan.has_critical_system_removal is True
     assert running_plan.critical_removals == ("kernel-core",)
     client.discard(running_plan)
+
+
+def test_resolve_groups_upgrade_and_distro_sync_by_repo_ids() -> None:
+    transport = RecordingTransport()
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+    request = TransactionRequest.from_values(
+        upgrades=["ripgrep.x86_64", "bat.x86_64"],
+        distro_syncs=["nano.x86_64", "helix.x86_64"],
+        upgrade_repo_ids={"bat.x86_64": ("updates-testing",)},
+        distro_sync_repo_ids={"helix.x86_64": ("copr:custom:helix",)},
+    )
+    plan = client.resolve(request, set())
+    assert plan.request == request
+
+    upgrade_calls = [
+        call for call in transport.calls if call[1:3] == (RPM_INTERFACE, "upgrade")
+    ]
+    assert [(call[4][0], call[4][1]) for call in upgrade_calls] == [
+        (("ripgrep.x86_64",), {}),
+        (("bat.x86_64",), {"repo_ids": ("updates-testing",)}),
+    ]
+
+    sync_calls = [
+        call for call in transport.calls if call[1:3] == (RPM_INTERFACE, "distro_sync")
+    ]
+    assert [(call[4][0], call[4][1]) for call in sync_calls] == [
+        (("nano.x86_64",), {}),
+        (("helix.x86_64",), {"repo_ids": ("copr:custom:helix",)}),
+    ]
+
+    with pytest.raises(Dnf5DaemonValidationError, match="queued"):
+        TransactionRequest.from_values(
+            upgrades=["ripgrep.x86_64"],
+            upgrade_repo_ids={"helix.x86_64": ["fedora"]},
+        )
+    with pytest.raises(Dnf5DaemonValidationError, match="Local RPM"):
+        TransactionRequest.from_values(
+            distro_syncs=["/tmp/example.rpm"],
+            distro_sync_repo_ids={"/tmp/example.rpm": ["fedora"]},
+        )
+
+
+def test_list_packages_fd_passes_interactive_and_advisory_filters() -> None:
+    transport = _FdAndHistoryTransport(fd_chunks=[b'{"name": "demo"}\n'], fd_ok=True)
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+
+    client.list_packages_fd(
+        scope="available",
+        patterns=("/tmp/demo.rpm",),
+        interactive=True,
+    )
+    fd_call = [
+        c for c in transport.calls if c[1] == RPM_INTERFACE and c[2] == "list_fd"
+    ][0]
+    assert fd_call[4][0]["interactive"] is True
+
+    rec_transport = RecordingTransport()
+    adv_client = Dnf5DaemonClient(
+        transport=rec_transport,
+        flatpak_detector=lambda: False,
+        environment_detector=HostEnvironment.traditional,
+    )
+    adv_client.list_security_advisories(
+        severities=("critical", "important"),
+        contains_pkgs=("openssl",),
+        reference_cves=("CVE-2026-0001",),
+        reference_bzs=("2400001",),
+        names=("FEDORA-2026-abcdef1234",),
+    )
+    adv_call = [
+        c for c in rec_transport.calls if c[1] == ADVISORY_INTERFACE and c[2] == "list"
+    ][0]
+    opts = adv_call[4][0]
+    assert opts["severities"] == ("critical", "important")
+    assert opts["contains_pkgs"] == ("openssl",)
+    assert opts["reference_cves"] == ("CVE-2026-0001",)
+    assert opts["reference_bzs"] == ("2400001",)
+    assert opts["names"] == ("FEDORA-2026-abcdef1234",)

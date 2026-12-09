@@ -333,6 +333,7 @@ def build_remote_ls_command(
     *,
     scope: str = "system",
     cached: bool = False,
+    exact_bytes: bool = False,
 ) -> list[str]:
     norm = normalize_scope(scope)
     cmd = [
@@ -343,6 +344,8 @@ def build_remote_ls_command(
     ]
     if cached:
         cmd.append("--cached")
+    if exact_bytes:
+        cmd.append("--bytes")
     cmd.append(f"--columns={','.join(_REMOTE_LS_COLUMNS)}")
     if remote_name.strip():
         cmd.append(validate_remote_name(remote_name))

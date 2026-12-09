@@ -768,3 +768,25 @@ def test_install_version_dialog_and_multi_repo_queue_flow(qtbot) -> None:
     )
     MainWindow._open_install_version_dialog(fake_win, source_idx)
     assert pkg.state == PackageState.AVAILABLE
+
+
+def test_queued_upgrade_and_distro_sync_preserve_target_repo_constraints(qapp) -> None:
+    model = DependencyTreeModel()
+    pkg_upgrade = _make_pkg("ripgrep", "14.1.0", "1.fc44", has_update=True)
+    pkg_sync = _make_pkg("helix", "25.01", "1.fc44")
+    model.load_packages([pkg_upgrade, pkg_sync])
+
+    assert model.set_package_queue_state(
+        model.index(0, 0),
+        PackageState.QUEUED_UPGRADE,
+        target_repo="updates-testing",
+    )
+    assert model.set_package_queue_state(
+        model.index(1, 0),
+        PackageState.QUEUED_DISTRO_SYNC,
+        target_repo="fedora",
+    )
+
+    specs = model.get_queued_transaction_specs()
+    assert dict(specs.upgrade_repo_ids) == {"ripgrep.x86_64": ("updates-testing",)}
+    assert dict(specs.distro_sync_repo_ids) == {"helix.x86_64": ("fedora",)}
