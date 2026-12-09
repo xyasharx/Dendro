@@ -52,10 +52,11 @@
   <releases>
     <release version="2.26.1" date="2026-12-09">
       <description>
-        <p>Cache-proof application icon loading and desktop icon cache invalidation:</p>
+        <p>AppImage GitHub PAT and rate-limit support, Secret Service keyring hardening, and cache-proof desktop icon loading:</p>
         <ul>
-          <li>Load installed hicolor PNG/SVG application icons directly before falling back to QIcon.fromTheme() so system trays and windows receive fresh pixmaps instead of stale cached icons.</li>
-          <li>Switch the desktop launcher icon name to dendro (installing dendro icons alongside io.github.xyasharx.Dendro) to bypass stale launcher and taskbar icon caches on upgrade.</li>
+          <li>Add optional GitHub Personal Access Token support for AppImage update checks (5,000 requests/hour via api.github.com), live /rate_limit quota inspection, ETag 304 conditional caching, and countdown rate-limit banners across all 7 locales.</li>
+          <li>Store GitHub tokens via the desktop Secret Service (jeepney bus_messages AddMatch/RemoveMatch, ReadAlias default collection lookup/creation, unlock prompt handling, and 30-second prompt dismissal) with a private 0600 config file fallback.</li>
+          <li>Load installed hicolor PNG/SVG application icons directly before falling back to QIcon.fromTheme() and switch the desktop launcher icon name to dendro so trays and taskbars receive fresh icons on upgrade.</li>
           <li>Refresh hicolor theme mtimes and icon caches on RPM upgrade and broadcast a one-time per-version KDE KIconLoader D-Bus refresh on startup.</li>
         </ul>
       </description>
