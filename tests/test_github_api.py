@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import io
 import json
 import stat
@@ -117,6 +118,23 @@ def test_secret_service_fallback_when_dbus_errors(tmp_path: Path) -> None:
     assert loaded.backend == "file"
     clear_github_token(dbus_connector=_FailingDBus, token_file=token_file)
     assert not token_file.exists()
+
+
+def test_jeepney_secret_service_imports_when_installed() -> None:
+    import dendro.core.github_api as github_api
+
+    if importlib.util.find_spec("jeepney") is not None:
+        assert github_api._HAS_JEEPNEY is True
+        rule = github_api.MatchRule(
+            path="/org/freedesktop/secrets/prompt/p1",
+            interface="org.freedesktop.Secret.Prompt",
+            member="Completed",
+            type=github_api.MessageType.signal,
+        )
+        assert "Completed" in rule.serialise()
+        assert github_api.message_bus is not None
+    else:
+        assert github_api._HAS_JEEPNEY is False
 
 
 def test_github_headers_and_host_scoped_authorization(
