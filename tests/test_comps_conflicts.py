@@ -212,15 +212,14 @@ def test_verified_architecture_unblocks_matching_comps_membership():
     catalog = FedoraCompsCatalog(load_comps=False)
     catalog._index_comps_stream(
         BytesIO(
-            b'<comps><group><id>window-managers</id><packagelist>'
+            b"<comps><group><id>window-managers</id><packagelist>"
             b'<packagereq arch="x86_64">opaque-example</packagereq>'
             b"</packagelist></group></comps>"
         )
     )
     assert catalog.get_domain_for_package("opaque-example") is None
     assert (
-        catalog.get_domain_for_package("opaque-example", architecture="aarch64")
-        is None
+        catalog.get_domain_for_package("opaque-example", architecture="aarch64") is None
     )
     assert (
         catalog.get_domain_for_package("opaque-example", architecture="x86_64")
@@ -272,9 +271,9 @@ def test_dnf5daemon_server_cache_discovery_and_sysimage_daemon_fallback(
 
     monkeypatch.setattr(
         "dendro.core.comps_catalog.glob.glob",
-        lambda pattern: (
+        lambda pattern, **_kwargs: (
             [str(daemon_comps)]
-            if pattern == "/var/cache/dnf5daemon-server/*/repodata/*"
+            if pattern == "/var/cache/dnf5daemon-server/*/repodata/*comps*.xml*"
             else []
         ),
     )
@@ -284,15 +283,24 @@ def test_dnf5daemon_server_cache_discovery_and_sysimage_daemon_fallback(
     catalog = FedoraCompsCatalog(load_comps=False)
     assert catalog._discover_local_comps_files() == [str(daemon_comps)]
 
-    sysimage_xml = tmp_path / "usr/lib/sysimage/libdnf5/comps_groups/groups/core.xml"
-    sysimage_xml.parent.mkdir(parents=True)
-    sysimage_xml.write_text("<comps/>", encoding="utf-8")
+    sysimage_path = "/usr/lib/sysimage/libdnf5/comps_groups/groups/core.xml"
     calls = []
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(
         FedoraCompsCatalog,
         "_discover_local_comps_files",
-        lambda self: [str(sysimage_xml)],
+        lambda self: [sysimage_path],
+    )
+    monkeypatch.setattr(
+        "dendro.core.comps_catalog._metadata_fingerprint",
+        lambda paths: [[p, 1, 1] for p in paths],
+    )
+    monkeypatch.setattr(
+        "dendro.core.comps_catalog.open_compressed_xml_metadata",
+        lambda path: BytesIO(
+            b"<comps><group><id>core</id><packagelist>"
+            b"<packagereq>bash</packagereq></packagelist></group></comps>"
+        ),
     )
     monkeypatch.setattr(
         FedoraCompsCatalog,
@@ -300,4 +308,10 @@ def test_dnf5daemon_server_cache_discovery_and_sysimage_daemon_fallback(
         lambda self, **kwargs: calls.append(kwargs) or 0,
     )
     FedoraCompsCatalog()
-    assert calls == [{"scope": "all", "load_available_repos": True}]
+    assert calls == [
+        {
+            "scope": "all",
+            "load_system_repo": True,
+            "load_available_repos": True,
+        }
+    ]

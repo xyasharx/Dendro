@@ -2051,7 +2051,10 @@ class ProductionTaxonomyEngine:
                     f"Companion subpackage paired with Fedora base package '{base}'",
                 )
             for spec in FALLBACK_PACKAGE_ROLE_SPECS:
-                if base in spec.exact_names and spec.category_id in pairable_categories:
+                if (
+                    base in spec.exact_package_names
+                    and spec.category_id in pairable_categories
+                ):
                     return cls._resolution(
                         spec.archetype,
                         spec.parent_pillar,

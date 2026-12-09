@@ -445,9 +445,7 @@ class FedoraCompsCatalog:
                     with suppress(OSError):
                         mtime = max(mtime, os.path.getmtime(path))
             is_libdnf5 = (
-                1
-                if ("libdnf5" in cache_dir or "dnf5daemon-server" in cache_dir)
-                else 0
+                1 if ("libdnf5" in cache_dir or "dnf5daemon-server" in cache_dir) else 0
             )
             score = (mtime, is_libdnf5, cache_dir)
             existing = best_dir_by_repoid.get(repoid)
@@ -491,8 +489,8 @@ class FedoraCompsCatalog:
         fingerprint = (
             _metadata_fingerprint(files) if use_daemon is None and files else None
         )
-        loaded_from_cache = (
-            fingerprint is not None and self._load_from_json_cache(fingerprint)
+        loaded_from_cache = fingerprint is not None and self._load_from_json_cache(
+            fingerprint
         )
         if not loaded_from_cache:
             reported_unsupported_codecs: set[str] = set()

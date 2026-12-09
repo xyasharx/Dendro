@@ -1049,12 +1049,12 @@ def inspect_local_rpm_file(
     raw_basenames = [item for item in raw_basenames_field.split(list_separator) if item]
     raw_reqs = [item for item in raw_reqs_field.split(list_separator) if item]
     raw_file_paths = split_rpm_file_paths(raw_files_field, list_separator)
-    raw_linktos = (
+    fallback_linktos = (
         split_rpm_file_paths(raw_linktos_field, list_separator)
         if raw_linktos_field
         else None
     )
-    raw_flags = (
+    fallback_flags = (
         parse_rpm_file_flags(raw_flags_field, list_separator)
         if raw_flags_field
         else None
@@ -1097,8 +1097,8 @@ def inspect_local_rpm_file(
             raw_basenames,
             file_paths=raw_file_paths or None,
             file_modes=parse_rpm_file_modes(raw_modes_field, list_separator),
-            file_linktos=raw_linktos,
-            file_flags=raw_flags,
+            file_linktos=fallback_linktos,
+            file_flags=fallback_flags,
             source_rpm=source_rpm,
             requires=raw_reqs,
             supplements=raw_supplements,

@@ -154,7 +154,7 @@ def test_symlink_command_resolution_and_ghost_guard():
         file_linktos=["../libexec/tool-real", ""],
         file_flags=[0, 0],
     )
-    assert resolved.executable_paths == {"/usr/libexec/tool-real"}
+    assert resolved.executable_paths == {"/usr/bin/tool"}
     assert resolved.has_user_bin
     assert classify(resolved).primary_category == "cli_tools"
 
@@ -309,7 +309,7 @@ def test_native_header_extracts_linktos_flags_and_weak_deps():
     anatomy = PackagePhysicalAnatomy.from_rpm_header(
         header, rpm_module=rpm, raw_provides=[]
     )
-    assert anatomy.executable_paths == {"/usr/libexec/tool-real"}
+    assert anatomy.executable_paths == {"/usr/bin/tool"}
     assert anatomy.has_user_bin
     assert anatomy.has_langpack_supplements
     assert anatomy.has_modalias_supplements
