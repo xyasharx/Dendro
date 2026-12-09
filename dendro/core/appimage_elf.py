@@ -61,7 +61,7 @@ _VERSION_IN_NAME_RE: Final[re.Pattern[str]] = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class AppImageUpdateSpec:
-    """Parsed AppImage ``.upd_info`` transport specification."""
+    """Parsed AppImage update locator specification."""
 
     transport: str
     raw_info: str
@@ -71,12 +71,17 @@ class AppImageUpdateSpec:
     repo: str = ""
     release_tag: str = ""
     filename_pattern: str = ""
+    tag_pattern: str = ""
+    source_origin: str = "embedded"
     reason: str = ""
 
     @property
     def summary_label(self) -> str:
         """Concise human-readable description of the update channel."""
         if self.transport == "gh-releases-zsync":
+            tag = self.release_tag or "latest"
+            return f"GitHub: {self.owner}/{self.repo} ({tag})"
+        if self.transport == "github-releases":
             tag = self.release_tag or "latest"
             return f"GitHub: {self.owner}/{self.repo} ({tag})"
         if self.transport == "zsync":
@@ -112,17 +117,27 @@ class DesktopIntegrationInfo:
     version: str
     icon: str
     exec_line: str
+    update_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class AppManagerRecord:
-    """Metadata extracted from ``kem-a/AppManager``'s ``installations.json``."""
+    """Metadata extracted from ``kem-a/AppManager``'s ``installations.json`` and ``custom.json``."""
 
     name: str
     version: str
     file_path: str
     update_url: str
     is_extracted: bool
+    desktop_file: str = ""
+    zsync_update_info: str = ""
+    prerelease_enabled: bool = False
+    updates_enabled: bool = True
+    update_asset_pattern: str = ""
+    update_tag_pattern: str = ""
+    last_release_tag: str = ""
+    web_page: str = ""
+    update_url_cleared: bool = False
 
 
 def sanitize_metadata_text(value: str, *, max_length: int = 200) -> str:
@@ -243,6 +258,61 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
             filename_pattern=pattern,
         )
 
+    if transport == "github-releases":
+        if len(parts) < 3:
+            return AppImageUpdateSpec(
+                transport=transport,
+                raw_info=safe_raw,
+                supported_builtin=False,
+                reason="Incomplete GitHub Releases update locator.",
+            )
+        owner = parts[1].strip()
+        repo = parts[2].strip()
+        tag = parts[3].strip() if len(parts) >= 4 and parts[3].strip() else "latest"
+        pattern = parts[4].strip() if len(parts) >= 5 else ""
+        tag_pattern = parts[5].strip() if len(parts) >= 6 else ""
+        if (
+            not _GITHUB_SLUG_RE.fullmatch(owner)
+            or owner in {".", ".."}
+            or not _GITHUB_SLUG_RE.fullmatch(repo)
+            or repo in {".", ".."}
+        ):
+            return AppImageUpdateSpec(
+                transport=transport,
+                raw_info=safe_raw,
+                supported_builtin=False,
+                reason="Invalid GitHub repository owner or name in update metadata.",
+            )
+        if not _TAG_SAFE_RE.fullmatch(tag) or tag in {".", ".."}:
+            return AppImageUpdateSpec(
+                transport=transport,
+                raw_info=safe_raw,
+                supported_builtin=False,
+                reason="Invalid release tag selector in update metadata.",
+            )
+        if pattern and (
+            "/" in pattern
+            or "\\" in pattern
+            or ".." in pattern
+            or any(ord(ch) < 32 for ch in pattern)
+        ):
+            return AppImageUpdateSpec(
+                transport=transport,
+                raw_info=safe_raw,
+                supported_builtin=False,
+                reason="Invalid asset filename pattern in update metadata.",
+            )
+        return AppImageUpdateSpec(
+            transport=transport,
+            raw_info=safe_raw,
+            supported_builtin=True,
+            owner=owner,
+            repo=repo,
+            release_tag=tag,
+            filename_pattern=pattern,
+            tag_pattern=tag_pattern,
+        )
+
     if transport in {
         "gl-releases-zsync",
         "cb-releases-zsync",
@@ -262,6 +332,126 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
         raw_info=safe_raw,
         supported_builtin=False,
         reason="Unrecognized AppImage update transport.",
+    )
+
+
+def parse_user_update_source(
+    raw_input: str,
+    *,
+    asset_pattern: str = "",
+    tag_pattern: str = "",
+    source_origin: str = "custom",
+) -> AppImageUpdateSpec | None:
+    """Parse a user-supplied or AppManager update URL or `.upd_info` locator.
+
+    Accepts ``gh-releases-zsync|...``, ``zsync|https://...``, ``github-releases|...``,
+    ``https://github.com/<owner>/<repo>(/releases...)``, ``<owner>/<repo>``, or a
+    direct ``https://.../App.AppImage.zsync`` URL.
+    """
+    cleaned = raw_input.split("\x00", 1)[0].strip()
+    if not cleaned:
+        return None
+
+    clean_asset = sanitize_metadata_text(asset_pattern.strip(), max_length=128)
+    clean_tag_pat = sanitize_metadata_text(tag_pattern.strip(), max_length=128)
+
+    if "|" in cleaned:
+        spec = parse_update_info(cleaned)
+        if spec is None:
+            return None
+        return AppImageUpdateSpec(
+            transport=spec.transport,
+            raw_info=spec.raw_info,
+            supported_builtin=spec.supported_builtin,
+            zsync_url=spec.zsync_url,
+            owner=spec.owner,
+            repo=spec.repo,
+            release_tag=spec.release_tag,
+            filename_pattern=clean_asset or spec.filename_pattern,
+            tag_pattern=clean_tag_pat or spec.tag_pattern,
+            source_origin=source_origin,
+            reason=spec.reason,
+        )
+
+    # Allow convenient owner/repo GitHub shorthand when no scheme is present.
+    if "://" not in cleaned and "/" in cleaned and not cleaned.startswith("/"):
+        parts = [part.strip() for part in cleaned.strip("/").split("/") if part.strip()]
+        if (
+            len(parts) == 2
+            and _GITHUB_SLUG_RE.fullmatch(parts[0])
+            and _GITHUB_SLUG_RE.fullmatch(parts[1])
+            and parts[0] not in {".", ".."}
+            and parts[1] not in {".", ".."}
+        ):
+            repo_name = parts[1].removesuffix(".git")
+            cleaned = f"https://github.com/{parts[0]}/{repo_name}"
+
+    valid_url = validate_https_url(cleaned)
+    if valid_url is None:
+        return AppImageUpdateSpec(
+            transport="custom-url",
+            raw_info=sanitize_metadata_text(cleaned, max_length=512),
+            supported_builtin=False,
+            source_origin=source_origin,
+            reason="Update link must be a valid credential-free HTTPS URL or GitHub owner/repo.",
+        )
+
+    parsed = urlparse(valid_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.path.lower().endswith(".zsync"):
+        return AppImageUpdateSpec(
+            transport="zsync",
+            raw_info=f"zsync|{valid_url}",
+            supported_builtin=True,
+            zsync_url=valid_url,
+            filename_pattern=clean_asset,
+            tag_pattern=clean_tag_pat,
+            source_origin=source_origin,
+        )
+
+    if host in {"github.com", "www.github.com"}:
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if len(segments) >= 2:
+            owner = segments[0]
+            repo = segments[1].removesuffix(".git")
+            if (
+                _GITHUB_SLUG_RE.fullmatch(owner)
+                and owner not in {".", ".."}
+                and _GITHUB_SLUG_RE.fullmatch(repo)
+                and repo not in {".", ".."}
+            ):
+                release_tag = "latest"
+                if (
+                    len(segments) >= 5
+                    and segments[2] == "releases"
+                    and segments[3] in {"tag", "download"}
+                ):
+                    candidate_tag = segments[4]
+                    if _TAG_SAFE_RE.fullmatch(candidate_tag) and candidate_tag not in {
+                        ".",
+                        "..",
+                    }:
+                        release_tag = (
+                            "latest" if segments[3] == "download" else candidate_tag
+                        )
+                return AppImageUpdateSpec(
+                    transport="github-releases",
+                    raw_info=f"https://github.com/{owner}/{repo}",
+                    supported_builtin=True,
+                    owner=owner,
+                    repo=repo,
+                    release_tag=release_tag,
+                    filename_pattern=clean_asset,
+                    tag_pattern=clean_tag_pat,
+                    source_origin=source_origin,
+                )
+
+    return AppImageUpdateSpec(
+        transport="custom-url",
+        raw_info=valid_url,
+        supported_builtin=False,
+        source_origin=source_origin,
+        reason="Only GitHub repository URLs and HTTPS .zsync endpoints are supported built-in.",
     )
 
 
@@ -574,11 +764,76 @@ def _extract_exec_binary(exec_value: str) -> str:
     return ""
 
 
+_APPMANAGER_CLEARED_VALUE: Final[str] = "__CLEARED__"
+
+
+def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | None:
+    opened = _open_regular_readonly(desktop_file)
+    if opened is None:
+        return None
+    fd, st = opened
+    try:
+        if st.st_size > _MAX_DESKTOP_FILE_BYTES:
+            return None
+        content = _pread_exact_bounded(fd, 0, int(st.st_size)).decode(
+            "utf-8", errors="replace"
+        )
+    finally:
+        os.close(fd)
+
+    in_entry = False
+    fields: dict[str, str] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_entry = stripped == "[Desktop Entry]"
+            continue
+        if not in_entry or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if key not in fields:
+            fields[key] = val.strip()
+
+    return DesktopIntegrationInfo(
+        desktop_path=str(desktop_file),
+        name=sanitize_metadata_text(
+            fields.get("X-AppImage-Name") or fields.get("Name", ""),
+            max_length=120,
+        ),
+        version=sanitize_metadata_text(
+            fields.get("X-AppImage-Version", ""),
+            max_length=48,
+        ),
+        icon=sanitize_metadata_text(fields.get("Icon", ""), max_length=120),
+        exec_line=sanitize_metadata_text(fields.get("Exec", ""), max_length=256),
+        update_url=sanitize_metadata_text(
+            fields.get("X-AppImage-UpdateURL", ""), max_length=512
+        ),
+    )
+
+
+def read_desktop_entry_file(desktop_path: Path) -> DesktopIntegrationInfo | None:
+    """Safely read one user-space ``.desktop`` file into :class:`DesktopIntegrationInfo`."""
+    return _parse_desktop_entry_fields(desktop_path)
+
+
 def scan_user_desktop_entries(
     applications_dir: Path | None = None,
 ) -> dict[str, DesktopIntegrationInfo]:
     """Index user-space ``.desktop`` files by resolved ``Exec`` / ``TryExec`` path."""
-    apps_dir = applications_dir or (Path.home() / ".local" / "share" / "applications")
+    if applications_dir is not None:
+        apps_dir = applications_dir
+    else:
+        data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+        base_data = (
+            Path(os.path.expanduser(data_home))
+            if data_home
+            else (Path.home() / ".local" / "share")
+        )
+        apps_dir = base_data / "applications"
     indexed: dict[str, DesktopIntegrationInfo] = {}
     if not apps_dir.is_dir():
         return indexed
@@ -589,53 +844,32 @@ def scan_user_desktop_entries(
         return indexed
 
     for desktop_file in candidates:
-        opened = _open_regular_readonly(desktop_file)
-        if opened is None:
+        info = _parse_desktop_entry_fields(desktop_file)
+        if info is None:
             continue
-        fd, st = opened
-        try:
-            if st.st_size > _MAX_DESKTOP_FILE_BYTES:
-                continue
-            content = _pread_exact_bounded(fd, 0, int(st.st_size)).decode(
-                "utf-8", errors="replace"
-            )
-        finally:
-            os.close(fd)
+        exec_target = _extract_exec_binary(info.exec_line)
+        # TryExec isn't stored separately on DesktopIntegrationInfo; re-check if needed
+        # by indexing exec_target directly. Also scan TryExec from raw content if different.
+        targets = [exec_target] if exec_target else []
+        opened = _open_regular_readonly(desktop_file)
+        if opened is not None:
+            fd, st = opened
+            try:
+                if st.st_size <= _MAX_DESKTOP_FILE_BYTES:
+                    raw = _pread_exact_bounded(fd, 0, int(st.st_size)).decode(
+                        "utf-8", errors="replace"
+                    )
+                    for line in raw.splitlines():
+                        s = line.strip()
+                        if s.startswith("TryExec="):
+                            try_val = s.split("=", 1)[1].strip()
+                            if try_val and try_val not in targets:
+                                targets.append(try_val)
+                            break
+            finally:
+                os.close(fd)
 
-        in_entry = False
-        fields: dict[str, str] = {}
-        for line in content.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped.startswith("["):
-                in_entry = stripped == "[Desktop Entry]"
-                continue
-            if not in_entry or "=" not in stripped:
-                continue
-            key, val = stripped.split("=", 1)
-            key = key.strip()
-            if key not in fields:
-                fields[key] = val.strip()
-
-        exec_target = _extract_exec_binary(fields.get("Exec", ""))
-        try_exec = fields.get("TryExec", "").strip()
-        info = DesktopIntegrationInfo(
-            desktop_path=str(desktop_file),
-            name=sanitize_metadata_text(
-                fields.get("X-AppImage-Name") or fields.get("Name", ""),
-                max_length=120,
-            ),
-            version=sanitize_metadata_text(
-                fields.get("X-AppImage-Version", ""),
-                max_length=48,
-            ),
-            icon=sanitize_metadata_text(fields.get("Icon", ""), max_length=120),
-            exec_line=sanitize_metadata_text(fields.get("Exec", ""), max_length=256),
-        )
-        for raw_target in (exec_target, try_exec):
-            if not raw_target:
-                continue
+        for raw_target in targets:
             expanded = os.path.expanduser(raw_target)
             indexed[expanded] = info
             try:
@@ -646,30 +880,78 @@ def scan_user_desktop_entries(
     return indexed
 
 
-def read_app_manager_installations(
-    registry_path: Path | None = None,
-) -> dict[str, AppManagerRecord]:
-    """Read ``kem-a/AppManager``'s ``installations.json`` registry if present."""
-    path = registry_path or (
-        Path.home() / ".local" / "share" / "app-manager" / "installations.json"
-    )
+def _read_bounded_json(path: Path) -> object | None:
     opened = _open_regular_readonly(path)
     if opened is None:
-        return {}
+        return None
     fd, st = opened
     try:
         if st.st_size <= 0 or st.st_size > _MAX_APPMANAGER_JSON_BYTES:
-            return {}
+            return None
         raw_text = _pread_exact_bounded(fd, 0, int(st.st_size)).decode(
             "utf-8", errors="replace"
         )
     finally:
         os.close(fd)
-
     try:
-        parsed = json.loads(raw_text)
+        return json.loads(raw_text)
     except ValueError:
+        return None
+
+
+def _read_app_manager_custom_values(custom_path: Path) -> dict[str, dict[str, object]]:
+    parsed = _read_bounded_json(custom_path)
+    if not isinstance(parsed, dict):
         return {}
+    entries = parsed.get("entries")
+    if not isinstance(entries, list):
+        return {}
+    by_name: dict[str, dict[str, object]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if name:
+            by_name[name.casefold()] = entry
+    return by_name
+
+
+def _effective_am_str(
+    custom: object,
+    original: object,
+) -> tuple[str, bool]:
+    """Return ``(value, was_explicitly_cleared)`` honoring AppManager's ``__CLEARED__``."""
+    if isinstance(custom, str):
+        c_str = custom.strip()
+        if c_str == _APPMANAGER_CLEARED_VALUE:
+            return ("", True)
+        if c_str:
+            return (c_str, False)
+    if isinstance(original, str) and original.strip():
+        return (original.strip(), False)
+    return ("", False)
+
+
+def read_app_manager_installations(
+    registry_path: Path | None = None,
+) -> dict[str, AppManagerRecord]:
+    """Read ``kem-a/AppManager``'s ``installations.json`` and ``custom.json`` metadata."""
+    if registry_path is not None:
+        path = registry_path
+    else:
+        data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+        base_data = (
+            Path(os.path.expanduser(data_home))
+            if data_home
+            else (Path.home() / ".local" / "share")
+        )
+        path = base_data / "app-manager" / "installations.json"
+
+    parsed = _read_bounded_json(path)
+    if parsed is None:
+        return {}
+
+    custom_map = _read_app_manager_custom_values(path.parent / "custom.json")
 
     records_raw: list[object] = []
     if isinstance(parsed, list):
@@ -688,28 +970,116 @@ def read_app_manager_installations(
         if not isinstance(item, dict):
             continue
         raw_path = str(
-            item.get("file_path")
+            item.get("installed_path")
+            or item.get("file_path")
             or item.get("filePath")
             or item.get("path")
-            or item.get("installed_path")
             or ""
         ).strip()
         if not raw_path:
             continue
         expanded = os.path.expanduser(raw_path)
+
+        base_name = str(item.get("name") or "").strip()
+        original_name = str(item.get("original_name") or base_name).strip()
+        custom_entry = (
+            custom_map.get(original_name.casefold())
+            or custom_map.get(base_name.casefold())
+            or {}
+        )
+
+        # Merge AppManager custom.json overrides into record values without mutating input.
+        merged_custom_name = item.get("custom_name") or custom_entry.get("custom_name")
+        effective_name, _ = _effective_am_str(
+            merged_custom_name, original_name or base_name
+        )
+
+        merged_custom_link = (
+            item.get("custom_update_link")
+            if item.get("custom_update_link") is not None
+            else custom_entry.get("custom_update_link")
+        )
+        original_update_link = (
+            item.get("original_update_link")
+            or item.get("update_link")
+            or item.get("update_url")
+            or item.get("updateUrl")
+        )
+        effective_update_link, link_cleared = _effective_am_str(
+            merged_custom_link, original_update_link
+        )
+        zsync_info = str(item.get("zsync_update_info") or "").strip()
+        if not effective_update_link and not link_cleared and zsync_info:
+            effective_update_link = zsync_info
+
+        merged_custom_web = (
+            item.get("custom_web_page")
+            if item.get("custom_web_page") is not None
+            else custom_entry.get("custom_web_page")
+        )
+        effective_web_page, _ = _effective_am_str(
+            merged_custom_web,
+            item.get("original_web_page")
+            or item.get("web_page")
+            or item.get("apphub_page_url"),
+        )
+
+        prerelease_enabled = bool(
+            item.get("prerelease_enabled")
+            if "prerelease_enabled" in item
+            else custom_entry.get("prerelease_enabled", False)
+        )
+        updates_enabled = bool(
+            item.get("updates_enabled")
+            if "updates_enabled" in item
+            else custom_entry.get("updates_enabled", True)
+        )
+        asset_pattern = str(
+            item.get("update_asset_pattern")
+            or custom_entry.get("update_asset_pattern")
+            or ""
+        ).strip()
+        tag_pattern = str(
+            item.get("update_tag_pattern")
+            or custom_entry.get("update_tag_pattern")
+            or ""
+        ).strip()
+        last_release_tag = str(
+            item.get("last_release_tag") or item.get("zsync_release_tag") or ""
+        ).strip()
+        raw_version = str(
+            item.get("version")
+            or item.get("zsync_release_tag")
+            or item.get("last_release_tag")
+            or ""
+        ).strip()
+        desktop_file = str(item.get("desktop_file") or "").strip()
+        if desktop_file:
+            desktop_file = os.path.expanduser(desktop_file)
+
+        mode_str = str(item.get("mode") or "").strip().lower()
+        is_extracted = bool(
+            item.get("is_extracted")
+            or item.get("extracted")
+            or mode_str == "extracted"
+            or "/.installed/" in expanded
+        )
+
         record = AppManagerRecord(
-            name=sanitize_metadata_text(str(item.get("name", "")), max_length=120),
-            version=sanitize_metadata_text(str(item.get("version", "")), max_length=48),
+            name=sanitize_metadata_text(effective_name or base_name, max_length=120),
+            version=sanitize_metadata_text(raw_version, max_length=48),
             file_path=expanded,
-            update_url=sanitize_metadata_text(
-                str(item.get("update_url") or item.get("updateUrl") or ""),
-                max_length=512,
-            ),
-            is_extracted=bool(
-                item.get("is_extracted")
-                or item.get("extracted")
-                or "/.installed/" in expanded
-            ),
+            update_url=sanitize_metadata_text(effective_update_link, max_length=512),
+            is_extracted=is_extracted,
+            desktop_file=desktop_file,
+            zsync_update_info=sanitize_metadata_text(zsync_info, max_length=512),
+            prerelease_enabled=prerelease_enabled,
+            updates_enabled=updates_enabled,
+            update_asset_pattern=sanitize_metadata_text(asset_pattern, max_length=128),
+            update_tag_pattern=sanitize_metadata_text(tag_pattern, max_length=128),
+            last_release_tag=sanitize_metadata_text(last_release_tag, max_length=64),
+            web_page=sanitize_metadata_text(effective_web_page, max_length=512),
+            update_url_cleared=link_cleared,
         )
         records[expanded] = record
         with contextlib.suppress(OSError):
@@ -759,7 +1129,9 @@ __all__ = (
     "infer_name_version_arch",
     "inspect_appimage_elf",
     "parse_update_info",
+    "parse_user_update_source",
     "read_app_manager_installations",
+    "read_desktop_entry_file",
     "sanitize_metadata_text",
     "scan_user_desktop_entries",
     "validate_https_url",

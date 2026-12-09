@@ -7,13 +7,15 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QFormLayout
 
 from dendro.core.appimage_elf import parse_update_info
 from dendro.core.appimage_inventory import (
     AppImageEntry,
     AppImageInventory,
     ExternalAppImageTools,
+    load_custom_appimage_overrides,
+    load_include_prereleases,
 )
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
 from dendro.ui.appimage_dialog import (
@@ -164,4 +166,122 @@ def test_appimage_refresh_and_metadata_digest_run_scoped_workers(
     assert dialog.table.rowCount() == 1
 
     meta_dialog.close()
+    dialog.close()
+
+
+def test_appimage_dialog_layout_columns_tab_label_and_metadata_editor(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+    QApplication.processEvents()
+
+    # Issue #5: no single '&' mnemonic creating 'Scan Directories_Tools' on KDE
+    assert dialog.tab_widget.tabText(1) == "Scan Directories and Tools"
+    assert "&" not in dialog.tab_widget.tabText(1)
+
+    # Issue #1: table expands descriptive columns across width instead of stretching Size
+    h_header = dialog.table.horizontalHeader()
+    assert h_header is not None
+    assert h_header.stretchLastSection() is False
+    assert dialog.table.wordWrap() is False
+
+    # Issue #2: global pre-release toggle persists cleanly
+    assert dialog.prerelease_checkbox.isChecked() is False
+    dialog.prerelease_checkbox.setChecked(True)
+    assert load_include_prereleases() is True
+
+    long_bin = (
+        tmp_path
+        / "home"
+        / "ibraheem"
+        / "Applications"
+        / "AppManager-v4.0.0-beta7-x86_64.AppImage"
+    )
+    long_bin.parent.mkdir(parents=True)
+    long_bin.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    long_desktop = (
+        tmp_path
+        / "home"
+        / "ibraheem"
+        / ".local"
+        / "share"
+        / "applications"
+        / "com.github.AppManager.desktop"
+    )
+
+    spec = parse_update_info(
+        "gh-releases-zsync|kem-a|AppManager|latest|AppManager-*x86_64.AppImage.zsync"
+    )
+    entry = AppImageEntry(
+        name="AppManager",
+        file_path=str(long_bin),
+        directory=str(long_bin.parent),
+        version="4.0.0-beta7",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=24 * 1024 * 1024,
+        executable=True,
+        signed_elf=False,
+        manager_source="AppManager",
+        desktop_entry_path=str(long_desktop),
+        update_spec=spec,
+        raw_update_info=spec.raw_info if spec else "",
+    )
+    inventory = AppImageInventory(
+        entries=(entry,),
+        scan_dirs=(str(long_bin.parent),),
+        tools=ExternalAppImageTools(),
+    )
+    dialog._on_inventory_loaded(dialog._request_serial, inventory)
+    QApplication.processEvents()
+
+    # Columns expand beyond the old 260px cap when dialog has room
+    assert dialog.table.columnWidth(5) > 260 or dialog.table.columnWidth(0) > 120
+
+    # Issue #4: Metadata dialog shows full un-truncated paths and saves custom URL + channel
+    meta = _AppImageMetadataDialog(entry, dialog._thread_pool, dialog)
+    qtbot.addWidget(meta)
+    meta.show()
+    QApplication.processEvents()
+
+    assert meta.binary_path_label.text() == str(long_bin)
+    assert meta.desktop_path_label.text() == str(long_desktop)
+    assert meta.binary_path_label.minimumWidth() >= 380
+    assert meta.binary_path_label.width() >= 380
+    form_layouts = meta.findChildren(QFormLayout)
+    assert form_layouts
+    assert (
+        form_layouts[0].fieldGrowthPolicy()
+        == QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+    )
+
+    # Reject non-HTTPS custom URL with clear feedback
+    meta.custom_url_edit.setText("http://github.com/kem-a/AppManager")
+    meta.save_source_btn.click()
+    assert meta.metadata_changed is False
+    assert meta.source_feedback_label.isHidden() is False
+
+    # Save valid GitHub URL + pre-release channel
+    meta.custom_url_edit.setText("https://github.com/kem-a/AppManager")
+    meta.channel_combo.setCurrentIndex(2)
+    meta.save_source_btn.click()
+    assert meta.metadata_changed is True
+    overrides = load_custom_appimage_overrides()
+    saved = overrides.get(str(long_bin.resolve())) or overrides.get(str(long_bin))
+    assert saved is not None
+    assert saved.update_url == "https://github.com/kem-a/AppManager"
+    assert saved.prerelease is True
+
+    # Clear custom override cleanly
+    meta.clear_source_btn.click()
+    overrides_after = load_custom_appimage_overrides()
+    assert str(long_bin.resolve()) not in overrides_after
+
+    meta.close()
     dialog.close()

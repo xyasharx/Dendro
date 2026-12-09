@@ -21,10 +21,12 @@ from dendro.core.appimage_elf import (
     infer_name_version_arch,
     inspect_appimage_elf,
     parse_update_info,
+    parse_user_update_source,
     scan_user_desktop_entries,
     validate_https_url,
 )
 from dendro.core.appimage_inventory import (
+    AppImageEntry,
     ExternalAppImageTools,
     normalize_scan_directories,
     scan_appimage_inventory,
@@ -34,8 +36,10 @@ from dendro.core.appimage_updater import (
     AppImageUpdateCheckResult,
     apply_appimage_update,
     check_appimage_update,
+    compare_appimage_versions,
     install_local_appimage,
     integrate_desktop_entry,
+    is_prerelease_version,
     parse_zsync_header,
     remove_appimage,
     remove_desktop_entry,
@@ -598,3 +602,312 @@ def test_external_companion_runner_security_and_host_environment_gating(
         is True
     )
     assert HostEnvironment.flatpak().supports_appimage_management is False
+
+
+def test_read_app_manager_installations_custom_json_and_desktop_update_url(
+    tmp_path: Path,
+) -> None:
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    desktop_dir = tmp_path / "desktop"
+    desktop_dir.mkdir()
+    am_dir = tmp_path / "app-manager"
+    am_dir.mkdir()
+
+    # App 1: Managed by kem-a/AppManager with no embedded .upd_info, sandboxed desktop file,
+    # and custom_update_link + prerelease_enabled in custom.json.
+    am_bin = apps_dir / "AppManager-v4.0.0-beta7-x86_64.AppImage"
+    am_bin.write_bytes(_build_synthetic_type2_elf())
+    am_desktop = desktop_dir / "com.github.AppManager.desktop"
+    am_desktop.write_text(
+        "[Desktop Entry]\nName=AppManager\nExec=bwrap --ro-bind / / app-manager\n",
+        encoding="utf-8",
+    )
+
+    # App 2: Standalone app with X-AppImage-UpdateURL in its .desktop file.
+    standalone_bin = apps_dir / "NoteApp-1.2.0-x86_64.AppImage"
+    standalone_bin.write_bytes(_build_synthetic_type2_elf())
+    standalone_desktop = desktop_dir / "noteapp.desktop"
+    standalone_desktop.write_text(
+        f"[Desktop Entry]\nName=NoteApp\nExec={standalone_bin}\n"
+        "X-AppImage-UpdateURL=https://github.com/example/noteapp\n",
+        encoding="utf-8",
+    )
+
+    registry = am_dir / "installations.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "installations": [
+                    {
+                        "id": "am-1",
+                        "name": "AppManager",
+                        "original_name": "AppManager",
+                        "mode": "portable",
+                        "installed_path": str(am_bin),
+                        "desktop_file": str(am_desktop),
+                        "version": "4.0.0-beta7",
+                        "last_release_tag": "v4.0.0-beta7",
+                        "original_update_link": "https://github.com/kem-a/AppManager",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (am_dir / "custom.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "name": "appmanager",
+                        "prerelease_enabled": True,
+                        "custom_update_link": "https://github.com/kem-a/AppManager/releases",
+                        "update_asset_pattern": "AppManager-*x86_64.AppImage*",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    inv = scan_appimage_inventory(
+        [str(apps_dir)],
+        desktop_dir=desktop_dir,
+        app_manager_registry=registry,
+    )
+    by_name = {entry.name: entry for entry in inv.entries}
+    am_entry = by_name["AppManager"]
+    assert am_entry.manager_source == "AppManager"
+    assert am_entry.version == "4.0.0-beta7"
+    assert am_entry.desktop_entry_path == str(am_desktop)
+    assert am_entry.prerelease_enabled is True
+    assert am_entry.last_release_tag == "v4.0.0-beta7"
+    assert am_entry.update_spec is not None
+    assert am_entry.update_spec.transport == "github-releases"
+    assert am_entry.update_spec.owner == "kem-a"
+    assert am_entry.update_spec.repo == "AppManager"
+    assert am_entry.update_spec.source_origin == "appmanager"
+
+    note_entry = by_name["NoteApp"]
+    assert note_entry.update_spec is not None
+    assert note_entry.update_spec.transport == "github-releases"
+    assert note_entry.update_spec.owner == "example"
+    assert note_entry.update_spec.repo == "noteapp"
+    assert note_entry.update_spec.source_origin == "desktop"
+
+
+def test_prerelease_version_comparison_and_github_prerelease_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert compare_appimage_versions("4.0.0-beta7", "3.8.0") == 1
+    assert compare_appimage_versions("3.8.0", "4.0.0-beta7") == -1
+    assert compare_appimage_versions("4.0.0-beta7", "4.0.0-beta10") == -1
+    assert compare_appimage_versions("4.0.0-beta7", "4.0.0-rc1") == -1
+    assert compare_appimage_versions("4.0.0-rc1", "4.0.0") == -1
+    assert compare_appimage_versions("v3.1.1-2@2026-01-22_123", "3.1.1-2") == 0
+    assert is_prerelease_version("4.0.0-beta7") is True
+    assert is_prerelease_version("3.8.0") is False
+
+    beta7_blob = _build_synthetic_type2_elf(
+        upd_info="gh-releases-zsync|kem-a|AppManager|latest|AppManager-*x86_64.AppImage.zsync",
+        payload=b"hsqsBETA7",
+    )
+    beta8_blob = _build_synthetic_type2_elf(
+        upd_info="gh-releases-zsync|kem-a|AppManager|latest|AppManager-*x86_64.AppImage.zsync",
+        payload=b"hsqsBETA8",
+    )
+    stable_blob = _build_synthetic_type2_elf(
+        upd_info="gh-releases-zsync|kem-a|AppManager|latest|AppManager-*x86_64.AppImage.zsync",
+        payload=b"hsqsSTABLE380",
+    )
+    beta8_sha1 = hashlib.sha1(beta8_blob, usedforsecurity=False).hexdigest()
+    beta8_sha256 = hashlib.sha256(beta8_blob).hexdigest()
+    stable_sha1 = hashlib.sha1(stable_blob, usedforsecurity=False).hexdigest()
+
+    app_path = tmp_path / "AppManager-v4.0.0-beta7-x86_64.AppImage"
+    app_path.write_bytes(beta7_blob)
+    entry = scan_appimage_inventory(
+        [str(tmp_path)],
+        desktop_dir=tmp_path / "no_desktop",
+        app_manager_registry=tmp_path / "no_am.json",
+    ).entries[0]
+
+    zsync_stable = (
+        f"zsync: 0.6.2\nFilename: AppManager-3.8.0-x86_64.AppImage\n"
+        f"Blocksize: 2048\nLength: {len(stable_blob)}\nHash-Lengths: 2,4,16\n"
+        f"URL: AppManager-3.8.0-x86_64.AppImage\nSHA-1: {stable_sha1}\n\n"
+    ).encode()
+    zsync_beta8 = (
+        f"zsync: 0.6.2\nFilename: AppManager-v4.0.0-beta8-x86_64.AppImage\n"
+        f"Blocksize: 2048\nLength: {len(beta8_blob)}\nHash-Lengths: 2,4,16\n"
+        f"URL: AppManager-v4.0.0-beta8-x86_64.AppImage\nSHA-1: {beta8_sha1}\n\n"
+    ).encode()
+
+    latest_json = json.dumps(
+        {
+            "tag_name": "v3.8.0",
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "AppManager-3.8.0-x86_64.AppImage.zsync",
+                    "browser_download_url": "https://github.com/kem-a/AppManager/releases/download/v3.8.0/AppManager-3.8.0-x86_64.AppImage.zsync",
+                }
+            ],
+        }
+    ).encode()
+    releases_list_json = json.dumps(
+        [
+            {
+                "tag_name": "v4.0.0-beta8",
+                "draft": False,
+                "prerelease": True,
+                "assets": [
+                    {
+                        "name": "AppManager-v4.0.0-beta8-x86_64.AppImage.zsync",
+                        "browser_download_url": "https://github.com/kem-a/AppManager/releases/download/v4.0.0-beta8/AppManager-v4.0.0-beta8-x86_64.AppImage.zsync",
+                    },
+                    {
+                        "name": "AppManager-v4.0.0-beta8-x86_64.AppImage",
+                        "browser_download_url": "https://github.com/kem-a/AppManager/releases/download/v4.0.0-beta8/AppManager-v4.0.0-beta8-x86_64.AppImage",
+                        "digest": f"sha256:{beta8_sha256}",
+                    },
+                ],
+            },
+            {
+                "tag_name": "v3.8.0",
+                "draft": False,
+                "prerelease": False,
+                "assets": [],
+            },
+        ]
+    ).encode()
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": str(len(data))}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    def _fake_open_https(url: str, **_kwargs: object) -> _FakeResp:
+        if url.endswith("/releases/latest"):
+            return _FakeResp(latest_json)
+        if "/releases?" in url:
+            return _FakeResp(releases_list_json)
+        if "v3.8.0" in url and url.endswith(".zsync"):
+            return _FakeResp(zsync_stable)
+        if "v4.0.0-beta8" in url and url.endswith(".zsync"):
+            return _FakeResp(zsync_beta8)
+        if url.endswith(".AppImage"):
+            return _FakeResp(beta8_blob)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("dendro.core.appimage_updater._open_https", _fake_open_https)
+
+    # Stable-only channel must NEVER offer older v3.8.0 over installed 4.0.0-beta7
+    stable_check = check_appimage_update(entry, include_prereleases=False)
+    assert stable_check.status == "up_to_date"
+    assert "3.8.0" in stable_check.detail
+
+    # Pre-release channel finds v4.0.0-beta8 and verifies both SHA-1 and SHA-256
+    pre_check = check_appimage_update(entry, include_prereleases=True)
+    assert pre_check.status == "update_available"
+    assert pre_check.available_version == "4.0.0-beta8"
+    assert pre_check.expected_sha256 == beta8_sha256
+
+    summary = apply_appimage_update(entry, pre_check)
+    assert "verified" in summary
+    assert app_path.read_bytes() == beta8_blob
+
+
+def test_parse_user_update_source_and_direct_github_release_without_zsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh_spec = parse_user_update_source("https://github.com/kem-a/AppManager/releases")
+    assert gh_spec is not None
+    assert gh_spec.supported_builtin is True
+    assert gh_spec.transport == "github-releases"
+    assert (gh_spec.owner, gh_spec.repo) == ("kem-a", "AppManager")
+
+    shorthand = parse_user_update_source("xyasharx/Dendro")
+    assert shorthand is not None and shorthand.supported_builtin is True
+    assert shorthand.raw_info == "https://github.com/xyasharx/Dendro"
+
+    bad_url = parse_user_update_source("http://github.com/xyasharx/Dendro")
+    assert bad_url is not None and bad_url.supported_builtin is False
+
+    old_blob = _build_synthetic_type2_elf(payload=b"hsqsOLD10")
+    new_blob = _build_synthetic_type2_elf(payload=b"hsqsNEW20")
+    new_sha256 = hashlib.sha256(new_blob).hexdigest()
+
+    app_path = tmp_path / "CustomTool-1.0.0-x86_64.AppImage"
+    app_path.write_bytes(old_blob)
+    entry = AppImageEntry(
+        name="CustomTool",
+        file_path=str(app_path),
+        directory=str(tmp_path),
+        version="1.0.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=len(old_blob),
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=parse_user_update_source("https://github.com/example/customtool"),
+        raw_update_info="https://github.com/example/customtool",
+    )
+
+    release_json = json.dumps(
+        {
+            "tag_name": "v2.0.0",
+            "assets": [
+                {
+                    "name": "CustomTool-2.0.0-aarch64.AppImage",
+                    "browser_download_url": "https://github.com/example/customtool/releases/download/v2.0.0/CustomTool-2.0.0-aarch64.AppImage",
+                    "digest": f"sha256:{'f' * 64}",
+                },
+                {
+                    "name": "CustomTool-2.0.0-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/example/customtool/releases/download/v2.0.0/CustomTool-2.0.0-x86_64.AppImage",
+                    "digest": f"sha256:{new_sha256}",
+                },
+            ],
+        }
+    ).encode()
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": str(len(data))}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+    def _fake_open_https(url: str, **_kwargs: object) -> _FakeResp:
+        if url.endswith("/releases/latest"):
+            return _FakeResp(release_json)
+        if url.endswith("x86_64.AppImage"):
+            return _FakeResp(new_blob)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("dendro.core.appimage_updater._open_https", _fake_open_https)
+
+    result = check_appimage_update(entry)
+    assert result.status == "update_available"
+    assert result.available_version == "2.0.0"
+    assert result.expected_sha256 == new_sha256
+    assert "x86_64.AppImage" in result.download_url
+
+    summary = apply_appimage_update(entry, result)
+    assert "verified" in summary
+    assert app_path.read_bytes() == new_blob

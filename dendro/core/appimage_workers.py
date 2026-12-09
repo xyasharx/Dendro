@@ -82,11 +82,14 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
         self,
         entries: tuple[AppImageEntry, ...],
         tools: ExternalAppImageTools,
+        *,
+        include_prereleases: bool = False,
     ) -> None:
         super().__init__()
         self.signals = AppImageUpdateCheckSignals()
         self._entries = entries
         self._tools = tools
+        self._include_prereleases = include_prereleases
         self._cancel_event = threading.Event()
         self.setAutoDelete(True)
 
@@ -108,6 +111,7 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
                 result = check_appimage_update(
                     entry,
                     tools=self._tools,
+                    include_prereleases=self._include_prereleases,
                     cancel_event=self._cancel_event,
                 )
                 results.append(result)
@@ -142,12 +146,14 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
         tools: ExternalAppImageTools,
         *,
         use_external_manager: bool = False,
+        include_prereleases: bool = False,
     ) -> None:
         super().__init__()
         self.signals = AppImageApplyUpdateSignals()
         self._targets = targets
         self._tools = tools
         self._use_external_manager = use_external_manager
+        self._include_prereleases = include_prereleases
         self._cancel_event = threading.Event()
         self.setAutoDelete(True)
 
@@ -183,6 +189,7 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
                     resolved_check = check_appimage_update(
                         entry,
                         tools=self._tools,
+                        include_prereleases=self._include_prereleases,
                         cancel_event=self._cancel_event,
                     )
                 if resolved_check.status == "up_to_date":
