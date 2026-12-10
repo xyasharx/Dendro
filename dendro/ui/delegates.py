@@ -305,15 +305,16 @@ class DendroTreeView(QTreeView):
         if vp is None:
             return
         vp_rect = vp.rect()
-        max_width = min(460, vp_rect.width() - 48)
-        if max_width < 120 or vp_rect.height() < 72:
+        max_width = min(520, vp_rect.width() - 56)
+        if max_width < 120 or vp_rect.height() < 96:
             return
 
         painter = QPainter(self.viewport())
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        title_font = scaled_font(TITLE_PT_DELTA - 1, bold=True)
+        title_font = scaled_font(TITLE_PT_DELTA, bold=True)
         detail_font = scaled_font()
 
         flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
@@ -327,19 +328,53 @@ class DendroTreeView(QTreeView):
             if self._empty_detail
             else QRect()
         )
-        spacing = 8 if self._empty_detail else 0
-        total_height = title_rect.height() + spacing + detail_rect.height()
+        spacing = 10 if self._empty_detail else 0
+        icon_size = 46
+        icon_gap = 14
+        total_height = (
+            icon_size + icon_gap + title_rect.height() + spacing + detail_rect.height()
+        )
 
         left = vp_rect.left() + (vp_rect.width() - max_width) // 2
         top = max(
-            vp_rect.top() + 16,
+            vp_rect.top() + 20,
             vp_rect.top() + (vp_rect.height() - total_height) // 2,
         )
 
+        # Subtle icon: rounded container with a magnifier/list hint.
+        icon_left = vp_rect.left() + (vp_rect.width() - icon_size) // 2
+        icon_rect = QRect(icon_left, top, icon_size, icon_size)
+        icon_color = QColor(self._empty_detail_color)
+        icon_color.setAlpha(180)
+        border_color = QColor(self._empty_detail_color)
+        border_color.setAlpha(70)
+        fill_color = QColor(self._empty_detail_color)
+        fill_color.setAlpha(18)
+        painter.setPen(QPen(border_color, 1.2))
+        painter.setBrush(QBrush(fill_color))
+        painter.drawRoundedRect(icon_rect.adjusted(1, 1, -1, -1), 13, 13)
+
+        painter.setPen(QPen(icon_color, 1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        lens = QRectF(
+            icon_rect.left() + 14,
+            icon_rect.top() + 13,
+            14,
+            14,
+        )
+        painter.drawEllipse(lens)
+        painter.drawLine(
+            int(lens.right() - 1),
+            int(lens.bottom() - 1),
+            icon_rect.left() + 33,
+            icon_rect.top() + 32,
+        )
+
+        text_top = top + icon_size + icon_gap
         painter.setFont(title_font)
         painter.setPen(self._empty_title_color)
         painter.drawText(
-            QRect(left, top, max_width, title_rect.height() + 4),
+            QRect(left, text_top, max_width, title_rect.height() + 4),
             flags,
             self._empty_title,
         )
@@ -350,7 +385,7 @@ class DendroTreeView(QTreeView):
             painter.drawText(
                 QRect(
                     left,
-                    top + title_rect.height() + spacing,
+                    text_top + title_rect.height() + spacing,
                     max_width,
                     detail_rect.height() + 4,
                 ),

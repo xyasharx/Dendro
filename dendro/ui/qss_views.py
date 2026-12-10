@@ -173,13 +173,13 @@ QListWidget#SidebarList {{
     background-color: {c["bg_surface"]};
     border: 2px solid transparent;
     border-right: 1px solid {t["header_bottom"]};
-    padding: 6px 4px;
+    padding: 8px 6px;
     outline: none;
 }}
 
 QListWidget#SidebarList:focus {{
     border: 2px solid {c["accent"]};
-    padding: 6px 4px;
+    padding: 8px 6px;
 }}
 
 QListWidget#SidebarList::item {{
@@ -453,7 +453,8 @@ QLabel#InspectorPackagerLabel {{
 /* Centred note shown while a tab's content surface has nothing in it yet. */
 QLabel#InspectorEmptyState {{
     color: {c["text_dim"]};
-    padding: 24px 16px;
+    padding: 32px 20px;
+    font-weight: 600;
 }}
 
 QLabel#InspectorSummary {{

@@ -27,6 +27,7 @@ from dendro.core.i18n import format_number, tr
 from dendro.ui.design_tokens import SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.motion import fade_in_widget, hide_widget_instantly
 
 
 class TransactionDrawer(QWidget):
@@ -273,6 +274,14 @@ class TransactionDrawer(QWidget):
         self.cancel_btn.setText(tr("Cancel"))
         self.commit_btn.setEnabled(True)
         self.console.clear()
+
+    def show_animated(self) -> None:
+        """Reveal the drawer with a short fade when motion is allowed."""
+        fade_in_widget(self)
+
+    def hide_animated(self) -> None:
+        """Hide the drawer immediately and clear any active fade state."""
+        hide_widget_instantly(self)
 
     def retranslate(self) -> None:
         """Refresh drawer labels and active preview text for the current locale."""

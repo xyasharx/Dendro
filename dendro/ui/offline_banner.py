@@ -24,6 +24,7 @@ from dendro.core.i18n import tr
 from dendro.core.system_reboot import RebootCapability
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+from dendro.ui.motion import fade_in_widget, hide_widget_instantly
 
 
 class _ActionFlowLayout(QLayout):
@@ -369,7 +370,7 @@ class OfflineUpdateBanner(QFrame):
             self.meta_label.clear()
             self.meta_label.setVisible(False)
             self.actions_widget.setVisible(False)
-            self.setVisible(False)
+            hide_widget_instantly(self)
             return
 
         if status.is_scheduled_for_boot:
@@ -508,7 +509,10 @@ class OfflineUpdateBanner(QFrame):
         )
         self.actions_widget.setVisible(mutations)
         self._sync_interactive_states()
+        was_visible = self.isVisible()
         self.setVisible(True)
+        if not was_visible:
+            fade_in_widget(self)
         layout = self.layout()
         if layout is not None:
             layout.invalidate()

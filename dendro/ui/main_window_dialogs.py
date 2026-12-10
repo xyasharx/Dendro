@@ -898,8 +898,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             )
         )
         if still_running and self.transaction_drawer.isHidden():
-            self.transaction_drawer.show()
             self.workspace_splitter.setSizes([450, 320])
+            self.transaction_drawer.show_animated()
 
     def _on_repo_dialog_cancel_requested(self) -> None:
         if self.repository_addition_runner.is_running:

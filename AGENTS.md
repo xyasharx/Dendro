@@ -145,6 +145,7 @@ change.
 │       ├── main_window_queries.py # MainWindow mixin for update scheduling, package & OSTree queries
 │       ├── main_window_transactions.py # MainWindow mixin for DNF5 transactions & drawer callbacks
 │       ├── manifest_export_dialog.py # Reproducible JSON/TOML/Kickstart manifest export dialog
+│       ├── motion.py              # Reduced-motion-aware opacity micro-transitions for UI state changes
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
 │       ├── qss_controls.py        # QSS templates & SVG helpers for inputs, buttons, tabs & menus
 │       ├── qss_views.py           # QSS templates for trees, tables, banners, drawer & inspector

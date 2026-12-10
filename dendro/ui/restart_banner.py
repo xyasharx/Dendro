@@ -22,6 +22,7 @@ from dendro.core.restart_awareness import RestartImpactReport
 from dendro.core.system_reboot import RebootCapability
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+from dendro.ui.motion import fade_in_widget, hide_widget_instantly
 from dendro.ui.offline_banner import _ActionFlowLayout
 
 
@@ -133,7 +134,7 @@ class RestartImpactBanner(QFrame):
     def clear_report(self) -> None:
         """Hide and reset the post-update restart banner."""
         self._report = None
-        self.setVisible(False)
+        hide_widget_instantly(self)
 
     def set_restart_report(
         self,
@@ -149,7 +150,7 @@ class RestartImpactBanner(QFrame):
         self._reboot_capability = reboot_capability
 
         if report is None or not report.has_any_impact:
-            self.setVisible(False)
+            hide_widget_instantly(self)
             return
 
         phase = report.phase
@@ -186,7 +187,10 @@ class RestartImpactBanner(QFrame):
         if has_services:
             self.copy_services_btn.setToolTip(self._service_restart_command())
 
+        was_visible = self.isVisible()
         self.setVisible(True)
+        if not was_visible:
+            fade_in_widget(self)
 
     def retranslate(self) -> None:
         self.reboot_btn.setText(tr("Restart Now…"))

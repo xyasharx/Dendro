@@ -1010,13 +1010,13 @@ class HeaderBar(QWidget):
         )
 
     def _init_ui(self):
-        main_layout = _HeaderFlowLayout(self, h_spacing=3, v_spacing=6)
-        main_layout.setContentsMargins(12, 8, 12, 8)
+        main_layout = _HeaderFlowLayout(self, h_spacing=6, v_spacing=8)
+        main_layout.setContentsMargins(14, 10, 14, 10)
 
         self._search_group = QWidget(self)
         search_layout = QHBoxLayout(self._search_group)
         search_layout.setContentsMargins(0, 0, 0, 0)
-        search_layout.setSpacing(6)
+        search_layout.setSpacing(8)
 
         # Sidebar Toggle Button (Left of Search Bar)
         self.sidebar_toggle_btn = QPushButton()

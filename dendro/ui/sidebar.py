@@ -65,8 +65,8 @@ class SidebarItemDelegate(QStyledItemDelegate):
 
     # Row heights at the default font. They grow with the text; see
     # ``refresh_fonts``.
-    MINIMUM_ITEM_HEIGHT = 32
-    MINIMUM_HEADER_HEIGHT = 36
+    MINIMUM_ITEM_HEIGHT = 34
+    MINIMUM_HEADER_HEIGHT = 38
 
     def refresh_fonts(self) -> None:
         """Rebuild every font, metric, icon size, and row height from the app font.
@@ -91,12 +91,12 @@ class SidebarItemDelegate(QStyledItemDelegate):
         # Grow each row with its own font and icon instead of pinning pixels.
         self.item_height = max(
             self.MINIMUM_ITEM_HEIGHT,
-            self.fm_item.height() + 12,
-            self.fm_badge.height() + 8,
-            self.icon_size + 10,
+            self.fm_item.height() + 14,
+            self.fm_badge.height() + 10,
+            self.icon_size + 12,
         )
         self.header_height = max(
-            self.MINIMUM_HEADER_HEIGHT, self.fm_header.height() + 16
+            self.MINIMUM_HEADER_HEIGHT, self.fm_header.height() + 18
         )
 
     def __init__(self, parent: QWidget | None = None):

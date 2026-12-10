@@ -193,8 +193,8 @@ def test_delegate_rows_keep_their_designed_height_at_the_default_font(qtbot) -> 
     sidebar_delegate = SidebarItemDelegate()
 
     assert tree_delegate.row_height == 34
-    assert sidebar_delegate.item_height == 32
-    assert sidebar_delegate.header_height == 36
+    assert sidebar_delegate.item_height == 34
+    assert sidebar_delegate.header_height == 38
 
 
 def _verbose_package(name: str = "gnome-shell") -> object:

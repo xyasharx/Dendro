@@ -2291,6 +2291,8 @@
     "{shown}, and {remainder} more": "{shown} и ещё {remainder}",
     "{total} {noun} ({summary}) affect installed packages whose updated build is not installed yet. The fix arrives with the normal update; installing it still requires the usual review and confirmation.": "{total} {noun} ({summary}) затрагивают установленные пакеты, обновлённая сборка которых ещё не установлена. Исправление приходит с обычным обновлением; для его установки по-прежнему требуются обычная проверка и подтверждение.",
     "{upgraded} upgraded · {installed} installed · {downgraded} downgraded · {removed} removed ({advisory_pkgs} with applied advisories)": "Обновлено: {upgraded} · установлено: {installed} · понижено: {downgraded} · удалено: {removed} (с применёнными уведомлениями: {advisory_pkgs})",
-    "{version} available": "доступна {version}"
+    "{version} available": "доступна {version}",
+    "Loading Packages": "Загрузка пакетов",
+    "Reading installed package metadata from the system…": "Чтение метаданных установленных пакетов из системы…"
   }
 }
