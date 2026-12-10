@@ -7,6 +7,8 @@ exercised for real. They never touch the real flatpak binary.
 from __future__ import annotations
 
 import contextlib
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -161,16 +163,38 @@ def test_cancel_that_arrives_while_the_process_is_starting_still_stops_it(
     assert time.monotonic() - started < 10
 
 
+def _pid_is_running(pid: int) -> bool:
+    """Return True when *pid* is a live (non-zombie) process."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists but is not signalable by us.
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat = stat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    # Format: "pid (comm) state ..." - comm may contain spaces/parens.
+    close_paren = stat.rfind(")")
+    if close_paren == -1:
+        return True
+    rest = stat[close_paren + 1 :].lstrip()
+    state = rest[:1]
+    # 'Z' = zombie: the process is dead but not yet reaped by its parent.
+    return state != "Z"
+
+
 def test_cancel_kills_child_processes_in_same_process_group(tmp_path: Path) -> None:
-    import os
-    import signal
 
     child_pid_file = tmp_path / "child.pid"
     runner = CancellableRunner(kill_after=0.5)
     code = (
         "import os, subprocess, sys, time, signal\n"
         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        f"open({str(child_pid_file)!r}, 'w').write(str(p.pid))\n"
+        f"with open({str(child_pid_file)!r}, 'w') as f: f.write(str(p.pid))\n"
         "sys.stdout.flush()\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "time.sleep(60)\n"
@@ -185,12 +209,10 @@ def test_cancel_kills_child_processes_in_same_process_group(tmp_path: Path) -> N
     deadline = time.monotonic() + 5
     child_pid = int(child_pid_file.read_text().strip())
     while time.monotonic() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
+        if not _pid_is_running(child_pid):
             break
         time.sleep(0.1)
     else:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(child_pid, signal.SIGKILL)
         raise AssertionError("child process survived cancellation")

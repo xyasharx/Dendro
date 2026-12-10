@@ -117,8 +117,14 @@ class CancellableRunner:
         except (ProcessLookupError, OSError):
             pgid = None
         if pgid is not None and pgid == pid:
-            with suppress(ProcessLookupError, PermissionError, OSError):
+            try:
                 os.killpg(pgid, sig)
+            except ProcessLookupError:
+                return
+            except (PermissionError, OSError):
+                # Fall back to signalling the tracked process directly.
+                pass
+            else:
                 return
         with suppress(ProcessLookupError, PermissionError, OSError):
             process.send_signal(sig)
@@ -187,9 +193,10 @@ class CancellableRunner:
             for reader in readers:
                 reader.join(timeout=5)
             for stream in (process.stdout, process.stderr):
-                if stream is not None:
+                close = getattr(stream, "close", None)
+                if callable(close):
                     with suppress(OSError):
-                        stream.close()
+                        close()
         if cancelled and process.returncode != 0:
             raise FlatpakCancelled()
         return subprocess.CompletedProcess(
