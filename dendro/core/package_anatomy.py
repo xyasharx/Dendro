@@ -1096,7 +1096,7 @@ class PackagePhysicalAnatomy:
         if rpm_mod is None:
             try:
                 import rpm as imported_rpm
-            except ImportError:
+            except ModuleNotFoundError:
                 return cls()
             rpm_mod = imported_rpm
         try:

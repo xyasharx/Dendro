@@ -86,7 +86,7 @@ try:
     import rpm  # type: ignore[import-untyped]
 
     HAS_NATIVE_RPM = True
-except ImportError:
+except ModuleNotFoundError:
     rpm = None  # type: ignore[assignment]
     HAS_NATIVE_RPM = False
 

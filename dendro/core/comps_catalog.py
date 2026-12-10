@@ -723,14 +723,11 @@ class FedoraCompsCatalog:
                 if self._daemon_groups_loaded or self._daemon_groups_unsupported:
                     return False
 
-            try:
-                from dendro.core.dnf5daemon import (
-                    Dnf5DaemonClient,
-                    Dnf5DaemonError,
-                    Dnf5DaemonUnsupportedError,
-                )
-            except ImportError:
-                return False
+            from dendro.core.dnf5daemon import (
+                Dnf5DaemonClient,
+                Dnf5DaemonError,
+                Dnf5DaemonUnsupportedError,
+            )
 
             owns_client = False
             active_client = client
