@@ -156,7 +156,7 @@ change.
 │       ├── styles.py              # Theme resolution, QSS wiring & delegate palette access
 │       ├── stylesheet_builder.py  # Dynamic QSS composer combining tokens, controls & view templates
 │       ├── system_upgrade_dialog.py # Guided 2-step Fedora system release upgrade assistant
-│       ├── table_rows.py          # Whole-row table fitting
+│       ├── table_rows.py          # Whole-row table fitting & inventory column sizing
 │       ├── theme_coordinator.py   # Theme resolution, portal subscription & window theme application
 │       ├── theme_palettes.py      # Light/dark color palettes & display theme options
 │       ├── transaction_drawer.py  # Progress & Polkit authorization status

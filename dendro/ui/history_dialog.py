@@ -68,7 +68,7 @@ from dendro.ui.icons import theme_icon
 from dendro.ui.inspector_widgets import ChevronTreeWidget
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The transaction table's columns are named here so the extraction tool can see
@@ -397,6 +397,7 @@ class DnfHistoryDialog(QDialog):
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -553,6 +554,7 @@ class DnfHistoryDialog(QDialog):
         if (recent_vh := self.recent_table.verticalHeader()) is not None:
             recent_vh.setVisible(False)
         self.recent_table.setShowGrid(False)
+        configure_eliding_table(self.recent_table)
         self.recent_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.recent_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows

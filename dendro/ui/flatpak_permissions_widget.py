@@ -60,7 +60,7 @@ from dendro.core.worker_lifecycle import (
     start_scoped_worker,
 )
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 
 ENV_HEADERS: Final[tuple[str, ...]] = ("Variable", "Value")
 BUS_HEADERS: Final[tuple[str, ...]] = ("Bus", "Well-known name", "Policy")
@@ -281,6 +281,7 @@ class FlatpakPermissionsWidget(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.env_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        configure_eliding_table(self.env_table)
         if (env_vh := self.env_table.verticalHeader()) is not None:
             env_vh.setVisible(False)
         if (env_hh := self.env_table.horizontalHeader()) is not None:
@@ -316,6 +317,7 @@ class FlatpakPermissionsWidget(QWidget):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.bus_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        configure_eliding_table(self.bus_table)
         if (bus_vh := self.bus_table.verticalHeader()) is not None:
             bus_vh.setVisible(False)
         if (bus_hh := self.bus_table.horizontalHeader()) is not None:
@@ -375,6 +377,7 @@ class FlatpakPermissionsWidget(QWidget):
         self.portal_table.setSelectionMode(
             QAbstractItemView.SelectionMode.SingleSelection
         )
+        configure_eliding_table(self.portal_table)
         if (portal_vh := self.portal_table.verticalHeader()) is not None:
             portal_vh.setVisible(False)
         if (portal_hh := self.portal_table.horizontalHeader()) is not None:

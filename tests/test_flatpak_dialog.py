@@ -579,3 +579,39 @@ def test_inventory_counts_follow_cldr_plurals_per_locale(
         assert fd._count_label(count, noun) == expected
     finally:
         set_active_locale(previous)
+
+
+def test_flatpak_workspace_tables_elide_instead_of_wrapping(qtbot) -> None:
+    dialog = FlatpakInventoryDialog()
+    qtbot.addWidget(dialog)
+
+    assert dialog.table.wordWrap() is False
+    header = dialog.table.horizontalHeader()
+    assert header is not None
+    assert header.stretchLastSection() is False
+
+    remotes_header = dialog.remotes_widget.remotes_table.horizontalHeader()
+    apps_header = dialog.remotes_widget.apps_table.horizontalHeader()
+    assert dialog.remotes_widget.remotes_table.wordWrap() is False
+    assert dialog.remotes_widget.apps_table.wordWrap() is False
+    assert remotes_header is not None and remotes_header.stretchLastSection() is False
+    assert apps_header is not None and apps_header.stretchLastSection() is False
+
+
+def test_unused_runtimes_preview_does_not_dump_surplus_into_size(qtbot) -> None:
+    from dendro.core.flatpak_maintenance import UnusedRuntimesPreview
+
+    preview = UnusedRuntimesPreview(entries=(_entry(kind="runtime"),))
+    dialog = fd._UnusedRuntimesDialog(preview, None)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    header = dialog.table.horizontalHeader()
+    assert dialog.table.wordWrap() is False
+    assert header is not None
+    assert header.stretchLastSection() is False
+    size_width = dialog.table.columnWidth(4)
+    name_width = dialog.table.columnWidth(0)
+    app_id_width = dialog.table.columnWidth(1)
+    assert app_id_width >= size_width
+    assert name_width > 0

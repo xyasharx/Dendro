@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, QThreadPool, QTimer, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QFontMetrics, QResizeEvent, QShowEvent
+from PyQt6.QtGui import QCloseEvent, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -94,7 +94,11 @@ from dendro.ui.external_links import open_local_folder
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import (
+    WholeRowFitter,
+    configure_eliding_table,
+    fit_table_columns,
+)
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
@@ -110,10 +114,6 @@ APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
 _NAME_COLUMN = APPIMAGE_COLUMNS.index("Name")
 _VERSION_COLUMN = APPIMAGE_COLUMNS.index("Version")
 _UPDATE_COLUMN = APPIMAGE_COLUMNS.index("Update Info")
-_SIZE_COLUMN = APPIMAGE_COLUMNS.index("Size")
-_CELL_PADDING = 22
-_HEADER_LETTER_SPACING = 0.3
-_SORT_INDICATOR_WIDTH = 14
 
 
 class _SizeItem(QTableWidgetItem):
@@ -754,8 +754,7 @@ class AppImageManagerDialog(QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
         self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        configure_eliding_table(self.table)
         self.table.setMinimumHeight(340)
         if (v_header := self.table.verticalHeader()) is not None:
             v_header.setVisible(False)
@@ -1613,58 +1612,13 @@ class AppImageManagerDialog(QDialog):
         self._update_controls()
 
     def _fit_table_columns(self) -> None:
-        header = self.table.horizontalHeader()
-        if header is None:
-            return
-        self._row_fitter.release_cap()
-        metrics = QFontMetrics(self.table.font())
-        header_metrics = QFontMetrics(header.font())
-        needed: list[int] = []
-        for col in range(len(APPIMAGE_COLUMNS)):
-            width = 0
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, col)
-                if item is not None:
-                    width = max(width, metrics.horizontalAdvance(item.text()))
-            header_item = self.table.horizontalHeaderItem(col)
-            if header_item is not None:
-                label = header_item.text().upper()
-                width = max(
-                    width,
-                    header_metrics.horizontalAdvance(label)
-                    + int(_HEADER_LETTER_SPACING * len(label)),
-                )
-            needed.append(width + _CELL_PADDING)
-
-        sorted_col = header.sortIndicatorSection()
-        if 0 <= sorted_col < len(needed):
-            needed[sorted_col] += _SORT_INDICATOR_WIDTH
-
-        viewport = self.table.viewport()
-        available = viewport.width() if viewport is not None else 0
-        if available > 0:
-            total = sum(needed)
-            if total < available:
-                surplus = available - total
-                upd_extra = (surplus * 45) // 100
-                name_extra = (surplus * 35) // 100
-                ver_extra = surplus - upd_extra - name_extra
-                needed[_UPDATE_COLUMN] += upd_extra
-                needed[_NAME_COLUMN] += name_extra
-                needed[_VERSION_COLUMN] += ver_extra
-            elif total > available:
-                excess = total - available
-                for col in (_UPDATE_COLUMN, _NAME_COLUMN, _VERSION_COLUMN):
-                    if excess <= 0:
-                        break
-                    floor = max(90, needed[col] // 2)
-                    give = min(excess, max(0, needed[col] - floor))
-                    needed[col] -= give
-                    excess -= give
-
-        for col, width in enumerate(needed):
-            header.resizeSection(col, width)
-        self._row_fitter.fit()
+        fit_table_columns(
+            self.table,
+            expand_columns=(_UPDATE_COLUMN, _NAME_COLUMN, _VERSION_COLUMN),
+            expand_weights=(45, 35, 20),
+            row_fitter=self._row_fitter,
+            min_expand_width=90,
+        )
 
     def show_loading(self) -> None:
         self._pending = "refresh"
@@ -2175,7 +2129,7 @@ class AppImageManagerDialog(QDialog):
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
-        if self.tab_widget.currentIndex() == 0:
+        if hasattr(self, "tab_widget") and self.tab_widget.currentIndex() == 0:
             self._fit_table_columns()
 
     def _shutdown_workers(self) -> None:

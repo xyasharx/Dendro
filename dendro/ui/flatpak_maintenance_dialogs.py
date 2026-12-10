@@ -58,7 +58,7 @@ from dendro.ui.design_tokens import (
 )
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import app_icon, theme_icon
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 _CHANGE_FILTER_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
@@ -155,6 +155,7 @@ class FlatpakMasksDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         vertical_hdr = self.table.verticalHeader()
         if vertical_hdr is not None:
             vertical_hdr.setVisible(False)
@@ -436,6 +437,7 @@ class FlatpakHistoryDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         vertical_hdr = self.table.verticalHeader()
         if vertical_hdr is not None:
             vertical_hdr.setVisible(False)
