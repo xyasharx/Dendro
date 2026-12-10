@@ -216,6 +216,12 @@ def test_repo_dialog_operations_stay_inline_and_suppress_duplicate_modals() -> N
         def show(self) -> None:
             self.shown = True
 
+        def show_animated(self) -> None:
+            self.shown = True
+
+        def hide_animated(self) -> None:
+            self.shown = False
+
         def start_execution_mode(self) -> None:
             self.started += 1
 

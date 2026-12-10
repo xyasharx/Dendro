@@ -169,7 +169,7 @@ class TestEmptyState:
         assert "Apply Changes" in detail
 
     def test_nothing_is_said_before_the_catalog_loads(self) -> None:
-        """An empty view during loading must not claim the system is empty."""
+        """A view during loading must not claim the system is empty."""
 
         for category in (
             "updates_available",
@@ -182,9 +182,11 @@ class TestEmptyState:
             "unclassified",
             "user_installed",
         ):
-            assert describe_empty_category_view(
+            title, detail = describe_empty_category_view(
                 category, catalog_loaded=False, environment=TRADITIONAL
-            ) == ("", ""), category
+            )
+            assert title == "Loading Packages", category
+            assert "metadata" in detail.lower(), category
 
     def test_a_sandboxed_build_explains_why_it_sees_no_rpms(self) -> None:
         title, detail = describe_empty_category_view(
