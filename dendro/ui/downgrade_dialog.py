@@ -30,7 +30,7 @@ from dendro.core.i18n import format_byte_size, tr
 from dendro.core.package_types import PackageInfo, PackageState
 from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -93,6 +93,7 @@ class _BasePackageVersionDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
         header = self.table.horizontalHeader()

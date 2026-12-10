@@ -53,7 +53,7 @@ from dendro.ui.design_tokens import (
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The repository table's columns are named here so the extraction tool can see
@@ -207,6 +207,7 @@ class RepoManagerDialog(QDialog):
             vh.setVisible(False)
         self.table.setColumnWidth(1, 230)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)

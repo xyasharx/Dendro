@@ -1173,8 +1173,9 @@ QTableWidget QTableCornerButton::section {{
     border: none;
 }}
 
-/* Nine metadata columns must fit the Flatpak dialog's default width without
-   cutting the last heading, so this table uses tighter cell padding. */
+/* Companion inventory tables share tighter cell padding so nine Flatpak
+   metadata columns and eight AppImage columns stay readable at the 1260px
+   default companion width without stretching leftover space into Size. */
 QTableWidget#FlatpakInventoryTable::item,
 QTableWidget#AppImageInventoryTable::item {{
     padding: 6px 7px;

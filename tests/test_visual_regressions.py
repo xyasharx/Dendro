@@ -16,7 +16,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PyQt6.QtCore import QCoreApplication, QPoint, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPalette
-from PyQt6.QtWidgets import QAbstractItemView, QFrame, QLabel, QPushButton
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+)
 
 from dendro.core.backend import (
     DependencyNode,
@@ -35,9 +42,9 @@ from dendro.ui.delegates import (
     PackageTreeItemDelegate,
 )
 from dendro.ui.flatpak_dialog import (
-    _HEADER_LETTER_SPACING,
+    _APP_ID_COLUMN,
+    _NAME_COLUMN,
     _SIZE_COLUMN,
-    _SORT_INDICATOR_WIDTH,
     FlatpakInventoryDialog,
 )
 from dendro.ui.flatpak_dialog import (
@@ -47,6 +54,7 @@ from dendro.ui.inspector_panel import PackageInspectorPanel
 from dendro.ui.main_window import MainWindow
 from dendro.ui.settings_dialog import DendroSettingsDialog
 from dendro.ui.styles import THEMES_CONFIG, get_theme_stylesheet
+from dendro.ui.table_rows import HEADER_LETTER_SPACING, SORT_INDICATOR_WIDTH
 from dendro.ui.transaction_drawer import TransactionDrawer
 
 
@@ -382,9 +390,9 @@ def test_flatpak_sorted_heading_has_room_for_its_sort_arrow(qapp) -> None:
         metrics = QFontMetrics(header.font())
         label = _FLATPAK_COLUMN_HEADERS[sorted_column].upper()
         needed = metrics.horizontalAdvance(label) + int(
-            _HEADER_LETTER_SPACING * len(label)
+            HEADER_LETTER_SPACING * len(label)
         )
-        usable = header.sectionSize(sorted_column) - _SORT_INDICATOR_WIDTH
+        usable = header.sectionSize(sorted_column) - SORT_INDICATOR_WIDTH
         assert usable >= needed, (
             f"heading {label!r} needs {needed}px but only {usable}px is left "
             "beside the sort arrow"
@@ -1103,6 +1111,106 @@ def test_flatpak_headings_fit_even_before_inventory_arrives(qapp) -> None:
     finally:
         dialog.close()
         qapp.processEvents()
+
+
+def test_flatpak_inventory_does_not_wrap_or_stretch_the_size_column(qapp) -> None:
+    """Issue #212: same companion scrunch as AppImage before PR #207."""
+    dialog = FlatpakInventoryDialog()
+    try:
+        header = dialog.table.horizontalHeader()
+        assert dialog.table.wordWrap() is False
+        assert header is not None
+        assert header.stretchLastSection() is False
+    finally:
+        dialog.close()
+        qapp.processEvents()
+
+
+def test_flatpak_columns_fit_when_inventory_arrives_before_show(qapp) -> None:
+    """A fast local inventory must not stay on Qt's 100px defaults until an update."""
+    dialog = FlatpakInventoryDialog()
+    try:
+        serial = dialog.begin_loading()
+        dialog.show_inventory_if_current(
+            serial,
+            FlatpakInventory(
+                entries=(
+                    _flatpak_entry(
+                        name="Freedesktop Platform",
+                        application_id="org.freedesktop.Platform",
+                    ),
+                )
+            ),
+        )
+        dialog.show()
+        dialog.resize(1260, 760)
+        for _ in range(6):
+            qapp.processEvents()
+
+        header = dialog.table.horizontalHeader()
+        assert header is not None
+        widths = [
+            header.sectionSize(column) for column in range(len(_FLATPAK_COLUMN_HEADERS))
+        ]
+        assert len(set(widths)) > 1, widths
+        assert widths[_APP_ID_COLUMN] > 100, widths
+        viewport_width = dialog.table.viewport().width()
+        assert sum(widths) <= viewport_width + 1
+        assert widths[_SIZE_COLUMN] < widths[_APP_ID_COLUMN]
+        assert widths[_NAME_COLUMN] >= widths[_SIZE_COLUMN]
+    finally:
+        dialog.close()
+        qapp.processEvents()
+
+
+def test_flatpak_resize_keeps_surplus_out_of_the_size_column(qapp) -> None:
+    dialog = FlatpakInventoryDialog()
+    try:
+        dialog.show()
+        serial = dialog.begin_loading()
+        dialog.show_inventory_if_current(
+            serial, FlatpakInventory(entries=(_flatpak_entry(),))
+        )
+        dialog.resize(1260, 760)
+        for _ in range(6):
+            qapp.processEvents()
+        header = dialog.table.horizontalHeader()
+        assert header is not None
+        wide_id = header.sectionSize(_APP_ID_COLUMN)
+        wide_size = header.sectionSize(_SIZE_COLUMN)
+
+        dialog.resize(900, 600)
+        for _ in range(6):
+            qapp.processEvents()
+        narrow_id = header.sectionSize(_APP_ID_COLUMN)
+        narrow_size = header.sectionSize(_SIZE_COLUMN)
+        assert header.stretchLastSection() is False
+        assert wide_id > wide_size
+        assert narrow_size <= wide_size + 8
+        assert narrow_id <= wide_id
+        assert (
+            sum(header.sectionSize(i) for i in range(len(_FLATPAK_COLUMN_HEADERS)))
+            <= dialog.table.viewport().width() + 1
+        )
+    finally:
+        dialog.close()
+        qapp.processEvents()
+
+
+def test_fit_table_columns_applies_widths_before_the_viewport_exists(qapp) -> None:
+    """Hidden tables must escape Qt's 100px default even when viewport width is 0."""
+    from dendro.ui.table_rows import fit_table_columns
+
+    table = QTableWidget(1, 3)
+    table.setHorizontalHeaderLabels(["Kind", "Application ID", "Installed size"])
+    table.setItem(0, 0, QTableWidgetItem("Runtime"))
+    table.setItem(0, 1, QTableWidgetItem("org.freedesktop.Platform"))
+    table.setItem(0, 2, QTableWidgetItem("1.2 GB"))
+    fit_table_columns(table, expand_columns=(1,))
+    assert table.columnWidth(1) > 100
+    assert table.columnWidth(1) > table.columnWidth(2)
+    table.close()
+    qapp.processEvents()
 
 
 def test_stylesheet_survives_an_unwritable_marker_cache(monkeypatch, tmp_path) -> None:

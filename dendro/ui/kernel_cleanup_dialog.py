@@ -40,7 +40,7 @@ from dendro.ui.design_tokens import (
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -328,6 +328,7 @@ class KernelCleanupDialog(QDialog):
         self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)

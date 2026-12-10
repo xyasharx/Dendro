@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import QEvent, QRunnable, Qt, QThreadPool, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QFont, QFontMetrics
+from PyQt6.QtGui import QCloseEvent, QFont, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -101,7 +101,11 @@ from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import (
+    WholeRowFitter,
+    configure_eliding_table,
+    fit_table_columns,
+)
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 SCOPE_NOTICE = (
@@ -158,12 +162,6 @@ _UNUSED_PREVIEW_HEADERS: Final[tuple[str, ...]] = (
 _SIZE_COLUMN = COLUMN_HEADERS.index("Installed size")
 _APP_ID_COLUMN = COLUMN_HEADERS.index("Application ID")
 _NAME_COLUMN = COLUMN_HEADERS.index("Name")
-# Header/cell padding (7px each side) plus a small safety margin.
-_CELL_PADDING = 22
-# Letter spacing the stylesheet applies to header sections.
-_HEADER_LETTER_SPACING = 0.3
-# A sorted heading draws its arrow at the trailing edge, over the label.
-_SORT_INDICATOR_WIDTH = 14
 
 
 class _SizeItem(QTableWidgetItem):
@@ -270,7 +268,7 @@ class _UnusedRuntimesDialog(QDialog):
     def __init__(self, preview: UnusedRuntimesPreview, parent: QWidget | None):
         super().__init__(parent)
         self.setWindowTitle(tr("Clean Unused Flatpak Runtimes"))
-        fit_size_to_available_geometry(self, 680, 380)
+        fit_size_to_available_geometry(self, 860, 480)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
@@ -296,16 +294,18 @@ class _UnusedRuntimesDialog(QDialog):
         summary.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(summary)
 
-        table = QTableWidget(len(preview.entries), len(_UNUSED_PREVIEW_HEADERS))
-        table.setHorizontalHeaderLabels([tr(h) for h in _UNUSED_PREVIEW_HEADERS])
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        table.setAlternatingRowColors(True)
-        table.setShowGrid(False)
-        if (vh := table.verticalHeader()) is not None:
+        self.table = QTableWidget(len(preview.entries), len(_UNUSED_PREVIEW_HEADERS))
+        self.table.setHorizontalHeaderLabels([tr(h) for h in _UNUSED_PREVIEW_HEADERS])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        configure_eliding_table(self.table)
+        if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
-        if (hh := table.horizontalHeader()) is not None:
-            hh.setStretchLastSection(True)
+        if (hh := self.table.horizontalHeader()) is not None:
+            hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            hh.setStretchLastSection(False)
         for row, entry in enumerate(preview.entries):
             values = (
                 entry.name,
@@ -317,11 +317,11 @@ class _UnusedRuntimesDialog(QDialog):
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                table.setItem(row, col, item)
-        table.resizeColumnsToContents()
-        self._row_fitter = WholeRowFitter(table)
-        cast(Any, table).installEventFilter(self._row_fitter)
-        layout.addWidget(table, stretch=1)
+                self.table.setItem(row, col, item)
+        self._row_fitter = WholeRowFitter(self.table)
+        cast(Any, self.table).installEventFilter(self._row_fitter)
+        layout.addWidget(self.table, stretch=1)
+        self._fit_table_columns()
 
         button_row = QHBoxLayout()
         button_row.setSpacing(SPACE_SM)
@@ -337,6 +337,23 @@ class _UnusedRuntimesDialog(QDialog):
         button_row.addWidget(remove_btn)
         layout.addLayout(button_row)
         apply_labelled_fonts(self)
+
+    def _fit_table_columns(self) -> None:
+        fit_table_columns(
+            self.table,
+            expand_columns=(0, 1),
+            row_fitter=self._row_fitter,
+        )
+
+    def showEvent(self, event: QShowEvent | None) -> None:
+        super().showEvent(event)
+        if hasattr(self, "table"):
+            self._fit_table_columns()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "table"):
+            self._fit_table_columns()
 
 
 class _UpdateAllScopeDialog(QDialog):
@@ -429,7 +446,7 @@ class FlatpakInventoryDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setWindowTitle(tr("Flatpak Apps & Runtimes"))
-        fit_size_to_available_geometry(self, 1020, 620)
+        fit_size_to_available_geometry(self, 1260, 760)
         self._request_serial = 0
         # Active async action: "refresh", "uninstall", "update", "update_all",
         # "cleanup_preview", "cleanup", "install", "remote", or None.
@@ -626,6 +643,8 @@ class FlatpakInventoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        configure_eliding_table(self.table)
+        self.table.setMinimumHeight(340)
         if (vh := self.table.verticalHeader()) is not None:
             vh.setVisible(False)
         self.table.setSortingEnabled(True)
@@ -782,6 +801,7 @@ class FlatpakInventoryDialog(QDialog):
             self._fit_table_columns()
         elif index == 1:
             self.remotes_widget.ensure_loaded()
+            self.remotes_widget.fit_columns()
         elif index == 2:
             entry = self.selected_entry()
             if entry is not None and entry.kind == "app":
@@ -909,6 +929,15 @@ class FlatpakInventoryDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._fit_table_columns()
+
+    def resizeEvent(self, event: QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        if not hasattr(self, "tab_widget"):
+            return
+        if self.tab_widget.currentIndex() == 0:
+            self._fit_table_columns()
+        elif self.tab_widget.currentIndex() == 1:
+            self.remotes_widget.fit_columns()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -1226,53 +1255,11 @@ class FlatpakInventoryDialog(QDialog):
 
     def _fit_table_columns(self) -> None:
         """Size inventory columns for both their heading and their widest cell."""
-        metrics = QFontMetrics(self.table.font())
-        header = self.table.horizontalHeader()
-        if header is None:
-            return
-        heading_font = QFont(header.font())
-        heading_font.setWeight(QFont.Weight.Bold)
-        header_metrics = QFontMetrics(heading_font)
-        needed: list[int] = []
-        for column in range(self.table.columnCount()):
-            width = 0
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, column)
-                if item is not None:
-                    width = max(width, metrics.horizontalAdvance(item.text()))
-            heading = self.table.horizontalHeaderItem(column)
-            if heading is not None:
-                label = heading.text().upper()
-                width = max(
-                    width,
-                    header_metrics.horizontalAdvance(label)
-                    + int(_HEADER_LETTER_SPACING * len(label)),
-                )
-            needed.append(width + _CELL_PADDING)
-        sorted_column = header.sortIndicatorSection()
-        if 0 <= sorted_column < len(needed):
-            needed[sorted_column] += _SORT_INDICATOR_WIDTH
-        viewport = self.table.viewport()
-        available = viewport.width() if viewport is not None else 0
-        if available <= 0:
-            return
-        total = sum(needed)
-        if total < available:
-            surplus = available - total
-            share, remainder = divmod(surplus, 2)
-            needed[_NAME_COLUMN] += share + remainder
-            needed[_APP_ID_COLUMN] += share
-        elif total > available:
-            excess = total - available
-            for column in (_APP_ID_COLUMN, _NAME_COLUMN):
-                if excess <= 0:
-                    break
-                floor = needed[column] // 2
-                give = min(excess, max(0, needed[column] - floor))
-                needed[column] -= give
-                excess -= give
-        for column, width in enumerate(needed):
-            header.resizeSection(column, width)
+        fit_table_columns(
+            self.table,
+            expand_columns=(_NAME_COLUMN, _APP_ID_COLUMN),
+            row_fitter=self._row_fitter,
+        )
 
     def _fill_table(self, entries: tuple[FlatpakEntry, ...]) -> None:
         self.table.setSortingEnabled(False)
@@ -1319,7 +1306,7 @@ class FlatpakInventoryDialog(QDialog):
                         )
                 self.table.setItem(row, column, item)
         self.table.setSortingEnabled(True)
-        self._row_fitter.fit()
+        self._fit_table_columns()
         self._update_controls()
 
 

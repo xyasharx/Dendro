@@ -15,24 +15,44 @@ Shrinking the view to the largest whole multiple of the row height leaves the
 remainder to the layout that owns it. The guard makes the pass idempotent: the
 height is only written when it differs from the snapped value, and a snapped
 view reports a zero remainder, so the next pass does nothing.
+
+Inventory-style tables have a second, independent layout failure: Qt's default
+column width is 100px and ``QTableView.wordWrap`` is true, so a companion
+window whose inventory arrives before the first layout paints every heading
+wrapped into a scrunched strip. Fitting is deferred until a later reload that
+happens to see a real viewport. :func:`fit_table_columns` sizes each section
+to its heading and widest cell, then hands leftover (or missing) width to the
+descriptive columns instead of dumping it into Size.
 """
 
-import weakref
-from typing import Any, cast
+from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QObject
-from PyQt6.QtWidgets import QAbstractItemView
+import weakref
+from collections.abc import Sequence
+from typing import Any, Final, cast
+
+from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtWidgets import QAbstractItemView, QTableWidget
 
 from dendro.core.worker_lifecycle import is_qobject_alive
+
+# Header/cell padding (7px each side) plus a small safety margin.
+CELL_PADDING: Final[int] = 22
+# Letter spacing the stylesheet applies to ``QHeaderView::section``.
+HEADER_LETTER_SPACING: Final[float] = 0.3
+# A sorted heading draws its arrow at the trailing edge, over the label.
+SORT_INDICATOR_WIDTH: Final[int] = 14
 
 
 class WholeRowFitter(QObject):
     """Resize ``view`` so its viewport holds only complete rows.
 
-    Install on the view with ``view.installEventFilter(fitter)`` after the rows
-    exist. The fitter re-runs on every resize and exposes :meth:`fit` for the
-    caller to run once after populating, since the row height is only known once
-    rows exist.
+    Installs itself on the view, its viewport, and its parent. Callers may
+    still ``view.installEventFilter(fitter)``; a second install is harmless
+    because :meth:`fit` is idempotent. The fitter re-runs on every resize and
+    exposes :meth:`fit` for the caller to run once after populating, since the
+    row height is only known once rows exist.
     """
 
     def __init__(self, view: QAbstractItemView) -> None:
@@ -57,6 +77,11 @@ class WholeRowFitter(QObject):
         )
         if viewport is not None:
             cast(Any, viewport).installEventFilter(self)
+        # Show / ParentChange are delivered to the view itself. Without this
+        # install those events never reach eventFilter, which is how a table
+        # that created a fitter but forgot ``installEventFilter`` stayed
+        # clipped until a later reload happened to call :meth:`fit`.
+        cast(Any, view).installEventFilter(self)
 
     def _view(self) -> QAbstractItemView | None:
         view = self._view_ref()
@@ -223,3 +248,109 @@ class WholeRowFitter(QObject):
         finally:
             self._pending_refit = False
             self._fitting = False
+
+
+def configure_eliding_table(table: QTableWidget) -> None:
+    """Stop cells wrapping so columns size to content instead of scrunching.
+
+    ``QTableView.wordWrap`` defaults to true. Combined with Qt's 100px default
+    section width, every inventory heading wraps onto extra lines until a later
+    fit pass (an update, a refresh) happens to see a real viewport.
+    """
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideRight)
+
+
+def fit_table_columns(
+    table: QTableWidget,
+    *,
+    expand_columns: Sequence[int] = (),
+    expand_weights: Sequence[int] | None = None,
+    row_fitter: WholeRowFitter | None = None,
+    cell_padding: int = CELL_PADDING,
+    header_letter_spacing: float = HEADER_LETTER_SPACING,
+    sort_indicator_width: int = SORT_INDICATOR_WIDTH,
+    min_expand_width: int = 0,
+) -> None:
+    """Size ``table`` columns to their heading and widest cell.
+
+    Extra viewport width is shared across ``expand_columns`` (weighted when
+    ``expand_weights`` is given) instead of stretching the last section — that
+    is what used to dump leftover space into Size. Content widths are applied
+    even when the viewport is still 0px, so an inventory that arrives before
+    ``show`` does not stay on Qt's 100px default until a later reload.
+    """
+    header = table.horizontalHeader()
+    if header is None:
+        return
+    if row_fitter is not None:
+        row_fitter.release_cap()
+
+    metrics = QFontMetrics(table.font())
+    heading_font = QFont(header.font())
+    heading_font.setWeight(QFont.Weight.Bold)
+    header_metrics = QFontMetrics(heading_font)
+    icon_size = table.iconSize()
+    icon_extra = icon_size.width() + 8 if icon_size.width() > 0 else 22
+
+    needed: list[int] = []
+    for column in range(table.columnCount()):
+        width = 0
+        for row in range(table.rowCount()):
+            item = table.item(row, column)
+            if item is None:
+                continue
+            text_width = metrics.horizontalAdvance(item.text())
+            if not item.icon().isNull():
+                text_width += icon_extra
+            width = max(width, text_width)
+        heading = table.horizontalHeaderItem(column)
+        if heading is not None:
+            label = heading.text().upper()
+            width = max(
+                width,
+                header_metrics.horizontalAdvance(label)
+                + int(header_letter_spacing * len(label)),
+            )
+        needed.append(width + cell_padding)
+
+    sorted_column = header.sortIndicatorSection()
+    if 0 <= sorted_column < len(needed):
+        needed[sorted_column] += sort_indicator_width
+
+    viewport = table.viewport()
+    available = viewport.width() if viewport is not None else 0
+    expand = [column for column in expand_columns if 0 <= column < len(needed)]
+    if available > 0 and expand:
+        weights = (
+            list(expand_weights) if expand_weights is not None else [1] * len(expand)
+        )
+        if len(weights) != len(expand):
+            weights = [1] * len(expand)
+        total = sum(needed)
+        if total < available:
+            surplus = available - total
+            weight_sum = sum(weights) or 1
+            allocated = 0
+            for index, column in enumerate(expand):
+                extra = (
+                    surplus - allocated
+                    if index == len(expand) - 1
+                    else (surplus * weights[index]) // weight_sum
+                )
+                needed[column] += extra
+                allocated += extra
+        elif total > available:
+            excess = total - available
+            for column in expand:
+                if excess <= 0:
+                    break
+                floor = max(min_expand_width, needed[column] // 2)
+                give = min(excess, max(0, needed[column] - floor))
+                needed[column] -= give
+                excess -= give
+
+    for column, width in enumerate(needed):
+        header.resizeSection(column, width)
+    if row_fitter is not None:
+        row_fitter.fit()

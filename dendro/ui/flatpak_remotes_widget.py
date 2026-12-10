@@ -58,7 +58,11 @@ from dendro.core.worker_lifecycle import (
 )
 from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
-from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.table_rows import (
+    WholeRowFitter,
+    configure_eliding_table,
+    fit_table_columns,
+)
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 REMOTE_COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -292,10 +296,12 @@ class FlatpakRemotesWidget(QWidget):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.remotes_table.setAlternatingRowColors(True)
+        configure_eliding_table(self.remotes_table)
         if (remotes_vh := self.remotes_table.verticalHeader()) is not None:
             remotes_vh.setVisible(False)
         if (remotes_hh := self.remotes_table.horizontalHeader()) is not None:
-            remotes_hh.setStretchLastSection(True)
+            remotes_hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+            remotes_hh.setStretchLastSection(False)
         self.remotes_table.itemSelectionChanged.connect(self._update_controls)
         self._remotes_row_fitter = WholeRowFitter(self.remotes_table)
         cast(Any, self.remotes_table).installEventFilter(self._remotes_row_fitter)
@@ -374,13 +380,14 @@ class FlatpakRemotesWidget(QWidget):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.apps_table.setAlternatingRowColors(True)
+        configure_eliding_table(self.apps_table)
         if (apps_vh := self.apps_table.verticalHeader()) is not None:
             apps_vh.setVisible(False)
         self.apps_table.setSortingEnabled(True)
         apps_hh = self.apps_table.horizontalHeader()
         if apps_hh is not None:
             apps_hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-            apps_hh.setStretchLastSection(True)
+            apps_hh.setStretchLastSection(False)
         self.apps_table.itemSelectionChanged.connect(self._update_controls)
         self._apps_row_fitter = WholeRowFitter(self.apps_table)
         cast(Any, self.apps_table).installEventFilter(self._apps_row_fitter)
@@ -407,6 +414,27 @@ class FlatpakRemotesWidget(QWidget):
     def ensure_loaded(self) -> None:
         if not self._remotes_loaded_once:
             self.refresh_remotes()
+
+    def fit_columns(self) -> None:
+        """Refit remotes and catalog columns after show, resize, or tab switch."""
+        if not hasattr(self, "remotes_table"):
+            return
+        fit_table_columns(
+            self.remotes_table,
+            expand_columns=(1, 5),
+            expand_weights=(40, 60),
+            row_fitter=self._remotes_row_fitter,
+        )
+        fit_table_columns(
+            self.apps_table,
+            expand_columns=(0, 1, 6),
+            expand_weights=(25, 30, 45),
+            row_fitter=self._apps_row_fitter,
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fit_columns()
 
     def selected_remote(self) -> FlatpakRemote | None:
         items = self.remotes_table.selectedItems()
@@ -466,6 +494,7 @@ class FlatpakRemotesWidget(QWidget):
             [tr(text) for text in APP_COLUMN_HEADERS]
         )
         self._update_controls()
+        self.fit_columns()
 
     # ------------------------------------------------------------------
     # Load remotes & catalog
@@ -554,8 +583,7 @@ class FlatpakRemotesWidget(QWidget):
                 if col == 0:
                     item.setData(Qt.ItemDataRole.UserRole, remote)
                 self.remotes_table.setItem(row, col, item)
-        self.remotes_table.resizeColumnsToContents()
-        self._remotes_row_fitter.fit()
+        self.fit_columns()
 
     def _on_load_apps_clicked(self) -> None:
         choice = self.remote_picker.currentData()
@@ -651,8 +679,7 @@ class FlatpakRemotesWidget(QWidget):
                     item.setData(Qt.ItemDataRole.UserRole, app)
                 self.apps_table.setItem(row, col, item)
         self.apps_table.setSortingEnabled(True)
-        self.apps_table.resizeColumnsToContents()
-        self._apps_row_fitter.fit()
+        self.fit_columns()
         self._update_controls()
 
     # ------------------------------------------------------------------
