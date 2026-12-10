@@ -50,6 +50,9 @@ builds a privileged `dnf` command line to make a transaction happen.
 Flatpak apps and runtimes are managed in a separate window and never mixed into
 the RPM tree. See [Flatpak](#flatpak-apps-and-runtimes).
 
+User-space AppImages are managed in a separate window and never mixed into the
+RPM tree or DNF transactions. See [AppImages](#appimage-applications).
+
 > **Up-to-date & security-first stack:** Dendro is actively maintained against
 > the latest upstream releases, APIs, and security practices across every layer
 > it builds on — **Fedora** (44+ / Rawhide & Atomic), **DNF5**
@@ -286,6 +289,12 @@ That is what makes the sidebar trustworthy rather than decorative.
 - **Flatpak apps and runtimes** live in their own window, opened from the header.
   They are never mixed into the RPM tree, categories, or DNF transactions.
 
+### AppImage, separately
+
+- **AppImage applications** live in their own companion window, opened from
+  **AppImage Manager…** in the header. They stay in user space and never mix
+  into the RPM tree, categories, or DNF transactions.
+
 ---
 
 ## How it works
@@ -317,7 +326,8 @@ even if a volatile `usroverlay` or `bootc usr-overlay` is active, so `/usr` and
 local `.rpm` inspection, `rpm -V --nomtime`, Comps data from
 `/var/cache/rpm-ostree`, deployment and layered-package inspection through
 `org.projectatomic.rpmostree1` (via read-only `jeepney` D-Bus `Properties.Get` when
-`rpm-ostreed` is active), and full Flatpak management stay available.
+`rpm-ostreed` is active), full Flatpak management, and user-space AppImage
+management stay available.
 
 The Flatpak manifest grants only `--system-talk-name=org.rpm.dnf.v0`. It does not
 use `flatpak-spawn --host`, a host filesystem mount, generic system-bus access,
@@ -467,6 +477,10 @@ Progress reaches the window through queued Qt signals. Every result carries its
 request serial, so a superseded result is dropped rather than overwriting a
 newer one.
 
+AppImage work is also off the event loop. Inventory scans, update checks, and
+downloads run on `QThreadPool` with the same queued signals and request serials,
+read ELF metadata directly, and never leave user space.
+
 <div align="center">
   <img src="data/screenshots/architecture.svg" alt="Dendro subsystem data flow" width="100%">
 </div>
@@ -506,6 +520,37 @@ System-wide changes run through Flatpak's own helper, which raises the Polkit
 prompt; Dendro never handles your password. Flatpak 1.16.4 or newer is required,
 1.18.6 is recommended, and Dendro shows a notice on older versions. The Flatpak
 packaging targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImage.
+
+### AppImage applications
+
+The **AppImage Manager…** action in the header opens an isolated companion
+window. AppImage binaries never enter the RPM tree, categories, or DNF
+transactions. Dendro never scans `/usr`, `/etc`, or `/opt` for them, and never
+asks for a password to manage them.
+
+- Scans configurable user-owned folders (by default `~/Applications` and
+  `~/.local/bin`, to depth 2) for Type 1 and Type 2 AppImages. Dendro reads the
+  ELF file itself: type magic, payload filesystem (SquashFS or DwarFS), and any
+  embedded `.upd_info` locator. No extra helper binary is required.
+- Reads AppManager metadata (`installations.json` and `custom.json`) so
+  binaries installed outside Dendro still show their recorded update source.
+- Adds a local `.AppImage` to a user folder, toggles the executable bit,
+  creates or removes a user-space `.desktop` launcher, inspects metadata, and
+  deletes the binary without touching the RPM database.
+- Checks for updates over HTTPS `.zsync` and GitHub Releases, verifies any
+  published SHA-1 or SHA-256 digest, then replaces the existing file with an
+  atomic rename.
+- An optional GitHub Personal Access Token raises GitHub's unauthenticated
+  60-request/hour cap to 5,000. Tokens are stored in the desktop Secret
+  Service (`org.freedesktop.secrets`) when a keyring is available, otherwise in
+  `~/.config/dendro/github_pat` with mode `0600`. Unchanged GitHub responses are
+  cached with ETags so they do not spend quota.
+- When GitHub returns 403 or 429, a banner shows when the quota resets. Direct
+  `.zsync` checks that do not use GitHub continue.
+
+Inside a Flatpak sandbox the companion is unavailable, matching other host-only
+tools. On Fedora Atomic it remains available, because AppImages live in user
+space.
 
 ### Adding a repository file
 
@@ -856,7 +901,7 @@ sha256sum Dendro-x86_64.AppImage
 ### Repository layout
 
 ```text
-dendro/   Application package (main.py, core/ RPM/DNF/Flatpak logic, ui/ PyQt6 interface)
+dendro/   Application package (main.py, core/ RPM/DNF/Flatpak/AppImage logic, ui/ PyQt6 interface)
 data/     Desktop entry, AppStream metadata, Polkit policy, man page, icons, screenshots
 tools/    Repository helper, taxonomy audit, i18n, release-tag verification
 tests/    Unit and headless Qt tests
@@ -870,6 +915,8 @@ with `dendro/core/dnf5daemon_{types,transport,parsers}.py` (typed `org.rpm.dnf.v
 client), `dendro/core/fedora_releases.py`, `dendro/core/system_reboot.py`,
 `dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`,
 `dendro/core/system_manifest.py`, `dendro/core/flatpak_{maintenance,remotes,permissions}.py`,
+`dendro/core/github_api.py`, `dendro/core/appimage_{elf,inventory,updater,workers}.py`,
+`dendro/ui/appimage_dialog.py`,
 `dendro/ui/inspector_panel.py` (metadata, capabilities, virtualized manifest & `rpm -V`,
 scriptlets, CVEs, multi-hop dependencies), and `dendro/ui/main_window.py` with
 `dendro/ui/main_window_*.py` and `dendro/ui/window_placement.py` (controller, layout, and dialogs).
@@ -895,8 +942,8 @@ password, and never constructs a privileged `dnf` command line.
 Yes, in a deliberately limited mode. On Fedora Atomic or any host with a
 read-only `/usr`, package changes are disabled because the image owns `/usr`.
 Browsing, dependency trees, local `.rpm` inspection, `rpm -V --nomtime`,
-deployment and layered-package inspection, and full Flatpak management still
-work.
+deployment and layered-package inspection, full Flatpak management, and
+user-space AppImage management still work.
 
 ### Do I need `dnf5daemon-server`?
 
@@ -912,6 +959,15 @@ dependency tree. You can list apps and runtimes, update or uninstall them,
 prune unused runtimes (`flatpak uninstall --unused`), manage remotes and
 install apps, and configure per-user sandbox permissions. System-wide Flatpak
 operations are authorized by Flatpak's own Polkit helper.
+
+### Can Dendro manage AppImage applications?
+
+Yes, in an isolated companion window opened from **AppImage Manager…**. Dendro
+scans user folders such as `~/Applications` and `~/.local/bin`, reads embedded
+Type 1/2 update metadata and AppManager records, and updates binaries over
+HTTPS `.zsync` and GitHub Releases. An optional GitHub token can be stored in
+the desktop keyring. AppImages never mix into the RPM tree, and this remains
+available on Fedora Atomic.
 
 ### Which languages does the interface support?
 

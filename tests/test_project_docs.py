@@ -382,6 +382,7 @@ def test_the_readme_answers_the_questions_people_search_for() -> None:
         "silverblue",
         "dnf5daemon-server",
         "flatpak",
+        "appimage manager",
         "languages",
     ):
         assert question in text, (
