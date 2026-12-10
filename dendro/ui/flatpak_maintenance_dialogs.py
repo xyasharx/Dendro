@@ -272,7 +272,17 @@ class FlatpakMasksDialog(QDialog):
             self._on_masks_failed,
             worker=worker,
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self.status_label.setText(
+                tr("Could not start Flatpak masks load: {error_type}: {error}").format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
 
     @pyqtSlot(int, object)
     def _on_masks_loaded(self, serial: int, masks: object) -> None:
@@ -335,7 +345,19 @@ class FlatpakMasksDialog(QDialog):
             self._on_mask_action_failed,
             worker=worker,
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._busy = False
+            self.status_label.setText(
+                tr("Could not start Flatpak mask action: {error_type}: {error}").format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
+            self._sync_controls()
 
     @pyqtSlot(int, str)
     def _on_mask_action_succeeded(self, serial: int, summary: str) -> None:
@@ -555,7 +577,20 @@ class FlatpakHistoryDialog(QDialog):
             self._on_history_failed,
             worker=worker,
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self.refresh_btn.setEnabled(True)
+            self.status_label.setText(
+                tr(
+                    "Could not start Flatpak history load: {error_type}: {error}"
+                ).format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
 
     @pyqtSlot(int, object)
     def _on_history_loaded(self, serial: int, entries: object) -> None:
@@ -877,7 +912,19 @@ class FlatpakRepairDialog(QDialog):
             self._on_repair_failed,
             worker=worker,
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._active_worker = None
+            self.status_label.setText(
+                tr("Could not start Flatpak repair: {error_type}: {error}").format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
+            self._sync_controls()
 
     @pyqtSlot()
     def _on_cancel_clicked(self) -> None:

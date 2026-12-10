@@ -14,7 +14,7 @@ import subprocess
 from collections.abc import Callable
 
 from dendro.core.flatpak_common import FLATPAK_BINARY
-from dendro.core.flatpak_inventory import FlatpakEntry
+from dendro.core.flatpak_inventory import MAX_FLATPAK_OUTPUT_BYTES, FlatpakEntry
 from dendro.core.process_utils import get_clean_env
 
 VERSION_READ_TIMEOUT_SECONDS = 30
@@ -57,7 +57,10 @@ def read_installed_version(
         return None
     if result.returncode != 0:
         return None
-    text = (result.stdout or b"").decode("utf-8", errors="replace")
+    raw_stdout = result.stdout or b""
+    if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES:
+        return None
+    text = raw_stdout.decode("utf-8", errors="replace")
     for line in text.splitlines():
         fields = line.split("\t")
         if len(fields) != 4:

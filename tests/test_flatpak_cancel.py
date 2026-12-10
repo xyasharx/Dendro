@@ -6,6 +6,7 @@ exercised for real. They never touch the real flatpak binary.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
 import threading
@@ -158,3 +159,38 @@ def test_cancel_that_arrives_while_the_process_is_starting_still_stops_it(
         runner(_script("import time; time.sleep(60)"), timeout=120)
 
     assert time.monotonic() - started < 10
+
+
+def test_cancel_kills_child_processes_in_same_process_group(tmp_path: Path) -> None:
+    import os
+    import signal
+
+    child_pid_file = tmp_path / "child.pid"
+    runner = CancellableRunner(kill_after=0.5)
+    code = (
+        "import os, subprocess, sys, time, signal\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(p.pid))\n"
+        "sys.stdout.flush()\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(60)\n"
+    )
+    _cancel_later(runner, 0.3)
+    started = time.monotonic()
+
+    with pytest.raises(FlatpakCancelled):
+        runner(_script(code), timeout=120)
+
+    assert time.monotonic() - started < 15
+    deadline = time.monotonic() + 5
+    child_pid = int(child_pid_file.read_text().strip())
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child_pid, signal.SIGKILL)
+        raise AssertionError("child process survived cancellation")

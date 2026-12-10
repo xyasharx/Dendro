@@ -70,6 +70,31 @@ def validate_flatpak_ref(
     return expected_ref
 
 
+_GERUND_FAILURE_VERBS: dict[str, str] = {
+    "adding": "add",
+    "cleaning": "clean",
+    "disabling": "disable",
+    "enabling": "enable",
+    "installing": "install",
+    "masking": "mask",
+    "removing": "remove",
+    "resetting": "reset",
+    "revoking": "revoke",
+    "setting": "set",
+    "unsetting": "unset",
+    "updating": "update",
+}
+
+
+def _failure_verb(action_noun: str) -> str:
+    verb = action_noun.removeprefix("the ").removesuffix(" of").strip()
+    head, sep, tail = verb.partition(" ")
+    mapped_head = _GERUND_FAILURE_VERBS.get(head)
+    if mapped_head is not None:
+        return f"{mapped_head}{sep}{tail}"
+    return verb
+
+
 def run_flatpak_action_subprocess(
     command: list[str],
     *,
@@ -102,9 +127,7 @@ def run_flatpak_action_subprocess(
     if result.returncode != 0:
         excerpt = sanitize_stderr_excerpt(result.stderr or b"")
         suffix = f" {excerpt}" if excerpt else ""
-        verb = action_noun.removeprefix("the ").removesuffix(" of").strip()
-        if verb == "removing":
-            verb = "remove"
+        verb = _failure_verb(action_noun)
         raise FlatpakUninstallError(
             f"Flatpak could not {verb} {target_name} "
             f"(status {result.returncode}).{suffix}"

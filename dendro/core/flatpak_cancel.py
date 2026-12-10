@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -106,6 +107,22 @@ class CancellableRunner:
         finally:
             self.set_on_line(None)
 
+    def _signal_process(self, process: subprocess.Popen[bytes], sig: int) -> None:
+        """Send ``sig`` to the process group when possible, else the process itself."""
+        pid = process.pid
+        if pid <= 0:
+            return
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, OSError):
+            pgid = None
+        if pgid is not None and pgid == pid:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, sig)
+                return
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            process.send_signal(sig)
+
     def cancel(self) -> None:
         """Ask the running command to stop. Safe to call at any time, any number of times."""
         with self._lock:
@@ -113,8 +130,7 @@ class CancellableRunner:
                 self._cancel_requested_at = time.monotonic()
             process = self._process
         if process is not None and process.poll() is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
+            self._signal_process(process, signal.SIGTERM)
 
     def __call__(
         self,
@@ -135,14 +151,14 @@ class CancellableRunner:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            start_new_session=True,
         )
         with self._lock:
             self._process = process
             # A cancel that arrived while the process was starting must still stop it.
             already_cancelled = self._cancel_requested_at is not None
         if already_cancelled:
-            with suppress(ProcessLookupError):
-                process.terminate()
+            self._signal_process(process, signal.SIGTERM)
         deadline = None if timeout is None else time.monotonic() + timeout
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -151,9 +167,13 @@ class CancellableRunner:
                 target=_pump_stdout,
                 args=(process.stdout, stdout_chunks, self._on_line),
                 daemon=True,
+                name="dendro-flatpak-stdout",
             ),
             threading.Thread(
-                target=_drain, args=(process.stderr, stderr_chunks), daemon=True
+                target=_drain,
+                args=(process.stderr, stderr_chunks),
+                daemon=True,
+                name="dendro-flatpak-stderr",
             ),
         ]
         for reader in readers:
@@ -166,6 +186,10 @@ class CancellableRunner:
                 cancelled = self._cancel_requested_at is not None
             for reader in readers:
                 reader.join(timeout=5)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
         if cancelled and process.returncode != 0:
             raise FlatpakCancelled()
         return subprocess.CompletedProcess(
@@ -192,11 +216,9 @@ class CancellableRunner:
             with self._lock:
                 requested_at = self._cancel_requested_at
             if requested_at is not None and now - requested_at >= self._kill_after:
-                with suppress(ProcessLookupError):
-                    process.kill()
+                self._signal_process(process, signal.SIGKILL)
             if deadline is not None and now >= deadline:
-                with suppress(ProcessLookupError):
-                    process.kill()
+                self._signal_process(process, signal.SIGKILL)
                 process.wait()
                 raise subprocess.TimeoutExpired(command, timeout or 0.0)
 
