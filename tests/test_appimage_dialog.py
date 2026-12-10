@@ -539,3 +539,137 @@ def test_appimage_dialog_rate_limit_banner_and_github_pat_controls(
         dialog.retranslate()
 
     dialog.close()
+
+
+def test_appimage_dialog_open_folder_button_and_drop_paths(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    assert dialog.open_folder_btn.text() == "Open Folder"
+    assert dialog.open_folder_btn.isEnabled() is False
+
+    spec = parse_update_info(
+        "gh-releases-zsync|xyasharx|Dendro|latest|Dendro-*x86_64.AppImage.zsync"
+    )
+    entry = AppImageEntry(
+        name="Dendro",
+        file_path=str(tmp_path / "Dendro-2.25.0-x86_64.AppImage"),
+        directory=str(tmp_path),
+        version="2.25.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=52 * 1024 * 1024,
+        executable=True,
+        signed_elf=True,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=spec,
+        raw_update_info=spec.raw_info if spec else "",
+    )
+    dialog._on_inventory_loaded(
+        dialog._request_serial,
+        AppImageInventory(
+            entries=(entry,),
+            scan_dirs=(str(tmp_path),),
+            tools=ExternalAppImageTools(),
+        ),
+    )
+    dialog.table.selectRow(0)
+    QApplication.processEvents()
+    assert dialog.open_folder_btn.isEnabled() is True
+
+    # Dropped-path filter accepts local .AppImage files only.
+    from PyQt6.QtCore import QMimeData, QUrl
+
+    mime = QMimeData()
+    mime.setUrls(
+        [
+            QUrl.fromLocalFile(str(tmp_path / "foo.AppImage")),
+            QUrl.fromLocalFile(str(tmp_path / "notes.txt")),
+            QUrl("https://example.com/bar.AppImage"),
+        ]
+    )
+
+    class _FakeDropEvent:
+        def mimeData(self):
+            return mime
+
+    assert dialog._dropped_appimage_paths(_FakeDropEvent()) == [  # type: ignore[arg-type]
+        str(tmp_path / "foo.AppImage")
+    ]
+
+    dialog.close()
+
+
+def test_appimage_metadata_dialog_copy_path_updates_feedback(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+
+    app_path = tmp_path / "Sample-1.0-x86_64.AppImage"
+    app_path.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    entry = AppImageEntry(
+        name="Sample",
+        file_path=str(app_path),
+        directory=str(tmp_path),
+        version="1.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=app_path.stat().st_size,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path="",
+        update_spec=None,
+        raw_update_info="",
+    )
+
+    meta = _AppImageMetadataDialog(entry, dialog._thread_pool, dialog)
+    qtbot.addWidget(meta)
+    meta._on_copy_path()
+    QApplication.processEvents()
+
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None
+    assert clipboard.text() == str(app_path)
+    assert meta.source_feedback_label.isHidden() is False
+
+    meta.close()
+    dialog.close()
+
+
+def test_appimage_dialog_cancel_invalidates_stale_worker_signals(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    dialog = AppImageManagerDialog()
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    cancelled = {"called": False}
+    dialog._request_serial = 7
+    dialog._pending = "check_updates"
+    dialog._cancel = lambda: cancelled.__setitem__("called", True)
+    dialog._cancel_requested = False
+
+    dialog._on_cancel_clicked()
+
+    assert cancelled["called"] is True
+    assert dialog._pending is None
+    assert dialog._cancel is None
+    assert dialog._request_serial == 8
+
+    # A stale worker signal from the pre-cancel serial must be ignored.
+    dialog.status_label.setText("stale")
+    dialog._on_operation_failed(7, "late failure")
+    assert dialog.status_label.text() == "stale"
+
+    dialog.close()

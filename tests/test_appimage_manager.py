@@ -911,3 +911,92 @@ def test_parse_user_update_source_and_direct_github_release_without_zsync(
     summary = apply_appimage_update(entry, result)
     assert "verified" in summary
     assert app_path.read_bytes() == new_blob
+
+
+def test_install_local_appimage_rejects_name_collision_and_same_path(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "Incoming-1.0-x86_64.AppImage"
+    src.write_bytes(_build_synthetic_type2_elf())
+    dest_dir = tmp_path / "Applications"
+    dest_dir.mkdir()
+
+    installed = install_local_appimage(src, dest_dir)
+    assert installed.exists()
+
+    # Selecting the already-installed file in the same destination is rejected.
+    with pytest.raises(AppImageError, match="already in"):
+        install_local_appimage(installed, dest_dir)
+
+    # A different source with the same filename must not overwrite the existing one.
+    other_src = tmp_path / "other" / "Incoming-1.0-x86_64.AppImage"
+    other_src.parent.mkdir()
+    other_src.write_bytes(_build_synthetic_type2_elf(payload=b"hsqsDIFFERENT"))
+    with pytest.raises(AppImageError, match="already exists"):
+        install_local_appimage(other_src, dest_dir)
+
+    # Original installed file remains intact.
+    assert installed.read_bytes() == src.read_bytes()
+
+
+def test_remove_appimage_validates_desktop_path_before_deleting_binary(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "Tool-1.0-x86_64.AppImage"
+    app.write_bytes(_build_synthetic_type2_elf())
+    outside_desktop = tmp_path / "evil.desktop"
+    outside_desktop.write_text("[Desktop Entry]\nName=Evil\n", encoding="utf-8")
+
+    entry = AppImageEntry(
+        name="Tool",
+        file_path=str(app),
+        directory=str(tmp_path),
+        version="1.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=app.stat().st_size,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path=str(outside_desktop),
+        update_spec=None,
+        raw_update_info="",
+    )
+
+    with pytest.raises(AppImageError, match="outside the user applications directory"):
+        remove_appimage(entry, remove_desktop=True, applications_dir=tmp_path / "apps")
+
+    # The binary must not be deleted when desktop-entry validation fails.
+    assert app.exists()
+    assert outside_desktop.exists()
+
+
+def test_remove_appimage_removes_binary_and_safe_desktop_entry(tmp_path: Path) -> None:
+    app = tmp_path / "Tool-1.0-x86_64.AppImage"
+    app.write_bytes(_build_synthetic_type2_elf())
+    apps_dir = tmp_path / "applications"
+    apps_dir.mkdir()
+    desktop = apps_dir / "tool.desktop"
+    desktop.write_text("[Desktop Entry]\nName=Tool\n", encoding="utf-8")
+
+    entry = AppImageEntry(
+        name="Tool",
+        file_path=str(app),
+        directory=str(tmp_path),
+        version="1.0",
+        arch="x86_64",
+        appimage_type="Type 2",
+        payload_fs="SquashFS",
+        size_bytes=app.stat().st_size,
+        executable=True,
+        signed_elf=False,
+        manager_source="Standalone",
+        desktop_entry_path=str(desktop),
+        update_spec=None,
+        raw_update_info="",
+    )
+
+    remove_appimage(entry, remove_desktop=True, applications_dir=apps_dir)
+    assert not app.exists()
+    assert not desktop.exists()

@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import Qt, QThreadPool, QTimer, pyqtSlot
-from PyQt6.QtGui import QCloseEvent, QResizeEvent, QShowEvent
+from PyQt6.QtGui import (
+    QCloseEvent,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QResizeEvent,
+    QShowEvent,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -356,10 +363,14 @@ class _AppImageMetadataDialog(QDialog):
         open_folder_btn = QPushButton(tr("Open Containing Folder"))
         open_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         open_folder_btn.clicked.connect(self._on_open_folder)
+        copy_path_btn = QPushButton(tr("Copy Path"))
+        copy_path_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_path_btn.clicked.connect(self._on_copy_path)
         close_btn = QPushButton(tr("Close"))
         close_btn.setDefault(True)
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(open_folder_btn)
+        btn_row.addWidget(copy_path_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
@@ -422,7 +433,10 @@ class _AppImageMetadataDialog(QDialog):
             update_prerelease=True,
         )
         self.metadata_changed = True
-        self.update_source_label.setText(tr("Auto-detect"))
+        self.update_source_label.setText(_describe_update_origin(self._entry))
+        self.update_locator_label.setText(
+            self._entry.raw_update_info or tr("None embedded")
+        )
         self.source_feedback_label.setText(tr("Cleared custom update override."))
         self.source_feedback_label.setVisible(True)
 
@@ -447,6 +461,15 @@ class _AppImageMetadataDialog(QDialog):
 
     def _on_open_folder(self) -> None:
         open_local_folder(self, Path(self._entry.file_path).parent)
+
+    def _on_copy_path(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self._entry.file_path)
+            self.source_feedback_label.setText(tr("Copied file path to clipboard."))
+            self.source_feedback_label.setVisible(True)
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         self._worker_scope.shutdown(wait=True, timeout_ms=2000)
@@ -481,6 +504,7 @@ class AppImageManagerDialog(QDialog):
         self._thread_pool = QThreadPool()
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
 
+        self.setAcceptDrops(True)
         self._init_ui()
         apply_labelled_fonts(self)
         self._sync_directories_ui()
@@ -714,6 +738,14 @@ class AppImageManagerDialog(QDialog):
         )
         self.inspect_btn.clicked.connect(self._on_inspect_clicked)
 
+        self.open_folder_btn = QPushButton(tr("Open Folder"))
+        self.open_folder_btn.setObjectName("AppImageOpenFolderButton")
+        self.open_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_folder_btn.setToolTip(
+            tr("Open the folder containing the selected AppImage")
+        )
+        self.open_folder_btn.clicked.connect(self._on_open_selected_folder_clicked)
+
         self.prerelease_checkbox = QCheckBox(tr("Include pre-releases"))
         self.prerelease_checkbox.setObjectName("AppImagePrereleaseCheck")
         self.prerelease_checkbox.setChecked(load_include_prereleases())
@@ -729,6 +761,7 @@ class AppImageManagerDialog(QDialog):
         action_bar.addWidget(self.toggle_exec_btn)
         action_bar.addWidget(self.desktop_btn)
         action_bar.addWidget(self.inspect_btn)
+        action_bar.addWidget(self.open_folder_btn)
         action_bar.addStretch(1)
         action_bar.addWidget(self.prerelease_checkbox)
         installed_layout.addLayout(action_bar)
@@ -1385,6 +1418,7 @@ class AppImageManagerDialog(QDialog):
         )
         self.desktop_btn.setEnabled(not busy and on_installed and selected is not None)
         self.inspect_btn.setEnabled(not busy and on_installed and selected is not None)
+        self.open_folder_btn.setEnabled(on_installed and selected is not None)
 
         if selected is not None:
             self.desktop_btn.setText(
@@ -1536,6 +1570,10 @@ class AppImageManagerDialog(QDialog):
         self.add_appimage_btn.setText(tr("Add AppImage…"))
         self.update_all_btn.setText(tr("Update All"))
         self.inspect_btn.setText(tr("Inspect Metadata…"))
+        self.open_folder_btn.setText(tr("Open Folder"))
+        self.open_folder_btn.setToolTip(
+            tr("Open the folder containing the selected AppImage")
+        )
         self.prerelease_checkbox.setText(tr("Include pre-releases"))
         self.prerelease_checkbox.setToolTip(
             tr(
@@ -1962,10 +2000,15 @@ class AppImageManagerDialog(QDialog):
     def _on_cancel_clicked(self) -> None:
         if self._cancel is not None and not self._cancel_requested:
             self._cancel_requested = True
+            # Invalidate the current request serial so any late-queued worker
+            # signal is ignored after the user-initiated cancellation.
+            self._request_serial += 1
             self._cancel()
             self._pending = None
             self._cancel = None
             self.progress_bar.setVisible(False)
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
             self.progress_steps_label.setVisible(False)
             self.status_label.setText(tr("Cancelled AppImage operation."))
             self._update_controls()
@@ -2076,6 +2119,13 @@ class AppImageManagerDialog(QDialog):
             self.start_refresh()
 
     @pyqtSlot()
+    def _on_open_selected_folder_clicked(self) -> None:
+        selected = self._selected_entry()
+        if selected is None:
+            return
+        open_local_folder(self, Path(selected.file_path).parent)
+
+    @pyqtSlot()
     def _on_add_dir_clicked(self) -> None:
         folder = QFileDialog.getExistingDirectory(
             self,
@@ -2121,6 +2171,86 @@ class AppImageManagerDialog(QDialog):
         self._update_controls()
         if index == 0 and self._entries:
             self._fit_table_columns()
+
+    def _dropped_appimage_paths(
+        self, event: QDragEnterEvent | QDragMoveEvent | QDropEvent
+    ) -> list[str]:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            local = url.toLocalFile()
+            if not local:
+                continue
+            if local.lower().endswith(".appimage"):
+                paths.append(local)
+        return paths
+
+    def _install_dropped_appimages(self, paths: list[str]) -> None:
+        if self._pending is not None:
+            return
+        target_dir = (
+            self._scan_dirs[0] if self._scan_dirs else default_scan_directories()[0]
+        )
+        added: list[str] = []
+        errors: list[str] = []
+        for file_path in paths:
+            try:
+                dest = install_local_appimage(file_path, target_dir)
+            except AppImageError as error:
+                errors.append(f"{Path(file_path).name}: {error.detail}")
+                continue
+            added.append(dest.name)
+
+        if errors:
+            QMessageBox.warning(self, tr("Invalid AppImage"), "\n".join(errors))
+        if added:
+            if len(added) == 1:
+                self._last_result = tr("Added {name} to {folder}.").format(
+                    name=added[0], folder=target_dir
+                )
+            else:
+                self._last_result = tr("Added {count} AppImages to {folder}.").format(
+                    count=format_number(len(added)), folder=target_dir
+                )
+            self.start_refresh()
+        elif not errors:
+            self.status_label.setText(tr("No AppImage files were added."))
+
+    def dragEnterEvent(self, a0: QDragEnterEvent | None) -> None:
+        if (
+            a0 is not None
+            and self._pending is None
+            and self._dropped_appimage_paths(a0)
+        ):
+            a0.acceptProposedAction()
+            return
+        if a0 is not None:
+            a0.ignore()
+
+    def dragMoveEvent(self, a0: QDragMoveEvent | None) -> None:
+        if (
+            a0 is not None
+            and self._pending is None
+            and self._dropped_appimage_paths(a0)
+        ):
+            a0.acceptProposedAction()
+            return
+        if a0 is not None:
+            a0.ignore()
+
+    def dropEvent(self, a0: QDropEvent | None) -> None:
+        if a0 is None:
+            return
+        paths = self._dropped_appimage_paths(a0)
+        if not paths or self._pending is not None:
+            a0.ignore()
+            return
+        a0.acceptProposedAction()
+        self._install_dropped_appimages(paths)
 
     def showEvent(self, a0: QShowEvent | None) -> None:
         super().showEvent(a0)

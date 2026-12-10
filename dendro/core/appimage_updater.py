@@ -1121,6 +1121,8 @@ def apply_appimage_update(
                 sha256_hasher.update(chunk)
                 if progress_cb is not None:
                     progress_cb(downloaded, total_bytes)
+            out_stream.flush()
+            os.fsync(out_stream.fileno())
 
         if (
             check_result.expected_length is not None
@@ -1318,6 +1320,8 @@ def integrate_desktop_entry(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, desktop_path)
     except Exception:
@@ -1356,10 +1360,47 @@ def _update_desktop_entry_version(desktop_path: Path, new_version: str) -> None:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, desktop_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
+
+
+def _validated_desktop_entry_target(
+    entry: AppImageEntry,
+    *,
+    applications_dir: Path | None = None,
+) -> tuple[Path, Path] | None:
+    """Return ``(resolved_target, apps_dir)`` when a desktop entry can be removed.
+
+    Returns ``None`` when the entry has no desktop path or the path cannot be
+    resolved. Raises :class:`AppImageError` when the path is unsafe.
+    """
+    if not entry.desktop_entry_path:
+        return None
+    apps_dir = (
+        applications_dir or (Path.home() / ".local" / "share" / "applications")
+    ).resolve()
+    target = Path(entry.desktop_entry_path)
+    try:
+        resolved_target = target.resolve()
+    except OSError:
+        return None
+    if resolved_target.parent != apps_dir or resolved_target.suffix != ".desktop":
+        raise AppImageError(
+            "Refused to remove a .desktop file outside the user applications directory."
+        )
+    return resolved_target, apps_dir
+
+
+def _unlink_validated_desktop_entry(resolved_target: Path, apps_dir: Path) -> bool:
+    if not resolved_target.exists():
+        return False
+    resolved_target.unlink()
+    _refresh_desktop_database(apps_dir)
+    return True
 
 
 def remove_desktop_entry(
@@ -1368,25 +1409,13 @@ def remove_desktop_entry(
     applications_dir: Path | None = None,
 ) -> bool:
     """Remove a user-space ``.desktop`` file belonging to ``entry``."""
-    if not entry.desktop_entry_path:
+    validated = _validated_desktop_entry_target(
+        entry, applications_dir=applications_dir
+    )
+    if validated is None:
         return False
-    apps_dir = (
-        applications_dir or (Path.home() / ".local" / "share" / "applications")
-    ).resolve()
-    target = Path(entry.desktop_entry_path)
-    try:
-        resolved_target = target.resolve()
-    except OSError:
-        return False
-    if resolved_target.parent != apps_dir or resolved_target.suffix != ".desktop":
-        raise AppImageError(
-            "Refused to remove a .desktop file outside the user applications directory."
-        )
-    if resolved_target.exists():
-        resolved_target.unlink()
-        _refresh_desktop_database(apps_dir)
-        return True
-    return False
+    resolved_target, apps_dir = validated
+    return _unlink_validated_desktop_entry(resolved_target, apps_dir)
 
 
 def install_local_appimage(
@@ -1406,6 +1435,18 @@ def install_local_appimage(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / src.name
 
+    try:
+        if dest.exists() and os.path.samefile(src, dest):
+            raise AppImageError(f"This AppImage is already in {dest_dir}.")
+    except FileNotFoundError:
+        # Source or destination disappeared between checks; fall through to copy.
+        pass
+    if dest.exists():
+        raise AppImageError(
+            f"An AppImage named {src.name} already exists in {dest_dir}. "
+            "Remove or rename the existing file before adding a new one."
+        )
+
     fd, tmp_name = tempfile.mkstemp(
         prefix=".dendro-install-", suffix=".part", dir=str(dest_dir)
     )
@@ -1413,6 +1454,8 @@ def install_local_appimage(
     try:
         with src.open("rb") as src_stream, os.fdopen(fd, "wb") as dst_stream:
             shutil.copyfileobj(src_stream, dst_stream, length=1024 * 1024)
+            dst_stream.flush()
+            os.fsync(dst_stream.fileno())
         os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, dest)
     except Exception:
@@ -1428,6 +1471,14 @@ def remove_appimage(
     applications_dir: Path | None = None,
 ) -> None:
     """Remove an AppImage binary from user space and optionally its desktop file."""
+    validated_desktop: tuple[Path, Path] | None = None
+    if remove_desktop and entry.desktop_entry_path:
+        # Validate before deleting the binary so a safety rejection cannot leave
+        # the AppImage removed while the desktop entry removal fails.
+        validated_desktop = _validated_desktop_entry_target(
+            entry, applications_dir=applications_dir
+        )
+
     target = Path(entry.file_path)
     if target.exists():
         try:
@@ -1436,8 +1487,10 @@ def remove_appimage(
             raise AppImageError(
                 f"Could not remove {target.name}: {type(error).__name__}"
             ) from error
-    if remove_desktop and entry.desktop_entry_path:
-        remove_desktop_entry(entry, applications_dir=applications_dir)
+
+    if validated_desktop is not None:
+        resolved_target, apps_dir = validated_desktop
+        _unlink_validated_desktop_entry(resolved_target, apps_dir)
 
 
 __all__ = (
