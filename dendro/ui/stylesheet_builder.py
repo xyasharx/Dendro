@@ -143,80 +143,58 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
         "is_hc": is_hc,
         "is_dark": is_dark,
         "btn_border": (
-            f"1px solid {c['border_strong']}" if is_hc else "1px solid transparent"
+            f"1px solid {c['border_strong']}" if is_hc else f"1px solid {c['border']}"
         ),
-        "btn_hover_border": (
-            f"1px solid {c['border_strong']}" if is_hc else "1px solid transparent"
-        ),
+        "btn_hover_border": f"1px solid {c['border_strong']}",
         "btn_bg": c["bg_card"] if is_hc else c["bg_hover"],
         "btn_hover_bg": c["bg_hover"] if is_hc else c["bg_selected"],
         "btn_pressed_bg": (
             c["bg_selected"] if is_hc else (c["bg_card"] if is_dark else c["border"])
         ),
-        "btn_disabled_border": (
-            f"1px solid {c['border_subtle']}" if is_hc else "1px solid transparent"
-        ),
+        "btn_disabled_border": f"1px solid {c['border_subtle']}",
         "toolbar_btn_border": (
             f"1px solid {c['border_strong']}" if is_hc else "1px solid transparent"
         ),
         "toolbar_btn_bg": c["bg_surface"] if is_hc else "transparent",
         "input_border": (
-            f"1px solid {c['border_strong']}" if is_hc else "1px solid transparent"
+            f"1px solid {c['border_strong']}" if is_hc else f"1px solid {c['border']}"
         ),
         "input_hover_border": (
-            f"1px solid {c['text_dim']}" if is_hc else f"1px solid {c['border']}"
+            f"1px solid {c['text_dim']}" if is_hc else f"1px solid {c['accent']}"
         ),
         "combo_sep": f"1px solid {c['border_strong']}" if is_hc else "none",
-        "card_border": f"1px solid {c['border']}" if is_hc else "none",
+        "card_border": f"1px solid {c['border']}"
+        if is_hc
+        else f"1px solid {c['border_subtle']}",
         "card_focus_rest_border": (
-            f"1px solid {c['border']}" if is_hc else "2px solid transparent"
+            f"1px solid {c['border']}" if is_hc else f"2px solid {c['border_subtle']}"
         ),
-        "pane_border": f"1px solid {c['border']}" if is_hc else "none",
+        "pane_border": f"1px solid {c['border']}"
+        if is_hc
+        else f"1px solid {c['border_subtle']}",
         "hc_pane_padding": "6px" if is_hc else "0px",
         "tab_track_bg": c["bg_card"] if (is_hc and not is_dark) else c["bg_input"],
         "tab_track_border": (
-            f"1px solid {c['border']}" if is_hc else "1px solid transparent"
+            f"1px solid {c['border']}" if is_hc else f"1px solid {c['border_subtle']}"
         ),
         "tab_selected_bg": c["badge_bg_update"] if is_dark else c["bg_surface"],
         "tab_selected_fg": c["badge_fg_update"] if is_dark else c["accent"],
         "tab_selected_border": (
             f"2px solid {c['badge_border_update']}"
             if is_hc
-            else "2px solid transparent"
+            else f"1px solid {c['badge_border_update']}"
         ),
-        "tab_hover_bg": (
-            c["bg_card"] if is_dark else (c["bg_hover"] if is_hc else c["bg_card"])
-        ),
+        "tab_hover_bg": c["bg_card"] if is_dark else c["bg_hover"],
         "header_col_sep": f"1px solid {c['border_subtle']}" if is_hc else "none",
         "header_bottom": c["border"] if is_hc else c["border_subtle"],
-        "pill_border_update": (
-            f"1px solid {c['badge_border_queued_in']}"
-            if is_hc
-            else "1px solid transparent"
-        ),
-        "pill_border_scope": (
-            f"1px solid {c['badge_border_update']}"
-            if is_hc
-            else "1px solid transparent"
-        ),
-        "pill_border_inst": (
-            f"1px solid {c['badge_border_installed']}"
-            if is_hc
-            else "1px solid transparent"
-        ),
-        "pill_border_rm": (
-            f"1px solid {c['badge_border_queued_rm']}"
-            if is_hc
-            else "1px solid transparent"
-        ),
+        "pill_border_update": f"1px solid {c['badge_border_queued_in']}",
+        "pill_border_scope": f"1px solid {c['badge_border_update']}",
+        "pill_border_inst": f"1px solid {c['badge_border_installed']}",
+        "pill_border_rm": f"1px solid {c['badge_border_queued_rm']}",
         "pill_border_muted": (
-            f"1px solid {c['border']}" if is_hc else "1px solid transparent"
+            f"1px solid {c['border']}" if is_hc else f"1px solid {c['border_subtle']}"
         ),
-        "pill_border_danger": (
-            f"1px solid {c['badge_border_missing']}"
-            if is_hc
-            else "1px solid transparent"
-        ),
+        "pill_border_danger": f"1px solid {c['badge_border_missing']}",
         "check_image": _marker(check_svg),
         "check_muted_image": _marker(check_muted_svg),
         "radio_image": _marker(radio_svg),

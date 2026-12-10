@@ -172,7 +172,7 @@ def test_table_alternate_row_color_is_themed(qapp) -> None:
     assert "alternate-background-color" in dark
     assert "alternate-background-color" in light
     assert "alternate-background-color: #ffffff" not in dark
-    assert "alternate-background-color: #eff1f5" not in dark
+    assert "alternate-background-color: #f4f6fb" not in dark
 
 
 def test_alternate_base_role_is_set_by_the_main_window(qapp) -> None:
@@ -746,7 +746,7 @@ def test_button_helper_is_a_real_push_button(qapp) -> None:
 #
 # The global QWidget rule used to set a background colour, so every label that
 # a stylesheet rule matched painted its own opaque rectangle. Inside a card
-# (surface #24273a) or the About header (a gradient card) each label therefore
+# (surface #202331) or the About header (a gradient card) each label therefore
 # sat on a visibly darker base-coloured patch. The fix is that a QWidget has no
 # background of its own; containers opt in through their own rules.
 # ---------------------------------------------------------------------------
