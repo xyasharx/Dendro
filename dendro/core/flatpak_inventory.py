@@ -266,6 +266,7 @@ def _run_flatpak_list(kind: str, *, runner: Runner, timeout: float) -> str:
     try:
         result = runner(
             command,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=timeout,

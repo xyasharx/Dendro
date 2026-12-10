@@ -188,3 +188,27 @@ def test_closing_dialog_warns_once_before_closing_non_cancellable_action(
 
     dialog.reject()
     assert not dialog.isVisible()
+
+
+def test_cancel_button_cancels_runner_for_user_update(qtbot, monkeypatch) -> None:
+    dialog = _loaded(qtbot, _entry(installation="user"))
+    monkeypatch.setattr(fd, "start_flatpak_refresh", lambda *a, **k: None)
+    seen: dict = {}
+
+    def fake_update(entry, operation, *, runner, delete_data=False, **kwargs):
+        seen["runner"] = runner
+        raise fc.FlatpakCancelled()
+
+    monkeypatch.setattr(fd, "run_flatpak_user_action", fake_update)
+    pool = _RecordingPool()
+
+    fd.start_flatpak_action(dialog, pool, _entry(installation="user"), "update")
+    assert not dialog.cancel_btn.isHidden()
+
+    dialog.cancel_btn.click()
+    (worker,) = pool.started
+    worker.run()
+
+    assert seen["runner"] is not None
+    assert seen["runner"].cancel_requested is True
+    assert dialog.status_label.text() == fc.CANCELLED_DETAIL

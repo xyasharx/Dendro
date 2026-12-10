@@ -155,6 +155,29 @@ def test_current_error_is_shown_with_full_tooltip(qtbot) -> None:
     assert dialog.refresh_btn.isEnabled()
 
 
+def test_refresh_error_clears_stale_inventory_and_masks(qtbot, monkeypatch) -> None:
+    from dendro.core.flatpak_advanced import FlatpakMaskEntry
+
+    dialog = FlatpakInventoryDialog()
+    qtbot.addWidget(dialog)
+    monkeypatch.setattr(dialog, "_start_masks_refresh", lambda: None)
+    serial = dialog.begin_loading()
+    dialog.show_inventory_if_current(serial, _inventory(_entry()))
+    dialog._masks = (FlatpakMaskEntry("org.mozilla.firefox", "system"),)
+    assert dialog._entries
+    assert dialog.update_all_btn.isEnabled()
+    assert dialog.clean_unused_btn.isEnabled()
+
+    failed_serial = dialog.begin_loading()
+    dialog.show_error_if_current(failed_serial, "Flatpak broke")
+
+    assert dialog._entries == ()
+    assert dialog._masks == ()
+    assert dialog.table.rowCount() == 0
+    assert not dialog.update_all_btn.isEnabled()
+    assert not dialog.clean_unused_btn.isEnabled()
+
+
 class _RecordingPool:
     def __init__(self):
         self.started: list[object] = []

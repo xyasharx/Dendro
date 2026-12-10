@@ -532,3 +532,65 @@ def test_build_remote_ls_command_supports_cached_and_exact_bytes() -> None:
     assert "--cached" in opt_in_cmd
     assert "--bytes" in opt_in_cmd
     assert opt_in_cmd[-1] == "flathub"
+
+
+def test_run_flatpak_action_subprocess_formats_failure_verbs() -> None:
+    from dendro.core.flatpak_common import run_flatpak_action_subprocess
+
+    def _runner(cmd, **_kwargs):
+        return _proc(1, stderr=b"nope")
+
+    cases = [
+        ("the update of", "Firefox", "could not update Firefox"),
+        ("the uninstall of", "Firefox", "could not uninstall Firefox"),
+        ("removing", "org.gnome.Platform 47", "could not remove org.gnome.Platform 47"),
+        ("adding Flatpak remote", "flathub", "could not add Flatpak remote flathub"),
+        (
+            "enabling Flatpak remote",
+            "flathub",
+            "could not enable Flatpak remote flathub",
+        ),
+        (
+            "disabling Flatpak remote",
+            "flathub",
+            "could not disable Flatpak remote flathub",
+        ),
+        (
+            "removing Flatpak remote",
+            "flathub",
+            "could not remove Flatpak remote flathub",
+        ),
+        (
+            "cleaning unused runtimes in",
+            "user installation",
+            "could not clean unused runtimes in user installation",
+        ),
+        (
+            "updating all Flatpaks in",
+            "system installation",
+            "could not update all Flatpaks in system installation",
+        ),
+        ("installing", "GIMP", "could not install GIMP"),
+        ("masking", "org.example.App", "could not mask org.example.App"),
+        (
+            "updating Flatpak permissions for",
+            "org.example.App",
+            "could not update Flatpak permissions for org.example.App",
+        ),
+        (
+            "resetting overrides for",
+            "org.example.App",
+            "could not reset overrides for org.example.App",
+        ),
+    ]
+    for action_noun, target, expected in cases:
+        with pytest.raises(FlatpakUninstallError) as caught:
+            run_flatpak_action_subprocess(
+                [FLATPAK_BINARY, "x"],
+                timeout=10,
+                env={},
+                action_noun=action_noun,
+                target_name=target,
+                runner=_runner,
+            )
+        assert expected in caught.value.detail, (action_noun, caught.value.detail)

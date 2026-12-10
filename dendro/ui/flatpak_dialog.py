@@ -294,6 +294,13 @@ class _UnusedRuntimesDialog(QDialog):
         summary.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(summary)
 
+        if preview.warnings:
+            warning_label = QLabel(" ".join(preview.warnings).strip())
+            warning_label.setObjectName("DialogErrorLabel")
+            warning_label.setWordWrap(True)
+            warning_label.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(warning_label)
+
         self.table = QTableWidget(len(preview.entries), len(_UNUSED_PREVIEW_HEADERS))
         self.table.setHorizontalHeaderLabels([tr(h) for h in _UNUSED_PREVIEW_HEADERS])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -517,7 +524,7 @@ class FlatpakInventoryDialog(QDialog):
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.setToolTip(
             tr(
-                "Stop this system-wide change. It may be partly applied, so refresh afterwards."
+                "Stop this Flatpak operation. It may be partly applied, so refresh afterwards."
             )
         )
         self.cancel_btn.setVisible(False)
@@ -873,7 +880,7 @@ class FlatpakInventoryDialog(QDialog):
         self.cancel_btn.setText(tr("Cancel"))
         self.cancel_btn.setToolTip(
             tr(
-                "Stop this system-wide change. It may be partly applied, so refresh afterwards."
+                "Stop this Flatpak operation. It may be partly applied, so refresh afterwards."
             )
         )
         self.notice_label.setText(tr(SCOPE_NOTICE))
@@ -906,8 +913,11 @@ class FlatpakInventoryDialog(QDialog):
         """Start a refresh; returns the serial that its result must carry."""
         self._request_serial += 1
         self._pending = "refresh"
+        self._cancel = None
+        self._cancel_requested = False
         self._close_after_action = False
         self._warned_non_cancellable_close = False
+        self._hide_progress()
         self.status_label.setText(tr("Loading Flatpak apps and runtimes…"))
         self.status_label.setToolTip("")
         self._update_controls()
@@ -977,6 +987,8 @@ class FlatpakInventoryDialog(QDialog):
         if serial != self._request_serial:
             return False
         self._pending = None
+        self._entries = ()
+        self._masks = ()
         self.table.setRowCount(0)
         self.permissions_widget.set_installed_entries(())
         self.status_label.setText(detail)
@@ -1132,9 +1144,13 @@ class FlatpakInventoryDialog(QDialog):
         self._pending = None
         self._clear_cancel()
         self._update_controls()
+        warning_note = " ".join(preview.warnings).strip()
         if not preview.entries:
-            self.status_label.setText(tr("No unused Flatpak runtimes were found."))
-            self.status_label.setToolTip("")
+            message = tr("No unused Flatpak runtimes were found.")
+            if warning_note:
+                message = f"{message} {warning_note}"
+            self.status_label.setText(message)
+            self.status_label.setToolTip(warning_note)
             return True
         dlg = _UnusedRuntimesDialog(preview, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -1361,9 +1377,9 @@ def start_flatpak_action(
     delete_data: bool = False,
 ) -> None:
     """Begin one identified uninstall or update and route its single result."""
-    serial = dialog.begin_action(entry, operation)
     if operation == "update":
         runner = CancellableRunner()
+        serial = dialog.begin_action(entry, operation, cancel=runner.cancel)
         worker = FlatpakUserActionWorker(
             serial,
             entry,
@@ -1376,16 +1392,15 @@ def start_flatpak_action(
         _connect_dialog_worker(
             dialog, worker.signals.progress, dialog.show_update_progress_if_current
         )
+        done_slot = dialog.show_update_done_if_current
+        failed_slot = dialog.show_update_failed_if_current
     else:
+        serial = dialog.begin_action(entry, operation)
         worker = FlatpakUserActionWorker(
             serial, entry, operation=operation, delete_data=delete_data
         )
-    if operation == "uninstall":
         done_slot = dialog.show_uninstall_done_if_current
         failed_slot = dialog.show_uninstall_failed_if_current
-    else:
-        done_slot = dialog.show_update_done_if_current
-        failed_slot = dialog.show_update_failed_if_current
     _connect_dialog_worker(dialog, worker.signals.succeeded, done_slot)
     _connect_dialog_worker(dialog, worker.signals.failed, failed_slot)
     try:
@@ -1604,11 +1619,10 @@ def start_flatpak_unused_cleanup(
     scopes: tuple[str, ...],
 ) -> None:
     runner = CancellableRunner()
-    cancel_fn = runner.cancel if "system" in scopes else None
     serial = dialog.begin_external_action(
         "cleanup",
         tr("Removing unused Flatpak runtimes…"),
-        cancel=cancel_fn,
+        cancel=runner.cancel,
         show_progress=False,
     )
     gate = dialog.host_operation_gate
@@ -1643,11 +1657,10 @@ def start_flatpak_update_all(
     scopes: tuple[str, ...],
 ) -> None:
     runner = CancellableRunner()
-    cancel_fn = runner.cancel if "system" in scopes else None
     serial = dialog.begin_external_action(
         "update_all",
         tr("Updating all Flatpak apps and runtimes…"),
-        cancel=cancel_fn,
+        cancel=runner.cancel,
         show_progress=True,
     )
     gate = dialog.host_operation_gate

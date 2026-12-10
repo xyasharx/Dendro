@@ -495,7 +495,20 @@ class FlatpakPermissionsWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_permissions_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._loading = False
+            self._current_perms = None
+            self._render_permissions(None)
+            self.status_label.setText(
+                tr(
+                    "Could not start Flatpak permissions load: {error_type}: {error}"
+                ).format(error_type=type(error).__name__, error=error)
+            )
+            self._update_controls()
 
     @pyqtSlot(int, object)
     def _on_permissions_loaded(self, serial: int, perms: FlatpakAppPermissions) -> None:
@@ -723,7 +736,18 @@ class FlatpakPermissionsWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_change_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._applying = False
+            self.status_label.setText(
+                tr(
+                    "Could not start Flatpak permission change: {error_type}: {error}"
+                ).format(error_type=type(error).__name__, error=error)
+            )
+            self._update_controls()
 
     @pyqtSlot(int, str)
     def _on_change_succeeded(self, serial: int, message: str) -> None:

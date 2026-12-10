@@ -511,7 +511,19 @@ class FlatpakRemotesWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_remotes_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self.browser_status.setText(
+                tr(
+                    "Could not start Flatpak remotes load: {error_type}: {error}"
+                ).format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
 
     @pyqtSlot(int, object)
     def _on_remotes_loaded(
@@ -607,7 +619,19 @@ class FlatpakRemotesWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_remote_apps_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self.browser_status.setText(
+                tr(
+                    "Could not start remote app catalog load: {error_type}: {error}"
+                ).format(
+                    error_type=type(error).__name__,
+                    error=error,
+                )
+            )
 
     @pyqtSlot(int, object)
     def _on_remote_apps_loaded(
@@ -716,7 +740,19 @@ class FlatpakRemotesWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_mutation_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._on_mutation_failed(
+                serial,
+                tr("Could not start Flatpak {operation}: {error_type}: {error}").format(
+                    operation=operation,
+                    error_type=type(error).__name__,
+                    error=error,
+                ),
+            )
 
     @pyqtSlot(int, str)
     def _on_mutation_succeeded(self, res_serial: int, msg: str) -> None:
@@ -804,7 +840,7 @@ class FlatpakRemotesWidget(QWidget):
         scope = str(self.install_scope_combo.currentData() or "user")
         gate = self._gate()
         runner = CancellableRunner()
-        cancel_fn = runner.cancel if scope == "system" else None
+        cancel_fn = runner.cancel
         worker_ref_holder: list[weakref.ref[FlatpakRemoteActionWorker]] = []
 
         def _install() -> str:
@@ -849,4 +885,15 @@ class FlatpakRemotesWidget(QWidget):
         connect_scoped_signal(
             self._worker_scope, worker.signals.failed, self._on_mutation_failed
         )
-        start_scoped_worker(self._worker_scope, self._thread_pool, worker)
+        try:
+            start_scoped_worker(
+                self._worker_scope, self._thread_pool, worker, raise_on_error=True
+            )
+        except Exception as error:
+            self._on_mutation_failed(
+                serial,
+                tr("Could not start Flatpak install: {error_type}: {error}").format(
+                    error_type=type(error).__name__,
+                    error=error,
+                ),
+            )
