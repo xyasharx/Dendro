@@ -574,13 +574,42 @@ def call_system_bus_once(
         ) from exc
 
 
+_sip_isdeleted: Callable[[Any], bool] | None = None
+_sip_isdeleted_loaded = False
+
+
+def _get_sip_isdeleted() -> Callable[[Any], bool] | None:
+    """Return PyQt6.sip.isdeleted when available.
+
+    PyQt6 is a hard project dependency, but the D-Bus transport can be imported
+    in non-GUI environments. Missing PyQt6/sip is treated as unavailable; a
+    broken installed import is surfaced loudly.
+    """
+    global _sip_isdeleted, _sip_isdeleted_loaded
+    if _sip_isdeleted_loaded:
+        return _sip_isdeleted
+    try:
+        from PyQt6.sip import isdeleted
+    except ModuleNotFoundError as exc:
+        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+            _sip_isdeleted = None
+            _sip_isdeleted_loaded = True
+            return None
+        raise
+    _sip_isdeleted = isdeleted
+    _sip_isdeleted_loaded = True
+    return _sip_isdeleted
+
+
 def _create_qt_main_thread_relay() -> Any | None:
     """Create a Qt GUI-thread callback relay only when a QCoreApplication is active."""
     try:
         from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal, pyqtSlot
-        from PyQt6.sip import isdeleted as sip_isdeleted
-    except ImportError:
-        return None
+    except ModuleNotFoundError as exc:
+        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+            return None
+        raise
+    sip_isdeleted = _get_sip_isdeleted()
 
     app: Any = QCoreApplication.instance()
     if app is None or app.closingDown():
@@ -611,7 +640,11 @@ def _create_qt_main_thread_relay() -> Any | None:
             self, callback: Callable[[tuple[Any, ...]], None], args: tuple[Any, ...]
         ) -> bool:
             current_app: Any = QCoreApplication.instance()
-            if current_app is None or current_app.closingDown() or sip_isdeleted(self):
+            if (
+                current_app is None
+                or current_app.closingDown()
+                or (sip_isdeleted is not None and sip_isdeleted(self))
+            ):
                 return False
             try:
                 self._invoke_requested.emit(callback, args)
@@ -994,12 +1027,8 @@ class SystemDbusTransport:
     def _get_or_create_qt_relay(self) -> Any | None:
         with self._qt_relay_lock:
             if self._qt_relay is not None:
-                try:
-                    from PyQt6.sip import isdeleted as sip_isdeleted
-
-                    if sip_isdeleted(self._qt_relay):
-                        self._qt_relay = None
-                except ImportError:
+                sip_isdeleted = _get_sip_isdeleted()
+                if sip_isdeleted is None or sip_isdeleted(self._qt_relay):
                     self._qt_relay = None
             if self._qt_relay is None:
                 self._qt_relay = _create_qt_main_thread_relay()

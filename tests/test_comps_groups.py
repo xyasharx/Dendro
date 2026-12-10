@@ -244,6 +244,28 @@ def test_list_groups_progressively_falls_back_in_single_session() -> None:
     assert groups[0].description == "Minimal fallback group."
 
 
+def test_ensure_daemon_groups_does_not_swallow_broken_in_project_import(
+    monkeypatch,
+) -> None:
+    import builtins
+
+    catalog = FedoraCompsCatalog()
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "dendro.core.dnf5daemon":
+            raise ImportError("simulated broken in-project import")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    try:
+        catalog.ensure_daemon_groups()
+    except ImportError as exc:
+        assert "simulated broken in-project import" in str(exc)
+    else:
+        raise AssertionError("broken in-project import was swallowed")
+
+
 def test_local_comps_xml_fallback_and_xxe_protection(
     monkeypatch, tmp_path: Path
 ) -> None:

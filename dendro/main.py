@@ -60,16 +60,18 @@ APPLICATION_VERSION = _application_version()
 
 def _application_identity() -> str:
     """Return the release version plus its exact source identity when known."""
-    try:
-        from dendro.core.build_provenance import (
-            discover_build_provenance,
-            format_version_identity,
-        )
-    except ImportError:
-        # A deliberately minimal copied launcher may contain neither Dendro's
-        # package nor Git metadata. Its version remains usable, but its source
-        # identity must not be guessed.
+    from importlib.util import find_spec
+
+    # A deliberately minimal copied launcher may not include the Dendro package.
+    # Distinguish "package not present" from a broken in-project import, which
+    # must fail loudly instead of silently reporting an unknown revision.
+    if find_spec("dendro.core.build_provenance") is None:
         return f"{APPLICATION_VERSION} (source revision unavailable)"
+
+    from dendro.core.build_provenance import (
+        discover_build_provenance,
+        format_version_identity,
+    )
 
     provenance = discover_build_provenance(Path(__file__).resolve().parents[1])
     return format_version_identity(APPLICATION_VERSION, provenance)
@@ -95,8 +97,10 @@ def handle_uncaught_exception(exc_type, exc_value, exc_traceback):
     # the textual diagnostic rather than replacing it with a second exception.
     try:
         from PyQt6.QtWidgets import QApplication, QMessageBox
-    except ImportError:
-        return
+    except ModuleNotFoundError as exc:
+        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+            return
+        raise
 
     if QApplication.instance():
         msg_box = QMessageBox()
@@ -310,12 +314,14 @@ def main() -> int:
         from PyQt6.QtCore import Qt, QTimer
         from PyQt6.QtGui import QIcon
         from PyQt6.QtWidgets import QApplication
-    except ImportError as exc:
-        print(
-            f"Dendro cannot start because its PyQt6 GUI runtime is unavailable: {exc}",
-            file=sys.stderr,
-        )
-        return 1
+    except ModuleNotFoundError as exc:
+        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+            print(
+                f"Dendro cannot start because its PyQt6 GUI runtime is unavailable: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        raise
 
     try:
         from dendro.core.worker_lifecycle import WeakBoundSlot
@@ -324,7 +330,14 @@ def main() -> int:
             resolve_application_icon,
         )
         from dendro.ui.main_window import MainWindow
-    except ImportError as exc:
+    except ModuleNotFoundError as exc:
+        missing = exc.name or ""
+        if missing == "defusedxml" or missing.startswith(("PyQt6", "PyQt6.")):
+            print(_application_dependency_error_message(exc), file=sys.stderr)
+            return 1
+        if missing == "dendro" or missing.startswith("dendro."):
+            # In-project package missing or broken import path: fail loudly.
+            raise
         print(_application_dependency_error_message(exc), file=sys.stderr)
         return 1
 

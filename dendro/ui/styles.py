@@ -38,8 +38,11 @@ try:
     from PyQt6.QtDBus import QDBusConnection, QDBusMessage
 
     HAS_QTDBUS = True
-except ImportError:
-    HAS_QTDBUS = False
+except ModuleNotFoundError as exc:
+    if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+        HAS_QTDBUS = False
+    else:
+        raise
 
 LOGGER = logging.getLogger(__name__)
 
