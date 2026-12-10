@@ -177,7 +177,7 @@ def open_local_folder(
         )
         return False
 
-    url = QUrl.fromLocalFile(str(resolved))
+    url: QUrl = QUrl.fromLocalFile(str(resolved))
     gio_opened = _launch_uri_through_gio(url)
     if gio_opened is None:
         try:

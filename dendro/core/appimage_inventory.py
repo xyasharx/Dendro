@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import threading
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -203,10 +204,8 @@ def _canonical_override_key(file_path: str) -> str:
 
 def load_include_prereleases() -> bool:
     """Return global pre-release opt-in preference from ``QSettings``."""
-    try:
-        from dendro.core.settings import get_app_settings
-    except ImportError:
-        return False
+    from dendro.core.settings import get_app_settings
+
     settings = get_app_settings()
     raw = settings.value(APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE, False)
     if isinstance(raw, bool):
@@ -227,10 +226,8 @@ def save_include_prereleases(enabled: bool) -> bool:
 
 def load_custom_appimage_overrides() -> dict[str, CustomAppImageOverride]:
     """Load per-AppImage custom update sources and channel overrides from ``QSettings``."""
-    try:
-        from dendro.core.settings import get_app_settings
-    except ImportError:
-        return {}
+    from dendro.core.settings import get_app_settings
+
     settings = get_app_settings()
     raw = settings.value(APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE, "")
     if not isinstance(raw, str) or not raw.strip():
@@ -266,10 +263,8 @@ def load_custom_appimage_overrides() -> dict[str, CustomAppImageOverride]:
 def _persist_custom_appimage_overrides(
     overrides: dict[str, CustomAppImageOverride],
 ) -> None:
-    try:
-        from dendro.core.settings import get_app_settings
-    except ImportError:
-        return
+    from dendro.core.settings import get_app_settings
+
     serialized: dict[str, dict[str, object]] = {}
     for key, item in overrides.items():
         entry: dict[str, object] = {}
@@ -466,11 +461,11 @@ def _iter_scan_files(
     if not root.is_dir():
         return discovered
 
-    queue: list[tuple[Path, int]] = [(root, 0)]
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
     while queue:
         if cancel_event is not None and cancel_event.is_set():
             break
-        current, depth = queue.pop(0)
+        current, depth = queue.popleft()
         try:
             with os.scandir(current) as it:
                 entries = sorted(it, key=lambda entry: entry.name.casefold())

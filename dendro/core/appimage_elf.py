@@ -118,6 +118,7 @@ class DesktopIntegrationInfo:
     icon: str
     exec_line: str
     update_url: str = ""
+    tryexec_line: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,6 +813,7 @@ def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | 
         update_url=sanitize_metadata_text(
             fields.get("X-AppImage-UpdateURL", ""), max_length=512
         ),
+        tryexec_line=sanitize_metadata_text(fields.get("TryExec", ""), max_length=256),
     )
 
 
@@ -848,26 +850,10 @@ def scan_user_desktop_entries(
         if info is None:
             continue
         exec_target = _extract_exec_binary(info.exec_line)
-        # TryExec isn't stored separately on DesktopIntegrationInfo; re-check if needed
-        # by indexing exec_target directly. Also scan TryExec from raw content if different.
         targets = [exec_target] if exec_target else []
-        opened = _open_regular_readonly(desktop_file)
-        if opened is not None:
-            fd, st = opened
-            try:
-                if st.st_size <= _MAX_DESKTOP_FILE_BYTES:
-                    raw = _pread_exact_bounded(fd, 0, int(st.st_size)).decode(
-                        "utf-8", errors="replace"
-                    )
-                    for line in raw.splitlines():
-                        s = line.strip()
-                        if s.startswith("TryExec="):
-                            try_val = s.split("=", 1)[1].strip()
-                            if try_val and try_val not in targets:
-                                targets.append(try_val)
-                            break
-            finally:
-                os.close(fd)
+        tryexec_target = info.tryexec_line.strip()
+        if tryexec_target and tryexec_target not in targets:
+            targets.append(tryexec_target)
 
         for raw_target in targets:
             expanded = os.path.expanduser(raw_target)
