@@ -50,9 +50,9 @@ HEADER_MARGINS: Final[tuple[int, int, int, int]] = (
 # -----------------------------------------------------------------------------
 # Concentric Corner Radii (outerRadius = innerRadius + padding)
 # -----------------------------------------------------------------------------
-RADIUS_SM: Final[int] = 4  # Indicators, progress chunks, subtle row highlights
-RADIUS_MD: Final[int] = 7  # Buttons, line edits, combos, spinboxes, tab pills
-RADIUS_LG: Final[int] = 10  # Cards, tables, menus, segmented tab tracks
+RADIUS_SM: Final[int] = 5  # Indicators, progress chunks, subtle row highlights
+RADIUS_MD: Final[int] = 9  # Buttons, line edits, combos, spinboxes, tab pills
+RADIUS_LG: Final[int] = 14  # Cards, tables, menus, segmented tab tracks
 RADIUS_PILL: Final[int] = 999  # Status pills, filter example chips
 
 # -----------------------------------------------------------------------------

@@ -172,7 +172,7 @@ def test_table_alternate_row_color_is_themed(qapp) -> None:
     assert "alternate-background-color" in dark
     assert "alternate-background-color" in light
     assert "alternate-background-color: #ffffff" not in dark
-    assert "alternate-background-color: #eff1f5" not in dark
+    assert "alternate-background-color: #f4f6fb" not in dark
 
 
 def test_alternate_base_role_is_set_by_the_main_window(qapp) -> None:
@@ -746,7 +746,7 @@ def test_button_helper_is_a_real_push_button(qapp) -> None:
 #
 # The global QWidget rule used to set a background colour, so every label that
 # a stylesheet rule matched painted its own opaque rectangle. Inside a card
-# (surface #24273a) or the About header (a gradient card) each label therefore
+# (surface #202331) or the About header (a gradient card) each label therefore
 # sat on a visibly darker base-coloured patch. The fix is that a QWidget has no
 # background of its own; containers opt in through their own rules.
 # ---------------------------------------------------------------------------
@@ -2793,7 +2793,9 @@ def test_the_manifest_bottom_band_is_one_piece(qapp) -> None:
             # along the bottom edge, which is what the two half-frames could
             # never produce on their own.
             bottom = image.height() - 1
-            border = QColor(THEMES_CONFIG["dark"]["border"]).name()
+            c = THEMES_CONFIG["dark"]
+            is_hc = "High-Contrast" in c.get("name", "")
+            border = QColor(c["border"] if is_hc else c["border_subtle"]).name()
             edge_middle = image.pixelColor(image.width() // 4, bottom).name()
             assert edge_middle in (border, card), (
                 f"the card's bottom edge is {edge_middle}, not its frame or fill"

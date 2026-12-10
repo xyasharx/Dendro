@@ -178,7 +178,7 @@ def test_stylesheet_covers_danger_button_and_every_focusable_control(
     assert c["bg_selected"] in branch_selected.group("body")
 
     # Capabilities and HistoryDiff trees override generic QTreeView::branch so their
-    # card/alternating gutters are never painted with bg_base (#181825) notches.
+    # card/alternating gutters are never painted with bg_base (#13141b) notches.
     caps_branch = re.search(
         r"QTreeWidget#InspectorCapabilitiesTree::branch,\s*QTreeWidget#HistoryDiffTree::branch \{(?P<body>[^}]*)\}",
         qss,
@@ -322,12 +322,18 @@ def _rule_body(qss: str, selector: str) -> str:
 
 
 @pytest.mark.parametrize("theme_key", ("dark", "light"))
-def test_standard_themes_use_borderless_tonal_surfaces(theme_key: str) -> None:
-    """Standard dark and light themes use tonal elevation instead of heavy borders."""
+def test_standard_themes_use_soft_defined_surfaces(theme_key: str) -> None:
+    """Standard themes use soft defined borders/surfaces while keeping ghost tool chrome."""
     c = THEMES_CONFIG[theme_key]
     qss = build_stylesheet(c)
 
-    assert "border: 1px solid transparent;" in _rule_body(qss, "QPushButton")
+    # Standard controls/cards are softly defined (not borderless, not HC-strong).
+    assert f"border: 1px solid {c['border']};" in _rule_body(qss, "QPushButton")
+    assert f"border: 1px solid {c['border']};" in _rule_body(qss, "QLineEdit")
+    assert f"border: 1px solid {c['border']};" in _rule_body(qss, "QComboBox")
+    assert "border-left: none;" in _rule_body(qss, "QComboBox::drop-down")
+
+    # Header ghost controls stay quiet.
     assert "background-color: transparent;" in _rule_body(
         qss, "QPushButton#HeaderToolBtn"
     )
@@ -337,23 +343,24 @@ def test_standard_themes_use_borderless_tonal_surfaces(theme_key: str) -> None:
     assert "border: 1px solid transparent;" in _rule_body(
         qss, "QPushButton#HeaderIconBtn"
     )
-    assert "border: 1px solid transparent;" in _rule_body(qss, "QLineEdit")
-    assert "border: 1px solid transparent;" in _rule_body(qss, "QComboBox")
-    assert "border-left: none;" in _rule_body(qss, "QComboBox::drop-down")
 
-    assert "border: 1px solid transparent;" in _rule_body(qss, "QTabBar")
+    assert f"border: 1px solid {c['border_subtle']};" in _rule_body(qss, "QTabBar")
     for card_sel in (
         "QFrame#StatGridCard",
         "QFrame#InspectorSectionCard",
         "QWidget#InspectorFilesCard",
         "QFrame#AICard, QFrame#StatsFrame",
         "QFrame#CoprBox, QFrame#RepoAddBox, QFrame#RepoOperationPanel",
-        "QTabWidget#InspectorTabs::pane,\nQTabWidget#SettingsTabs::pane",
     ):
-        assert "border: none;" in _rule_body(qss, card_sel)
+        assert f"border: 1px solid {c['border_subtle']};" in _rule_body(qss, card_sel)
+    # Tab panes stay borderless in standard themes to avoid double borders with
+    # inner cards and to preserve inspector horizontal alignment.
+    assert "border: none;" in _rule_body(
+        qss, "QTabWidget#InspectorTabs::pane,\nQTabWidget#SettingsTabs::pane"
+    )
 
     table_body = _rule_body(qss, "QTableWidget")
-    assert "border: 2px solid transparent;" in table_body
+    assert f"border: 2px solid {c['border_subtle']};" in table_body
     assert "gridline-color: transparent;" in table_body
     assert c["bg_card"] != c["bg_surface"]
 
@@ -502,7 +509,7 @@ def test_design_system_tokens_and_controls_are_consistent(theme_key: str) -> Non
     # QSpinBox, QLineEdit, QComboBox, and QPushButton share uniform focus & height rules
     spin_body = _rule_body(qss, "QSpinBox")
     assert "min-height: 26px;" in spin_body
-    assert "border-radius: 7px;" in spin_body
+    assert f"border-radius: {design_tokens.RADIUS_MD}px;" in spin_body
     assert "QSpinBox:focus" in qss
 
     for splitter_sel in ("QSplitter::handle:horizontal", "QSplitter::handle:vertical"):

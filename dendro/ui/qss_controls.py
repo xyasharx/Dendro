@@ -152,7 +152,11 @@ QPushButton#FlatpakUpdateButton,
 QPushButton#FlatpakAddRemoteButton,
 QPushButton#AppImageUpdateButton,
 QPushButton#AdvisoryOpenButton {{
-    background-color: {c["accent"]};
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0 {c["accent_hover"]},
+        stop:1 {c["accent"]}
+    );
     color: {c["accent_text"]};
     border: 1px solid {c["accent"]};
     border-radius: {RADIUS_MD}px;
@@ -259,9 +263,13 @@ QPushButton#AdvisoryOpenButton:disabled {{
    Top Header & Control Toolbar
    -------------------------------------------------------------------------- */
 QWidget#HeaderContainer {{
-    background-color: {c["bg_surface"]};
+    background: qlineargradient(
+        x1:0, y1:0, x2:0, y2:1,
+        stop:0 {c["bg_surface"]},
+        stop:1 {c["bg_base"]}
+    );
     border-bottom: 1px solid {t["header_bottom"]};
-    min-height: 48px;
+    min-height: 52px;
 }}
 
 /* Compact Toolbar Sizing Specifically for Header Bar */
@@ -654,14 +662,19 @@ def build_form_controls_qss(c: dict[str, str], t: QssThemeTokens) -> str:
 QProgressBar {{
     background-color: {c["bg_input"]};
     border: {t["card_border"]};
-    border-radius: 5px;
+    border-radius: 7px;
     text-align: center;
     color: {c["text_primary"]};
+    min-height: 10px;
 }}
 
 QProgressBar::chunk {{
-    background-color: {c["accent"]};
-    border-radius: 4px;
+    background: qlineargradient(
+        x1:0, y1:0, x2:1, y2:0,
+        stop:0 {c["accent"]},
+        stop:1 {c["accent_hover"]}
+    );
+    border-radius: 6px;
 }}
 
 /* Cards & Frames */
