@@ -534,7 +534,8 @@ asks for a password to manage them.
   embedded `.upd_info` locator. No extra helper binary is required.
 - Reads AppManager metadata (`installations.json` and `custom.json`) so
   binaries installed outside Dendro still show their recorded update source.
-- Adds a local `.AppImage` to a user folder, toggles the executable bit,
+- Adds a local `.AppImage` to a user folder (file picker or drag-and-drop)
+  without overwriting an existing same-named file, toggles the executable bit,
   creates or removes a user-space `.desktop` launcher, inspects metadata, and
   deletes the binary without touching the RPM database.
 - Checks for updates over HTTPS `.zsync` and GitHub Releases, verifies any
