@@ -50,6 +50,9 @@ builds a privileged `dnf` command line to make a transaction happen.
 Flatpak apps and runtimes are managed in a separate window and never mixed into
 the RPM tree. See [Flatpak](#flatpak-apps-and-runtimes).
 
+User-space AppImage binaries are managed in an isolated companion window and never mixed into the RPM tree or
+DNF transactions. See [AppImages](#appimage-applications).
+
 > **Up-to-date & security-first stack:** Dendro is actively maintained against
 > the latest upstream releases, APIs, and security practices across every layer
 > it builds on — **Fedora** (44+ / Rawhide & Atomic), **DNF5**
@@ -507,6 +510,17 @@ prompt; Dendro never handles your password. Flatpak 1.16.4 or newer is required,
 1.18.6 is recommended, and Dendro shows a notice on older versions. The Flatpak
 packaging targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImage.
 
+### AppImage applications
+
+The **AppImages** button opens an isolated companion window for user-space AppImage binaries. AppImages never enter the RPM tree, system categories, or DNF transactions, and Dendro never touches system directories (`/usr`, `/etc`, `/opt`) or elevates privileges to manage them:
+
+- Scans configurable user-owned directories (defaulting to `~/Applications` and `~/.local/bin`, to depth 2) and inspects embedded Type 1 and Type 2 update metadata directly from ELF/DwarFS headers using pure Python, with no external tools required.
+- Parses external user-space companion metadata (such as `AppManager` `.zsync` and GitHub Releases tracking files) so binaries managed outside Dendro still report accurate upstream update sources.
+- Checks for updates and applies in-place binary replacements via a built-in HTTPS `.zsync` and GitHub Releases engine (`api.github.com`), verifying digests before swapping files and keeping a backup during replacement.
+- Supports an optional GitHub Personal Access Token (`Authorization: Bearer` strictly scoped to `api.github.com`) to raise the GitHub Releases API limit from 60 to 5,000 requests/hour, with `If-None-Match` ETag caching for zero-quota `304 Not Modified` checks and live `/rate_limit` telemetry.
+- Persists optional tokens in the desktop Secret Service (`org.freedesktop.secrets` via `jeepney`, compatible with KeePassXC and GNOME Keyring) with a private `0600` XDG config file fallback (`~/.config/dendro/github_pat`).
+- Surfaces primary and secondary GitHub API rate limits (`403`/`429`) via a dismissible banner with a live reset countdown while continuing non-GitHub `.zsync` checks uninterrupted.
+
 ### Adding a repository file
 
 The Repositories dialog accepts either a direct HTTPS URL to a `.repo` file or
@@ -870,6 +884,7 @@ with `dendro/core/dnf5daemon_{types,transport,parsers}.py` (typed `org.rpm.dnf.v
 client), `dendro/core/fedora_releases.py`, `dendro/core/system_reboot.py`,
 `dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`,
 `dendro/core/system_manifest.py`, `dendro/core/flatpak_{maintenance,remotes,permissions}.py`,
+`dendro/core/github_api.py`, `dendro/core/appimage_{elf,inventory,updater,workers}.py`, `dendro/ui/appimage_dialog.py`,
 `dendro/ui/inspector_panel.py` (metadata, capabilities, virtualized manifest & `rpm -V`,
 scriptlets, CVEs, multi-hop dependencies), and `dendro/ui/main_window.py` with
 `dendro/ui/main_window_*.py` and `dendro/ui/window_placement.py` (controller, layout, and dialogs).
@@ -912,6 +927,10 @@ dependency tree. You can list apps and runtimes, update or uninstall them,
 prune unused runtimes (`flatpak uninstall --unused`), manage remotes and
 install apps, and configure per-user sandbox permissions. System-wide Flatpak
 operations are authorized by Flatpak's own Polkit helper.
+
+### Can Dendro manage AppImage applications?
+
+Yes, in an isolated user-space companion window. Dendro scans configured user directories (such as `~/Applications` and `~/.local/bin`), reads embedded Type 1/Type 2 update strings as well as `AppManager` metadata, and checks or updates binaries over HTTPS `.zsync` and GitHub Releases with optional Secret Service-backed GitHub PAT support and ETag caching.
 
 ### Which languages does the interface support?
 
