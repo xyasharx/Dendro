@@ -169,9 +169,7 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
         "card_focus_rest_border": (
             f"1px solid {c['border']}" if is_hc else f"2px solid {c['border_subtle']}"
         ),
-        "pane_border": f"1px solid {c['border']}"
-        if is_hc
-        else f"1px solid {c['border_subtle']}",
+        "pane_border": f"1px solid {c['border']}" if is_hc else "none",
         "hc_pane_padding": "6px" if is_hc else "0px",
         "tab_track_bg": c["bg_card"] if (is_hc and not is_dark) else c["bg_input"],
         "tab_track_border": (

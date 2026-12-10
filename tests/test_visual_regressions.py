@@ -2793,7 +2793,9 @@ def test_the_manifest_bottom_band_is_one_piece(qapp) -> None:
             # along the bottom edge, which is what the two half-frames could
             # never produce on their own.
             bottom = image.height() - 1
-            border = QColor(THEMES_CONFIG["dark"]["border"]).name()
+            c = THEMES_CONFIG["dark"]
+            is_hc = "High-Contrast" in c.get("name", "")
+            border = QColor(c["border"] if is_hc else c["border_subtle"]).name()
             edge_middle = image.pixelColor(image.width() // 4, bottom).name()
             assert edge_middle in (border, card), (
                 f"the card's bottom edge is {edge_middle}, not its frame or fill"

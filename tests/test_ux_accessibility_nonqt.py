@@ -351,9 +351,13 @@ def test_standard_themes_use_soft_defined_surfaces(theme_key: str) -> None:
         "QWidget#InspectorFilesCard",
         "QFrame#AICard, QFrame#StatsFrame",
         "QFrame#CoprBox, QFrame#RepoAddBox, QFrame#RepoOperationPanel",
-        "QTabWidget#InspectorTabs::pane,\nQTabWidget#SettingsTabs::pane",
     ):
         assert f"border: 1px solid {c['border_subtle']};" in _rule_body(qss, card_sel)
+    # Tab panes stay borderless in standard themes to avoid double borders with
+    # inner cards and to preserve inspector horizontal alignment.
+    assert "border: none;" in _rule_body(
+        qss, "QTabWidget#InspectorTabs::pane,\nQTabWidget#SettingsTabs::pane"
+    )
 
     table_body = _rule_body(qss, "QTableWidget")
     assert f"border: 2px solid {c['border_subtle']};" in table_body
