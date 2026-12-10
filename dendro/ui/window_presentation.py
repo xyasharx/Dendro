@@ -160,7 +160,10 @@ def describe_empty_category_view(
             )
             return (tr("Update Checks Unavailable"), reason)
         if not catalog_loaded:
-            return ("", "")
+            return (
+                tr("Loading Packages"),
+                tr("Reading installed package metadata from the system…"),
+            )
         return (
             tr("No Available Updates"),
             tr(
@@ -176,14 +179,20 @@ def describe_empty_category_view(
                 env.feature_unavailable("Orphan package detection"),
             )
         if not catalog_loaded:
-            return ("", "")
+            return (
+                tr("Loading Packages"),
+                tr("Reading installed package metadata from the system…"),
+            )
         return (
             tr("No Orphan Packages"),
             tr("No unneeded leaf dependencies were reported on this system."),
         )
 
     if not catalog_loaded:
-        return ("", "")
+        return (
+            tr("Loading Packages"),
+            tr("Reading installed package metadata from the system…"),
+        )
 
     if env.is_flatpak:
         return (

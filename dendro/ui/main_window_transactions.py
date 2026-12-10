@@ -131,8 +131,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
     def _open_transaction_drawer(self) -> None:
         """Prepare and open the execution drawer with consistent geometry."""
         self.transaction_drawer.start_execution_mode()
-        self.transaction_drawer.show()
         self.workspace_splitter.setSizes([450, 320])
+        self.transaction_drawer.show_animated()
 
     def _on_system_upgrade_requested(self) -> None:
         """Resolve a full system upgrade through the daemon before any authentication."""
@@ -511,7 +511,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 )
             )
             return
-        self.transaction_drawer.hide()
+        self.transaction_drawer.hide_animated()
         self.workspace_splitter.setSizes([750, 0])
 
     def _on_drawer_cancel(self) -> None:

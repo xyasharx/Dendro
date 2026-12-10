@@ -28,6 +28,7 @@ from dendro.core.models import (
     TreeItem,
 )
 from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
+from dendro.ui.motion import fade_in_widget
 from dendro.ui.window_presentation import (
     window_host_environment as _window_host_environment,
 )
@@ -671,8 +672,11 @@ class MainWindowInspectorMixin:
     def _show_inspector_panel(self) -> None:
         """Show the inspector and recover it from a collapsed saved splitter state."""
         pane = _inspector_pane(self)
+        was_visible = pane.isVisible() and self.inspector_panel.isVisible()
         pane.show()
         self.inspector_panel.show()
+        if not was_visible:
+            fade_in_widget(self.inspector_panel)
         _refresh_responsive_panes(self)
         splitter_sizes = self.main_splitter.sizes()
         preferred_fn = getattr(self.inspector_panel, "preferred_dock_width", None)

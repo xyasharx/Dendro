@@ -2109,6 +2109,8 @@
     "{shown}, and {remainder} more": "{shown}, और {remainder} अन्य",
     "{total} {noun} ({summary}) affect installed packages whose updated build is not installed yet. The fix arrives with the normal update; installing it still requires the usual review and confirmation.": "{total} {noun} ({summary}) ऐसे संस्थापित पैकेजों को प्रभावित करते हैं जिनका अद्यतन बिल्ड अभी संस्थापित नहीं है। सुधार सामान्य अद्यतन के साथ आता है; इसे संस्थापित करने के लिए अभी भी सामान्य समीक्षा और पुष्टि आवश्यक है।",
     "{upgraded} upgraded · {installed} installed · {downgraded} downgraded · {removed} removed ({advisory_pkgs} with applied advisories)": "{upgraded} अपग्रेड · {installed} इंस्टॉल · {downgraded} डाउनग्रेड · {removed} हटाए गए ({advisory_pkgs} लागू सलाह के साथ)",
-    "{version} available": "{version} उपलब्ध"
+    "{version} available": "{version} उपलब्ध",
+    "Loading Packages": "पैकेज लोड हो रहे हैं",
+    "Reading installed package metadata from the system…": "सिस्टम से इंस्टॉल किए गए पैकेज मेटाडेटा पढ़ा जा रहा है…"
   }
 }

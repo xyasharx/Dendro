@@ -2109,6 +2109,8 @@
     "{shown}, and {remainder} more": "{shown}, et {remainder} de plus",
     "{total} {noun} ({summary}) affect installed packages whose updated build is not installed yet. The fix arrives with the normal update; installing it still requires the usual review and confirmation.": "{total} {noun} ({summary}) concernent des paquets installés dont la version corrigée n’est pas encore installée. La correction arrive avec la mise à jour normale ; l’installer exige toujours la vérification et la confirmation habituelles.",
     "{upgraded} upgraded · {installed} installed · {downgraded} downgraded · {removed} removed ({advisory_pkgs} with applied advisories)": "{upgraded} mis à niveau · {installed} installés · {downgraded} rétrogradés · {removed} supprimés ({advisory_pkgs} avec avis appliqués)",
-    "{version} available": "{version} disponible"
+    "{version} available": "{version} disponible",
+    "Loading Packages": "Chargement des paquets",
+    "Reading installed package metadata from the system…": "Lecture des métadonnées des paquets installés depuis le système…"
   }
 }

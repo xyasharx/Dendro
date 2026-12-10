@@ -862,8 +862,12 @@ def test_empty_category_view_explains_transaction_queue_and_renders_cleanly(
     assert ro_title == "Transaction Queue Unavailable"
     assert ro_detail
 
-    # Initial startup before package scan completes stays quiet on normal views.
-    assert describe_empty_category_view("user_apps", catalog_loaded=False) == ("", "")
+    # Initial startup before package scan completes shows a clear loading state.
+    loading_title, loading_detail = describe_empty_category_view(
+        "user_apps", catalog_loaded=False
+    )
+    assert loading_title == "Loading Packages"
+    assert "metadata" in loading_detail.lower()
 
     search_title, _search_detail = describe_empty_category_view(
         "all",
