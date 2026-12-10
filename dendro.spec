@@ -1,5 +1,5 @@
 Name:           dendro
-Version:        2.26.1
+Version:        2.27.0
 Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -200,6 +200,14 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Thu Dec 10 2026 Dendro maintainers <yashar@duck.com> - 2.27.0-1
+- Refresh dark/light surfaces, radii, borders, and accent/progress styling for a more modern Qt UI while preserving high-contrast accessibility themes.
+- Add reduced-motion-aware micro-transitions for transaction drawer, offline/restart banners, and inspector reveals, and show an explicit loading state before package catalog load completes.
+- Polish header/sidebar spacing and empty/loading-state hierarchy, and fix Flatpak companion inventory columns to fit readable widths on first show.
+- Harden Flatpak manager cancellation, action failure messages, long-running action controls, stale-refresh cleanup, and worker-start error recovery.
+- Harden AppImage manager safety and UX with fail-loud internal settings imports, durable atomic writes, collision-safe local installs, safer removal ordering, drag-and-drop import, Open Folder, and Copy Path actions.
+- Narrow optional/runtime import fallbacks so missing dependencies are distinguished from broken installed or in-project imports across startup, D-Bus relay, rpm bindings, QtDBus, and Comps catalog paths.
+
 * Wed Dec 09 2026 Dendro maintainers <yashar@duck.com> - 2.26.1-1
 - Add optional GitHub Personal Access Token support, ETag 304 revalidation, live /rate_limit quota checks, and rate-limit countdown banners to the AppImage Companion Manager across all 7 locales.
 - Harden desktop Secret Service PAT storage using jeepney.bus_messages AddMatch/RemoveMatch, ReadAlias("default")/CreateCollection, unlock-before-delete, and prompt timeout dismissal, with a 0600 file fallback.
