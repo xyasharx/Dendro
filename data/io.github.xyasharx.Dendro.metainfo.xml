@@ -50,6 +50,19 @@
   </languages>
   
   <releases>
+    <release version="2.27.0" date="2026-12-10">
+      <description>
+        <p>Modernized UI surfaces, reduced-motion-aware transitions, and hardened Flatpak/AppImage/import handling:</p>
+        <ul>
+          <li>Refresh dark and light themes with richer surfaces, softer radii, clearer borders, and polished accent/progress styling while preserving high-contrast accessibility modes.</li>
+          <li>Add reduced-motion-aware micro-transitions for transaction drawer, offline/restart banner, and inspector reveals, and show an explicit loading state before package catalog data is ready.</li>
+          <li>Polish header and sidebar spacing and empty-state hierarchy, and fix Flatpak companion inventory columns so they fit readable widths on first show.</li>
+          <li>Harden Flatpak cancellation, action failure reporting, long-running action controls, stale-refresh cleanup, and worker-start error recovery.</li>
+          <li>Harden AppImage manager safety and UX with durable atomic writes, collision-safe local installs, safer removal ordering, drag-and-drop import, Open Folder, and Copy Path actions.</li>
+          <li>Narrow optional/runtime import fallbacks so missing dependencies are distinguished from broken installed or in-project imports.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.26.1" date="2026-12-09">
       <description>
         <p>AppImage GitHub PAT and rate-limit support, Secret Service keyring hardening, and cache-proof desktop icon loading:</p>
