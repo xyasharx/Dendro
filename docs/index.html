@@ -143,7 +143,9 @@
               "Evidence-based package classification across AppStream 1.0, DEP-11, Comps, and 17 ecosystems",
               "Read-only RPM mode for Fedora Atomic and composefs bootc hosts",
               "Reproducible JSON, TOML, and Kickstart system manifest export",
-              "Separate Flatpak manager for apps, runtimes, remotes, unused cleanup, and sandbox permissions"
+              "Separate Flatpak manager for apps, runtimes, remotes, unused cleanup, and sandbox permissions",
+              "Isolated AppImage companion manager with local folder scans, drag-and-drop import, verified zsync/GitHub Releases updates, launcher management, and Open Folder/Copy Path actions",
+              "Modern Qt 6 interface with reduced-motion-aware transitions, explicit loading states, and automatic light/dark/high-contrast themes"
             ],
             "screenshot": [
               {
@@ -201,6 +203,14 @@
                 "acceptedAnswer": {
                   "@type": "Answer",
                   "text": "Yes, in a separate companion window that never mixes Flatpak packages into the RPM tree. It supports updating and uninstalling apps, pruning unused runtimes, browsing and configuring remotes, installing apps from remotes, and toggling per-user sandbox and portal permissions via flatpak override --user."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can Dendro manage local AppImages?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. The AppImage companion manager scans user-owned folders (by default ~/Applications and ~/.local/bin) for local AppImages, reads ELF and embedded update metadata, adds files by picker or drag-and-drop, checks verified .zsync or GitHub Releases updates, and manages launchers or removal in user space. AppImages never enter the RPM tree or DNF5 transactions, and Dendro never asks for a password to manage them."
                 }
               },
               {
@@ -377,6 +387,7 @@
               <li><strong>Python 3.12+</strong> (current CPython in AppImage)</li>
               <li><strong>Qt 6 / PyQt6</strong> (Wayland, portals &amp; metered checks)</li>
               <li><strong>Flatpak</strong> (1.16.4+ &amp; modern sandbox controls)</li>
+              <li><strong>AppImage</strong> (ELF metadata, <code>.zsync</code> &amp; GitHub Releases)</li>
               <li><strong><code>jeepney</code> &amp; <code>defusedxml</code></strong> (D-Bus &amp; hardened XML)</li>
               <li><strong>AppStream 1.0 &amp; QA</strong> (<code>ruff</code>, <code>mypy</code>, <code>bandit</code>, CodeQL)</li>
             </ul>
@@ -481,6 +492,17 @@
                 networks.
               </p>
             </div>
+
+            <div class="feature">
+              <h3>AppImage companion manager</h3>
+              <p>
+                Scan user-owned folders for local AppImages, inspect ELF and embedded
+                update metadata, add files by picker or drag-and-drop, check verified
+                <code>.zsync</code> or GitHub Releases updates, manage launchers, and
+                open or copy app paths in isolated user space&mdash;never mixed into RPM
+                transactions.
+              </p>
+            </div>
           </div>
 
           <div class="query-strip">
@@ -583,12 +605,24 @@
               sandbox the host RPM database and system daemon are out of reach.
             </dd>
 
+            <dt>AppImages</dt>
+            <dd>
+              Local AppImages are managed in a separate user-space companion window.
+              Dendro scans only folders you choose (by default
+              <code>~/Applications</code> and <code>~/.local/bin</code>), reads
+              ELF/update metadata locally, and checks verified HTTPS update sources
+              when you ask. AppImages never enter the RPM tree or DNF5 transactions,
+              and Dendro never asks for a password to manage them.
+            </dd>
+
             <dt>Languages &amp; Accessibility</dt>
             <dd>
               Ships in English, Spanish, Brazilian Portuguese, European Portuguese,
               French, German, Hindi, and Russian with instant switching in Preferences.
-              Follows desktop font scaling, reduced-motion preferences, Light/Dark XDG
-              Portal themes, and automatic High-Contrast palettes.
+              Follows desktop font scaling, respects reduced-motion preferences,
+              applies motion-aware transitions only when allowed, uses Light/Dark XDG
+              Portal themes and automatic High-Contrast palettes, and keeps loading and
+              empty states explicit.
             </dd>
           </dl>
         </div>
@@ -648,6 +682,19 @@
                 unused runtimes, browsing and configuring remotes, installing apps from
                 remotes, and toggling per-user sandbox and portal permissions via
                 <code>flatpak override --user</code>.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can Dendro manage local AppImages?</summary>
+              <div class="faq-answer">
+                Yes. The AppImage companion manager scans user-owned folders (by
+                default <code>~/Applications</code> and <code>~/.local/bin</code>) for
+                local AppImages, reads ELF and embedded update metadata, adds files by
+                picker or drag-and-drop, checks verified <code>.zsync</code> or GitHub
+                Releases updates, and manages launchers or removal in user space.
+                AppImages never enter the RPM tree or DNF5 transactions, and Dendro
+                never asks for a password to manage them.
               </div>
             </details>
 
