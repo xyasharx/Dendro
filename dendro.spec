@@ -1,6 +1,6 @@
 Name:           dendro
 Version:        2.27.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
 License:        GPL-3.0-or-later
@@ -36,7 +36,7 @@ Requires:       dnf5daemon-server-polkit
 Requires:       polkit
 Requires:       ca-certificates
 Requires:       hicolor-icon-theme
-Requires:       python3-libdnf5
+Requires:       python3dist(libdnf5)
 Requires:       python3dist(pygobject)
 Requires:       python3dist(rpm)
 # Hindi ships as a translated locale. Without a Devanagari-capable font the UI
@@ -117,29 +117,6 @@ install -Dpm 0644 io.github.xyasharx.Dendro.svg \
 
 # Translation catalogs ship inside the installed dendro package under
 # %%{python3_sitelib}/dendro/locales/ via %%pyproject_save_files.
-
-%posttrans
-# Bump hicolor theme mtime so KDE KIconLoader and GTK icon caches invalidate
-# stale icons on upgrade, even on KDE-only spins.
-/usr/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
-if [ -x /usr/bin/gtk-update-icon-cache ]; then
-    /usr/bin/gtk-update-icon-cache --quiet %{_datadir}/icons/hicolor &>/dev/null || :
-fi
-if [ -x /usr/bin/update-desktop-database ]; then
-    /usr/bin/update-desktop-database -q %{_datadir}/applications &>/dev/null || :
-fi
-
-%postun
-if [ "$1" -eq 0 ]; then
-    /usr/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
-    if [ -x /usr/bin/gtk-update-icon-cache ]; then
-        /usr/bin/gtk-update-icon-cache --quiet %{_datadir}/icons/hicolor &>/dev/null || :
-    fi
-    if [ -x /usr/bin/update-desktop-database ]; then
-        /usr/bin/update-desktop-database -q %{_datadir}/applications &>/dev/null || :
-    fi
-fi
-
 %check
 bash -n data/dendro.bash
 
@@ -200,6 +177,10 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Thu Dec 10 2026 Dendro maintainers <yashar@duck.com> - 2.27.0-2
+- Remove obsolete gtk-update-icon-cache, hicolor touch, and update-desktop-database scriptlets; modern Fedora file triggers handle icon and desktop database cache updates.
+- Use the canonical python3dist(libdnf5) runtime dependency name.
+
 * Thu Dec 10 2026 Dendro maintainers <yashar@duck.com> - 2.27.0-1
 - Refresh dark/light surfaces, radii, borders, and accent/progress styling for a more modern Qt UI while preserving high-contrast accessibility themes.
 - Add reduced-motion-aware micro-transitions for transaction drawer, offline/restart banners, and inspector reveals, and show an explicit loading state before package catalog load completes.
