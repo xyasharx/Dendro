@@ -1428,6 +1428,232 @@ def test_remote_multilib_merge_keeps_installed_name_navigation_target(qapp):
     assert model.item_for_package(remote_i686).payload is remote_i686
 
 
+def test_merge_remote_packages_keeps_distinct_repo_candidates(qapp):
+    model = DependencyTreeModel()
+    model.set_packages([])
+
+    fedora = PackageInfo(
+        name="hello",
+        version="2.10",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="fedora",
+    )
+    updates = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates",
+    )
+    # Same repo, different version: keep the candidate row already present.
+    updates_old = PackageInfo(
+        name="hello",
+        version="2.11",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates",
+    )
+
+    added = model.merge_remote_packages([fedora, updates, updates_old])
+    assert added == 2
+
+    rows = [
+        item.payload
+        for item in model.root_item.child_items
+        if isinstance(item.payload, PackageInfo)
+    ]
+    assert {(pkg.repository, pkg.full_nevra) for pkg in rows} == {
+        ("fedora", fedora.full_nevra),
+        ("updates", updates.full_nevra),
+    }
+
+
+def test_merge_remote_packages_skips_duplicate_nevra_across_repos(qapp):
+    model = DependencyTreeModel()
+    model.set_packages([])
+
+    fedora = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="fedora",
+    )
+    mirror = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates-mirror",
+    )
+
+    added = model.merge_remote_packages([fedora, mirror])
+    assert added == 1
+    rows = [
+        item.payload
+        for item in model.root_item.child_items
+        if isinstance(item.payload, PackageInfo)
+    ]
+    assert len(rows) == 1
+    assert rows[0].repository == "fedora"
+
+
+def test_merge_remote_packages_allows_other_repo_when_available_row_is_queued(qapp):
+    model = DependencyTreeModel()
+    queued = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.QUEUED_INSTALL,
+        repository="updates",
+    )
+    model.set_packages([queued])
+
+    fedora = PackageInfo(
+        name="hello",
+        version="2.10",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="fedora",
+    )
+    assert model.merge_remote_packages([fedora]) == 1
+    repos = {
+        item.payload.repository
+        for item in model.root_item.child_items
+        if isinstance(item.payload, PackageInfo)
+    }
+    assert repos == {"updates", "fedora"}
+
+
+def test_merge_remote_packages_skips_candidates_for_installed_name_arch(qapp):
+    model = DependencyTreeModel()
+    installed = PackageInfo(
+        name="hello",
+        version="2.9",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.INSTALLED,
+        repository="@System",
+    )
+    model.set_packages([installed])
+
+    remote = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates",
+    )
+    assert model.merge_remote_packages([remote]) == 0
+    assert len(model.root_item.child_items) == 1
+
+
+def test_toggle_queue_install_pins_remote_candidate_target(qapp):
+    model = DependencyTreeModel()
+    pkg = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates-testing",
+    )
+    model.set_packages([pkg])
+
+    index = model.index(0, 0)
+    model.toggle_queue_state(index)
+
+    assert pkg.state == PackageState.QUEUED_INSTALL
+    assert pkg.queued_target_spec == pkg.full_nevra
+    assert pkg.queued_target_version == pkg.evr
+    assert pkg.queued_target_repo == "updates-testing"
+
+    model.toggle_queue_state(index)
+    assert pkg.state == PackageState.AVAILABLE
+    assert pkg.queued_target_spec == ""
+    assert pkg.queued_target_version == ""
+    assert pkg.queued_target_repo == ""
+
+
+def test_toggle_queue_install_does_not_pin_generic_repo_label(qapp):
+    model = DependencyTreeModel()
+    pkg = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="Repositories",
+    )
+    model.set_packages([pkg])
+
+    model.toggle_queue_state(model.index(0, 0))
+    assert pkg.state == PackageState.QUEUED_INSTALL
+    assert pkg.queued_target_spec == pkg.full_nevra
+    assert pkg.queued_target_version == pkg.evr
+    assert pkg.queued_target_repo == ""
+
+
+def test_toggle_queue_install_deselects_other_repo_candidate(qapp):
+    model = DependencyTreeModel()
+    fedora = PackageInfo(
+        name="hello",
+        version="2.10",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="fedora",
+    )
+    updates = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates",
+    )
+    model.set_packages([fedora, updates])
+
+    model.toggle_queue_state(model.index(0, 0))
+    assert fedora.state == PackageState.QUEUED_INSTALL
+    assert updates.state == PackageState.AVAILABLE
+
+    model.toggle_queue_state(model.index(1, 0))
+    assert updates.state == PackageState.QUEUED_INSTALL
+    assert updates.queued_target_repo == "updates"
+    assert fedora.state == PackageState.AVAILABLE
+    assert fedora.queued_target_spec == ""
+
+
+def test_batch_queue_install_pins_remote_candidate_target(qapp):
+    model = DependencyTreeModel()
+    pkg = PackageInfo(
+        name="hello",
+        version="2.12",
+        release="1.fc40",
+        arch="x86_64",
+        state=PackageState.AVAILABLE,
+        repository="updates",
+    )
+    model.set_packages([pkg])
+
+    index = model.index(0, 0)
+    changed = model.set_packages_queue_state_batch([index], PackageState.QUEUED_INSTALL)
+    assert changed == 1
+    assert pkg.queued_target_spec == pkg.full_nevra
+    assert pkg.queued_target_version == pkg.evr
+    assert pkg.queued_target_repo == "updates"
+
+
 def test_qt_toolkit_not_misclassified_as_media_plugin():
     """
     Validates that packages providing Qt/GTK plugins are categorized

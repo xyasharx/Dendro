@@ -227,6 +227,90 @@ def test_remote_search_worker_dispatches_whatprovides_and_whatrequires() -> None
     )
 
 
+def test_remote_search_worker_keeps_distinct_repo_candidates() -> None:
+    mock_client = MagicMock()
+    mock_client.list_packages_fd.return_value = [
+        {
+            "name": "ripgrep",
+            "epoch": "0",
+            "version": "14.1.1",
+            "release": "1.fc45",
+            "arch": "x86_64",
+            "repo_id": "updates",
+            "install_size": 4096,
+            "summary": "Fast grep",
+            "description": "",
+            "group": "",
+            "sourcerpm": "",
+            "vendor": "Fedora Project",
+            "license": "MIT",
+            "url": "",
+            "provides": [],
+            "requires": [],
+            "files": [],
+        },
+        {
+            "name": "ripgrep",
+            "epoch": "0",
+            "version": "14.0.0",
+            "release": "1.fc45",
+            "arch": "x86_64",
+            "repo_id": "fedora",
+            "install_size": 4000,
+            "summary": "Fast grep",
+            "description": "",
+            "group": "",
+            "sourcerpm": "",
+            "vendor": "Fedora Project",
+            "license": "MIT",
+            "url": "",
+            "provides": [],
+            "requires": [],
+            "files": [],
+        },
+        {
+            "name": "ripgrep",
+            "epoch": "0",
+            "version": "13.0.0",
+            "release": "1.fc45",
+            "arch": "x86_64",
+            "repo_id": "updates",
+            "install_size": 3900,
+            "summary": "Fast grep old",
+            "description": "",
+            "group": "",
+            "sourcerpm": "",
+            "vendor": "Fedora Project",
+            "license": "MIT",
+            "url": "",
+            "provides": [],
+            "requires": [],
+            "files": [],
+        },
+    ]
+
+    loaded: list[tuple[str, list[PackageInfo]]] = []
+    worker = RemotePackageSearchWorker(
+        query="ripgrep",
+        client_factory=lambda: mock_client,
+    )
+    worker.signals.remote_search_finished.connect(
+        lambda q, pkgs: loaded.append((q, pkgs))
+    )
+    worker.run()
+
+    kwargs = mock_client.list_packages_fd.call_args.kwargs
+    assert kwargs["latest_limit"] == 10
+
+    assert len(loaded) == 1
+    results = loaded[0][1]
+    # One row per (name, arch, repository), keeping the newest EVR in that repo.
+    assert [(p.repository, p.version, p.release) for p in results] == [
+        ("updates", "14.1.1", "1.fc45"),
+        ("fedora", "14.0.0", "1.fc45"),
+    ]
+
+
 def test_package_capabilities_worker_fetches_remote_via_daemon_client() -> None:
     mock_client = MagicMock()
     mock_client.query_package_capabilities.return_value = PackageCapabilities(
