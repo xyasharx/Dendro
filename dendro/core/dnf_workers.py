@@ -1184,8 +1184,8 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                 best_by_repo[candidate_key] = record
 
         def _cmp_records(a: Any, b: Any) -> int:
-            a_name = (a.name.casefold(), a.arch.casefold())
-            b_name = (b.name.casefold(), b.arch.casefold())
+            a_name = a.name.casefold()
+            b_name = b.name.casefold()
             if a_name < b_name:
                 return -1
             if a_name > b_name:
@@ -1193,6 +1193,12 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             evr_cmp = compare_rpm_evr(_record_evr_tuple(a), _record_evr_tuple(b))
             if evr_cmp != 0:
                 return -evr_cmp
+            a_arch = a.arch.casefold()
+            b_arch = b.arch.casefold()
+            if a_arch < b_arch:
+                return -1
+            if a_arch > b_arch:
+                return 1
             a_repo = (a.repository or "").casefold()
             b_repo = (b.repository or "").casefold()
             if a_repo < b_repo:
