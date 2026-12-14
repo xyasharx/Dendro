@@ -581,6 +581,13 @@ class PackageInfo:
         return (_normalise_rpm_epoch(self.epoch), self.version, self.release)
 
     @property
+    def evr(self) -> str:
+        """Return formatted ``[epoch:]version-release``."""
+        epoch = _normalise_rpm_epoch(self.epoch)
+        vr = f"{self.version}-{self.release}" if self.release else self.version
+        return f"{epoch}:{vr}" if epoch != "0" and vr else vr
+
+    @property
     def name_arch(self) -> str:
         """Return the package's architecture-qualified DNF selector."""
         name = self.name.strip()

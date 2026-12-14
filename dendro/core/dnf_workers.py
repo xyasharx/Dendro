@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from functools import cmp_to_key
 from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -52,6 +53,7 @@ from dendro.core.package_types import (
     HistoryPackageChange,
     PackageInfo,
     PackageState,
+    compare_rpm_evr,
 )
 from dendro.core.process_utils import (
     describe_subprocess_failure,
@@ -1156,15 +1158,75 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
         if comps is None:
             comps = comps_cls.get_instance()
 
-        results: list[PackageInfo] = []
-        seen_name_arches: set[str] = set()
+        # Keep the newest EVR per (name, arch, repository) so repository
+        # selection remains possible without flooding the search tree with every
+        # historical build from the same repo. Older versions remain selectable
+        # through the explicit version/repository picker.
+        best_by_repo: dict[tuple[str, str], Any] = {}
+
+        def _record_evr_tuple(record: Any) -> tuple[str, str, str]:
+            epoch = (record.epoch or "0").strip() or "0"
+            return (epoch, record.version, record.release)
+
         for record in records:
+            if self._is_cancelled.is_set():
+                break
+            repo_key = (record.repository or "").strip().casefold()
+            candidate_key = (f"{record.name}.{record.arch}", repo_key)
+            existing = best_by_repo.get(candidate_key)
+            if existing is None:
+                best_by_repo[candidate_key] = record
+                continue
+            if (
+                compare_rpm_evr(_record_evr_tuple(record), _record_evr_tuple(existing))
+                > 0
+            ):
+                best_by_repo[candidate_key] = record
+
+        def _cmp_records(a: Any, b: Any) -> int:
+            a_name = (a.name.casefold(), a.arch.casefold())
+            b_name = (b.name.casefold(), b.arch.casefold())
+            if a_name < b_name:
+                return -1
+            if a_name > b_name:
+                return 1
+            evr_cmp = compare_rpm_evr(_record_evr_tuple(a), _record_evr_tuple(b))
+            if evr_cmp != 0:
+                return -evr_cmp
+            a_repo = (a.repository or "").casefold()
+            b_repo = (b.repository or "").casefold()
+            if a_repo < b_repo:
+                return -1
+            if a_repo > b_repo:
+                return 1
+            return 0
+
+        ordered_records = sorted(best_by_repo.values(), key=cmp_to_key(_cmp_records))
+
+        results: list[PackageInfo] = []
+        seen_candidate_ids: set[tuple[str, str]] = set()
+        for record in ordered_records:
             if len(results) >= self.limit or self._is_cancelled.is_set():
                 break
-            name_arch = f"{record.name}.{record.arch}"
-            if name_arch in seen_name_arches:
+            repo = (record.repository or "").strip()
+            name = record.name.strip()
+            version = record.version.strip()
+            release = record.release.strip()
+            arch = record.arch.strip()
+            epoch = (record.epoch or "0").strip()
+            if not all((name, version, release, arch)):
+                candidate_nevra = f"{name}.{arch}" if name and arch else name
+            else:
+                evr = (
+                    f"{epoch}:{version}"
+                    if epoch and epoch not in {"0", "(none)"}
+                    else version
+                )
+                candidate_nevra = f"{name}-{evr}-{release}.{arch}"
+            candidate_id = (candidate_nevra, repo.casefold())
+            if candidate_id in seen_candidate_ids:
                 continue
-            seen_name_arches.add(name_arch)
+            seen_candidate_ids.add(candidate_id)
 
             anatomy = (
                 PackagePhysicalAnatomy.from_file_paths(
@@ -1304,7 +1366,11 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                         ),
                         "files",
                     ),
-                    "latest_limit": 1,
+                    # Fetch several latest versions so the same package can be
+                    # surfaced from multiple repositories (repo/version selection).
+                    # _build_remote_packages collapses to the newest EVR per
+                    # (name, arch, repository) to keep results bounded.
+                    "latest_limit": 10,
                     "with_src": True,
                     "with_nevra": True,
                     "with_provides": False,
@@ -1419,7 +1485,9 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             dnf_bin,
             "repoquery",
             "--available",
-            *(("--latest-limit=1",) if use_dnf5_capabilities else ()),
+            # Same rationale as the daemon path: allow repo/version selection
+            # without returning every historical build.
+            *(("--latest-limit=10",) if use_dnf5_capabilities else ()),
             "-q",
             f"--queryformat={qf}",
             *(

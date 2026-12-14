@@ -414,8 +414,9 @@ origin. Catalog records with an absent or generic origin remain weaker evidence;
 a catalog architecture identifies the catalog's target, not necessarily every
 RPM's architecture. Neither origin nor AppStream release data establishes the
 candidate's exact RPM version, and classification provenance notes this
-limitation. The search tree still collapses candidates with the same name and
-architecture, so it does not yet offer repository- or version-specific selection.
+limitation. Remote search keeps the newest available candidate per repository for
+the same package name and architecture, so repository and version selection is
+available through the Versions dialog or by queuing a specific remote candidate.
 Associated XDG categories are retained as searchable tags (for example,
 `tag:database` or `tag:xdg:development`) with AppStream or desktop-entry source
 labels in the inspector. These are metadata memberships, not proof of package

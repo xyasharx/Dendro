@@ -853,12 +853,40 @@ class DependencyTreeModel(QAbstractItemModel):
             if pkg.state == target_state:
                 continue
             pkg.state = target_state
-            pkg.queued_target_spec = ""
-            pkg.queued_target_version = ""
-            pkg.queued_target_repo = ""
+            if target_state == PackageState.QUEUED_INSTALL:
+                (
+                    pkg.queued_target_spec,
+                    pkg.queued_target_version,
+                    pkg.queued_target_repo,
+                ) = self._candidate_install_target(pkg)
+            else:
+                pkg.queued_target_spec = ""
+                pkg.queued_target_version = ""
+                pkg.queued_target_repo = ""
             updated += 1
             min_row = row if min_row is None else min(min_row, row)
             max_row = row if max_row is None else max(max_row, row)
+
+            if target_state == PackageState.QUEUED_INSTALL:
+                # Keep only one queued install candidate per name+arch.
+                for other in self.root_item.child_items:
+                    if other is item or not isinstance(other.payload, PackageInfo):
+                        continue
+                    if (
+                        other.payload.name_arch == pkg.name_arch
+                        and other.payload.state == PackageState.QUEUED_INSTALL
+                    ):
+                        other.payload.state = PackageState.AVAILABLE
+                        other.payload.queued_target_spec = ""
+                        other.payload.queued_target_version = ""
+                        other.payload.queued_target_repo = ""
+                        other_row = other.row()
+                        min_row = (
+                            other_row if min_row is None else min(min_row, other_row)
+                        )
+                        max_row = (
+                            other_row if max_row is None else max(max_row, other_row)
+                        )
 
         if updated > 0 and min_row is not None and max_row is not None:
             top_left = self.index(min_row, 0)
@@ -885,6 +913,22 @@ class DependencyTreeModel(QAbstractItemModel):
         parent_item = self._package_lookup.get(root_pkg_name)
         if parent_item:
             parent_item.is_loading_dependencies = False
+
+    @staticmethod
+    def _candidate_install_target(pkg: PackageInfo) -> tuple[str, str, str]:
+        """Return (spec, version, repo) for a concrete remote install candidate.
+
+        Remote search rows may represent a specific repository/version. Pinning the
+        queued install target preserves that selection instead of collapsing back to
+        a name+arch selector that lets DNF choose an arbitrary repository.
+        """
+        full_nevra = pkg.full_nevra.strip()
+        if not full_nevra or full_nevra == pkg.name_arch:
+            return ("", "", "")
+        repo = pkg.repository.strip()
+        if not repo or repo.casefold() in {"repositories", "fedora project"}:
+            repo = ""
+        return (full_nevra, pkg.evr, repo)
 
     def reset_loading_state_for_index(
         self, target_index: QPersistentModelIndex
@@ -923,17 +967,42 @@ class DependencyTreeModel(QAbstractItemModel):
                 item.payload.queued_target_repo = ""
             elif current_state == PackageState.AVAILABLE:
                 item.payload.state = PackageState.QUEUED_INSTALL
-                item.payload.queued_target_spec = ""
-                item.payload.queued_target_version = ""
-                item.payload.queued_target_repo = ""
+                (
+                    item.payload.queued_target_spec,
+                    item.payload.queued_target_version,
+                    item.payload.queued_target_repo,
+                ) = self._candidate_install_target(item.payload)
             elif current_state == PackageState.QUEUED_INSTALL:
                 item.payload.state = PackageState.AVAILABLE
                 item.payload.queued_target_spec = ""
                 item.payload.queued_target_version = ""
                 item.payload.queued_target_repo = ""
 
-            top_left = self.index(item.row(), 0, index.parent())
-            bottom_right = self.index(item.row(), self.COL_COUNT - 1, index.parent())
+            extra_rows: list[int] = []
+            if (
+                isinstance(item.payload, PackageInfo)
+                and item.payload.state == PackageState.QUEUED_INSTALL
+            ):
+                # Multiple repository candidates can exist for the same name+arch.
+                # Keep a single queued install selection to avoid conflicting specs.
+                for other in self.root_item.child_items:
+                    if other is item or not isinstance(other.payload, PackageInfo):
+                        continue
+                    if (
+                        other.payload.name_arch == item.payload.name_arch
+                        and other.payload.state == PackageState.QUEUED_INSTALL
+                    ):
+                        other.payload.state = PackageState.AVAILABLE
+                        other.payload.queued_target_spec = ""
+                        other.payload.queued_target_version = ""
+                        other.payload.queued_target_repo = ""
+                        extra_rows.append(other.row())
+
+            changed_rows = [item.row(), *extra_rows]
+            top_left = self.index(min(changed_rows), 0, index.parent())
+            bottom_right = self.index(
+                max(changed_rows), self.COL_COUNT - 1, index.parent()
+            )
             self.dataChanged.emit(
                 top_left,
                 bottom_right,
@@ -967,8 +1036,24 @@ class DependencyTreeModel(QAbstractItemModel):
         item.payload.queued_target_version = target_version
         item.payload.queued_target_repo = target_repo
 
-        top_left = self.index(item.row(), 0, index.parent())
-        bottom_right = self.index(item.row(), self.COL_COUNT - 1, index.parent())
+        extra_rows: list[int] = []
+        if target_state == PackageState.QUEUED_INSTALL:
+            for other in self.root_item.child_items:
+                if other is item or not isinstance(other.payload, PackageInfo):
+                    continue
+                if (
+                    other.payload.name_arch == item.payload.name_arch
+                    and other.payload.state == PackageState.QUEUED_INSTALL
+                ):
+                    other.payload.state = PackageState.AVAILABLE
+                    other.payload.queued_target_spec = ""
+                    other.payload.queued_target_version = ""
+                    other.payload.queued_target_repo = ""
+                    extra_rows.append(other.row())
+
+        changed_rows = [item.row(), *extra_rows]
+        top_left = self.index(min(changed_rows), 0, index.parent())
+        bottom_right = self.index(max(changed_rows), self.COL_COUNT - 1, index.parent())
         self.dataChanged.emit(
             top_left,
             bottom_right,
@@ -984,13 +1069,31 @@ class DependencyTreeModel(QAbstractItemModel):
     def merge_remote_packages(self, remote_packages: list[PackageInfo]) -> int:
         """
         Merges uninstalled remote repository packages into the root tree on demand.
-        Skips a package name-and-architecture already present locally or queued.
+        Skips candidates whose name-and-architecture is already represented by an
+        installed/queued-local row, exact (NEVRA, repository) duplicates, and
+        same-repository alternatives when that repository already has a remote
+        candidate row for the name+arch. Distinct repositories for the same
+        name+arch are preserved so the user can select a specific repository and
+        version during installation.
         """
-        known_name_arch = {
-            item.payload.name_arch
-            for item in self.root_item.child_items
-            if isinstance(item.payload, PackageInfo)
-        }
+        known_candidate_keys: set[tuple[str, str]] = set()
+        available_name_arch_repos: set[tuple[str, str]] = set()
+        installed_name_arches: set[str] = set()
+        known_full_nevras: set[str] = set(self._package_identity_lookup.keys())
+        for item in self.root_item.child_items:
+            payload = item.payload
+            if not isinstance(payload, PackageInfo):
+                continue
+            repo_key = payload.repository.strip().casefold()
+            known_candidate_keys.add((payload.full_nevra, repo_key))
+            if (
+                payload.state == PackageState.INSTALLED
+                or payload.state in QUEUED_INSTALLED_STATES
+            ):
+                installed_name_arches.add(payload.name_arch)
+            else:
+                available_name_arch_repos.add((payload.name_arch, repo_key))
+
         new_items: list[PackageInfo] = []
         for pkg in remote_packages:
             # Remote query records normally carry an architecture. Treat an
@@ -998,9 +1101,25 @@ class DependencyTreeModel(QAbstractItemModel):
             # a second, ambiguous row beside an installed package.
             if not pkg.arch and pkg.name in self._package_lookup:
                 continue
-            if pkg.name_arch not in known_name_arch:
-                new_items.append(pkg)
-                known_name_arch.add(pkg.name_arch)
+            if pkg.name_arch in installed_name_arches:
+                continue
+            repo_key = pkg.repository.strip().casefold()
+            candidate_key = (pkg.full_nevra, repo_key)
+            if candidate_key in known_candidate_keys:
+                continue
+            # One remote candidate row per (name_arch, repository). The
+            # Versions dialog handles selection among multiple versions within
+            # the same repository.
+            if (pkg.name_arch, repo_key) in available_name_arch_repos:
+                continue
+            # Avoid colliding with the full_nevra identity map when the same
+            # concrete NEVRA is already represented (e.g. a mirror repo).
+            if pkg.full_nevra in known_full_nevras:
+                continue
+            new_items.append(pkg)
+            known_candidate_keys.add(candidate_key)
+            available_name_arch_repos.add((pkg.name_arch, repo_key))
+            known_full_nevras.add(pkg.full_nevra)
 
         if not new_items:
             return 0
