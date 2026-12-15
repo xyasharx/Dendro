@@ -159,7 +159,7 @@ def apply_libdnf5_mark(
         set_desc(f"dendro-mark-helper mark {reason}")
 
     run_result = transaction.run()
-    success_code = libdnf5.transaction.Transaction.TransactionRunResult_SUCCESS
+    success_code = libdnf5.base.Transaction.TransactionRunResult_SUCCESS
     if run_result != success_code:
         tx_problems = []
         get_tx_problems = getattr(transaction, "get_transaction_problems", None)
