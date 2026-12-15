@@ -43,7 +43,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from dendro.core.i18n import SUPPORTED_LOCALES, active_locale, tr
+from dendro.core.i18n import SUPPORTED_LOCALES, active_locale, normalise_locale, tr
 
 #: Severity enumerators the daemon returns, keyed by their casefold form.
 #:
@@ -126,13 +126,16 @@ def daemon_locale(catalog_locale: str | None = None) -> str:
     """
 
     locale = catalog_locale if catalog_locale is not None else active_locale()
-    if locale in DAEMON_LOCALES:
-        return DAEMON_LOCALES[locale]
-    # A language tag with no catalog of its own ("en_GB", "C", "POSIX") still
-    # names a language the daemon may translate into; only the region is lost.
-    language = locale.split("_", 1)[0].split(".", 1)[0]
+    normalized = normalise_locale(locale)
+    if not normalized:
+        return _NO_CATALOG_LOCALE
+    if normalized in DAEMON_LOCALES:
+        return DAEMON_LOCALES[normalized]
+    # A regional tag with no catalog of its own ("de_AT", "es-MX") still names
+    # a language the daemon may translate into; only the region is lost.
+    language = normalized.split("_", 1)[0]
     if language == "en":
-        return "C.UTF-8"
+        return _NO_CATALOG_LOCALE
     return DAEMON_LOCALES.get(language, _NO_CATALOG_LOCALE)
 
 
@@ -177,3 +180,18 @@ def is_translated_locale(locale: str) -> bool:
     """True when Dendro ships a catalog for ``locale``."""
 
     return locale in SUPPORTED_LOCALES
+
+
+__all__ = (
+    "DAEMON_LOCALES",
+    "HISTORY_ACTION_MESSAGES",
+    "HISTORY_REASON_MESSAGES",
+    "RECENT_CHANGE_MESSAGES",
+    "SEVERITY_MESSAGES",
+    "daemon_locale",
+    "history_action_message",
+    "history_reason_message",
+    "is_translated_locale",
+    "recent_change_message",
+    "severity_message",
+)

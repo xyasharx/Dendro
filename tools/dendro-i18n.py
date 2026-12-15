@@ -25,8 +25,11 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import string
 import sys
+from collections import Counter
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CATALOG_DIR = PROJECT_ROOT / "dendro" / "locales"
@@ -39,6 +42,7 @@ _TRANSLATED_CALLS = frozenset(
         "translate",
         # Plural form used for count-dependent text.
         "tr_plural",
+        "translate_plural",
     }
 )
 
@@ -321,15 +325,6 @@ def extract_strings(source: Path) -> set[str]:
     """Return every translatable literal in ``source``."""
 
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-
-    # Docstrings are documentation, not interface text.
-    docstrings: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef):
-            doc = ast.get_docstring(node, clean=False)
-            if doc:
-                docstrings.add(doc)
-
     strings: set[str] = set()
 
     for node in ast.walk(tree):
@@ -360,38 +355,19 @@ def extract_strings(source: Path) -> set[str]:
                 positional = _positional_text(node.args[0]) if node.args else []
                 strings.update(positional)
             if name in _TRANSLATED_CALLS:
-                for argument in node.args[:1]:
+                arity = 2 if name in {"tr_plural", "translate_plural"} else 1
+                for argument in node.args[:arity]:
                     if (
                         isinstance(argument, ast.Constant)
                         and isinstance(argument.value, str)
                         and _is_translatable(argument.value)
                     ):
                         strings.add(argument.value)
-                # ``tr_plural(singular, plural, n)`` carries two messages.
-                if name == "tr_plural":
-                    for argument in node.args[:2]:
-                        if (
-                            isinstance(argument, ast.Constant)
-                            and isinstance(argument.value, str)
-                            and _is_translatable(argument.value)
-                        ):
-                            strings.add(argument.value)
             strings.update(_keyword_display_strings(node))
             strings.update(_positional_display(node))
 
-        # Module-level tables (categories, sections, evidence labels) hold the
-        # bulk of the vocabulary; collect their label/tooltip values.
-        elif isinstance(node, ast.keyword) and (
-            node.arg in _DISPLAY_KEYWORDS
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-            and _is_translatable(node.value.value)
-        ):
-            strings.add(node.value.value)
-
         strings.update(_table_display_strings(node))
 
-    strings -= {value for value in strings if value in docstrings}
     return strings
 
 
@@ -412,6 +388,64 @@ def collect() -> list[str]:
     for path in source_files():
         found |= extract_strings(path)
     return sorted(found)
+
+
+_FORMATTER = string.Formatter()
+
+
+def _parse_placeholders(
+    text: str,
+) -> tuple[Counter[tuple[str, str | None, str | None]] | None, str | None]:
+    try:
+        fields = [
+            (field_name, format_spec, conversion)
+            for _, field_name, format_spec, conversion in _FORMATTER.parse(text)
+            if field_name is not None
+        ]
+    except ValueError as exc:
+        return None, str(exc)
+    return Counter(fields), None
+
+
+def _load_catalog_checked(locale: str) -> tuple[Any, list[str]]:
+    path = CATALOG_DIR / f"{locale}.json"
+    duplicates: list[str] = []
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                duplicates.append(key)
+            result[key] = value
+        return result
+
+    payload = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=_pairs_hook
+    )
+    return payload, sorted(set(duplicates))
+
+
+def _check_plurals(plurals: Any) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(plurals, dict):
+        return ["'plurals' must be a JSON object"]
+    for key, forms in sorted(plurals.items()):
+        if not isinstance(forms, dict) or not forms:
+            errors.append(f"{key[:80]!r}: plural forms must be a non-empty object")
+            continue
+        key_fields, key_err = _parse_placeholders(key)
+        for form_name, text in sorted(forms.items()):
+            if not isinstance(text, str) or not text.strip():
+                errors.append(f"{key[:60]!r}[{form_name}]: must be a non-empty string")
+                continue
+            val_fields, val_err = _parse_placeholders(text)
+            if key_err is None and val_err is not None:
+                errors.append(
+                    f"{key[:60]!r}[{form_name}]: invalid placeholder syntax ({val_err})"
+                )
+            elif key_err is None and key_fields != val_fields:
+                errors.append(f"{key[:60]!r}[{form_name}]: placeholder mismatch")
+    return errors
 
 
 def load_catalog(locale: str) -> dict:
@@ -442,30 +476,101 @@ def cmd_stats(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     strings = set(collect())
     failures = 0
+    limit = max(0, int(args.max_report))
     print(f"source strings: {len(strings)}")
 
+    en_path = CATALOG_DIR / "en.json"
+    if en_path.is_file():
+        try:
+            en_payload, en_dups = _load_catalog_checked("en")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"en       invalid catalog: {exc}  FAIL")
+            failures += 1
+        else:
+            if (
+                not isinstance(en_payload, dict)
+                or not isinstance(en_payload.get("messages"), dict)
+                or en_dups
+            ):
+                print("en       invalid structure or duplicate keys  FAIL")
+                failures += 1
+
     for locale in shipped_locales():
-        payload = load_catalog(locale)
-        messages = payload.get("messages", {})
+        try:
+            payload, duplicates = _load_catalog_checked(locale)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"{locale:8s} invalid catalog: {exc}  FAIL")
+            failures += 1
+            continue
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("messages"), dict
+        ):
+            print(f"{locale:8s} catalog must contain a 'messages' object  FAIL")
+            failures += 1
+            continue
+
+        messages = payload["messages"]
         missing = sorted(strings - set(messages))
         extra = sorted(set(messages) - strings)
-        empty = sorted(key for key, value in messages.items() if not str(value).strip())
+        invalid_values = sorted(
+            key for key, value in messages.items() if not isinstance(value, str)
+        )
+        empty = sorted(
+            key
+            for key, value in messages.items()
+            if isinstance(value, str) and not value.strip()
+        )
+        placeholder_errors: list[str] = []
+        for key, value in sorted(messages.items()):
+            if not isinstance(value, str):
+                continue
+            key_fields, key_err = _parse_placeholders(key)
+            val_fields, val_err = _parse_placeholders(value)
+            if key_err is None and val_err is not None:
+                placeholder_errors.append(f"{key[:80]!r}: {val_err}")
+            elif key_err is None and key_fields != val_fields:
+                placeholder_errors.append(f"{key[:80]!r}: placeholder mismatch")
 
-        status = "ok" if not (missing or extra or empty) else "FAIL"
-        print(
-            f"{locale:8s} {len(messages):4d} entries  "
-            f"missing={len(missing):3d} extra={len(extra):3d} empty={len(empty):3d}  {status}"
+        plural_errors = (
+            _check_plurals(payload["plurals"]) if "plurals" in payload else []
         )
 
-        if missing or extra or empty:
+        extras: list[str] = []
+        if invalid_values:
+            extras.append(f"invalid={len(invalid_values)}")
+        if duplicates:
+            extras.append(f"dups={len(duplicates)}")
+        if placeholder_errors:
+            extras.append(f"placeholders={len(placeholder_errors)}")
+        if plural_errors:
+            extras.append(f"plurals={len(plural_errors)}")
+        extra_col = f" {' '.join(extras)} " if extras else " "
+
+        has_failure = bool(missing or extra or empty or extras)
+        status = "FAIL" if has_failure else "ok"
+        print(
+            f"{locale:8s} {len(messages):4d} entries  "
+            f"missing={len(missing):3d} extra={len(extra):3d} empty={len(empty):3d} "
+            f"{extra_col}{status}"
+        )
+
+        if has_failure:
             failures += 1
             if not args.quiet:
-                for text in missing[: args.max_report]:
+                for text in missing[:limit]:
                     print(f"    missing: {text[:100]!r}")
-                for text in extra[: args.max_report]:
+                for text in extra[:limit]:
                     print(f"    extra  : {text[:100]!r}")
-                for text in empty[: args.max_report]:
+                for text in empty[:limit]:
                     print(f"    empty  : {text[:100]!r}")
+                for text in invalid_values[:limit]:
+                    print(f"    invalid: {text[:100]!r}")
+                for text in duplicates[:limit]:
+                    print(f"    dup    : {text[:100]!r}")
+                for text in placeholder_errors[:limit]:
+                    print(f"    format : {text[:100]}")
+                for text in plural_errors[:limit]:
+                    print(f"    plural : {text[:100]}")
 
     return 1 if failures else 0
 

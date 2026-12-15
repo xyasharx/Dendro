@@ -29,7 +29,6 @@ from typing import Any
 
 from PyQt6.QtCore import QLocale, QObject, QTimer
 from PyQt6.QtWidgets import QApplication, QWidget
-from PyQt6.sip import isdeleted as _sip_isdeleted
 
 from dendro.core.i18n import (
     active_locale as _source_locale,
@@ -40,7 +39,7 @@ from dendro.core.i18n import (
     qt_locale,
     set_active_locale,
 )
-from dendro.core.worker_lifecycle import is_qobject_alive
+from dendro.core.worker_lifecycle import is_deleted_qobject_error, is_qobject_alive
 
 
 def _note_failure(widget: QWidget, error: BaseException) -> None:
@@ -88,12 +87,17 @@ class LocaleManager:
         from the same source ends up consistent either way.
         """
 
-        QLocale.setDefault(qt_locale(locale))
         if locale == _source_locale():
+            QLocale.setDefault(qt_locale(locale))
             return
         # Drop cached catalogs so a language switched in Preferences is read
-        # from disk rather than served from the previous catalog.
+        # from disk rather than served from the previous catalog. Preload the
+        # target translator before flipping active state so a missing or corrupt
+        # catalog leaves the previous locale and QLocale default intact.
         clear_cache()
+        if locale != "en":
+            get_translator(locale)
+        QLocale.setDefault(qt_locale(locale))
         set_active_locale(locale)
         self._schedule_sweep()
 
@@ -162,9 +166,10 @@ class LocaleManager:
         """
 
         for widget in self.live_widgets():
-            if _sip_isdeleted(widget) or id(widget) in self._busy:
+            if not is_qobject_alive(widget) or id(widget) in self._busy:
                 continue
             self._busy.add(id(widget))
+            hook: Any = None
             try:
                 # ``getattr`` is inside the guard on purpose: on a wrapper whose
                 # C++ object is gone, even looking the attribute up raises
@@ -172,10 +177,10 @@ class LocaleManager:
                 hook = getattr(widget, "retranslate", None)
                 if callable(hook):
                     hook()
-            except RuntimeError:
-                # Torn down between the guard and the call.
-                continue
             except Exception as error:  # one bad hook, not the whole app
+                if is_deleted_qobject_error(error) or not is_qobject_alive(widget):
+                    # Torn down between the guard and the call.
+                    continue
                 # A hook that raises must not stop the rest of the tree from
                 # being translated, and it must not surface as an exception
                 # inside a Qt slot, where it is reported against whatever the
@@ -203,9 +208,10 @@ class LocaleManager:
         """
 
         application: Any = QApplication.instance()
-        if application is None:
+        all_widgets = getattr(application, "allWidgets", None)
+        if not callable(all_widgets):
             return []
-        return list(application.allWidgets())
+        return list(all_widgets())
 
 
 _manager = LocaleManager()
@@ -227,3 +233,11 @@ def plural_boundary(locale: str) -> int:
     """Smallest count that takes the plural form in ``locale``."""
 
     return get_translator(locale).plural_boundary
+
+
+__all__ = (
+    "LocaleManager",
+    "active_locale",
+    "install",
+    "plural_boundary",
+)
