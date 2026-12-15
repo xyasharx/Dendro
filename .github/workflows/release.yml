@@ -132,8 +132,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check --upgrade \
             'build==1.6.1' \
-            'setuptools==84.2.1' \
-            'wheel==0.48.0'
+            'setuptools==84.2.1'
           python -m build --no-isolation
           python -m pip install --disable-pip-version-check --no-deps --force-reinstall dist/*.whl
           expected_version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
