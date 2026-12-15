@@ -224,7 +224,8 @@ RPM_VERIFY_CHANGED_PATTERN: Final[re.Pattern[str]] = re.compile(
 
 def parse_rpm_verify_line(line: str) -> FileVerificationResult | None:
     """Parse one C-locale ``rpm -V`` output line into structured verification state."""
-    missing_match = RPM_VERIFY_MISSING_PATTERN.fullmatch(line)
+    cleaned = line.rstrip("\r\n")
+    missing_match = RPM_VERIFY_MISSING_PATTERN.fullmatch(cleaned)
     if missing_match is not None:
         markers = missing_match.group("markers") or ""
         annotations_raw = missing_match.group("annotations") or ""
@@ -244,7 +245,7 @@ def parse_rpm_verify_line(line: str) -> FileVerificationResult | None:
             is_unreadable=has_lstat_error,
         )
 
-    changed_match = RPM_VERIFY_CHANGED_PATTERN.fullmatch(line)
+    changed_match = RPM_VERIFY_CHANGED_PATTERN.fullmatch(cleaned)
     if changed_match is None:
         return None
 
@@ -268,11 +269,9 @@ def parse_rpm_verify_line(line: str) -> FileVerificationResult | None:
     )
 
 
-# `PackageQuery::filter_userinstalled` in libdnf5 keeps installed packages whose
-# transaction reason is neither DEPENDENCY nor WEAK_DEPENDENCY.
-_NON_USERINSTALLED_REASONS: Final[frozenset[str]] = frozenset(
-    {"dependency", "weak dependency"}
-)
+# Normalized reasons matching ``PackageQuery::filter_userinstalled`` exclusions
+# in libdnf5 (DEPENDENCY and WEAK_DEPENDENCY).
+_NON_USERINSTALLED_REASONS: Final[frozenset[str]] = frozenset({"dependency", "weak"})
 
 
 def classification_package_fields(decision: ClassificationDecision) -> dict[str, Any]:
@@ -327,27 +326,27 @@ def _classify_local_rpm_manifest(
     release: str = "",
 ) -> ClassificationDecision | None:
     """Classify a local RPM without letting taxonomy failure hide its header."""
-    if anatomy is None:
-        if file_paths is not None or any(b.startswith("/") for b in basenames):
-            anatomy = PackagePhysicalAnatomy.from_file_paths(
-                file_paths if file_paths is not None else basenames,
-                provides,
-                dirnames=directories,
-                file_modes=file_modes,
-                file_linktos=file_linktos,
-                file_flags=file_flags,
-                supplements=supplements,
-                enhances=enhances,
-            )
-        else:
-            anatomy = PackagePhysicalAnatomy.from_manifest_data(
-                directories,
-                provides,
-                basenames,
-                supplements=supplements,
-                enhances=enhances,
-            )
     try:
+        if anatomy is None:
+            if file_paths is not None or any(b.startswith("/") for b in basenames):
+                anatomy = PackagePhysicalAnatomy.from_file_paths(
+                    file_paths if file_paths is not None else basenames,
+                    provides,
+                    dirnames=directories,
+                    file_modes=file_modes,
+                    file_linktos=file_linktos,
+                    file_flags=file_flags,
+                    supplements=supplements,
+                    enhances=enhances,
+                )
+            else:
+                anatomy = PackagePhysicalAnatomy.from_manifest_data(
+                    directories,
+                    provides,
+                    basenames,
+                    supplements=supplements,
+                    enhances=enhances,
+                )
         return ProductionTaxonomyEngine.classify(
             name=name,
             summary=summary,
@@ -492,11 +491,10 @@ def _parse_install_reasons_fd_records(
             epoch=_normalise_rpm_epoch(raw.get("epoch", "")),
             state=PackageState.INSTALLED,
         ).full_nevra
-        raw_reason = str(raw.get("reason") or "").strip().casefold()
-        norm_reason = _normalize_install_reason(raw_reason)
+        norm_reason = _normalize_install_reason(raw.get("reason"))
         if norm_reason:
             install_reasons[nevra] = norm_reason
-        if raw_reason not in _NON_USERINSTALLED_REASONS:
+        if norm_reason not in _NON_USERINSTALLED_REASONS:
             user_pkg_nevras.add(nevra)
     return user_pkg_nevras, install_reasons
 
@@ -517,7 +515,11 @@ def _parse_remote_list_field(raw_value: Any, *, field_name: str) -> tuple[str, .
     if isinstance(raw_value, Sequence) and not isinstance(
         raw_value, (bytes, bytearray)
     ):
-        return tuple(str(item).strip() for item in raw_value if str(item).strip())
+        return tuple(
+            str(item).strip()
+            for item in raw_value
+            if item is not None and str(item).strip()
+        )
     if raw_value is None:
         return ()
     raise RuntimeError(
@@ -532,9 +534,10 @@ def _parse_remote_package_records(
     includes_extended: bool = False,
 ) -> tuple[_RemotePackageRecord, ...]:
     """Parse fixed DNF query output without guessing list-valued boundaries."""
+    has_provides = includes_provides or includes_extended
     raw_records = (
         output.split(REMOTE_QUERY_RECORD_SEPARATOR)
-        if includes_provides
+        if has_provides
         else output.splitlines()
     )
     records: list[_RemotePackageRecord] = []
@@ -544,7 +547,7 @@ def _parse_remote_package_records(
             continue
         fields = raw_record.split(REMOTE_QUERY_FIELD_SEPARATOR)
         if len(fields) != expected_fields:
-            if includes_provides and len(fields) > expected_fields:
+            if has_provides and len(fields) > expected_fields:
                 raise RuntimeError(
                     "DNF repoquery returned an unsafe capability-list record."
                 )
@@ -601,15 +604,11 @@ def _parse_remote_package_records(
                 "DNF repoquery returned a package record with a negative size."
             )
 
-        provides: tuple[str, ...] = ()
-        if includes_provides:
-            if REMOTE_QUERY_FIELD_SEPARATOR in raw_provides:
-                raise RuntimeError(
-                    "DNF repoquery returned an unsafe capability-list record."
-                )
-            provides = tuple(
-                line.strip() for line in raw_provides.split("\n") if line.strip()
-            )
+        provides = (
+            tuple(line.strip() for line in raw_provides.split("\n") if line.strip())
+            if has_provides
+            else ()
+        )
         requires = tuple(
             line.strip() for line in raw_requires.split("\n") if line.strip()
         )
@@ -656,7 +655,7 @@ def _parse_remote_fd_records(
                 "DNF5 daemon returned a package record with missing identity fields."
             )
         raw_size = raw.get("install_size", 0)
-        if isinstance(raw_size, bool):
+        if isinstance(raw_size, (bool, float)):
             raise RuntimeError(
                 "DNF5 daemon returned a package record with an invalid size."
             )
@@ -733,6 +732,15 @@ def _parse_remote_fd_records(
     return tuple(records)
 
 
+def _format_history_action(actions: Sequence[str], status_text: str) -> str:
+    actions_text = ", ".join(actions)
+    if actions_text and status_text.casefold() in {"", "ok"}:
+        return actions_text
+    if actions_text:
+        return f"{actions_text} ({status_text})"
+    return status_text or "Recorded"
+
+
 def _history_entry_from_daemon_transaction(
     tx: DnfHistoryTransaction,
 ) -> HistoryEntry:
@@ -749,13 +757,7 @@ def _history_entry_from_daemon_transaction(
         ) from exc
 
     status_text = tx.status.strip()
-    actions_text = ", ".join(tx.actions)
-    if actions_text and status_text.casefold() in {"", "ok"}:
-        action = actions_text
-    elif actions_text:
-        action = f"{actions_text} ({status_text})"
-    else:
-        action = status_text or "Recorded"
+    action = _format_history_action(tx.actions, status_text)
 
     return HistoryEntry(
         id=tx.transaction_id,
@@ -778,6 +780,10 @@ def _parse_dnf5_history_json(output: str) -> list[HistoryEntry]:
         records = json.loads(output)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"dnf5 history returned invalid JSON: {exc.msg}.") from exc
+    except RecursionError as exc:
+        raise RuntimeError(
+            "dnf5 history returned invalid JSON: nesting depth exceeded."
+        ) from exc
 
     if not isinstance(records, list):
         raise RuntimeError(
@@ -847,17 +853,16 @@ def _parse_dnf5_history_json(output: str) -> list[HistoryEntry]:
 
         raw_actions = record.get("actions")
         actions_list = (
-            [str(item).strip() for item in raw_actions if str(item).strip()]
+            [
+                str(item).strip()
+                for item in raw_actions
+                if item is not None and str(item).strip()
+            ]
             if isinstance(raw_actions, list)
             else []
         )
         status_text = status.strip()
-        if actions_list and status_text.casefold() in {"", "ok"}:
-            action_text = ", ".join(actions_list)
-        elif actions_list:
-            action_text = f"{', '.join(actions_list)} ({status_text})"
-        else:
-            action_text = status_text or "Recorded"
+        action_text = _format_history_action(actions_list, status_text)
 
         try:
             date_time = (
@@ -894,6 +899,7 @@ _CLI_INFO_ACTION_ORDER: Final[dict[str, int]] = {
     "downgrade": 2,
     "reinstall": 3,
     "remove": 4,
+    "replaced": 5,
 }
 
 
@@ -906,6 +912,10 @@ def _parse_dnf5_history_info_json(
     except json.JSONDecodeError as exc:
         raise RuntimeError(
             f"dnf5 history info returned invalid JSON: {exc.msg}."
+        ) from exc
+    except RecursionError as exc:
+        raise RuntimeError(
+            "dnf5 history info returned invalid JSON: nesting depth exceeded."
         ) from exc
     if not isinstance(records, list):
         raise RuntimeError(
@@ -954,15 +964,21 @@ def _parse_dnf5_history_info_json(
             )
         )
 
-    replaced_evrs: dict[tuple[str, str], str] = {
-        (pkg.name, pkg.arch): pkg.evr
+    replaced_evrs: dict[tuple[str, str], str] = {}
+    for pkg in parsed_packages:
+        if pkg.action.strip().casefold() == "replaced" and pkg.evr:
+            replaced_evrs.setdefault((pkg.name, pkg.arch), pkg.evr)
+    upgraded_or_downgraded: set[tuple[str, str]] = {
+        (pkg.name, pkg.arch)
         for pkg in parsed_packages
-        if pkg.action.strip().casefold() == "replaced" and pkg.evr
+        if pkg.action.strip().casefold() in {"upgrade", "downgrade"}
     }
     normalized: list[HistoryPackageChange] = []
     for pkg in parsed_packages:
         action_cf = pkg.action.strip().casefold()
-        if action_cf == "replaced":
+        # Only omit Replaced rows that fold into a matching Upgrade/Downgrade;
+        # preserve cross-package Obsoletes/Replaced entries.
+        if action_cf == "replaced" and (pkg.name, pkg.arch) in upgraded_or_downgraded:
             continue
         original_evr = pkg.original_evr
         if action_cf in {"upgrade", "downgrade"} and not original_evr:

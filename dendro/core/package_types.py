@@ -115,15 +115,14 @@ def compare_rpm_evr(evr_a: tuple[str, str, str], evr_b: tuple[str, str, str]) ->
     ep_a = _normalise_rpm_epoch(evr_a[0])
     ep_b = _normalise_rpm_epoch(evr_b[0])
     if ep_a != ep_b:
-        try:
+        if ep_a.isascii() and ep_a.isdigit() and ep_b.isascii() and ep_b.isdigit():
             ia, ib = int(ep_a), int(ep_b)
-        except ValueError:
+            if ia != ib:
+                return 1 if ia > ib else -1
+        else:
             cmp_ep = rpm_vercmp(ep_a, ep_b)
             if cmp_ep != 0:
                 return cmp_ep
-        else:
-            if ia != ib:
-                return 1 if ia > ib else -1
 
     cmp_ver = rpm_vercmp(evr_a[1], evr_b[1])
     if cmp_ver != 0:
@@ -134,7 +133,7 @@ def compare_rpm_evr(evr_a: tuple[str, str, str], evr_b: tuple[str, str, str]) ->
 def split_rpm_nevra(nevra: str) -> tuple[str, str, str, str, str] | None:
     """Parse ``name-[epoch:]version-release.arch`` into ``(name, epoch, version, release, arch)``."""
     text = nevra.strip()
-    if not text or "." not in text:
+    if not text or "." not in text or any(ch.isspace() for ch in text):
         return None
     nev_r, arch = text.rsplit(".", 1)
     if not arch or nev_r.count("-") < 2:
@@ -144,9 +143,14 @@ def split_rpm_nevra(nevra: str) -> tuple[str, str, str, str, str] | None:
         return None
     if ":" in ev:
         epoch_raw, version = ev.split(":", 1)
-        if not version:
+        if (
+            not epoch_raw
+            or not (epoch_raw.isascii() and epoch_raw.isdigit())
+            or not version
+            or ":" in version
+        ):
             return None
-        epoch = _normalise_rpm_epoch(epoch_raw)
+        epoch = epoch_raw
     else:
         epoch = "0"
         version = ev
@@ -424,11 +428,9 @@ class AvailableUpdateInfo:
         """Returns the canonical epoch-version-release upgrade target."""
         version = self.new_version.strip()
         release = self.new_release.strip()
-        epoch = self.epoch.strip()
+        epoch = _normalise_rpm_epoch(self.epoch)
         evr = f"{version}-{release}" if version and release else version or release
-        return (
-            f"{epoch}:{evr}" if evr and epoch and epoch not in {"0", "(none)"} else evr
-        )
+        return f"{epoch}:{evr}" if evr and epoch != "0" else evr
 
 
 @dataclass(slots=True)
@@ -614,10 +616,8 @@ class PackageInfo:
         arch = self.arch.strip()
         if not all((name, version, release, arch)):
             return self.name_arch
-        epoch = self.epoch.strip()
-        evr = (
-            f"{epoch}:{version}" if epoch and epoch not in {"0", "(none)"} else version
-        )
+        epoch = _normalise_rpm_epoch(self.epoch)
+        evr = f"{epoch}:{version}" if epoch != "0" else version
         return f"{name}-{evr}-{release}.{arch}"
 
     @property
@@ -647,8 +647,7 @@ class PackageInfo:
         """Returns version with optional RPM epoch prefix (e.g. 0:1.10.3-1.fc45)."""
         base = self.full_version
         if show_epoch:
-            ep = self.epoch.strip() if self.epoch else "0"
-            return f"{ep}:{base}"
+            return f"{_normalise_rpm_epoch(self.epoch)}:{base}"
         return base
 
     @property
@@ -697,4 +696,5 @@ __all__ = (
     "compare_rpm_evr",
     "format_byte_size",
     "rpm_vercmp",
+    "split_rpm_nevra",
 )
