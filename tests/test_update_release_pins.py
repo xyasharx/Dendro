@@ -203,9 +203,6 @@ def _fake_catalog() -> dict[str, object]:
         "https://pypi.org/pypi/setuptools/json": {
             "releases": {"85.0.0": [{"yanked": False}]}
         },
-        "https://pypi.org/pypi/wheel/json": {
-            "releases": {"0.49.0": [{"yanked": False}]}
-        },
     }
 
 
@@ -230,7 +227,6 @@ def test_resolve_latest_pins_enforces_abi_glibc_and_constraints() -> None:
     assert pins.jeepney.version == "0.9.1"
     assert pins.build_version == "1.7.0"
     assert pins.setuptools_version == "85.0.0"
-    assert pins.wheel_version == "0.49.0"
 
 
 def test_apply_updates_rewrites_copied_repo_cleanly(tmp_path: Path) -> None:

@@ -56,7 +56,6 @@ class ResolvedPins:
     jeepney: ResolvedArtifact
     build_version: str
     setuptools_version: str
-    wheel_version: str
 
 
 FetchJson = Callable[[str], Any]
@@ -498,7 +497,6 @@ def resolve_latest_pins(
     jeepney_meta = fetch_json("https://pypi.org/pypi/jeepney/json")
     build_meta = fetch_json("https://pypi.org/pypi/build/json")
     setuptools_meta = fetch_json("https://pypi.org/pypi/setuptools/json")
-    wheel_meta = fetch_json("https://pypi.org/pypi/wheel/json")
 
     setup_python_versions = _available_setup_python_versions(setup_python_manifest)
     supported_sip_minors = _supported_sip_minor_versions(pyqt6_sip_meta)
@@ -604,7 +602,6 @@ def resolve_latest_pins(
         setuptools_version=_latest_pypi_version(
             setuptools_meta, min_version=setuptools_floor
         ),
-        wheel_version=_latest_pypi_version(wheel_meta),
     )
 
 
@@ -676,7 +673,6 @@ def _update_release_workflow(
     for pkg, new_ver in (
         ("build", pins.build_version),
         ("setuptools", pins.setuptools_version),
-        ("wheel", pins.wheel_version),
     ):
         pkg_pattern = re.compile(
             rf"^(\s*'{re.escape(pkg)}==)([^']+)('.*)$", re.MULTILINE
