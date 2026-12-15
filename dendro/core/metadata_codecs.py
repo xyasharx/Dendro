@@ -26,6 +26,7 @@ import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final
 
 _pyyaml: Any = None
@@ -70,6 +71,7 @@ _ZSTD_ERROR_TYPES: tuple[type[BaseException], ...] = tuple(
 _DEP11_YAML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     OSError,
     EOFError,
+    RecursionError,
     UnicodeError,
     ValueError,
     *_ZSTD_ERROR_TYPES,
@@ -94,13 +96,26 @@ _ZCK_MAGIC: Final[bytes] = b"\x00ZCK1"
 _ZCK_DETACHED_MAGIC: Final[bytes] = b"\x00ZHR1"
 _ZCK_COMP_NONE: Final[int] = 0
 _ZCK_COMP_ZSTD: Final[int] = 2
-_ZCK_HASH_SPECS: Final[Mapping[int, tuple[str, int]]] = {
-    0: ("sha1", 20),
-    1: ("sha256", 32),
-    2: ("sha512", 64),
-    3: ("sha512", 16),
-}
+_ZCK_HASH_SPECS: Final[Mapping[int, tuple[str, int]]] = MappingProxyType(
+    {
+        0: ("sha1", 20),
+        1: ("sha256", 32),
+        2: ("sha512", 64),
+        3: ("sha512", 16),
+    }
+)
 _BLOCK_SCALAR_RE: Final[re.Pattern[str]] = re.compile(r"^([|>])([+-]?)([1-9]?)$")
+_DOUBLE_QUOTE_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r'\\([\\"ntr0])')
+_DOUBLE_QUOTE_ESCAPES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "\\": "\\",
+        '"': '"',
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        "0": "\x00",
+    }
+)
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -143,6 +158,39 @@ def _zstd_available() -> bool:
     return _python_zstd_available() or bool(_zstd_cli_binary())
 
 
+class _BoundedReadStream:
+    """Binary stream wrapper enforcing a hard upper bound on bytes read."""
+
+    __slots__ = ("_bytes_read", "_max_bytes", "_stream")
+
+    def __init__(self, stream: Any, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        remaining = self._max_bytes - self._bytes_read
+        if size is None or size < 0 or size > remaining + 1:
+            read_size = remaining + 1
+        else:
+            read_size = size
+        chunk = bytes(self._stream.read(read_size))
+        self._bytes_read += len(chunk)
+        if self._bytes_read > self._max_bytes:
+            raise ValueError(
+                "Decompressed metadata stream exceeds maximum allowed size"
+            )
+        return chunk
+
+    def close(self) -> None:
+        close_fn = getattr(self._stream, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
 def _decompress_zstd_cli_file(file_path: str) -> bytes:
     zstd_bin = _zstd_cli_binary()
     if not zstd_bin:
@@ -150,38 +198,96 @@ def _decompress_zstd_cli_file(file_path: str) -> bytes:
             "Zstandard-compressed repository metadata needs Python 3.14+, "
             "backports.zstd, zstandard, or the zstd CLI."
         )
-    proc = subprocess.Popen(
-        [zstd_bin, "-d", "-q", "-c", "--", file_path],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    # Capture stderr in an unlinked temp file rather than a pipe so verbose
+    # stderr output cannot deadlock while stdout is being drained.
+    with (
+        tempfile.TemporaryFile() as stderr_file,
+        subprocess.Popen(
+            [zstd_bin, "-d", "-q", "-c", "--", file_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        ) as proc,
+    ):
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            stdout = proc.stdout
+            if stdout is None:
+                raise RuntimeError("zstd subprocess stdout pipe was not created")
+            while True:
+                block = stdout.read(65536)
+                if not block:
+                    break
+                total += len(block)
+                if total > _MAX_DECOMPRESSED_METADATA_BYTES:
+                    proc.kill()
+                    raise ValueError(
+                        f"Decompressed zstd metadata {file_path} exceeds size limit"
+                    )
+                chunks.append(block)
+            returncode = proc.wait(timeout=30)
+        except BaseException:
+            proc.kill()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+            raise
+        if returncode != 0:
+            stderr_file.seek(0)
+            stderr_data = stderr_file.read(4096)
+            detail = stderr_data.decode("utf-8", errors="replace").strip()
+            raise OSError(
+                f"zstd failed to decompress {file_path} (exit {returncode}): {detail}"
+            )
+    return b"".join(chunks)
+
+
+def _decompress_pep784_zstd(
+    pep784_mod: Any,
+    data: bytes,
+    *,
+    zstd_dict: bytes | None,
+    max_output_size: int,
+) -> bytes:
+    """Incrementally decompress Zstandard bytes without unbounded allocation."""
+    zd = None
+    if zstd_dict is not None:
+        is_raw = not zstd_dict.startswith(_ZSTD_FORMATTED_DICT_MAGIC)
+        zd = pep784_mod.ZstdDict(zstd_dict, is_raw=is_raw)
+    decomp_cls = getattr(pep784_mod, "ZstdDecompressor", None)
+    if decomp_cls is None:
+        out = (
+            bytes(pep784_mod.decompress(data, zstd_dict=zd))
+            if zd is not None
+            else bytes(pep784_mod.decompress(data))
+        )
+        if len(out) > max_output_size:
+            raise ValueError("Decompressed zstd chunk exceeds expected limit")
+        return out
+
     chunks: list[bytes] = []
     total = 0
-    try:
-        assert proc.stdout is not None
+    remaining_input = data
+    while True:
+        decompressor = decomp_cls(zstd_dict=zd) if zd is not None else decomp_cls()
+        pending = remaining_input
         while True:
-            block = proc.stdout.read(65536)
-            if not block:
+            allow = max_output_size - total + 1
+            piece = bytes(decompressor.decompress(pending, max_length=allow))
+            pending = b""
+            if piece:
+                total += len(piece)
+                if total > max_output_size:
+                    raise ValueError("Decompressed zstd chunk exceeds expected limit")
+                chunks.append(piece)
+            if decompressor.eof or decompressor.needs_input:
                 break
-            total += len(block)
-            if total > _MAX_DECOMPRESSED_METADATA_BYTES:
-                proc.kill()
-                raise ValueError(
-                    f"Decompressed zstd metadata {file_path} exceeds size limit"
-                )
-            chunks.append(block)
-        stderr_data = proc.stderr.read(4096) if proc.stderr is not None else b""
-        returncode = proc.wait(timeout=30)
-    except Exception:
-        proc.kill()
-        proc.wait()
-        raise
-    if returncode != 0:
-        detail = stderr_data.decode("utf-8", errors="replace").strip()
-        raise OSError(
-            f"zstd failed to decompress {file_path} (exit {returncode}): {detail}"
-        )
+        if not decompressor.eof:
+            raise EOFError("Truncated zstd chunk")
+        unused = bytes(getattr(decompressor, "unused_data", b""))
+        if not unused:
+            break
+        remaining_input = unused
     return b"".join(chunks)
 
 
@@ -194,15 +300,12 @@ def _decompress_zstd_bytes(
     stdlib_zstd, backports_zstd, third_party_zstd = _active_zstd_codecs()
     pep784_mod = stdlib_zstd if stdlib_zstd is not None else backports_zstd
     if pep784_mod is not None:
-        if zstd_dict is not None:
-            is_raw = not zstd_dict.startswith(_ZSTD_FORMATTED_DICT_MAGIC)
-            zd = pep784_mod.ZstdDict(zstd_dict, is_raw=is_raw)
-            out = bytes(pep784_mod.decompress(data, zstd_dict=zd))
-        else:
-            out = bytes(pep784_mod.decompress(data))
-        if len(out) > max_output_size:
-            raise ValueError("Decompressed zstd chunk exceeds expected limit")
-        return out
+        return _decompress_pep784_zstd(
+            pep784_mod,
+            data,
+            zstd_dict=zstd_dict,
+            max_output_size=max_output_size,
+        )
 
     if third_party_zstd is not None:
         if zstd_dict is not None:
@@ -384,11 +487,13 @@ def _decompress_zck_bytes(payload: bytes) -> bytes:
     if ipos != len(idx_view):
         raise ValueError("Trailing bytes in zchunk index")
 
-    sig_count, _ = _read_zck_compint(header_view[hpos:], 0)
+    sig_count, sig_pos = _read_zck_compint(header_view[hpos:], 0)
     if sig_count > 0:
         raise UnsupportedMetadataCompression(
             "Signed zchunk metadata files are not supported."
         )
+    if hpos + sig_pos != len(header_view):
+        raise ValueError("Trailing bytes in zchunk header")
 
     data_offset = lead_size + header_length
     body = view[data_offset:]
@@ -403,7 +508,10 @@ def _decompress_zck_bytes(payload: bytes) -> bytes:
     cursor = 0
     zstd_dict: bytes | None = None
     dict_entry = entries[0]
-    if dict_entry.comp_length > 0:
+    if dict_entry.comp_length == 0:
+        if dict_entry.uncomp_length != 0:
+            raise ValueError("Zchunk dictionary decompressed size mismatch")
+    else:
         dict_raw = body[cursor : cursor + dict_entry.comp_length]
         cursor += dict_entry.comp_length
         if _zck_digest(chunk_hash_type, dict_raw) != dict_entry.digest:
@@ -413,8 +521,7 @@ def _decompress_zck_bytes(payload: bytes) -> bytes:
         else:
             dict_bytes = _decompress_zstd_bytes(
                 bytes(dict_raw),
-                max_output_size=dict_entry.uncomp_length
-                or _MAX_DECOMPRESSED_METADATA_BYTES,
+                max_output_size=dict_entry.uncomp_length,
             )
         if len(dict_bytes) != dict_entry.uncomp_length:
             raise ValueError("Zchunk dictionary decompressed size mismatch")
@@ -431,15 +538,22 @@ def _decompress_zck_bytes(payload: bytes) -> bytes:
         else:
             if _zck_digest(chunk_hash_type, chunk_raw) != entry.digest:
                 raise ValueError("Zchunk chunk checksum verification failed")
-            if comp_type == _ZCK_COMP_NONE:
+            if comp_type == _ZCK_COMP_NONE or entry.comp_length == 0:
                 decompressed = bytes(chunk_raw)
             else:
                 decompressed = _decompress_zstd_bytes(
                     bytes(chunk_raw),
                     zstd_dict=zstd_dict,
-                    max_output_size=entry.uncomp_length
-                    or _MAX_DECOMPRESSED_METADATA_BYTES,
+                    max_output_size=entry.uncomp_length,
                 )
+            if (
+                has_uncompressed_source
+                and entry.digest_uncompressed
+                and entry.digest_uncompressed != zero_chunk_digest
+                and _zck_digest(chunk_hash_type, decompressed)
+                != entry.digest_uncompressed
+            ):
+                raise ValueError("Zchunk uncompressed chunk checksum mismatch")
         if len(decompressed) != entry.uncomp_length:
             raise ValueError("Zchunk chunk decompressed size mismatch")
         out.extend(decompressed)
@@ -449,38 +563,39 @@ def _decompress_zck_bytes(payload: bytes) -> bytes:
 
 @contextmanager
 def open_compressed_metadata(file_path: str) -> Iterator[Any]:
-    """Yield a binary stream for a supported local XML or YAML metadata file.
+    """Yield a bounded binary stream for a supported local XML or YAML metadata file.
 
     Unsupported compression formats fail explicitly rather than producing a
     misleading parser error.
     """
-    if file_path.endswith(".gz"):
+    lower_path = file_path.lower()
+    if lower_path.endswith(".gz"):
         with gzip.open(file_path, "rb") as stream:
-            yield stream
+            yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
         return
-    if file_path.endswith(".bz2"):
+    if lower_path.endswith(".bz2"):
         with bz2.open(file_path, "rb") as stream:
-            yield stream
+            yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
         return
-    if file_path.endswith(".xz"):
+    if lower_path.endswith(".xz"):
         with lzma.open(file_path, "rb") as stream:
-            yield stream
+            yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
         return
-    if file_path.endswith((".zst", ".zstd")):
+    if lower_path.endswith((".zst", ".zstd")):
         stdlib_zstd, backports_zstd, third_party_zstd = _active_zstd_codecs()
         if stdlib_zstd is not None:
             with stdlib_zstd.open(file_path, "rb") as stream:
-                yield stream
+                yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
             return
         if backports_zstd is not None:
             with backports_zstd.open(file_path, "rb") as stream:
-                yield stream
+                yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
             return
         if third_party_zstd is not None:
             with open(file_path, "rb") as compressed_stream:
                 decompressor = third_party_zstd.ZstdDecompressor()
                 with decompressor.stream_reader(compressed_stream) as stream:
-                    yield stream
+                    yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
             return
         if _zstd_cli_binary():
             yield io.BytesIO(_decompress_zstd_cli_file(file_path))
@@ -489,17 +604,15 @@ def open_compressed_metadata(file_path: str) -> Iterator[Any]:
             "Zstandard-compressed repository metadata needs Python 3.14+, "
             "backports.zstd, zstandard, or the zstd CLI."
         )
-    if file_path.endswith(".zck"):
-        file_size = os.path.getsize(file_path)
-        if file_size > _MAX_ZCK_FILE_SIZE:
-            raise ValueError("Zchunk metadata file exceeds maximum allowed size")
-        with open(file_path, "rb") as compressed_stream:
-            payload = compressed_stream.read(_MAX_ZCK_FILE_SIZE + 1)
+    if lower_path.endswith(".zck"):
+        payload = _read_bounded_regular_file(
+            file_path, _MAX_ZCK_FILE_SIZE, kind="Zchunk metadata file"
+        )
         yield io.BytesIO(_decompress_zck_bytes(payload))
         return
 
     with open(file_path, "rb") as stream:
-        yield stream
+        yield _BoundedReadStream(stream, _MAX_DECOMPRESSED_METADATA_BYTES)
 
 
 @contextmanager
@@ -628,14 +741,8 @@ def _unquote_yaml_scalar(raw: str) -> str:
     if len(raw) >= 2 and raw.startswith("'") and raw.endswith("'"):
         return raw[1:-1].replace("''", "'")
     if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
-        inner = raw[1:-1]
-        return (
-            inner.replace("\\\\", "\x00")
-            .replace('\\"', '"')
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace("\\r", "\r")
-            .replace("\x00", "\\")
+        return _DOUBLE_QUOTE_ESCAPE_RE.sub(
+            lambda match: _DOUBLE_QUOTE_ESCAPES[match.group(1)], raw[1:-1]
         )
     return raw
 
@@ -877,7 +984,7 @@ def _parse_dep11_yaml_stream(stream: Any) -> list[dict[str, Any]]:
                 key = str(_unquote_yaml_scalar(key_raw))
                 item_map: dict[str, Any] = {}
                 seq_obj.append(item_map)
-                key_col = indent + 2
+                key_col = indent + (len(cleaned) - len(item_text))
                 stack.append(("map", key_col, item_map))
                 if not val_raw:
                     stack.append(("pending", key_col, item_map, key))
@@ -916,18 +1023,22 @@ def _parse_dep11_yaml_stream(stream: Any) -> list[dict[str, Any]]:
 
 
 def _xdg_data_home() -> str:
-    """Resolve ``XDG_DATA_HOME`` dynamically so runtime/test env changes apply."""
+    """Resolve ``XDG_DATA_HOME`` dynamically, ignoring invalid relative paths."""
     configured = os.environ.get("XDG_DATA_HOME", "").strip()
     if configured:
-        return os.path.expanduser(configured)
+        expanded = os.path.expanduser(configured)
+        if os.path.isabs(expanded):
+            return expanded
     return os.path.expanduser("~/.local/share")
 
 
 def _xdg_cache_home() -> str:
-    """Resolve ``XDG_CACHE_HOME`` dynamically so runtime/test env changes apply."""
+    """Resolve ``XDG_CACHE_HOME`` dynamically, ignoring invalid relative paths."""
     configured = os.environ.get("XDG_CACHE_HOME", "").strip()
     if configured:
-        return os.path.expanduser(configured)
+        expanded = os.path.expanduser(configured)
+        if os.path.isabs(expanded):
+            return expanded
     return os.path.expanduser("~/.cache")
 
 
@@ -952,6 +1063,32 @@ def _metadata_fingerprint(paths: Sequence[str]) -> list[list[Any]] | None:
     return fingerprint
 
 
+def _read_bounded_regular_file(
+    file_path: str, max_bytes: int, *, kind: str = "Metadata file"
+) -> bytes:
+    """Open ``file_path`` non-blockingly, verify it is a regular file, and read up to ``max_bytes``."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(file_path, flags)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{kind} must be a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{kind} exceeds maximum allowed size")
+        handle = os.fdopen(fd, "rb")
+        fd_owned = False
+        with handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"{kind} exceeds maximum allowed size")
+        return raw
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+
+
 def _read_validated_json_cache(
     cache_path: str,
     expected_fingerprint: list[list[Any]],
@@ -960,20 +1097,18 @@ def _read_validated_json_cache(
 ) -> dict[str, Any] | None:
     """Read a bounded JSON index cache only when its exact fingerprint matches."""
     try:
-        st = os.stat(cache_path)
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_size <= 0
-            or st.st_size > _MAX_JSON_CACHE_BYTES
-        ):
+        raw = _read_bounded_regular_file(
+            cache_path, _MAX_JSON_CACHE_BYTES, kind="JSON cache file"
+        )
+        if not raw:
             return None
-        with open(cache_path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError, TypeError):
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, RecursionError, ValueError, TypeError):
         return None
     if not isinstance(data, dict):
         return None
-    if data.get("version") != expected_version:
+    version = data.get("version")
+    if isinstance(version, bool) or version != expected_version:
         return None
     if data.get("fingerprint") != expected_fingerprint:
         return None
@@ -985,15 +1120,17 @@ def _write_json_cache_atomically(cache_path: str, payload: Mapping[str, Any]) ->
     cache_dir = os.path.dirname(cache_path)
     tmp_path = ""
     try:
-        os.makedirs(cache_dir, exist_ok=True)
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".tmp-", suffix=".json")
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, separators=(",", ":"))
         os.replace(tmp_path, cache_path)
-    except OSError:
+    except BaseException as exc:
         if tmp_path:
             with suppress(OSError):
                 os.unlink(tmp_path)
+        if not isinstance(exc, OSError):
+            raise
 
 
 def _unlink_quietly(path: str) -> None:
@@ -1007,6 +1144,21 @@ def _strip_compression_suffix(filename: str) -> tuple[str, str]:
         if filename.endswith(suffix):
             return filename[: -len(suffix)], suffix
     return filename, ""
+
+
+def _compression_rank_map() -> dict[str, int]:
+    """Return preference order (lower is better) for compressed sibling files."""
+    zstd_supported = _zstd_available()
+    zck_supported = _python_zstd_available()
+    return {
+        ".zst": 0 if zstd_supported else 99,
+        ".zstd": 0 if zstd_supported else 99,
+        ".xz": 1,
+        ".bz2": 2,
+        ".gz": 3,
+        "": 4,
+        ".zck": 5 if zck_supported else 99,
+    }
 
 
 def _select_deduplicated_catalog_files(
@@ -1024,20 +1176,10 @@ def _select_deduplicated_catalog_files(
         )
         return []
 
-    zstd_supported = _zstd_available()
-    zck_supported = _python_zstd_available()
-    rank = {
-        ".zst": 0 if zstd_supported else 99,
-        ".zstd": 0 if zstd_supported else 99,
-        ".xz": 1,
-        ".bz2": 2,
-        ".gz": 3,
-        "": 4,
-        ".zck": 5 if zck_supported else 99,
-    }
+    rank = _compression_rank_map()
     chosen: dict[str, tuple[int, str]] = {}
     for filename in entries:
-        base_name, comp_suffix = _strip_compression_suffix(filename)
+        base_name, comp_suffix = _strip_compression_suffix(filename.lower())
         if not base_name.endswith(base_suffixes):
             continue
         file_rank = rank.get(comp_suffix, 50)
@@ -1062,3 +1204,10 @@ def _unique_clean_strings(
             seen_set.add(text)
             seen.append(text)
     return tuple(seen)
+
+
+__all__ = (
+    "UnsupportedMetadataCompression",
+    "open_compressed_metadata",
+    "open_compressed_xml_metadata",
+)
