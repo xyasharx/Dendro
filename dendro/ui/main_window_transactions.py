@@ -355,6 +355,20 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             return
         self._begin_transaction_resolution(request, "staged")
 
+    def _on_manifest_install_plan_requested(self, specs: object) -> None:
+        """Build a reviewable DNF5 install plan from an imported manifest comparison."""
+        if not isinstance(specs, list):
+            return
+        cleaned = [str(spec).strip() for spec in specs if str(spec).strip()]
+        if not cleaned:
+            return
+        try:
+            request = TransactionRequest.from_values(installs=cleaned)
+        except Dnf5DaemonError as error:
+            self._show_transaction_error(error.title, error.detail)
+            return
+        self._begin_transaction_resolution(request, "manifest_import")
+
     def _begin_transaction_resolution(
         self,
         request: TransactionRequest,
