@@ -34,7 +34,8 @@ change.
 ├── dendro/                        # Dedicated top-level Python package
 │   ├── __init__.py                # Package namespace marker
 │   ├── __main__.py                # python3 -m dendro entry point
-│   ├── main.py                    # CLI entry point (--version, -d debug, Qt startup)
+│   ├── main.py                    # Entry point (GUI startup + CLI dispatch)
+│   ├── cli.py                     # Read-only CLI (diagnostics/manifest/repos/search/updates/list)
 │   ├── locales/                   # Shipped JSON message catalogs (8 files, package data)
 │   ├── core/                      # Domain logic, bindings, D-Bus, models, gates
 │   │   ├── appimage_elf.py        # Pure-Python Type-1/2 AppImage ELF, .upd_info & desktop parser
