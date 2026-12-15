@@ -163,6 +163,10 @@ def test_no_translation_merely_repeats_the_english_source(locale: str) -> None:
         # Placeholders only, no prose: the order and the punctuation are what a
         # language would change, and French already does ("{severity} : {count}").
         "{severity}: {count}",
+        "{label}: {error}",
+        # Common technical/status abbreviations kept the same in most locales.
+        "OK",
+        "INFO",
         "Tcl/Tk",
         "Tcl/tk",
         "TeX & LaTeX",
@@ -228,6 +232,11 @@ def test_german_uses_real_umlauts_not_asii_transliteration() -> None:
         "Paketquellen",
         "erneuern",
         "erneuert",
+        # Genuine German words where "ue" is not an umlaut transliteration.
+        "manuell",
+        "manuelle",
+        "manuellen",
+        "zuerst",
     }
     transliterations = ("ae", "oe", "ue")
     offenders = []

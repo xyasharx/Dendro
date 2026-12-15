@@ -49,6 +49,10 @@ from dendro.core.dnf5daemon import (
 )
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel, TreeItem
+from dendro.core.release_upgrade_readiness import (
+    ReleaseUpgradeReadinessReport,
+    ReleaseUpgradeReadinessWorker,
+)
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
 from dendro.core.worker_lifecycle import (
     connect_scoped_signal,
@@ -111,6 +115,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         _package_versions_request_serial: int
         current_fedora_releases_worker: FedoraReleasesQueryWorker | None
         _fedora_releases_request_serial: int
+        current_release_upgrade_readiness_worker: ReleaseUpgradeReadinessWorker | None
+        _release_upgrade_readiness_serial: int
         current_repository_worker: RepositoryListWorker | None
         _repository_refresh_after_current_worker: bool
         _active_repo_dialog: RepoManagerDialog | None
@@ -757,6 +763,19 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             current_release,
         )
 
+        readiness_worker_cls = _mw_hook(
+            "ReleaseUpgradeReadinessWorker", ReleaseUpgradeReadinessWorker
+        )
+        if hasattr(dialog, "readiness_requested"):
+            connect_scoped_signal(
+                self,
+                dialog.readiness_requested,
+                self._start_release_upgrade_readiness_check,
+                dialog,
+                readiness_worker_cls,
+                current_release,
+            )
+
         selected_request: TransactionRequest | None = None
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -769,6 +788,15 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             if active_worker is not None:
                 active_worker.cancel()
                 self.current_fedora_releases_worker = None
+            self._release_upgrade_readiness_serial = (
+                getattr(self, "_release_upgrade_readiness_serial", 0) + 1
+            )
+            readiness_worker = getattr(
+                self, "current_release_upgrade_readiness_worker", None
+            )
+            if readiness_worker is not None:
+                readiness_worker.cancel()
+                self.current_release_upgrade_readiness_worker = None
             dialog.deleteLater()
 
         if selected_request is not None:
@@ -830,6 +858,94 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         if getattr(self, "current_fedora_releases_worker", None) is worker:
             self.current_fedora_releases_worker = None
         dialog.set_discovery_result(result)
+
+    def _start_release_upgrade_readiness_check(
+        self,
+        dialog: SystemReleaseUpgradeDialog,
+        worker_cls: Any,
+        current_release: Any,
+        target_releasever: str = "",
+    ) -> None:
+        prior_worker = getattr(self, "current_release_upgrade_readiness_worker", None)
+        if prior_worker is not None:
+            prior_worker.cancel()
+        serial = getattr(self, "_release_upgrade_readiness_serial", 0) + 1
+        self._release_upgrade_readiness_serial = serial
+        dialog.set_readiness_loading(target_releasever)
+
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        worker = worker_cls(
+            current_release=current_release,
+            target_releasever=target_releasever,
+            environment=environment,
+            dnf_client=getattr(self, "dnf_client", None),
+            in_flatpak=is_running_in_flatpak(),
+            probe_network=True,
+        )
+        self.current_release_upgrade_readiness_worker = worker
+        connect_scoped_signal(
+            self,
+            worker.signals.loaded,
+            self._on_release_upgrade_readiness_loaded,
+            dialog,
+            worker,
+            serial,
+            worker=worker,
+        )
+        connect_scoped_signal(
+            self,
+            worker.signals.failed,
+            self._on_release_upgrade_readiness_failed,
+            dialog,
+            worker,
+            serial,
+            worker=worker,
+        )
+        try:
+            start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+        except Exception as exc:
+            if serial == getattr(self, "_release_upgrade_readiness_serial", 0):
+                self._release_upgrade_readiness_serial = serial + 1
+            if (
+                getattr(self, "current_release_upgrade_readiness_worker", None)
+                is worker
+            ):
+                self.current_release_upgrade_readiness_worker = None
+            dialog.set_readiness_error(
+                tr("Unable to check release-upgrade readiness"),
+                str(exc),
+            )
+
+    def _on_release_upgrade_readiness_loaded(
+        self,
+        dialog: SystemReleaseUpgradeDialog,
+        worker: object,
+        serial: int,
+        report: object,
+    ) -> None:
+        if serial != getattr(
+            self, "_release_upgrade_readiness_serial", 0
+        ) or not isinstance(report, ReleaseUpgradeReadinessReport):
+            return
+        if getattr(self, "current_release_upgrade_readiness_worker", None) is worker:
+            self.current_release_upgrade_readiness_worker = None
+        self._last_release_upgrade_readiness_report = report
+        dialog.set_readiness_report(report)
+
+    def _on_release_upgrade_readiness_failed(
+        self,
+        dialog: SystemReleaseUpgradeDialog,
+        worker: object,
+        serial: int,
+        title: str,
+        detail: str,
+    ) -> None:
+        if serial != getattr(self, "_release_upgrade_readiness_serial", 0):
+            return
+        if getattr(self, "current_release_upgrade_readiness_worker", None) is worker:
+            self.current_release_upgrade_readiness_worker = None
+        dialog.set_readiness_error(str(title), str(detail))
 
     # -------------------------------------------------------------------------
     # Repositories, History, Advisories, Flatpak & Comps Groups Dialogs

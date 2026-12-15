@@ -92,6 +92,7 @@ module = [
     "dendro.core.models",
     "dendro.core.network_updates",
     "dendro.core.package_filter_model",
+    "dendro.core.release_upgrade_readiness",
     "dendro.core.repository_addition",
     "dendro.core.repository_deletion",
     "dendro.core.restart_awareness",

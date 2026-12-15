@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QFormLayout
+from PyQt6.QtWidgets import QDialog, QFormLayout, QLabel
 
 import dendro.core.fedora_releases as fedora_releases_mod
 import dendro.core.i18n as core_i18n
@@ -1511,3 +1511,137 @@ def test_system_upgrade_dialog_refresh_keeps_targets_steady_and_preserves_select
     assert _listed_releasevers() == ["45", "46", "rawhide"]
     assert dlg.target_input.text() == "rawhide"
     assert dlg.target_list.currentRow() == 2
+
+
+def test_transaction_plan_review_dialog_shows_release_upgrade_safeguards(qtbot) -> None:
+    plan = TransactionPlan(
+        token="demo",
+        session_path="/org/dnf5/Session/5",
+        request=TransactionRequest(
+            system_upgrade_releasever="45",
+            system_upgrade_mode="distrosync",
+            allow_erasing=False,
+        ),
+        items=(
+            TransactionItem(
+                object_type="Package",
+                action="Upgrade",
+                reason="User",
+                attributes={},
+                package={
+                    "name": "glibc",
+                    "version": "2.42",
+                    "release": "1.fc45",
+                    "arch": "x86_64",
+                },
+            ),
+        ),
+        resolver_result=0,
+        warnings=(),
+        critical_removals=(),
+    )
+    review = TransactionPlanReviewDialog(plan)
+    qtbot.addWidget(review)
+
+    labels = review.findChildren(QLabel)
+    texts = [label.text().lower() for label in labels]
+    assert any("safeguards" in t for t in texts)
+    assert any("rebooting only starts" in t or "recovery" in t for t in texts)
+    assert any("disk space" in t or "free space" in t for t in texts)
+
+
+def test_system_upgrade_dialog_readiness_report_disables_resolve_on_blocker(
+    qtbot,
+) -> None:
+    from dendro.core.release_upgrade_readiness import (
+        ReadinessFinding,
+        ReadinessSeverity,
+        ReleaseUpgradeReadinessReport,
+    )
+
+    current = CurrentFedoraRelease(
+        distro_id="fedora", version_id="43", pretty_name="Fedora Linux 43"
+    )
+    dialog = SystemReleaseUpgradeDialog(current)
+    qtbot.addWidget(dialog)
+    dialog.set_discovery_result(
+        FedoraReleaseDiscoveryResult(
+            targets=(
+                FedoraTargetRelease(
+                    releasever="44",
+                    label="Fedora Linux 44",
+                    status="stable",
+                    status_badge="Stable",
+                    detail="Supported stable release.",
+                ),
+            ),
+            source="online",
+            notice="Loaded available Fedora releases from Bodhi metadata.",
+        )
+    )
+    dialog.target_list.setCurrentRow(0)
+    dialog._go_to_step(1)
+
+    report = ReleaseUpgradeReadinessReport(
+        target_releasever="44",
+        findings=(
+            ReadinessFinding(
+                severity=ReadinessSeverity.BLOCKER,
+                title="Not enough free space for the download",
+                detail="Only 2 GiB available.",
+                guidance="Free space.",
+            ),
+        ),
+    )
+    dialog.set_readiness_report(report)
+
+    assert dialog.resolve_button.isEnabled() is False
+    assert "blocker" in dialog.readiness_status_label.text().lower()
+    assert dialog.readiness_details_label.isHidden() is False
+
+
+def test_system_upgrade_dialog_readiness_warning_keeps_resolve_enabled(qtbot) -> None:
+    from dendro.core.release_upgrade_readiness import (
+        ReadinessFinding,
+        ReadinessSeverity,
+        ReleaseUpgradeReadinessReport,
+    )
+
+    current = CurrentFedoraRelease(
+        distro_id="fedora", version_id="43", pretty_name="Fedora Linux 43"
+    )
+    dialog = SystemReleaseUpgradeDialog(current)
+    qtbot.addWidget(dialog)
+    dialog.set_discovery_result(
+        FedoraReleaseDiscoveryResult(
+            targets=(
+                FedoraTargetRelease(
+                    releasever="44",
+                    label="Fedora Linux 44",
+                    status="stable",
+                    status_badge="Stable",
+                    detail="Supported stable release.",
+                ),
+            ),
+            source="online",
+            notice="Loaded available Fedora releases from Bodhi metadata.",
+        )
+    )
+    dialog.target_list.setCurrentRow(0)
+    dialog._go_to_step(1)
+
+    report = ReleaseUpgradeReadinessReport(
+        target_releasever="44",
+        findings=(
+            ReadinessFinding(
+                severity=ReadinessSeverity.WARNING,
+                title="Third-party repositories are enabled",
+                detail="rpmfusion-free is enabled.",
+                guidance="Review before upgrading.",
+            ),
+        ),
+    )
+    dialog.set_readiness_report(report)
+
+    assert dialog.resolve_button.isEnabled() is True
+    assert "warning" in dialog.readiness_status_label.text().lower()

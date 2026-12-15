@@ -63,6 +63,7 @@ change.
 │   │   ├── dnf_workers.py         # QThreadPool DNF5 daemon & DNF CLI query workers
 │   │   ├── ecosystems.py          # Declarative RPM ecosystem evidence registry
 │   │   ├── fedora_releases.py     # Running Fedora release detection & Bodhi/fallback targets
+│   │   ├── release_upgrade_readiness.py # Pre-stage release-upgrade safeguards (disk/network/repos/impact)
 │   │   ├── flatpak_advanced.py    # Flatpak update masks, systemd journal history & repair workers
 │   │   ├── flatpak_cancel.py      # Cancellable subprocess runner
 │   │   ├── flatpak_common.py      # Shared Flatpak binary checks, validation & helpers
@@ -247,7 +248,7 @@ change.
     - `dendro/core/system_reboot.py` (`org.freedesktop.login1.Manager`) and `dendro/core/restart_awareness.py` (bounded read-only `dnf5 needs-restarting --reboothint --json` / `--services --json`) must execute **only** when `env.kind == HostEnvironmentKind.TRADITIONAL_FEDORA` (`not is_flatpak` and writable booted Fedora). Never probe `dnf5 needs-restarting` inside `UNBOOTED_CONTAINER`, `ATOMIC_OSTREE`, `READ_ONLY_USR`, or `FLATPAK_SANDBOX`, and always gate `Reboot(True)` behind explicit user confirmation after querying `CanReboot()`.
 12. **Keep scheduled update checks non-intrusive and manifest exports sanitized & read-only.**
     - `dendro/core/network_updates.py` inspects Qt `QNetworkInformation` state (preferring `Feature.Metered`) strictly to skip automatic scheduled checks on metered links and never auto-installs packages without a reviewed transaction.
-    - `dendro/core/fedora_releases.py` bounds HTTPS release metadata fetches (`bodhi.fedoraproject.org` / `fedoraproject.org`) with deterministic local fallback, and `dendro/ui/system_upgrade_dialog.py` submits upgrades exclusively through `org.rpm.dnf.v0` (`Rpm.system_upgrade`) + retain-and-confirm plan review.
+    - `dendro/core/fedora_releases.py` bounds HTTPS release metadata fetches (`bodhi.fedoraproject.org` / `fedoraproject.org`) with deterministic local fallback. `dendro/core/release_upgrade_readiness.py` + `dendro/ui/system_upgrade_dialog.py` surface best-effort pre-stage safeguards (host/network/disk-space checks, enabled third-party repo summary, and recovery guidance); `dendro/ui/transaction_plan_dialog.py` shows plan-specific disk/repo-impact safeguards before staging. Upgrades are submitted exclusively through `org.rpm.dnf.v0` (`Rpm.system_upgrade`) + retain-and-confirm plan review.
     - `dendro/core/system_manifest.py` is strictly read-only, strips control characters and newlines from repository/package strings, validates Kickstart/TOML tokens (`shlex.quote`, regex allowlists) against directive or key injection, and never exports credentials, proxy passwords, GPG keys, or machine IDs.
 
 ---
