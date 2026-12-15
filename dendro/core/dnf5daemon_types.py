@@ -1854,6 +1854,7 @@ class OfflineTransactionPhase(StrEnum):
     DOWNLOAD_COMPLETE = "download-complete"
     DOWNLOAD_INCOMPLETE = "download-incomplete"
     TRANSACTION_INCOMPLETE = "transaction-incomplete"
+    INVALIDATED = "invalidated"
     UNKNOWN = "unknown"
 
 
@@ -1896,6 +1897,11 @@ class OfflineTransactionStatus:
             OfflineTransactionPhase.DOWNLOAD_INCOMPLETE,
             OfflineTransactionPhase.TRANSACTION_INCOMPLETE,
         }
+
+    @property
+    def is_invalidated(self) -> bool:
+        """Whether a prepared transaction was invalidated by system changes."""
+        return self.phase is OfflineTransactionPhase.INVALIDATED
 
     @property
     def finish_action(self) -> str:

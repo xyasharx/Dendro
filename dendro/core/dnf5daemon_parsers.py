@@ -956,6 +956,8 @@ def _offline_status_phase(raw_status: str, *, pending: bool) -> OfflineTransacti
         return OfflineTransactionPhase.DOWNLOAD_INCOMPLETE
     if normalized == "transaction-incomplete":
         return OfflineTransactionPhase.TRANSACTION_INCOMPLETE
+    if normalized == "invalidated":
+        return OfflineTransactionPhase.INVALIDATED
     return OfflineTransactionPhase.UNKNOWN
 
 

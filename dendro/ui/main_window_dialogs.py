@@ -50,7 +50,11 @@ from dendro.core.dnf5daemon import (
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel, TreeItem
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
-from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
+from dendro.core.worker_lifecycle import (
+    connect_scoped_signal,
+    is_qobject_alive,
+    start_scoped_worker,
+)
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.appimage_dialog import AppImageManagerDialog, start_appimage_refresh
 from dendro.ui.downgrade_dialog import (
@@ -67,6 +71,7 @@ from dendro.ui.main_window_maintenance_dialogs import (
     _mw_hook,
 )
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
+from dendro.ui.offline_diagnostics_dialog import OfflineDiagnosticsDialog
 from dendro.ui.repo_dialog import RepoManagerDialog
 from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
 from dendro.ui.window_presentation import (
@@ -111,6 +116,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         _active_repo_dialog: RepoManagerDialog | None
         _repo_dialog_op_kind: str
         _offline_status: OfflineTransactionStatus | None
+        current_offline_boot_list_worker: Any
+        current_offline_boot_log_worker: Any
+        _offline_diagnostics_dialog: OfflineDiagnosticsDialog | None
         _rpmostree_status: RpmOstreeHostStatus | None
         _all_packages_cache: list[PackageInfo]
 
@@ -139,6 +147,13 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             self,
             advisories: tuple[SecurityAdvisory, ...],
             dialog: object | None = None,
+        ) -> None: ...
+        def _on_offline_schedule_requested(self) -> None: ...
+        def _on_offline_cancel_requested(self) -> None: ...
+        def _on_offline_clean_requested(self) -> None: ...
+        def _on_offline_reboot_requested(self) -> None: ...
+        def _start_offline_status_check(
+            self, *, prompt_reboot_if_ready: bool = False
         ) -> None: ...
 
     # -------------------------------------------------------------------------
@@ -1594,6 +1609,138 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))
             dialog.exec()
         finally:
+            dialog.deleteLater()
+
+    def _open_offline_diagnostics_dialog(self) -> None:
+        # Show offline transaction status, recovery guidance, and prior logs.
+        from dendro.core.dnf_workers import (
+            OfflineBootListWorker,
+            OfflineBootLogWorker,
+        )
+        from dendro.core.offline_diagnostics import (
+            OfflineBootListResult,
+            OfflineLogResult,
+        )
+
+        dialog_cls = _mw_hook("OfflineDiagnosticsDialog", OfflineDiagnosticsDialog)
+        dialog = dialog_cls(self)
+        host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
+        environment = host_env_fn(self)
+        dialog.set_environment(environment)
+        dialog.set_status(getattr(self, "_offline_status", None))
+        self._offline_diagnostics_dialog = dialog
+
+        def _load_boots() -> None:
+            previous = getattr(self, "current_offline_boot_list_worker", None)
+            if previous is not None:
+                cancel_fn = getattr(previous, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                self.current_offline_boot_list_worker = None
+            dialog.set_boots_loading(True)
+            worker = OfflineBootListWorker(is_flatpak=environment.is_flatpak)
+            self.current_offline_boot_list_worker = worker
+
+            def _on_loaded(result: object) -> None:
+                if worker is not self.current_offline_boot_list_worker:
+                    return
+                self.current_offline_boot_list_worker = None
+                if not is_qobject_alive(dialog):
+                    return
+                if isinstance(result, OfflineBootListResult):
+                    dialog.set_boots_result(result)
+                else:
+                    dialog.set_boots_result(
+                        OfflineBootListResult(
+                            error=tr("Offline attempt history is unavailable.")
+                        )
+                    )
+
+            worker.signals.loaded.connect(_on_loaded)
+            try:
+                start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+            except Exception as error:
+                self.current_offline_boot_list_worker = None
+                if is_qobject_alive(dialog):
+                    dialog.set_boots_loading(False)
+                    dialog.set_boots_result(
+                        OfflineBootListResult(error=f"{type(error).__name__}: {error}")
+                    )
+
+        def _load_log(boot_id: str) -> None:
+            previous = getattr(self, "current_offline_boot_log_worker", None)
+            if previous is not None:
+                cancel_fn = getattr(previous, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                self.current_offline_boot_log_worker = None
+            dialog.set_log_loading(boot_id)
+            worker = OfflineBootLogWorker(boot_id, is_flatpak=environment.is_flatpak)
+            self.current_offline_boot_log_worker = worker
+
+            def _on_loaded(result: object) -> None:
+                if worker is not self.current_offline_boot_log_worker:
+                    return
+                self.current_offline_boot_log_worker = None
+                if not is_qobject_alive(dialog):
+                    return
+                if isinstance(result, OfflineLogResult):
+                    dialog.set_log_result(result)
+                else:
+                    dialog.set_log_result(
+                        OfflineLogResult(
+                            boot_id=boot_id,
+                            text="",
+                            command=(),
+                            error=tr("Offline attempt log is unavailable."),
+                        )
+                    )
+
+            worker.signals.loaded.connect(_on_loaded)
+            try:
+                start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
+            except Exception as error:
+                self.current_offline_boot_log_worker = None
+                if is_qobject_alive(dialog):
+                    dialog.set_log_result(
+                        OfflineLogResult(
+                            boot_id=boot_id,
+                            text="",
+                            command=(),
+                            error=f"{type(error).__name__}: {error}",
+                        )
+                    )
+
+        def _refresh() -> None:
+            dialog.set_status(getattr(self, "_offline_status", None))
+            refresh_status = getattr(self, "_start_offline_status_check", None)
+            if callable(refresh_status):
+                refresh_status()
+            _load_boots()
+
+        dialog.refresh_requested.connect(_refresh)
+        dialog.log_requested.connect(_load_log)
+        dialog.schedule_requested.connect(self._on_offline_schedule_requested)
+        dialog.cancel_requested.connect(self._on_offline_cancel_requested)
+        dialog.clean_requested.connect(self._on_offline_clean_requested)
+        dialog.reboot_requested.connect(self._on_offline_reboot_requested)
+
+        _refresh()
+        try:
+            dialog.exec()
+        finally:
+            for attr in (
+                "current_offline_boot_list_worker",
+                "current_offline_boot_log_worker",
+            ):
+                worker = getattr(self, attr, None)
+                if worker is not None:
+                    cancel_fn = getattr(worker, "cancel", None)
+                    if callable(cancel_fn):
+                        cancel_fn()
+                    setattr(self, attr, None)
+            if getattr(self, "_offline_diagnostics_dialog", None) is dialog:
+                self._offline_diagnostics_dialog = None
             dialog.deleteLater()
 
 

@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from dendro.ui.host_dialogs import HostModeBanner
     from dendro.ui.inspector_panel import PackageInspectorPanel
     from dendro.ui.offline_banner import OfflineUpdateBanner
+    from dendro.ui.offline_diagnostics_dialog import OfflineDiagnosticsDialog
     from dendro.ui.restart_banner import RestartImpactBanner
     from dendro.ui.sidebar import CategorySidebar
 
@@ -113,6 +114,7 @@ class MainWindowQueriesMixin:
         _install_reasons_cache: dict[str, str]
         _rpmostree_status: RpmOstreeHostStatus | None
         _offline_status: OfflineTransactionStatus | None
+        _offline_diagnostics_dialog: OfflineDiagnosticsDialog | None
         _reboot_capability: RebootCapability
         _prompt_reboot_after_offline_refresh: bool
         _restart_impact_report: RestartImpactReport | None
@@ -1114,6 +1116,12 @@ class MainWindowQueriesMixin:
         offline_banner = getattr(self, "offline_banner", None)
         if offline_banner is not None:
             offline_banner.update_status(status, environment, capability)
+        diagnostics_dialog = getattr(self, "_offline_diagnostics_dialog", None)
+        if diagnostics_dialog is not None:
+            try:
+                diagnostics_dialog.set_status(status)
+            except RuntimeError:
+                self._offline_diagnostics_dialog = None
         self._sync_restart_banner()
 
         should_prompt = self._prompt_reboot_after_offline_refresh

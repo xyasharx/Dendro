@@ -220,6 +220,9 @@ class MainWindow(
         self.current_userinstalled_worker: UserInstalledQueryWorker | None = None
         self.current_updates_worker: SystemUpdatesCheckWorker | None = None
         self.current_offline_status_worker: OfflineStatusQueryWorker | None = None
+        self.current_offline_boot_list_worker: Any = None
+        self.current_offline_boot_log_worker: Any = None
+        self._offline_diagnostics_dialog = None
         self.current_reboot_worker: SystemRebootWorker | None = None
         self.current_rpmostree_worker: RpmOstreeStatusWorker | None = None
         self._rpmostree_status: RpmOstreeHostStatus | None = None
@@ -264,6 +267,7 @@ class MainWindow(
         self._tray_action_flatpak: QAction | None = None
         self._tray_action_appimage: QAction | None = None
         self._tray_action_manifest: QAction | None = None
+        self._tray_action_offline_diagnostics: QAction | None = None
         self._tray_action_quit: QAction | None = None
         self._active_repo_dialog: RepoManagerDialog | None = None
         self._repo_dialog_op_kind = ""
@@ -590,7 +594,11 @@ class MainWindow(
             self.offline_banner.cancel_btn,
             self.offline_banner.clean_btn,
         )
-        self.setTabOrder(self.offline_banner.clean_btn, self.sidebar)
+        self.setTabOrder(
+            self.offline_banner.clean_btn,
+            self.offline_banner.details_btn,
+        )
+        self.setTabOrder(self.offline_banner.details_btn, self.sidebar)
         self.setTabOrder(self.sidebar, self.tree_view)
         self.setTabOrder(self.tree_view, self.inspector_panel.tabs)
         self.setTabOrder(self.inspector_panel.tabs, self.transaction_drawer.cancel_btn)
@@ -849,6 +857,9 @@ class MainWindow(
             self._on_offline_finish_action_requested
         )
         self.offline_banner.reboot_requested.connect(self._on_offline_reboot_requested)
+        self.offline_banner.details_requested.connect(
+            self._open_offline_diagnostics_dialog
+        )
 
         # 7. Post-Update Restart & Service Impact Banner
         self.restart_banner.reboot_requested.connect(
@@ -920,6 +931,14 @@ class MainWindow(
             self._tray_action_manifest.triggered.connect(
                 self._open_manifest_export_dialog
             )
+        if self.host_environment.supports_dnf5_daemon_queries:
+            self._tray_action_offline_diagnostics = tray_menu.addAction(
+                tr("Offline Update Diagnostics…")
+            )
+            if self._tray_action_offline_diagnostics is not None:
+                self._tray_action_offline_diagnostics.triggered.connect(
+                    self._open_offline_diagnostics_dialog
+                )
 
         tray_menu.addSeparator()
         self._tray_action_quit = tray_menu.addAction(tr("Quit"))
@@ -1108,6 +1127,10 @@ class MainWindow(
             self._tray_action_appimage.setText(tr("Manage AppImages"))
         if self._tray_action_manifest is not None:
             self._tray_action_manifest.setText(tr("System Manifest…"))
+        if self._tray_action_offline_diagnostics is not None:
+            self._tray_action_offline_diagnostics.setText(
+                tr("Offline Update Diagnostics…")
+            )
         if self._tray_action_quit is not None:
             self._tray_action_quit.setText(tr("Quit"))
         if (active_vl := getattr(self, "_active_versionlock_dialog", None)) is not None:
@@ -1283,6 +1306,8 @@ class MainWindow(
             "current_userinstalled_worker",
             "current_updates_worker",
             "current_offline_status_worker",
+            "current_offline_boot_list_worker",
+            "current_offline_boot_log_worker",
             "current_reboot_worker",
             "current_rpmostree_worker",
             "current_remote_search_worker",
