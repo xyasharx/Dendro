@@ -46,7 +46,12 @@ def _isolate_qt_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
     try:
         from PyQt6.QtCore import QSettings
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        # PyQt6 is a declared dependency, but allow non-Qt test environments
+        # that do not have it installed at all. A broken/partial PyQt6 install
+        # must fail loudly instead of being silently skipped.
+        if exc.name != "PyQt6":
+            raise
         yield
         return
 
