@@ -47,6 +47,10 @@ dendro = ["locales/*.json"]
 [tool.bandit]
 exclude_dirs = ["tests", ".venv", "build", "dist"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 [tool.mypy]
 python_version = "3.12"
 files = ["dendro", "tools", "setup.py"]
