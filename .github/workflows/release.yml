@@ -56,7 +56,7 @@ jobs:
       - name: Set up Python for release metadata validation
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
 
       - name: Verify a tag matches the packaged version
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -122,7 +122,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
 
       - name: Verify a tag matches the packaged version
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
