@@ -703,7 +703,7 @@ def add_repository_file(filename: str, stream=None) -> int:
     return 0
 
 
-def _handle_termination(_signum, _frame) -> None:  # type: ignore[no-untyped-def]
+def _handle_termination(_signum, _frame) -> None:
     raise SystemExit(143)
 
 

@@ -330,7 +330,7 @@ class _Dnf5DaemonQueriesMixin:
         if refresh:
             self._expire_metadata_cache("Could not refresh DNF metadata")
 
-        return self._with_session(  # type: ignore[no-any-return]
+        return self._with_session(
             self._query_available_updates_in_session,
             load_system_repo=True,
             load_available_repos=True,
@@ -376,7 +376,7 @@ class _Dnf5DaemonQueriesMixin:
                 )
             return updates, advisories
 
-        return self._with_session(  # type: ignore[no-any-return]
+        return self._with_session(
             _query,
             load_system_repo=True,
             load_available_repos=True,
@@ -714,7 +714,7 @@ class _Dnf5DaemonQueriesMixin:
         if latest_limit is not None:
             options["latest-limit"] = int(latest_limit)
 
-        return self._with_session(  # type: ignore[no-any-return]
+        return self._with_session(
             lambda session_path: self._stream_packages_fd_in_session(
                 session_path, options, cancel_event=cancel_event
             ),

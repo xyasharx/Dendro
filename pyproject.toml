@@ -76,7 +76,6 @@ ignore_missing_imports = true
 module = [
     "dendro.core.appimage_workers",
     "dendro.core.dbus_transport",
-    "dendro.core.dnf5daemon",
     "dendro.core.dnf5daemon_queries",
     "dendro.core.dnf_workers",
     "dendro.core.fedora_releases",
@@ -91,7 +90,6 @@ module = [
     "dendro.core.mark_runner",
     "dendro.core.models",
     "dendro.core.network_updates",
-    "dendro.core.package_filter_model",
     "dendro.core.release_upgrade_readiness",
     "dendro.core.repository_addition",
     "dendro.core.repository_deletion",
@@ -99,17 +97,17 @@ module = [
     "dendro.core.rpm_dep_workers",
     "dendro.core.rpm_detail_workers",
     "dendro.core.rpm_inspection",
-    "dendro.core.rpm_workers",
     "dendro.core.rpmostree_status",
     "dendro.core.system_manifest",
     "dendro.core.transaction_controller",
     "dendro.core.versionlock_runner",
-    "dendro.core.worker_lifecycle",
     "dendro.ui.*",
-    "dendro.main",
 ]
-# PyQt6 6.12.x upstream stubs omit defaults on pyqtSignal(..., arguments)
-# and type QObject.__init__/installEventFilter with typing.Self.
+# PyQt6 6.12.x upstream stubs declare pyqtSignal.__init__(..., arguments)
+# without a default, which makes every pyqtSignal(...) definition a false
+# call-arg error. Keep this scoped to modules that declare pyqtSignal (and
+# ui.* where Qt widget stubs also surface this). Do not broaden to unrelated
+# modules: that would hide real call-arg bugs.
 disable_error_code = ["call-arg"]
 
 [tool.ruff]
