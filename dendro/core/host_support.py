@@ -239,6 +239,7 @@ def format_guidance_text(
     """Render guidance as plain text for dialogs/banners."""
 
     lines: list[str] = [guidance.summary]
+    action_urls: set[str] = set()
     if guidance.actions:
         lines.append("")
         lines.append(tr("Recommended native workflows:"))
@@ -250,7 +251,16 @@ def format_guidance_text(
                 lines.append(f"  {tr('Example:')} {action.command}")
             if action.url:
                 lines.append(f"  {tr('Docs:')} {action.url}")
-    elif guidance.docs_url:
+                action_urls.add(action.url)
+    if guidance.docs_url and guidance.docs_url not in action_urls:
         lines.append("")
         lines.append(f"{tr('Docs:')} {guidance.docs_url}")
     return "\n".join(lines)
+
+
+__all__ = (
+    "HostSupportGuidance",
+    "NativeWorkflowAction",
+    "format_guidance_text",
+    "native_workflow_guidance",
+)

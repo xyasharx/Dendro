@@ -6,8 +6,11 @@ hosts it cannot mutate, without offering or executing unsafe mutation paths.
 
 from __future__ import annotations
 
+from dendro.core import host_support
 from dendro.core.host_environment import HostEnvironment, HostEnvironmentKind
 from dendro.core.host_support import (
+    HostSupportGuidance,
+    NativeWorkflowAction,
     format_guidance_text,
     native_workflow_guidance,
 )
@@ -148,3 +151,27 @@ def test_host_environment_exposes_native_workflow_handoff() -> None:
     handoff = _atomic_env().native_workflow_handoff()
     assert "rpm-ostree upgrade" in handoff
     assert "Recommended native workflows:" in handoff
+
+
+def test_format_guidance_text_keeps_distinct_top_level_docs_url_without_duplicating() -> (
+    None
+):
+    distinct = HostSupportGuidance(
+        summary="Read-only host.",
+        actions=(NativeWorkflowAction(label="Use native tool"),),
+        docs_url="https://docs.fedoraproject.org/en-US/example/",
+    )
+    rendered = format_guidance_text(distinct)
+    assert rendered.endswith("Docs: https://docs.fedoraproject.org/en-US/example/")
+
+    atomic = native_workflow_guidance(_atomic_env())
+    assert atomic is not None
+    atomic_text = format_guidance_text(atomic)
+    assert not atomic_text.endswith(f"\n\nDocs: {atomic.docs_url}")
+
+    assert set(host_support.__all__) == {
+        "HostSupportGuidance",
+        "NativeWorkflowAction",
+        "format_guidance_text",
+        "native_workflow_guidance",
+    }
