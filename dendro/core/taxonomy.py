@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Final
 
 from dendro.core.taxonomy_registry import (
@@ -66,7 +67,7 @@ def category_removal_risk(identifier: str) -> RemovalRiskLevel | None:
 def pillar_label(identifier: str, fallback: str = "Package classification") -> str:
     """Return the display name for a top-level pillar, translated."""
 
-    spec = PILLAR_SPECS.get(str(identifier))
+    spec = PILLAR_SPECS.get(str(identifier).lower())
     return spec.label_text if spec is not None else fallback
 
 
@@ -116,36 +117,55 @@ def sidebar_category_ids() -> tuple[str, ...]:
 # with tens of thousands of installed packages. They are derived solely from the
 # registry, so optimization cannot introduce a second taxonomy vocabulary.
 _SIDEBAR_CATEGORY_ID_SET: Final[frozenset[str]] = frozenset(sidebar_category_ids())
-_FLAG_CATEGORY_IDS: Final[Mapping[str, tuple[str, ...]]] = {
-    flag: tuple(
-        spec.identifier
-        for spec in CATEGORY_SPECS.values()
-        if spec.flag_attribute == flag
-    )
-    for flag in {
-        spec.flag_attribute for spec in CATEGORY_SPECS.values() if spec.flag_attribute
+_FLAG_CATEGORY_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        flag: tuple(
+            spec.identifier
+            for spec in CATEGORY_SPECS.values()
+            if spec.flag_attribute == flag
+        )
+        for flag in {
+            spec.flag_attribute
+            for spec in CATEGORY_SPECS.values()
+            if spec.flag_attribute
+        }
     }
-}
+)
 _FACET_CATEGORY_IDS: Final[tuple[str, ...]] = tuple(
     spec.identifier
     for spec in CATEGORY_SPECS.values()
     if spec.kind == CategoryKind.FACET
 )
-_TAG_CATEGORY_IDS: Final[Mapping[str, tuple[str, ...]]] = {
-    tag: tuple(
-        spec.identifier for spec in CATEGORY_SPECS.values() if spec.facet_tag == tag
-    )
-    for tag in {spec.facet_tag for spec in CATEGORY_SPECS.values() if spec.facet_tag}
-}
+_TAG_CATEGORY_IDS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        tag: tuple(
+            spec.identifier for spec in CATEGORY_SPECS.values() if spec.facet_tag == tag
+        )
+        for tag in {
+            spec.facet_tag for spec in CATEGORY_SPECS.values() if spec.facet_tag
+        }
+    }
+)
+_TAXONOMY_OUTPUT_IDS: Final[frozenset[str]] = frozenset(
+    spec.identifier
+    for spec in CATEGORY_SPECS.values()
+    if spec.kind in {CategoryKind.TAXONOMY, CategoryKind.TOP_LEVEL}
+)
+_QUEUED_STATE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "QUEUED_INSTALL",
+        "QUEUED_REMOVE",
+        "QUEUED_UPGRADE",
+        "QUEUED_REINSTALL",
+        "QUEUED_DOWNGRADE",
+        "QUEUED_DISTRO_SYNC",
+    }
+)
 
 
 def taxonomy_output_ids() -> frozenset[str]:
     """Categories the classifier is permitted to emit as primary/subcategory."""
-    return frozenset(
-        spec.identifier
-        for spec in CATEGORY_SPECS.values()
-        if spec.kind in {CategoryKind.TAXONOMY, CategoryKind.TOP_LEVEL}
-    )
+    return _TAXONOMY_OUTPUT_IDS
 
 
 def validate_taxonomy_ids(*identifiers: str) -> None:
@@ -170,6 +190,16 @@ def validate_classification_path(
     if normalized_pillar not in PILLAR_SPECS:
         raise ValueError(f"Unknown taxonomy pillar identifier: {normalized_pillar}")
     validate_taxonomy_ids(primary_category, sub_category)
+    output_ids = taxonomy_output_ids()
+    non_output = sorted(
+        identifier
+        for identifier in {str(primary_category), str(sub_category)}
+        if identifier not in output_ids
+    )
+    if non_output:
+        raise ValueError(
+            f"Taxonomy category is not a valid classifier output: {', '.join(non_output)}"
+        )
     mismatched_categories = sorted(
         identifier
         for identifier in {str(primary_category), str(sub_category)}
@@ -215,9 +245,8 @@ def category_matches(package: Any, identifier: str) -> bool:
             return True
         if spec.flag_attribute and getattr(package, spec.flag_attribute, False):
             return True
-        return bool(
-            spec.facet_tag and spec.facet_tag in getattr(package, "secondary_tags", ())
-        )
+        secondary_tags = getattr(package, "secondary_tags", None) or ()
+        return bool(spec.facet_tag and spec.facet_tag in secondary_tags)
 
     if spec.identifier == "updates_available":
         return bool(getattr(package, "has_update", False))
@@ -228,14 +257,7 @@ def category_matches(package: Any, identifier: str) -> bool:
     if spec.identifier == "versionlocked":
         return bool(getattr(package, "is_versionlocked", False))
     if spec.identifier == "queued":
-        return _state_name(package) in {
-            "QUEUED_INSTALL",
-            "QUEUED_REMOVE",
-            "QUEUED_UPGRADE",
-            "QUEUED_REINSTALL",
-            "QUEUED_DOWNGRADE",
-            "QUEUED_DISTRO_SYNC",
-        }
+        return _state_name(package) in _QUEUED_STATE_NAMES
     if spec.identifier == "copr_repos":
         return "copr" in str(getattr(package, "repository", "")).lower()
     if spec.identifier == "rpmfusion_repos":
@@ -262,7 +284,7 @@ def matching_sidebar_categories(package: Any) -> frozenset[str]:
     for flag, identifiers in _FLAG_CATEGORY_IDS.items():
         if getattr(package, flag, False):
             candidates.update(identifiers)
-    for tag in getattr(package, "secondary_tags", ()):
+    for tag in getattr(package, "secondary_tags", None) or ():
         candidates.update(_TAG_CATEGORY_IDS.get(tag, ()))
     candidates.update(_FACET_CATEGORY_IDS)
     return frozenset(
@@ -376,23 +398,61 @@ def registry_integrity_errors() -> tuple[str, ...]:
         errors.append(
             "duplicate category identifier(s): " + ", ".join(duplicate_identifiers)
         )
-    for output in taxonomy_output_ids():
-        spec = category_spec(output)
-        if spec is None:
-            errors.append(f"classifier output {output!r} is unregistered")
-            continue
-        if not spec.label or not spec.tooltip or not spec.icon_names:
-            errors.append(f"category {output!r} lacks complete presentation metadata")
-        if spec.facet_tag is not None and not spec.facet_tag.strip():
-            errors.append(f"category {output!r} has an empty facet tag")
-        if spec.facet_tag is not None and spec.flag_attribute is not None:
+    seen_facet_tags: dict[str, str] = {}
+    output_ids = taxonomy_output_ids()
+    for spec in _CATEGORY_SPECS:
+        ident = str(spec.identifier)
+        if not ident or ident != ident.strip().lower():
             errors.append(
-                f"category {output!r} must use facet_tag without a duplicate flag_attribute"
+                f"category identifier {ident!r} must be non-empty, stripped, and lowercase"
             )
-        if spec.pillar is None or str(spec.pillar) not in PILLAR_SPECS:
-            errors.append(f"category {output!r} lacks a valid taxonomy pillar")
-        if spec.removal_risk is None:
-            errors.append(f"category {output!r} lacks removal-risk guidance")
+        if (
+            not spec.label
+            or not spec.tooltip
+            or not spec.icon_names
+            or any(not icon or not icon.strip() for icon in spec.icon_names)
+        ):
+            errors.append(f"category {ident!r} lacks complete presentation metadata")
+        if spec.flag_attribute is not None and (
+            not spec.flag_attribute
+            or spec.flag_attribute != spec.flag_attribute.strip()
+        ):
+            errors.append(f"category {ident!r} has an invalid flag_attribute")
+        if spec.facet_tag is not None:
+            if not spec.facet_tag.strip():
+                errors.append(f"category {ident!r} has an empty facet tag")
+            else:
+                previous = seen_facet_tags.setdefault(spec.facet_tag, ident)
+                if previous != ident:
+                    errors.append(
+                        f"facet tag {spec.facet_tag!r} is shared by {previous!r} and {ident!r}"
+                    )
+            if spec.flag_attribute is not None:
+                errors.append(
+                    f"category {ident!r} must use facet_tag without a duplicate flag_attribute"
+                )
+        if spec.pillar is not None and str(spec.pillar) not in PILLAR_SPECS:
+            errors.append(f"category {ident!r} lacks a valid taxonomy pillar")
+        if spec.kind in {CategoryKind.TAXONOMY, CategoryKind.TOP_LEVEL}:
+            if spec.pillar is None:
+                errors.append(f"category {ident!r} lacks a valid taxonomy pillar")
+            if spec.removal_risk is None:
+                errors.append(f"category {ident!r} lacks removal-risk guidance")
+    errors.extend(
+        f"classifier output {output!r} is unregistered"
+        for output in sorted(output_ids)
+        if category_spec(output) is None
+    )
+    errors.extend(
+        f"removal-risk override references unknown category {category_id!r}"
+        for category_id in sorted(_REMOVAL_RISK_OVERRIDES)
+        if category_id not in CATEGORY_SPECS
+    )
+    errors.extend(
+        f"default removal risk references unknown pillar {pillar_id!r}"
+        for pillar_id in sorted(_DEFAULT_REMOVAL_RISK_BY_PILLAR)
+        if str(pillar_id) not in PILLAR_SPECS
+    )
     errors.extend(
         f"sidebar row {row.tag!r} is unregistered"
         for row in sidebar_rows()

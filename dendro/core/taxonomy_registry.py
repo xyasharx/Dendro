@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 from dendro.core.taxonomy_schema import (
@@ -804,15 +805,15 @@ _CATEGORY_SPECS: Final[tuple[CategorySpec, ...]] = (
     ),
 )
 
-CATEGORY_SPECS: Final[Mapping[str, CategorySpec]] = {
-    spec.identifier: spec for spec in _CATEGORY_SPECS
-}
-CATEGORY_LABELS: Final[Mapping[str, str]] = {
-    identifier: spec.label for identifier, spec in CATEGORY_SPECS.items()
-}
-PILLAR_LABELS: Final[Mapping[str, str]] = {
-    identifier: spec.label for identifier, spec in PILLAR_SPECS.items()
-}
+CATEGORY_SPECS: Final[Mapping[str, CategorySpec]] = MappingProxyType(
+    {spec.identifier: spec for spec in _CATEGORY_SPECS}
+)
+CATEGORY_LABELS: Final[Mapping[str, str]] = MappingProxyType(
+    {identifier: spec.label for identifier, spec in CATEGORY_SPECS.items()}
+)
+PILLAR_LABELS: Final[Mapping[str, str]] = MappingProxyType(
+    {identifier: spec.label for identifier, spec in PILLAR_SPECS.items()}
+)
 
 
 __all__ = (
