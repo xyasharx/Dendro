@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import html
 from collections.abc import Callable
 from datetime import date
 
@@ -39,6 +40,10 @@ from dendro.core.fedora_releases import (
     validate_target_releasever,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.release_upgrade_readiness import (
+    ReadinessSeverity,
+    ReleaseUpgradeReadinessReport,
+)
 from dendro.ui.design_tokens import (
     COMPACT_CARD_MARGINS,
     DIALOG_MARGINS,
@@ -64,6 +69,7 @@ class SystemReleaseUpgradeDialog(QDialog):
     """Guided wizard collecting target releasever and DNF5 upgrade mode."""
 
     refresh_releases_requested = pyqtSignal()
+    readiness_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -85,6 +91,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._validated_releasever = ""
         self._validation_warning = ""
         self._user_selected_target = False
+        self._readiness_report: ReleaseUpgradeReadinessReport | None = None
+        self._readiness_pending = False
+        self._readiness_target = ""
 
         self._init_ui()
         apply_labelled_fonts(self)
@@ -301,6 +310,22 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._validated_releasever = "" if error else normalized
         self._validation_warning = warning
 
+        # Invalidate readiness when the target changes.
+        if (
+            self._readiness_report is not None
+            and self._readiness_report.target_releasever != (normalized or "")
+        ):
+            self._readiness_report = None
+            self._readiness_target = ""
+            self._readiness_pending = False
+            if hasattr(self, "readiness_status_label"):
+                self.readiness_status_label.setText(
+                    tr("Target changed — run checks again before resolving.")
+                )
+                self.readiness_details_label.setVisible(False)
+                self.readiness_details_label.clear()
+                self.readiness_refresh_btn.setEnabled(True)
+
         meta = self._selected_target_metadata(normalized or raw_target)
         if error:
             self._set_notice(
@@ -333,6 +358,14 @@ class SystemReleaseUpgradeDialog(QDialog):
         )
         self.next_button.setEnabled(True)
         self.resolve_button.setEnabled(True)
+        # Preserve a readiness blocker for the current target.
+        report = self._readiness_report
+        if (
+            report is not None
+            and report.has_blockers
+            and report.target_releasever == (normalized or "")
+        ):
+            self.resolve_button.setEnabled(False)
 
     def _go_to_step(self, step_index: int) -> None:
         if step_index == 1 and not self._validated_releasever:
@@ -374,6 +407,7 @@ class SystemReleaseUpgradeDialog(QDialog):
                 self._set_notice(
                     self.step2_warning_card, self.step2_warning_label, "", "info"
                 )
+            self._maybe_request_readiness(target)
             self.resolve_button.setDefault(True)
             self.distrosync_radio.setFocus(Qt.FocusReason.TabFocusReason)
         else:
@@ -677,6 +711,49 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.step2_warning_card.setVisible(False)
         page2_layout.addWidget(self.step2_warning_card)
 
+        readiness_card = QFrame()
+        readiness_card.setObjectName("StatsFrame")
+        readiness_layout = QVBoxLayout(readiness_card)
+        readiness_layout.setContentsMargins(14, 12, 14, 12)
+        readiness_layout.setSpacing(8)
+
+        readiness_header = QHBoxLayout()
+        readiness_header.setContentsMargins(0, 0, 0, 0)
+        readiness_header.setSpacing(SPACE_SM)
+        readiness_heading = QLabel(tr("Readiness checks (before staging)"))
+        readiness_heading.setObjectName("SectionHeadingLabel")
+        readiness_heading.setTextFormat(Qt.TextFormat.PlainText)
+        readiness_header.addWidget(readiness_heading, stretch=1)
+        self.readiness_refresh_btn = QPushButton(tr("Run checks"))
+        readiness_icon = theme_icon("view-refresh")
+        if not readiness_icon.isNull():
+            self.readiness_refresh_btn.setIcon(readiness_icon)
+        self.readiness_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.readiness_refresh_btn.setToolTip(
+            tr("Re-run disk space, network, and repository readiness checks")
+        )
+        self.readiness_refresh_btn.clicked.connect(self._request_readiness_refresh)
+        readiness_header.addWidget(self.readiness_refresh_btn)
+        readiness_layout.addLayout(readiness_header)
+
+        self.readiness_status_label = QLabel(tr("Readiness checks have not run yet."))
+        self.readiness_status_label.setObjectName("SubtleHelpLabel")
+        self.readiness_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.readiness_status_label.setWordWrap(True)
+        readiness_layout.addWidget(self.readiness_status_label)
+
+        self.readiness_details_label = QLabel()
+        self.readiness_details_label.setObjectName("SystemUpgradeNoticeText")
+        self.readiness_details_label.setTextFormat(Qt.TextFormat.RichText)
+        self.readiness_details_label.setWordWrap(True)
+        self.readiness_details_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self.readiness_details_label.setVisible(False)
+        readiness_layout.addWidget(self.readiness_details_label)
+        page2_layout.addWidget(readiness_card)
+
         safety_card = QFrame()
         safety_card.setObjectName("SystemUpgradeNoticeCard")
         safety_card.setProperty("noticeTone", "info")
@@ -686,7 +763,8 @@ class SystemReleaseUpgradeDialog(QDialog):
             tr(
                 "Dendro resolves the full plan first, prompts before importing any new "
                 "Fedora release GPG keys, downloads all packages cleanly, and stages the "
-                "system upgrade strictly for your next boot."
+                "system upgrade strictly for your next boot. After reboot, confirm the new "
+                "release and review offline logs before retrying if anything failed."
             )
         )
         safety_label.setObjectName("SystemUpgradeNoticeText")
@@ -743,6 +821,151 @@ class SystemReleaseUpgradeDialog(QDialog):
 
     def _on_next_clicked(self) -> None:
         self._go_to_step(1)
+
+    def _request_readiness_refresh(self) -> None:
+        target = (
+            self._validated_releasever or self.target_input.text().strip()
+        ).strip()
+        if not target:
+            self.set_readiness_error(
+                tr("Select a target release first"),
+                tr(
+                    "Choose a valid Fedora target release before running readiness checks."
+                ),
+            )
+            return
+        self._readiness_target = target
+        self._readiness_pending = True
+        self.readiness_refresh_btn.setEnabled(False)
+        self.readiness_status_label.setText(
+            tr("Checking disk space, network, and repository readiness…")
+        )
+        self.readiness_details_label.setVisible(False)
+        self.readiness_details_label.clear()
+        self.readiness_requested.emit(target)
+
+    def _maybe_request_readiness(self, target: str) -> None:
+        if not target:
+            return
+        if self._readiness_pending and self._readiness_target == target:
+            return
+        if (
+            self._readiness_report is not None
+            and self._readiness_report.target_releasever == target
+        ):
+            return
+        self._request_readiness_refresh()
+
+    def set_readiness_loading(self, target: str = "") -> None:
+        self._readiness_pending = True
+        if target:
+            self._readiness_target = target
+        self.readiness_refresh_btn.setEnabled(False)
+        self.readiness_status_label.setText(
+            tr("Checking disk space, network, and repository readiness…")
+        )
+        self.readiness_details_label.setVisible(False)
+        self.readiness_details_label.clear()
+
+    def set_readiness_error(self, title: str, detail: str) -> None:
+        self._readiness_pending = False
+        self.readiness_refresh_btn.setEnabled(True)
+        self.readiness_status_label.setText(title)
+        self.readiness_details_label.setText(f"<p>{html.escape(detail)}</p>")
+        self.readiness_details_label.setVisible(bool(detail))
+
+    def set_readiness_report(self, report: ReleaseUpgradeReadinessReport) -> None:
+        self._readiness_pending = False
+        self._readiness_report = report
+        self._readiness_target = report.target_releasever
+        self.readiness_refresh_btn.setEnabled(True)
+
+        if report.blocker_count:
+            summary = tr(
+                "Readiness checks found {blockers} blocker(s) and {warnings} warning(s). Resolve the blockers before staging."
+            ).format(blockers=report.blocker_count, warnings=report.warning_count)
+        elif report.warning_count:
+            summary = tr(
+                "Readiness checks found {warnings} warning(s). Review them before staging the upgrade."
+            ).format(warnings=report.warning_count)
+        else:
+            summary = tr(
+                "Readiness checks found no blockers. Review the details below before staging."
+            )
+        self.readiness_status_label.setText(summary)
+        self.readiness_details_label.setText(self._format_readiness_report_html(report))
+        self.readiness_details_label.setVisible(True)
+
+        # Hard blockers disable resolve.
+        if report.has_blockers:
+            self.resolve_button.setEnabled(False)
+        else:
+            # Keep existing validation state; resolve may still be enabled.
+            self._validate_and_refresh()
+
+    def _format_readiness_report_html(
+        self, report: ReleaseUpgradeReadinessReport
+    ) -> str:
+        severity_label = {
+            ReadinessSeverity.BLOCKER: tr("BLOCKER"),
+            ReadinessSeverity.WARNING: tr("WARNING"),
+            ReadinessSeverity.INFO: tr("INFO"),
+            ReadinessSeverity.OK: tr("OK"),
+            ReadinessSeverity.UNAVAILABLE: tr("UNAVAILABLE"),
+        }
+        severity_color = {
+            ReadinessSeverity.BLOCKER: "#b42318",
+            ReadinessSeverity.WARNING: "#b54708",
+            ReadinessSeverity.INFO: "#175cd3",
+            ReadinessSeverity.OK: "#027a48",
+            ReadinessSeverity.UNAVAILABLE: "#475467",
+        }
+        parts: list[str] = []
+        for finding in report.findings:
+            label = severity_label.get(finding.severity, finding.severity.value.upper())
+            color = severity_color.get(finding.severity, "#475467")
+            title = html.escape(finding.title)
+            detail = html.escape(finding.detail)
+            guidance = html.escape(finding.guidance)
+            block = (
+                f"<p style='margin:0 0 6px 0;'>"
+                f"<b style='color:{color};'>[{label}]</b> <b>{title}</b><br/>"
+                f"<span>{detail}</span>"
+            )
+            if guidance:
+                block += f"<br/><span><i>{html.escape(tr('Guidance:'))} {guidance}</i></span>"
+            block += "</p>"
+            parts.append(block)
+
+        # Repo summary (compact).
+        enabled_third_party = report.enabled_third_party_repos
+        if enabled_third_party:
+            repo_items = "".join(
+                f"<li><code>{html.escape(r.repo_id)}</code>"
+                + (
+                    f" — {html.escape(r.name)}"
+                    if r.name and r.name != r.repo_id
+                    else ""
+                )
+                + (
+                    f" <span style='color:#475467;'>({html.escape(r.url_hint)})</span>"
+                    if r.url_hint
+                    else ""
+                )
+                + "</li>"
+                for r in enabled_third_party[:12]
+            )
+            if len(enabled_third_party) > 12:
+                repo_items += f"<li>{html.escape(tr('… and {count} more')).format(count=len(enabled_third_party) - 12)}</li>"
+            parts.append(
+                "<p style='margin:6px 0 2px 0;'><b>"
+                + html.escape(tr("Enabled third-party repositories:"))
+                + "</b></p><ul style='margin-top:0;'>"
+                + repo_items
+                + "</ul>"
+            )
+
+        return "".join(parts)
 
 
 __all__ = ("SystemReleaseUpgradeDialog",)

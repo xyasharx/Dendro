@@ -235,6 +235,8 @@ class MainWindow(
         self._package_versions_request_serial = 0
         self.current_fedora_releases_worker: FedoraReleasesQueryWorker | None = None
         self._fedora_releases_request_serial = 0
+        self.current_release_upgrade_readiness_worker = None
+        self._release_upgrade_readiness_serial = 0
         self.current_groups_worker: CompsGroupsQueryWorker | None = None
         self._groups_request_serial = 0
         self.current_group_metadata_worker: CompsGroupPackageMetadataWorker | None = (
@@ -1315,6 +1317,7 @@ class MainWindow(
             "current_local_rpm_inspection_worker",
             "current_package_versions_worker",
             "current_fedora_releases_worker",
+            "current_release_upgrade_readiness_worker",
             "current_groups_worker",
             "current_group_metadata_worker",
             "current_restart_impact_worker",

@@ -27,6 +27,12 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.dnf5daemon import TransactionPlan, _signed_size, format_byte_size
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.release_upgrade_readiness import (
+    ReadinessFinding,
+    ReadinessSeverity,
+    ReleaseUpgradeReadinessReport,
+    RepoRiskSummary,
+)
 from dendro.core.restart_awareness import (
     analyze_changes_restart_impact,
     analyze_transaction_plan_restart_impact,
@@ -40,9 +46,16 @@ from dendro.ui.window_placement import fit_size_to_available_geometry
 class TransactionPlanReviewDialog(QDialog):
     """Present a daemon-resolved plan and require an explicit execution choice."""
 
-    def __init__(self, plan: TransactionPlan, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        plan: TransactionPlan,
+        parent: QWidget | None = None,
+        *,
+        readiness_report: ReleaseUpgradeReadinessReport | None = None,
+    ) -> None:
         super().__init__(parent)
         self._plan = plan
+        self._readiness_report = readiness_report
         if plan.request.is_system_upgrade:
             self.setWindowTitle(
                 tr("Review Fedora {target} System Upgrade Plan").format(
@@ -95,6 +108,140 @@ class TransactionPlanReviewDialog(QDialog):
                 self.execute_button.setText(tr("Download and Pre-Stage"))
             else:
                 self.execute_button.setText(tr("Stage for Next Boot"))
+
+    def _build_plan_readiness_report(self) -> ReleaseUpgradeReadinessReport:
+        from dendro.core.release_upgrade_readiness import (
+            assess_release_upgrade_plan_readiness,
+        )
+
+        target = self._plan.request.system_upgrade_releasever
+        base = self._readiness_report
+        repo_summaries: tuple[RepoRiskSummary, ...] = ()
+        network_available: bool | None = None
+        if base is not None and base.target_releasever == target:
+            repo_summaries = base.repo_summaries
+            network_available = base.network_available
+
+        report = assess_release_upgrade_plan_readiness(
+            plan=self._plan,
+            current_release=None,
+            target_releasever=target,
+            environment=None,
+            repo_summaries=repo_summaries,
+            in_flatpak=None,
+        )
+
+        # Preserve network probe result from the wizard preflight (not re-probed here).
+        if network_available is not None or base is not None:
+            findings = list(report.findings)
+            if network_available is True:
+                findings.insert(
+                    0,
+                    ReadinessFinding(
+                        severity=ReadinessSeverity.OK,
+                        title=tr(
+                            "Network connectivity was confirmed earlier (best effort)"
+                        ),
+                        detail=tr(
+                            "Dendro reached Fedora endpoints during preflight. Individual mirrors can still fail during download."
+                        ),
+                    ),
+                )
+            elif network_available is False:
+                findings.insert(
+                    0,
+                    ReadinessFinding(
+                        severity=ReadinessSeverity.WARNING,
+                        title=tr(
+                            "Network connectivity was not confirmed during preflight"
+                        ),
+                        detail=tr(
+                            "The earlier preflight could not confirm access to Fedora endpoints. Downloading the upgrade requires working mirror access."
+                        ),
+                        guidance=tr("Check network/DNS/proxy access before staging."),
+                    ),
+                )
+            report = ReleaseUpgradeReadinessReport(
+                target_releasever=report.target_releasever,
+                findings=tuple(findings),
+                repo_summaries=report.repo_summaries,
+                disk_checks=report.disk_checks,
+                plan_impact=report.plan_impact,
+                network_probe_url=report.network_probe_url,
+                network_available=network_available,
+            )
+        return report
+
+    def _add_release_upgrade_safeguards(self, layout: QVBoxLayout) -> None:
+        report = self._build_plan_readiness_report()
+
+        frame = QFrame()
+        frame.setObjectName("StatsFrame")
+        frame_layout = QVBoxLayout(frame)
+        frame_layout.setContentsMargins(14, 12, 14, 12)
+        frame_layout.setSpacing(6)
+
+        heading = QLabel(tr("Release upgrade safeguards (review before staging)"))
+        heading.setObjectName("SectionHeadingLabel")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
+        frame_layout.addWidget(heading)
+
+        intro = QLabel(
+            tr(
+                "This upgrade is staged as an offline transaction. Rebooting only starts the offline apply — "
+                "confirm completion after boot and use recovery options if it does not finish."
+            )
+        )
+        intro.setObjectName("SubtleHelpLabel")
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.TextFormat.PlainText)
+        frame_layout.addWidget(intro)
+
+        severity_label = {
+            ReadinessSeverity.BLOCKER: tr("BLOCKER"),
+            ReadinessSeverity.WARNING: tr("WARNING"),
+            ReadinessSeverity.INFO: tr("INFO"),
+            ReadinessSeverity.OK: tr("OK"),
+            ReadinessSeverity.UNAVAILABLE: tr("UNAVAILABLE"),
+        }
+        severity_color = {
+            ReadinessSeverity.BLOCKER: "#b42318",
+            ReadinessSeverity.WARNING: "#b54708",
+            ReadinessSeverity.INFO: "#175cd3",
+            ReadinessSeverity.OK: "#027a48",
+            ReadinessSeverity.UNAVAILABLE: "#475467",
+        }
+
+        # Show only the most relevant findings (avoid overwhelming the dialog).
+        for finding in report.findings:
+            # Skip generic "host is fedora" OK in this context.
+            if finding.severity is ReadinessSeverity.OK and finding.title == tr(
+                "Host appears to be a Fedora RPM system"
+            ):
+                continue
+            color = severity_color.get(finding.severity, "#475467")
+            label = severity_label.get(finding.severity, finding.severity.value.upper())
+            text = QLabel(
+                f"<p style='margin:0;'>"
+                f"<b style='color:{color};'>[{html.escape(label)}]</b> "
+                f"<b>{html.escape(finding.title)}</b><br/>"
+                f"<span>{html.escape(finding.detail)}</span>"
+                + (
+                    f"<br/><span><i>{html.escape(tr('Guidance:'))} {html.escape(finding.guidance)}</i></span>"
+                    if finding.guidance
+                    else ""
+                )
+                + "</p>"
+            )
+            text.setTextFormat(Qt.TextFormat.RichText)
+            text.setWordWrap(True)
+            text.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+                | Qt.TextInteractionFlag.LinksAccessibleByMouse
+            )
+            frame_layout.addWidget(text)
+
+        layout.addWidget(frame)
 
     def _summary_cell(self, title: str, value, *, widget: bool = False) -> QWidget:
         """One label/value pair in the plan summary strip."""
@@ -280,6 +427,9 @@ class TransactionPlanReviewDialog(QDialog):
             )
             summary_layout.addStretch(1)
         layout.addWidget(summary)
+
+        if self._plan.request.is_system_upgrade:
+            self._add_release_upgrade_safeguards(layout)
 
         detail_label = QLabel(tr("Resolved package changes"))
         detail_label.setObjectName("SectionHeadingLabel")

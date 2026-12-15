@@ -429,7 +429,20 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
         plan_dialog_cls = _mw_hook(
             "TransactionPlanReviewDialog", TransactionPlanReviewDialog
         )
-        dialog = plan_dialog_cls(plan=plan, parent=self)
+        readiness_report = None
+        if plan.request.is_system_upgrade:
+            readiness_report = getattr(
+                self, "_last_release_upgrade_readiness_report", None
+            )
+            if (
+                readiness_report is not None
+                and getattr(readiness_report, "target_releasever", "")
+                != plan.request.system_upgrade_releasever
+            ):
+                readiness_report = None
+        dialog = plan_dialog_cls(
+            plan=plan, parent=self, readiness_report=readiness_report
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             self._last_transaction_plan_items = ()
             self.transaction_controller.discard_ready_plan()
