@@ -36,10 +36,12 @@ jobs:
   build-appimage:
     name: Build x86_64 AppImage
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_SOURCE_REF }}
 
       # A recovery dispatch runs the fixed workflow from a branch, but builds
@@ -48,6 +50,7 @@ jobs:
       - name: Check out release validation tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
           path: .release-control
 
@@ -107,15 +110,18 @@ jobs:
   build-python:
     name: Build Python distributions
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ env.RELEASE_SOURCE_REF }}
 
       - name: Check out release validation tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
           path: .release-control
 
@@ -169,6 +175,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [build-appimage, build-python]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # This is the only job that calls the GitHub Releases API.
     permissions:
       contents: write
@@ -186,7 +193,7 @@ jobs:
           path: release-assets/
 
       - name: Create or update GitHub release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: release-assets/*
@@ -202,6 +209,7 @@ jobs:
     name: Trigger COPR build
     needs: [publish-release]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Call configured COPR webhook
         env:
