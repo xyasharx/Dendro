@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Final
+from collections.abc import Callable
+from typing import Final
 
 from PyQt6.QtCore import QSettings
 
@@ -13,8 +14,16 @@ CLOSE_TO_TRAY_PREFERENCE: Final[str] = "close_to_tray"
 ICON_CACHE_REFRESH_VERSION_KEY: Final[str] = "ui/icon_cache_refresh_version"
 
 
-def get_app_settings(settings_factory: Any = QSettings) -> QSettings:
-    """Return Dendro's persistent :class:`QSettings` instance."""
+def get_app_settings(
+    settings_factory: Callable[[str, str], QSettings] = QSettings,
+) -> QSettings:
+    """Return Dendro's persistent :class:`QSettings` instance.
+
+    ``QSettings`` is reentrant (distinct instances are safe to use across
+    threads) and defaults to ``NativeFormat`` in ``UserScope`` with system-wide
+    fallbacks enabled. Pass a custom ``(organization, application)`` factory
+    only for callers that expose a monkeypatchable ``QSettings`` binding.
+    """
     return settings_factory(SETTINGS_ORGANIZATION, SETTINGS_APPLICATION)
 
 
