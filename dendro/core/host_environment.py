@@ -16,7 +16,9 @@ never enable or disable privileged capabilities.
 from __future__ import annotations
 
 import os
+import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Final, Protocol
@@ -43,6 +45,25 @@ _MAX_OS_RELEASE_BYTES: Final[int] = 64 * 1024
 _MAX_PID1_COMM_BYTES: Final[int] = 64
 _MAX_MOUNTINFO_BYTES: Final[int] = 128 * 1024
 _MAX_LABEL_LENGTH: Final[int] = 120
+_OS_RELEASE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+# Bidirectional controls (Trojan Source / UI spoofing) and BOM.
+_STRIPPED_FORMAT_CHARS: Final[frozenset[str]] = frozenset(
+    {
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    }
+)
 
 
 class HostEnvironmentKind(Enum):
@@ -103,16 +124,23 @@ class SystemHostEnvironmentProbe:
         return bool(vfs_status.f_flag & os.ST_RDONLY)
 
     def read_bounded_text(self, path: str, max_bytes: int) -> str:
+        if max_bytes <= 0:
+            return ""
         flags = os.O_RDONLY
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             descriptor = os.open(path, flags)
         except OSError:
             return ""
         try:
             status = os.fstat(descriptor)
-            if not stat.S_ISREG(status.st_mode) and not path.startswith("/proc/"):
+            # Linux /proc pseudo-files such as /proc/1/comm and /proc/self/mountinfo
+            # report S_ISREG; omit O_NOFOLLOW because os-release(5) recommends
+            # /etc/os-release be a relative symlink to /usr/lib/os-release.
+            if not stat.S_ISREG(status.st_mode):
                 return ""
             chunks: list[bytes] = []
             remaining = max_bytes
@@ -130,11 +158,17 @@ class SystemHostEnvironmentProbe:
 
 
 def sanitize_display_text(value: str, *, max_length: int = _MAX_LABEL_LENGTH) -> str:
-    """Strip ASCII/C1 control characters and bound untrusted display labels."""
+    """Strip control, bidi-override, and surrogate characters; bound display length."""
+    if max_length <= 0:
+        return ""
     cleaned_chars: list[str] = []
     for character in value:
-        codepoint = ord(character)
-        if codepoint < 32 or 0x7F <= codepoint <= 0x9F:
+        if character in _STRIPPED_FORMAT_CHARS:
+            continue
+        category = unicodedata.category(character)
+        if category == "Cs":
+            continue
+        if category in {"Cc", "Zl", "Zp"}:
             cleaned_chars.append(" ")
         else:
             cleaned_chars.append(character)
@@ -157,7 +191,7 @@ def parse_os_release(content: str) -> dict[str, str]:
             continue
         key, raw_value = line.split("=", 1)
         key = key.strip()
-        if not key or not all(ch.isupper() or ch.isdigit() or ch == "_" for ch in key):
+        if not _OS_RELEASE_KEY_RE.match(key):
             continue
         value = raw_value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
@@ -239,7 +273,9 @@ def _has_composefs_root_mount(probe: HostEnvironmentProbe) -> bool:
         mount_source = right_fields[1]
         if mount_point != "/" or fs_type != "overlay":
             continue
-        if mount_source.startswith(("composefs:", "transient:composefs=")):
+        if mount_source == "composefs" or mount_source.startswith(
+            ("composefs:", "transient:composefs=")
+        ):
             return True
     return False
 
