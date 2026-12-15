@@ -414,11 +414,11 @@ class OfflineUpdateBanner(QFrame):
         elif status.phase is OfflineTransactionPhase.TRANSACTION_INCOMPLETE:
             phase_prop = "warning"
             icon = theme_icon("dialog-warning", "dialog-error")
-            self.title_label.setText(tr("Previous Boot Update Did Not Complete"))
-            self.phase_badge.setText(tr("ATTEMPTED"))
+            self.title_label.setText(tr("Previous Boot Update Failed to Complete"))
+            self.phase_badge.setText(tr("FAILED"))
             detail_parts = [
                 tr(
-                    "An offline update was attempted at boot but did not complete. "
+                    "An offline update was attempted at boot but failed to complete. "
                     "The staged transaction is still on disk; review the offline logs, "
                     "then clean the staged cache before scheduling another update."
                 )

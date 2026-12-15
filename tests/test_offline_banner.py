@@ -117,7 +117,7 @@ def test_offline_banner_visibility_across_phases_and_environments(qtbot) -> None
         incomplete, HostEnvironment.traditional(), RebootCapability.UNAVAILABLE
     )
     assert banner.property("offlinePhase") == "warning"
-    assert banner.phase_badge.text() == "ATTEMPTED"
+    assert banner.phase_badge.text() == "FAILED"
     assert banner.clean_btn.isHidden() is False
     assert banner.schedule_btn.isHidden() is True
     assert banner.cancel_btn.isHidden() is True
@@ -125,6 +125,7 @@ def test_offline_banner_visibility_across_phases_and_environments(qtbot) -> None
     assert banner.poweroff_after_checkbox.isHidden() is True
     assert banner.details_btn.isHidden() is False
     assert "attempted" in banner.detail_label.text().lower()
+    assert "failed" in banner.detail_label.text().lower()
 
     invalidated = OfflineTransactionStatus(
         pending=False,

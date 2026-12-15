@@ -384,9 +384,9 @@ class OfflineDiagnosticsDialog(QDialog):
             )
         if kind is OfflineCurrentStateKind.ATTEMPTED_INCOMPLETE:
             return (
-                tr("ATTEMPTED"),
+                tr("FAILED"),
                 tr(
-                    "A previous offline transaction was attempted but did not complete."
+                    "A previous offline transaction was attempted but failed to complete."
                 ),
                 tr(
                     "Pending now: no. DNF5 reports an incomplete offline transaction; "
@@ -532,7 +532,7 @@ class OfflineDiagnosticsDialog(QDialog):
         if outcome.value == "completed":
             return tr("Completed")
         if outcome.value == "started_not_finished":
-            return tr("Attempted (did not finish)")
+            return tr("Failed (did not finish)")
         return tr("Unknown")
 
     def _on_attempt_selected(self) -> None:
