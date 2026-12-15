@@ -1152,7 +1152,7 @@ def apply_appimage_update(
                 "Downloaded file is not a valid Type 1 or Type 2 AppImage binary."
             )
 
-        os.chmod(tmp_path, 0o755)
+        os.chmod(tmp_path, 0o700)
         os.replace(tmp_path, target_path)
         if entry.desktop_entry_path and check_result.available_version:
             _update_desktop_entry_version(
@@ -1456,7 +1456,7 @@ def install_local_appimage(
             shutil.copyfileobj(src_stream, dst_stream, length=1024 * 1024)
             dst_stream.flush()
             os.fsync(dst_stream.fileno())
-        os.chmod(tmp_path, 0o755)
+        os.chmod(tmp_path, 0o700)
         os.replace(tmp_path, dest)
     except Exception:
         tmp_path.unlink(missing_ok=True)
