@@ -10,17 +10,34 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import os
 import re
 import subprocess
+import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+
+from dendro.core.process_utils import get_clean_env
 
 _OBJECT_ID_PATTERN: Final = re.compile(
     r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$", re.IGNORECASE
 )
 _BUILD_INFO_RELATIVE_PATH: Final = Path("dendro") / "core" / "_build_info.py"
+_MAX_BUILD_INFO_BYTES: Final[int] = 16 * 1024
+_GIT_TIMEOUT_SECONDS: Final[int] = 5
+_GIT_REPO_OVERRIDE_ENV_VARS: Final[tuple[str, ...]] = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_WORK_TREE",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,15 +65,54 @@ def _normalise_object_id(value: object) -> str | None:
     return candidate.lower()
 
 
+def _build_provenance(
+    raw_commit: object,
+    raw_tree: object,
+    *,
+    dirty: bool,
+    source: str,
+) -> BuildProvenance | None:
+    """Construct validated provenance, rejecting mixed SHA-1/SHA-256 pairs."""
+    commit = _normalise_object_id(raw_commit)
+    tree = _normalise_object_id(raw_tree)
+    if commit is None or tree is None or len(commit) != len(tree):
+        return None
+    return BuildProvenance(commit=commit, tree=tree, dirty=dirty, source=source)
+
+
+def _git_query_env() -> dict[str, str]:
+    """Return a clean environment isolated from caller Git repository overrides.
+
+    ``HOME`` and ``GIT_CONFIG_GLOBAL`` are preserved so CI-configured
+    ``safe.directory`` entries remain effective.
+    """
+    env = get_clean_env()
+    for variable in _GIT_REPO_OVERRIDE_ENV_VARS:
+        env.pop(variable, None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _run_git(source_root: Path, *arguments: str) -> str | None:
     """Run one bounded Git query without letting Git availability affect Dendro."""
     try:
         result = subprocess.run(
-            ["git", "-C", str(source_root), *arguments],
+            [
+                "git",
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(source_root),
+                *arguments,
+            ],
+            stdin=subprocess.DEVNULL,
+            env=_git_query_env(),
             check=False,
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=_GIT_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
@@ -68,7 +124,7 @@ def _run_git(source_root: Path, *arguments: str) -> str | None:
 def _provenance_from_git(source_root: Path) -> BuildProvenance | None:
     """Read the current checkout identity without invoking a shell."""
     # Installed artifacts and Git archives have no repository metadata. Avoid
-    # even starting Git in those common cases.
+    # even starting Git (or walking up to an unrelated enclosing repository).
     if not (source_root / ".git").exists():
         return None
 
@@ -79,53 +135,73 @@ def _provenance_from_git(source_root: Path) -> BuildProvenance | None:
     fields = identity.splitlines()
     if len(fields) != 2:
         return None
-    commit = _normalise_object_id(fields[0])
-    tree = _normalise_object_id(fields[1])
-    if commit is None or tree is None:
+    base = _build_provenance(fields[0], fields[1], dirty=False, source="git")
+    if base is None:
         return None
 
     status = _run_git(source_root, "status", "--porcelain", "--untracked-files=no")
+    # Fail closed if status could not be checked so an unreadable or corrupt
+    # index is never stamped as a clean checkout.
+    dirty = status is None or bool(status)
+    if dirty == base.dirty:
+        return base
     return BuildProvenance(
-        commit=commit,
-        tree=tree,
-        dirty=bool(status),
+        commit=base.commit,
+        tree=base.tree,
+        dirty=dirty,
         source="git",
     )
 
 
-def _literal_assignments(path: Path) -> dict[str, object]:
-    """Read literal constants from a build-info module without importing it."""
+def _literal_assignments(path: Path) -> dict[str, str | bool | None]:
+    """Read scalar constant assignments from a build-info file without importing it."""
     try:
-        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_BUILD_INFO_BYTES + 1)
+        if len(raw) > _MAX_BUILD_INFO_BYTES:
+            return {}
+        text = raw.decode("utf-8")
+        module = ast.parse(text, filename=str(path))
+    except (
+        OSError,
+        SyntaxError,
+        UnicodeError,
+        ValueError,
+        MemoryError,
+        RecursionError,
+        OverflowError,
+    ):
         return {}
 
-    values: dict[str, object] = {}
+    values: dict[str, str | bool | None] = {}
     for node in module.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
             continue
         target = node.targets[0]
-        if not isinstance(target, ast.Name):
+        if not isinstance(target, ast.Name) or not isinstance(node.value, ast.Constant):
             continue
-        try:
-            values[target.id] = ast.literal_eval(node.value)
-        except ValueError:
-            continue
+        literal = node.value.value
+        if literal is None or isinstance(literal, (str, bool)):
+            values[target.id] = literal
     return values
 
 
 def _provenance_from_embedded_file(path: Path) -> BuildProvenance | None:
     """Read archive-substituted or build-stamped identity from ``path``."""
     values = _literal_assignments(path)
-    commit = _normalise_object_id(values.get("COMMIT"))
-    tree = _normalise_object_id(values.get("TREE"))
-    if commit is None or tree is None:
-        return None
-    return BuildProvenance(
-        commit=commit,
-        tree=tree,
-        dirty=bool(values.get("DIRTY", False)),
-        source=str(values.get("SOURCE") or "embedded"),
+    raw_source = values.get("SOURCE")
+    if isinstance(raw_source, str):
+        cleaned_source = raw_source.strip()
+        # ``git archive`` with ``export-subst`` expands COMMIT/TREE while
+        # leaving the committed ``SOURCE = "template"`` marker unchanged.
+        source = "archive" if cleaned_source in ("", "template") else cleaned_source
+    else:
+        source = "embedded"
+    return _build_provenance(
+        values.get("COMMIT"),
+        values.get("TREE"),
+        dirty=values.get("DIRTY") is True,
+        source=source,
     )
 
 
@@ -136,17 +212,12 @@ def _provenance_from_environment() -> BuildProvenance | None:
     if raw_commit is None and raw_tree is None:
         return None
 
-    commit = _normalise_object_id(raw_commit)
-    tree = _normalise_object_id(raw_tree)
-    if commit is None or tree is None:
-        return None
-
     dirty = os.environ.get("DENDRO_BUILD_DIRTY", "").strip().lower() in {
         "1",
         "true",
         "yes",
     }
-    return BuildProvenance(commit=commit, tree=tree, dirty=dirty, source="environment")
+    return _build_provenance(raw_commit, raw_tree, dirty=dirty, source="environment")
 
 
 def discover_build_provenance(source_root: Path) -> BuildProvenance:
@@ -180,16 +251,36 @@ def format_version_identity(version: str, provenance: BuildProvenance) -> str:
 
 
 def stamp_build_info(output_path: Path, provenance: BuildProvenance) -> None:
-    """Write a self-contained build-info module into a staging directory."""
+    """Atomically write a self-contained build-info module into a staging path."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
+    content = (
         '"""Generated Dendro build provenance. Do not edit manually."""\n\n'
         f"COMMIT = {provenance.commit!r}\n"
         f"TREE = {provenance.tree!r}\n"
         f"DIRTY = {provenance.dirty!r}\n"
-        f"SOURCE = {provenance.source!r}\n",
-        encoding="utf-8",
+        f"SOURCE = {provenance.source!r}\n"
     )
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(content)
+        # NamedTemporaryFile uses 0o600; packaged modules must be world-readable.
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
 
 
 def _argument_parser() -> argparse.ArgumentParser:
@@ -211,9 +302,9 @@ def _argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Stamp a staged build-info module for an artifact build."""
-    arguments = _argument_parser().parse_args()
+    arguments = _argument_parser().parse_args(argv)
     provenance = discover_build_provenance(arguments.source_root)
     stamp_build_info(arguments.output, provenance)
     if provenance.is_available:
@@ -224,6 +315,15 @@ def main() -> int:
     else:
         print("Stamped Dendro provenance: source revision unavailable")
     return 0
+
+
+__all__ = (
+    "BuildProvenance",
+    "discover_build_provenance",
+    "format_version_identity",
+    "main",
+    "stamp_build_info",
+)
 
 
 if __name__ == "__main__":

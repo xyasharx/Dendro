@@ -61,16 +61,20 @@ def test_genuine_worker_errors_still_propagate() -> None:
         runnable.run()
 
 
-def test_worker_run_methods_keep_their_qt_slot_metadata() -> None:
-    """``@pyqtSlot`` is required for queued signal delivery from pool threads."""
+def test_worker_run_methods_are_wrapped_and_preserve_metadata() -> None:
+    """``ShutdownSafeRunnable`` wraps ``run()`` with ``functools.wraps``."""
+    import inspect
+
     for worker in (
         backend.PackageQueryWorker,
         backend.PackageChangelogWorker,
         dnf5daemon.RepositoryListWorker,
         flatpak_inventory.FlatpakInventoryWorker,
     ):
-        assert isinstance(worker.__dict__.get("run"), type(worker.__dict__["run"]))
-        assert worker.__dict__["run"].__name__ == "run"
+        run_fn = worker.__dict__.get("run")
+        assert inspect.isfunction(run_fn)
+        assert run_fn.__name__ == "run"
+        assert callable(getattr(run_fn, "__wrapped__", None))
 
 
 @pytest.mark.parametrize(
