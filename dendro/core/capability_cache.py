@@ -8,8 +8,10 @@ import os
 import sqlite3
 import threading
 import weakref
+from typing import Final
 
 LOGGER = logging.getLogger(__name__)
+_SQLITE_BUSY_TIMEOUT_MS: Final[int] = 5000
 
 
 def dendro_cache_dir() -> str:
@@ -48,6 +50,9 @@ class SQLiteCapabilityCache:
 
     def __init__(self, db_path: str | os.PathLike[str] | None = None) -> None:
         self._memory_cache: dict[str, tuple[bool, str]] = {}
+        self._data_lock = threading.Lock()
+        self._io_lock = threading.RLock()
+        self._generation = 0
         self._local_storage = threading.local()
         self._connections: dict[int, sqlite3.Connection] = {}
         self._conn_lock = threading.Lock()
@@ -63,7 +68,7 @@ class SQLiteCapabilityCache:
                 self.db_path = resolved
             else:
                 cache_dir = dendro_cache_dir()
-                os.makedirs(cache_dir, exist_ok=True)
+                os.makedirs(cache_dir, mode=0o700, exist_ok=True)
                 # v6 starts a clean generation: v5 could persist a missing provider
                 # as satisfied, so carrying that result into a corrected build would
                 # still mislabel dependencies until a manual cache deletion.
@@ -96,7 +101,10 @@ class SQLiteCapabilityCache:
             instance.close()
 
     def _get_connection(self) -> sqlite3.Connection:
-        if not self._disk_cache_enabled or not self.db_path:
+        with self._data_lock:
+            disk_cache_enabled = self._disk_cache_enabled
+            db_path = self.db_path
+        if not disk_cache_enabled or not db_path:
             raise sqlite3.OperationalError("capability cache persistence is disabled")
         thread_id = threading.get_ident()
         conn: sqlite3.Connection | None = getattr(self._local_storage, "conn", None)
@@ -107,48 +115,71 @@ class SQLiteCapabilityCache:
             # Connection was closed via invalidate()/close() from another thread.
             self._local_storage.conn = None
 
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn = sqlite3.connect(
+            db_path,
+            timeout=_SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+            check_same_thread=False,
+        )
+        try:
+            # Configure busy_timeout before switching journal mode (exclusive lock).
+            conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS};")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+        except BaseException:
+            conn.close()
+            raise
         self._local_storage.conn = conn
         with self._conn_lock:
+            previous = self._connections.pop(thread_id, None)
             self._connections[thread_id] = conn
+        if previous is not None and previous is not conn:
+            try:
+                previous.close()
+            except sqlite3.Error:
+                LOGGER.debug(
+                    "Could not close recycled-thread capability-cache connection.",
+                    exc_info=True,
+                )
         return conn
 
     def _init_db(self) -> None:
-        conn = self._get_connection()
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS capabilities (
-                cap_name TEXT PRIMARY KEY,
-                is_satisfied INTEGER,
-                provider_name TEXT
-            )
-        """)
-        conn.commit()
+        with self._io_lock:
+            conn = self._get_connection()
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS capabilities (
+                    cap_name TEXT PRIMARY KEY,
+                    is_satisfied INTEGER,
+                    provider_name TEXT
+                )
+            """)
+            conn.commit()
 
     def close(self) -> None:
         """Close all open thread-local SQLite connections cleanly."""
-        self._local_storage.conn = None
-        with self._conn_lock:
-            connections = list(self._connections.values())
-            self._connections.clear()
-        for connection in connections:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                LOGGER.warning(
-                    "Could not close capability-cache connection.",
-                    exc_info=True,
-                )
+        with self._io_lock:
+            self._local_storage.conn = None
+            with self._conn_lock:
+                connections = list(self._connections.values())
+                self._connections.clear()
+            for connection in connections:
+                try:
+                    connection.close()
+                except sqlite3.Error:
+                    LOGGER.warning(
+                        "Could not close capability-cache connection.",
+                        exc_info=True,
+                    )
 
     def _disable_disk_cache(
         self, operation: str, exc: BaseException | None = None
     ) -> None:
         """Switch permanently to L1 after a disk-cache failure in this process."""
-        with self._lock:
-            was_enabled = self._disk_cache_enabled
-            self._disk_cache_enabled = False
-        self.close()
+        with self._io_lock:
+            with self._data_lock:
+                was_enabled = self._disk_cache_enabled
+                self._disk_cache_enabled = False
+            self.close()
         if was_enabled:
             LOGGER.warning(
                 "Capability cache %s failed; disabling persistent caching for this process.",
@@ -157,81 +188,103 @@ class SQLiteCapabilityCache:
             )
 
     def get(self, cap_name: str) -> tuple[bool, str] | None:
-        with self._lock:
+        with self._data_lock:
             if cap_name in self._memory_cache:
                 return self._memory_cache[cap_name]
-            disk_cache_enabled = self._disk_cache_enabled
-        if not disk_cache_enabled:
-            return None
+            if not self._disk_cache_enabled:
+                return None
 
-        try:
-            conn = self._get_connection()
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT is_satisfied, provider_name FROM capabilities WHERE cap_name = ?",
-                (cap_name,),
-            )
-            row = cur.fetchone()
-            if row:
-                raw_satisfied, raw_provider = row
-                if (
-                    not isinstance(raw_satisfied, int)
-                    or isinstance(raw_satisfied, bool)
-                    or raw_satisfied not in {0, 1}
-                    or not isinstance(raw_provider, str)
-                    or not raw_provider
-                ):
-                    raise sqlite3.DatabaseError(
-                        "capability cache contains an invalid provider record"
-                    )
-                result = (bool(raw_satisfied), raw_provider)
-                with self._lock:
-                    self._memory_cache[cap_name] = result
-                return result
-        except (OSError, sqlite3.Error) as exc:
-            self._disable_disk_cache("read", exc)
+        with self._io_lock:
+            with self._data_lock:
+                if cap_name in self._memory_cache:
+                    return self._memory_cache[cap_name]
+                if not self._disk_cache_enabled:
+                    return None
+                generation = self._generation
+            try:
+                conn = self._get_connection()
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT is_satisfied, provider_name FROM capabilities WHERE cap_name = ?",
+                    (cap_name,),
+                )
+                row = cur.fetchone()
+                if row:
+                    raw_satisfied, raw_provider = row
+                    if (
+                        not isinstance(raw_satisfied, int)
+                        or isinstance(raw_satisfied, bool)
+                        or raw_satisfied not in {0, 1}
+                        or not isinstance(raw_provider, str)
+                        or not raw_provider
+                    ):
+                        raise sqlite3.DatabaseError(
+                            "capability cache contains an invalid provider record"
+                        )
+                    result = (bool(raw_satisfied), raw_provider)
+                    with self._data_lock:
+                        if self._generation == generation:
+                            self._memory_cache[cap_name] = result
+                    return result
+            except (OSError, sqlite3.Error) as exc:
+                self._disable_disk_cache("read", exc)
         return None
 
     def set_batch(self, items: list[tuple[str, bool, str]]) -> None:
         if not items:
             return
-        with self._lock:
-            for name, satisfied, provider in items:
-                self._memory_cache[name] = (satisfied, provider)
-            disk_cache_enabled = self._disk_cache_enabled
-        if not disk_cache_enabled:
+        # Match get()'s record invariant so invalid rows are never written and
+        # later treated as disk-cache corruption.
+        valid_items = [
+            (name, bool(satisfied), provider)
+            for name, satisfied, provider in items
+            if isinstance(name, str) and name and isinstance(provider, str) and provider
+        ]
+        if not valid_items:
             return
+        with self._data_lock:
+            for name, satisfied, provider in valid_items:
+                self._memory_cache[name] = (satisfied, provider)
+            if not self._disk_cache_enabled:
+                return
+            generation = self._generation
 
-        try:
-            conn = self._get_connection()
-            conn.executemany(
-                "INSERT OR REPLACE INTO capabilities (cap_name, is_satisfied, provider_name) VALUES (?, ?, ?)",
-                [
-                    (name, int(satisfied), provider)
-                    for name, satisfied, provider in items
-                ],
-            )
-            conn.commit()
-        except (OSError, sqlite3.Error) as exc:
-            self._disable_disk_cache("write", exc)
+        with self._io_lock:
+            with self._data_lock:
+                if not self._disk_cache_enabled or self._generation != generation:
+                    return
+            try:
+                conn = self._get_connection()
+                conn.executemany(
+                    "INSERT OR REPLACE INTO capabilities (cap_name, is_satisfied, provider_name) VALUES (?, ?, ?)",
+                    [
+                        (name, int(satisfied), provider)
+                        for name, satisfied, provider in valid_items
+                    ],
+                )
+                conn.commit()
+            except (OSError, sqlite3.Error) as exc:
+                self._disable_disk_cache("write", exc)
 
     def invalidate(self) -> None:
         """Discard provider facts and release SQLite handles after a transaction."""
-        with self._lock:
-            self._memory_cache.clear()
-            disk_cache_enabled = self._disk_cache_enabled
-        if not disk_cache_enabled:
-            self.close()
-            return
+        with self._io_lock:
+            with self._data_lock:
+                self._generation += 1
+                self._memory_cache.clear()
+                disk_cache_enabled = self._disk_cache_enabled
+            if not disk_cache_enabled:
+                self.close()
+                return
 
-        try:
-            conn = self._get_connection()
-            conn.execute("DELETE FROM capabilities")
-            conn.commit()
-        except (OSError, sqlite3.Error) as exc:
-            self._disable_disk_cache("invalidation", exc)
-            return
-        self.close()
+            try:
+                conn = self._get_connection()
+                conn.execute("DELETE FROM capabilities")
+                conn.commit()
+            except (OSError, sqlite3.Error) as exc:
+                self._disable_disk_cache("invalidation", exc)
+                return
+            self.close()
 
 
 __all__ = ("SQLiteCapabilityCache", "dendro_cache_dir")
