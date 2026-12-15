@@ -358,9 +358,11 @@ def test_classify_local_rpm_manifest_catches_anatomy_errors(
     )
 
 
-def test_history_json_parsers_preserve_cross_package_replaced_and_handle_depth() -> (
-    None
-):
+def test_history_json_parsers_preserve_cross_package_replaced_and_handle_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dendro.core import backend_parsers
+
     payload = json.dumps(
         [
             {
@@ -403,11 +405,16 @@ def test_history_json_parsers_preserve_cross_package_replaced_and_handle_depth()
     entries = _parse_dnf5_history_json(summary_payload)
     assert entries[0].action == "Install"
 
-    deeply_nested = "[" * 2000 + "]" * 2000
-    with pytest.raises(RuntimeError, match="invalid JSON"):
-        _parse_dnf5_history_json(deeply_nested)
-    with pytest.raises(RuntimeError, match="invalid JSON"):
-        _parse_dnf5_history_info_json(deeply_nested)
+    # CPython 3.14+ raises _json's recursion limit beyond 2000 via C-stack checks,
+    # so inject RecursionError directly to exercise the exact handler everywhere.
+    def _raise_recursion(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(backend_parsers.json, "loads", _raise_recursion)
+    with pytest.raises(RuntimeError, match="nesting depth exceeded"):
+        _parse_dnf5_history_json("[]")
+    with pytest.raises(RuntimeError, match="nesting depth exceeded"):
+        _parse_dnf5_history_info_json("[]")
 
 
 def test_backend_facade_all_exports_exist() -> None:
