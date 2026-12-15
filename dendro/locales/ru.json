@@ -2518,6 +2518,10 @@
     "[unavailable]": "[недоступно]",
     "unknown format": "неизвестный формат",
     "{available} available / {unavailable} unavailable": "{available} доступно / {unavailable} недоступно",
-    "… and {count} more": "… и ещё {count}"
+    "… and {count} more": "… и ещё {count}",
+    "Wizard readiness checks were not attached to this plan": "Проверки готовности мастера не были привязаны к этому плану",
+    "The stored wizard readiness report was for Fedora {old_target}, but this plan targets Fedora {new_target}. Disk space was still checked against this plan.": "Сохранённый отчёт о готовности мастера относился к Fedora {old_target}, но этот план нацелен на Fedora {new_target}. Свободное место всё равно было проверено относительно этого плана.",
+    "This plan review does not have the wizard's preflight repository/network summary. Disk space was still checked against the resolved download size when possible.": "В этом обзоре плана нет предварительной сводки мастера по репозиториям и сети. Свободное место всё равно было проверено относительно вычисленного размера загрузки, когда это было возможно.",
+    "Review enabled third-party repositories and confirm network/mirror access before staging the upgrade.": "Проверьте включённые сторонние репозитории и подтвердите доступ к сети/зеркалам перед подготовкой обновления."
   }
 }

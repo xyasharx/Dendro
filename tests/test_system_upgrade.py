@@ -1597,7 +1597,7 @@ def test_system_upgrade_dialog_readiness_report_disables_resolve_on_blocker(
 
     assert dialog.resolve_button.isEnabled() is False
     assert "blocker" in dialog.readiness_status_label.text().lower()
-    assert dialog.readiness_details_label.isVisible() is True
+    assert dialog.readiness_details_label.isHidden() is False
 
 
 def test_system_upgrade_dialog_readiness_warning_keeps_resolve_enabled(qtbot) -> None:

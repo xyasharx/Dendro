@@ -440,9 +440,14 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 != plan.request.system_upgrade_releasever
             ):
                 readiness_report = None
-        dialog = plan_dialog_cls(
-            plan=plan, parent=self, readiness_report=readiness_report
-        )
+        try:
+            dialog = plan_dialog_cls(
+                plan=plan, parent=self, readiness_report=readiness_report
+            )
+        except TypeError as exc:
+            if "readiness_report" not in str(exc):
+                raise
+            dialog = plan_dialog_cls(plan=plan, parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             self._last_transaction_plan_items = ()
             self.transaction_controller.discard_ready_plan()

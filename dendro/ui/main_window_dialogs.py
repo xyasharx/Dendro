@@ -766,14 +766,15 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         readiness_worker_cls = _mw_hook(
             "ReleaseUpgradeReadinessWorker", ReleaseUpgradeReadinessWorker
         )
-        connect_scoped_signal(
-            self,
-            dialog.readiness_requested,
-            self._start_release_upgrade_readiness_check,
-            dialog,
-            readiness_worker_cls,
-            current_release,
-        )
+        if hasattr(dialog, "readiness_requested"):
+            connect_scoped_signal(
+                self,
+                dialog.readiness_requested,
+                self._start_release_upgrade_readiness_check,
+                dialog,
+                readiness_worker_cls,
+                current_release,
+            )
 
         selected_request: TransactionRequest | None = None
         try:

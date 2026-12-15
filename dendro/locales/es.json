@@ -2336,6 +2336,10 @@
     "[unavailable]": "[no disponible]",
     "unknown format": "formato desconocido",
     "{available} available / {unavailable} unavailable": "{available} disponibles / {unavailable} no disponibles",
-    "… and {count} more": "… y {count} más"
+    "… and {count} more": "… y {count} más",
+    "Wizard readiness checks were not attached to this plan": "Las comprobaciones de preparación del asistente no se adjuntaron a este plan",
+    "The stored wizard readiness report was for Fedora {old_target}, but this plan targets Fedora {new_target}. Disk space was still checked against this plan.": "El informe de preparación guardado del asistente era para Fedora {old_target}, pero este plan tiene como destino Fedora {new_target}. De todos modos, se comprobó el espacio en disco con respecto a este plan.",
+    "This plan review does not have the wizard's preflight repository/network summary. Disk space was still checked against the resolved download size when possible.": "Esta revisión del plan no tiene el resumen previo de repositorios/red del asistente. De todos modos, el espacio en disco se comprobó con respecto al tamaño de descarga resuelto cuando fue posible.",
+    "Review enabled third-party repositories and confirm network/mirror access before staging the upgrade.": "Revise los repositorios de terceros habilitados y confirme el acceso a la red/espejos antes de preparar la actualización."
   }
 }

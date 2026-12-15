@@ -2336,6 +2336,10 @@
     "[unavailable]": "[अनुपलब्ध]",
     "unknown format": "अज्ञात प्रारूप",
     "{available} available / {unavailable} unavailable": "{available} उपलब्ध / {unavailable} अनुपलब्ध",
-    "… and {count} more": "… और {count} अधिक"
+    "… and {count} more": "… और {count} अधिक",
+    "Wizard readiness checks were not attached to this plan": "विज़ार्ड तत्परता जाँच इस योजना से संलग्न नहीं थीं",
+    "The stored wizard readiness report was for Fedora {old_target}, but this plan targets Fedora {new_target}. Disk space was still checked against this plan.": "सहेजी गई विज़ार्ड तत्परता रिपोर्ट Fedora {old_target} के लिए थी, लेकिन यह योजना Fedora {new_target} को लक्षित करती है। फिर भी डिस्क स्थान की जाँच इस योजना के अनुसार की गई।",
+    "This plan review does not have the wizard's preflight repository/network summary. Disk space was still checked against the resolved download size when possible.": "इस योजना समीक्षा में विज़ार्ड का प्रीफ़्लाइट रिपॉज़िटरी/नेटवर्क सारांश नहीं है। फिर भी, जहाँ संभव था, डिस्क स्थान की जाँच हल किए गए डाउनलोड आकार के अनुसार की गई।",
+    "Review enabled third-party repositories and confirm network/mirror access before staging the upgrade.": "अपग्रेड को स्टेज करने से पहले सक्षम तृतीय-पक्ष रिपॉज़िटरी की समीक्षा करें और नेटवर्क/मिरर पहुँच की पुष्टि करें।"
   }
 }

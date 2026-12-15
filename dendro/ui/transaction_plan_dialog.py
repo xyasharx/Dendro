@@ -118,7 +118,9 @@ class TransactionPlanReviewDialog(QDialog):
         base = self._readiness_report
         repo_summaries: tuple[RepoRiskSummary, ...] = ()
         network_available: bool | None = None
-        if base is not None and base.target_releasever == target:
+        wizard_context_available = base is not None and base.target_releasever == target
+        if wizard_context_available:
+            assert base is not None
             repo_summaries = base.repo_summaries
             network_available = base.network_available
 
@@ -131,9 +133,9 @@ class TransactionPlanReviewDialog(QDialog):
             in_flatpak=None,
         )
 
-        # Preserve network probe result from the wizard preflight (not re-probed here).
-        if network_available is not None or base is not None:
-            findings = list(report.findings)
+        # Preserve network probe result / wizard context from preflight.
+        findings = list(report.findings)
+        if wizard_context_available:
             if network_available is True:
                 findings.insert(
                     0,
@@ -161,16 +163,42 @@ class TransactionPlanReviewDialog(QDialog):
                         guidance=tr("Check network/DNS/proxy access before staging."),
                     ),
                 )
-            report = ReleaseUpgradeReadinessReport(
-                target_releasever=report.target_releasever,
-                findings=tuple(findings),
-                repo_summaries=report.repo_summaries,
-                disk_checks=report.disk_checks,
-                plan_impact=report.plan_impact,
-                network_probe_url=report.network_probe_url,
-                network_available=network_available,
+        else:
+            if base is not None and base.target_releasever != target:
+                detail = tr(
+                    "The stored wizard readiness report was for Fedora {old_target}, but this plan targets Fedora {new_target}. Disk space was still checked against this plan."
+                ).format(old_target=base.target_releasever, new_target=target)
+            else:
+                detail = tr(
+                    "This plan review does not have the wizard's preflight repository/network summary. Disk space was still checked against the resolved download size when possible."
+                )
+            findings.insert(
+                0,
+                ReadinessFinding(
+                    severity=ReadinessSeverity.UNAVAILABLE,
+                    title=tr("Wizard readiness checks were not attached to this plan"),
+                    detail=detail,
+                    guidance=tr(
+                        "Review enabled third-party repositories and confirm network/mirror access before staging the upgrade."
+                    ),
+                ),
             )
-        return report
+            # The plan-readiness assessor cannot distinguish "no repos found"
+            # from "no wizard context"; replace its generic unavailable note.
+            findings = [
+                f
+                for f in findings
+                if f.title != tr("Repository origin summary unavailable")
+            ]
+        return ReleaseUpgradeReadinessReport(
+            target_releasever=report.target_releasever,
+            findings=tuple(findings),
+            repo_summaries=report.repo_summaries,
+            disk_checks=report.disk_checks,
+            plan_impact=report.plan_impact,
+            network_probe_url=report.network_probe_url,
+            network_available=network_available if wizard_context_available else None,
+        )
 
     def _add_release_upgrade_safeguards(self, layout: QVBoxLayout) -> None:
         report = self._build_plan_readiness_report()
