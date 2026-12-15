@@ -16,14 +16,19 @@ A catalog is a plain ``.json`` file mapping the English source text to a
 translation.  Keys are matched exactly, including punctuation, so a translator
 can see precisely which string they are changing.
 
-Lookup order for :func:`translate`: the requested locale, then its base
-language, then English.  A missing key falls back to the source string rather
-than raising, so an incomplete catalog degrades rather than breaking the UI.
+Lookup order for :func:`resolve_locale`: the requested locale, then its base
+language, then English.  A missing key in :func:`translate` falls back to the
+source string rather than raising, so an incomplete catalog degrades rather
+than breaking the UI.
 
 Plural selection is split out of the message text on purpose.  Languages in the
 supported set need different plural boundaries, and English's "one vs many" rule
-is wrong for some of them, so :func:`plural_form` reads the boundary from the
-catalog rather than hard-coding English grammar.
+is wrong for some of them, so :func:`translate_plural` delegates to
+:func:`cldr_plural_category` and any multi-form ``plurals`` table in the catalog.
+
+Only the locale-aware formatting helpers (:func:`qt_locale`,
+:func:`format_number`, :func:`format_byte_size`) lazily import
+``PyQt6.QtCore.QLocale``; catalog lookup itself stays Qt-free.
 """
 
 from __future__ import annotations
@@ -31,7 +36,9 @@ from __future__ import annotations
 import importlib.resources as importlib_resources
 import json
 import os
+import re
 import sys
+import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
@@ -82,6 +89,14 @@ LOCALE_NAMES: Final[dict[str, str]] = {
 }
 
 _CATALOG_ENV_VAR: Final[str] = "DENDRO_LOCALE_DIR"
+_LOCALE_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z]{2,8}(?:_[A-Za-z0-9]{2,8})*$"
+)
+_MAX_CATALOG_BYTES: Final[int] = 16 * 1024 * 1024
+_INT64_MIN: Final[int] = -(1 << 63)
+_INT64_MAX: Final[int] = (1 << 63) - 1
+_UINT64_MAX: Final[int] = (1 << 64) - 1
+_STATE_LOCK: Final = threading.RLock()
 
 
 class CatalogError(RuntimeError):
@@ -108,7 +123,7 @@ def catalog_directory() -> Path:
     and finally ``importlib.resources`` for non-filesystem package loaders.
     """
 
-    override = os.environ.get(_CATALOG_ENV_VAR)
+    override = os.environ.get(_CATALOG_ENV_VAR, "").strip()
     if override:
         return Path(override)
 
@@ -146,17 +161,26 @@ def normalise_locale(raw: str) -> str:
     """
 
     value = raw.strip()
+    if not value:
+        return ""
+    # Strip encoding and modifier suffixes before checking POSIX sentinels so
+    # values such as ``C.UTF-8`` and ``POSIX.UTF-8`` normalise to empty.
+    value = value.split(".", 1)[0].split("@", 1)[0].strip()
     if not value or value.upper() in {"C", "POSIX"}:
         return ""
-    # Strip encoding and modifier suffixes, then normalise the separator.
-    value = value.split(".", 1)[0].split("@", 1)[0].replace("-", "_")
-    parts = [part for part in value.split("_") if part]
+    parts = [part for part in value.replace("-", "_").split("_") if part]
     if not parts:
         return ""
     language = parts[0].lower()
     if len(parts) == 1:
         return language
-    return f"{language}_{parts[1].upper()}"
+    # Skip an ISO 15924 4-letter script subtag when a region follows (e.g. pt-Latn-BR).
+    region = (
+        parts[2]
+        if len(parts) >= 3 and len(parts[1]) == 4 and parts[1].isalpha()
+        else parts[1]
+    )
+    return f"{language}_{region.upper()}"
 
 
 def resolve_locale(requested: str, system_locale: str = "") -> LocaleResolution:
@@ -167,7 +191,8 @@ def resolve_locale(requested: str, system_locale: str = "") -> LocaleResolution:
     language, so ``es_MX`` resolves to the ``es`` catalog.
     """
 
-    if not requested or requested == SYSTEM_LOCALE:
+    stripped = requested.strip()
+    if not stripped or stripped.casefold() == SYSTEM_LOCALE:
         candidate = normalise_locale(system_locale)
         if candidate in SUPPORTED_LOCALES:
             return LocaleResolution(SYSTEM_LOCALE, candidate, False)
@@ -175,7 +200,7 @@ def resolve_locale(requested: str, system_locale: str = "") -> LocaleResolution:
             return LocaleResolution(SYSTEM_LOCALE, candidate.split("_", 1)[0], False)
         return LocaleResolution(SYSTEM_LOCALE, "en", bool(candidate))
 
-    candidate = normalise_locale(requested)
+    candidate = normalise_locale(stripped)
     if candidate in SUPPORTED_LOCALES:
         return LocaleResolution(requested, candidate, False)
     # A specific form such as es_MX is served by its base language.
@@ -187,16 +212,33 @@ def resolve_locale(requested: str, system_locale: str = "") -> LocaleResolution:
 
 @cache
 def _load_catalog(locale: str, directory: str) -> dict[str, Any]:
-    path = Path(directory) / f"{locale}.json"
+    if not isinstance(locale, str) or not _LOCALE_ID_RE.match(locale):
+        raise CatalogError(f"invalid locale identifier: {locale!r}")
+    base_dir = Path(directory).resolve()
+    path = (base_dir / f"{locale}.json").resolve()
+    if path.parent != base_dir:
+        raise CatalogError(f"invalid locale identifier: {locale!r}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        size = path.stat().st_size
     except FileNotFoundError:
         if locale == "en":
             # English is the source language and needs no catalog.
             return {}
         raise CatalogError(f"missing translation catalog: {path}") from None
+    except OSError as exc:
+        raise CatalogError(f"cannot read translation catalog {path}: {exc}") from None
+    if size > _MAX_CATALOG_BYTES:
+        raise CatalogError(f"translation catalog exceeds size limit: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if locale == "en":
+            return {}
+        raise CatalogError(f"missing translation catalog: {path}") from None
     except json.JSONDecodeError as exc:
         raise CatalogError(f"invalid JSON in {path}: {exc}") from None
+    except (OSError, UnicodeDecodeError, RecursionError) as exc:
+        raise CatalogError(f"cannot read translation catalog {path}: {exc}") from None
 
     if not isinstance(payload, dict):
         raise CatalogError(f"{path} must contain a JSON object")
@@ -207,9 +249,10 @@ def _load_catalog(locale: str, directory: str) -> dict[str, Any]:
 
 
 def load_catalog(locale: str) -> dict[str, Any]:
-    """Return the parsed catalog for ``locale`` (cached per process)."""
+    """Return the parsed catalog for ``locale`` (cached; callers must not mutate it)."""
 
-    return _load_catalog(locale, str(catalog_directory()))
+    with _STATE_LOCK:
+        return _load_catalog(locale, str(catalog_directory()))
 
 
 def catalog_metadata(locale: str) -> dict[str, Any]:
@@ -268,7 +311,13 @@ class Translator:
         self._messages = messages_for(locale)
         meta = catalog_metadata(locale)
         raw_boundary = meta.get("plural_boundary", 1)
-        self._plural_boundary = raw_boundary if isinstance(raw_boundary, int) else 1
+        self._plural_boundary = (
+            raw_boundary
+            if isinstance(raw_boundary, int)
+            and not isinstance(raw_boundary, bool)
+            and raw_boundary >= 1
+            else 1
+        )
         raw_plurals = meta.get("plurals")
         self._plurals: dict[str, dict[str, str]] = {}
         if isinstance(raw_plurals, dict):
@@ -369,37 +418,41 @@ _active_locale = "en"
 def get_translator(locale: str) -> Translator:
     """Return the cached :class:`Translator` for ``locale``."""
 
-    translator = _translators.get(locale)
-    if translator is None:
-        translator = Translator(locale)
-        _translators[locale] = translator
-    return translator
+    with _STATE_LOCK:
+        translator = _translators.get(locale)
+        if translator is None:
+            translator = Translator(locale)
+            _translators[locale] = translator
+        return translator
 
 
 def set_active_locale(locale: str) -> None:
     """Record the locale used by the module-level convenience functions."""
 
     global _active_locale
-    _active_locale = locale
+    with _STATE_LOCK:
+        _active_locale = locale
 
 
 def active_locale() -> str:
     """Return the locale currently driving :func:`translate`."""
 
-    return _active_locale
+    with _STATE_LOCK:
+        return _active_locale
 
 
 def translate(source: str) -> str:
     """Translate ``source`` using the active locale."""
 
-    if _active_locale == "en":
+    locale = active_locale()
+    if locale == "en":
         return source
-    return get_translator(_active_locale).gettext(source)
+    return get_translator(locale).gettext(source)
 
 
 def reverse_translate(text: str, locale: str | None = None) -> str:
     """Recover the English source key for ``text`` in ``locale`` (or active)."""
-    target_locale = _active_locale if locale is None else locale
+    target_locale = active_locale() if locale is None else locale
     if not text or target_locale == "en":
         return text
     return get_translator(target_locale).source_for(text)
@@ -408,9 +461,10 @@ def reverse_translate(text: str, locale: str | None = None) -> str:
 def translate_plural(source: str, plural: str, count: int) -> str:
     """Translate a count-dependent message using the active locale."""
 
-    if _active_locale == "en":
+    locale = active_locale()
+    if locale == "en":
         return source if count == 1 else plural
-    return get_translator(_active_locale).ngettext(source, plural, count)
+    return get_translator(locale).ngettext(source, plural, count)
 
 
 #: Short name used at call sites: ``from core.i18n import tr``.
@@ -424,7 +478,7 @@ def qt_locale(locale: str | None = None):
     """Return a ``PyQt6.QtCore.QLocale`` matching ``locale`` or the active locale."""
     from PyQt6.QtCore import QLocale
 
-    target = _active_locale if locale is None else locale
+    target = active_locale() if locale is None else locale
     normalized = normalise_locale(target) or "en"
     return QLocale(normalized)
 
@@ -435,7 +489,11 @@ def format_number(value: float, *, locale: str | None = None) -> str:
     if isinstance(value, bool):
         return loc.toString(int(value))
     if isinstance(value, int):
-        return loc.toString(value)
+        # PyQt6's QLocale.toString silently wraps >= 2**64 to "0" and raises
+        # SystemError below -(2**63); fall back to str() outside 64-bit bounds.
+        if _INT64_MIN <= value <= _UINT64_MAX:
+            return loc.toString(value)
+        return str(value)
     return loc.toString(float(value), "f", 1)
 
 
@@ -448,10 +506,11 @@ def format_byte_size(
     """Format a byte count using Qt's locale-aware IEC/traditional data-size formatter."""
     from PyQt6.QtCore import QLocale
 
-    safe_bytes = max(0, int(size_bytes))
+    safe_bytes = min(max(0, int(size_bytes)), _INT64_MAX)
+    safe_precision = max(0, int(precision))
     return qt_locale(locale).formattedDataSize(
         safe_bytes,
-        precision,
+        safe_precision,
         QLocale.DataSizeFormat.DataSizeTraditionalFormat,
     )
 
@@ -464,8 +523,9 @@ def clear_cache() -> None:
     """
 
     global _translators
-    _load_catalog.cache_clear()
-    _translators = {}
+    with _STATE_LOCK:
+        _load_catalog.cache_clear()
+        _translators = {}
 
 
 def iter_shipped_locales() -> tuple[str, ...]:
@@ -477,3 +537,34 @@ def iter_shipped_locales() -> tuple[str, ...]:
         for locale in SUPPORTED_LOCALES
         if locale == "en" or (directory / f"{locale}.json").is_file()
     )
+
+
+__all__ = (
+    "LOCALE_ENDONYMS",
+    "LOCALE_NAMES",
+    "SUPPORTED_LOCALES",
+    "SYSTEM_LOCALE",
+    "CatalogError",
+    "LocaleResolution",
+    "Translator",
+    "active_locale",
+    "catalog_directory",
+    "catalog_metadata",
+    "cldr_plural_category",
+    "clear_cache",
+    "format_byte_size",
+    "format_number",
+    "get_translator",
+    "iter_shipped_locales",
+    "load_catalog",
+    "messages_for",
+    "normalise_locale",
+    "qt_locale",
+    "resolve_locale",
+    "reverse_translate",
+    "set_active_locale",
+    "tr",
+    "tr_plural",
+    "translate",
+    "translate_plural",
+)
