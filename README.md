@@ -581,6 +581,11 @@ AppImage builds stamp the same data at build time. A `dirty` marker means tracke
 files changed after the reported commit. This identifies the source snapshot; it
 does not certify the build environment or binary reproducibility.
 
+Read-only CLI commands are also available for diagnostics and inventory
+(`dendro diagnostics --json`, `dendro repos`, `dendro search <query>`,
+`dendro updates`, `dendro list`, `dendro manifest export -o manifest.json`).
+These commands do not start the GUI and do not perform package mutations.
+
 ### Diagnosing the DNF5 daemon
 
 If Dendro reports:

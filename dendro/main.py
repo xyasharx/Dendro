@@ -264,6 +264,29 @@ def main() -> int:
     # Standard POSIX / Linux CLI argument handling
     import argparse
 
+    raw_argv = sys.argv[1:]
+    _cli_commands = ("diagnostics", "manifest", "repos", "search", "updates", "list")
+    _looks_like_cli = bool(raw_argv) and (
+        raw_argv[0] in _cli_commands or any(arg in _cli_commands for arg in raw_argv)
+    )
+    if _looks_like_cli:
+        try:
+            from dendro.cli import run_cli
+        except ModuleNotFoundError as exc:
+            if exc.name == "dendro.cli":
+                print(
+                    "Dendro CLI module is not available in this installation.",
+                    file=sys.stderr,
+                )
+                return 2
+            raise
+        return run_cli(
+            raw_argv,
+            prog="dendro",
+            version=APPLICATION_VERSION,
+            identity=APPLICATION_IDENTITY,
+        )
+
     parser_opts: dict[str, Any] = _argument_parser_options()
     parser = argparse.ArgumentParser(**parser_opts)
     parser.add_argument(
