@@ -915,7 +915,7 @@ class MainWindow(
             if self._tray_action_appimage is not None:
                 self._tray_action_appimage.triggered.connect(self._open_appimage_dialog)
 
-        self._tray_action_manifest = tray_menu.addAction(tr("Export System Manifest…"))
+        self._tray_action_manifest = tray_menu.addAction(tr("System Manifest…"))
         if self._tray_action_manifest is not None:
             self._tray_action_manifest.triggered.connect(
                 self._open_manifest_export_dialog
@@ -1107,7 +1107,7 @@ class MainWindow(
         if self._tray_action_appimage is not None:
             self._tray_action_appimage.setText(tr("Manage AppImages"))
         if self._tray_action_manifest is not None:
-            self._tray_action_manifest.setText(tr("Export System Manifest…"))
+            self._tray_action_manifest.setText(tr("System Manifest…"))
         if self._tray_action_quit is not None:
             self._tray_action_quit.setText(tr("Quit"))
         if (active_vl := getattr(self, "_active_versionlock_dialog", None)) is not None:

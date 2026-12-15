@@ -98,6 +98,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         repository_addition_runner: RepositoryAdditionRunner
         repository_deletion_runner: RepositoryDeletionRunner
 
+        def _on_manifest_install_plan_requested(self, specs: object) -> None: ...
+
         current_local_rpm_inspection_worker: LocalRpmInspectionWorker | None
         _local_rpm_inspection_request_serial: int
         current_package_versions_worker: PackageVersionsQueryWorker | None
@@ -167,7 +169,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             dlg.deleteLater()
 
     def _open_manifest_export_dialog(self) -> None:
-        """Open the reproducible JSON / TOML / Kickstart manifest export dialog."""
+        """Open the system manifest export/import-compare dialog."""
         host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
         dialog = SystemManifestDialog(
             packages=getattr(self, "_all_packages_cache", ()),
@@ -176,6 +178,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             thread_pool=self.thread_pool,
             parent=cast(QWidget, self),
         )
+        dialog.install_plan_requested.connect(self._on_manifest_install_plan_requested)
         try:
             dialog.exec()
         finally:

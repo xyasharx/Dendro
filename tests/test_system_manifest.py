@@ -383,3 +383,114 @@ def test_main_window_opens_manifest_dialog_with_loaded_packages(
     assert opened[0][0] == 1
     assert '"tmux"' in opened[0][1]
     window.close()
+
+
+def test_manifest_dialog_import_compare_and_build_plan(
+    qtbot, monkeypatch, tmp_path
+) -> None:
+    manifest = _sample_manifest(atomic=False)
+    source = tmp_path / "manifest.json"
+    source.write_text(render_manifest_json(manifest), encoding="utf-8")
+
+    installed = (
+        PackageInfo(
+            name="neovim",
+            version="0.11.1",
+            release="1.fc45",
+            arch="x86_64",
+            is_user_installed=True,
+            state=PackageState.INSTALLED,
+        ),
+    )
+
+    class _DialogAvailabilityClient:
+        def list_packages_fd(self, **kwargs):
+            patterns = tuple(kwargs.get("patterns") or ())
+            if any("starship" in str(p).lower() for p in patterns):
+                return [{"name": "starship", "arch": "x86_64", "evr": "1.0-1"}]
+            return []
+
+        def close(self) -> None:
+            return None
+
+    # Run workers synchronously for deterministic UI assertions.
+    def _run_sync(_scope, _thread_pool, worker, raise_on_error=True):
+        worker.run()
+        return True
+
+    monkeypatch.setattr(
+        "dendro.ui.manifest_export_dialog.start_scoped_worker",
+        _run_sync,
+    )
+
+    dialog = SystemManifestDialog(
+        packages=installed,
+        host_environment=HostEnvironment.traditional(),
+        initial_manifest=collect_system_manifest(
+            packages=installed,
+            repositories=(),
+            flatpak_remotes_loader=lambda _scopes: (),
+            flatpak_inventory_loader=lambda: FlatpakInventory(entries=()),
+            releasever_override="45",
+        ),
+        dnf_client_factory=_DialogAvailabilityClient,
+    )
+    qtbot.addWidget(dialog)
+
+    monkeypatch.setattr(
+        "dendro.ui.manifest_export_dialog.QFileDialog.getOpenFileName",
+        lambda *_a, **_kw: (str(source), "JSON Manifest (*.json)"),
+    )
+
+    requested: list[list[str]] = []
+    dialog.install_plan_requested.connect(requested.append)
+
+    dialog.import_btn.click()
+
+    assert dialog._comparison is not None
+    assert "starship" in dialog.preview_edit.toPlainText()
+    assert not dialog.build_plan_btn.isHidden()
+    assert dialog.build_plan_btn.isEnabled()
+
+    from PyQt6.QtWidgets import QMessageBox as _QMB
+
+    monkeypatch.setattr(
+        "dendro.ui.manifest_export_dialog.QMessageBox.question",
+        lambda *_a, **_kw: _QMB.StandardButton.Yes,
+    )
+    dialog.build_plan_btn.click()
+
+    assert requested == [["starship.x86_64"]]
+    dialog.close()
+
+
+def test_manifest_dialog_import_error_is_reported(qtbot, monkeypatch, tmp_path) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+
+    def _run_sync(_scope, _thread_pool, worker, raise_on_error=True):
+        worker.run()
+        return True
+
+    monkeypatch.setattr(
+        "dendro.ui.manifest_export_dialog.start_scoped_worker",
+        _run_sync,
+    )
+    monkeypatch.setattr(
+        "dendro.ui.manifest_export_dialog.QFileDialog.getOpenFileName",
+        lambda *_a, **_kw: (str(bad), "JSON Manifest (*.json)"),
+    )
+
+    dialog = SystemManifestDialog(
+        packages=(),
+        host_environment=HostEnvironment.traditional(),
+        initial_manifest=_sample_manifest(atomic=False),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.import_btn.click()
+
+    assert not dialog.feedback_label.isHidden()
+    assert "Could not import manifest" in dialog.feedback_label.text()
+    assert dialog._comparison is None
+    dialog.close()

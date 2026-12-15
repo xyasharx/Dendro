@@ -105,12 +105,12 @@ _PREFERENCES_MESSAGES: tuple[str, ...] = (
     "Dendro inspects desktop network status to defer automatic checks on "
     "metered or tethered links and keeps tray alerts quiet when paused.",
     "System backup and reproducible manifest",
-    "Export System Manifest…",
+    "System Manifest…",
     "Manage Versionlocks…",
     "Scan Config Drift (.rpmnew / .rpmsave)…",
     "Export explicitly installed RPMs, active third-party and COPR URLs, "
     "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
-    "or Kickstart (.ks).",
+    "or Kickstart (.ks), or import a manifest to compare it with this system.",
 )
 
 
@@ -487,9 +487,7 @@ class DendroSettingsDialog(QDialog):
         self._manifest_title.setObjectName("SectionHeadingLabel")
 
         self.btn_export_manifest = QPushButton()
-        self._translatable_text(
-            self.btn_export_manifest, "setText", "Export System Manifest…"
-        )
+        self._translatable_text(self.btn_export_manifest, "setText", "System Manifest…")
         self.btn_export_manifest.setObjectName("HeaderToolBtn")
         self.btn_export_manifest.setIcon(
             theme_icon("document-save-as", "document-export")
@@ -529,7 +527,7 @@ class DendroSettingsDialog(QDialog):
             "setText",
             "Export explicitly installed RPMs, active third-party and COPR URLs, "
             "Atomic layered packages, and Flatpak apps + remotes as JSON, TOML, "
-            "or Kickstart (.ks).",
+            "or Kickstart (.ks), or import a manifest to compare it with this system.",
         )
         manifest_desc.setWordWrap(True)
         manifest_desc.setObjectName("SubtleHelpLabel")
