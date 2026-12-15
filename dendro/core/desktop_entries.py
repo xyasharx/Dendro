@@ -12,7 +12,11 @@ import threading
 from collections.abc import Sequence
 from typing import Final
 
+from dendro.core.metadata_codecs import _read_bounded_regular_file
+
 LOGGER = logging.getLogger(__name__)
+
+_MAX_DESKTOP_ENTRY_BYTES: Final[int] = 1 * 1024 * 1024
 
 DEFAULT_XDG_DATA_DIRS: Final[tuple[str, ...]] = (
     "/usr/local/share",
@@ -253,23 +257,29 @@ class DesktopEntryMetadata:
         saw_desktop_entry = False
         consumed_keys = self._CONSUMED_KEYS
         try:
-            with open(file_path, encoding="utf-8", errors="replace") as stream:
-                in_entry = False
-                for raw_line in stream:
-                    line = raw_line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if line.startswith("[") and line.endswith("]"):
-                        in_entry = line == "[Desktop Entry]"
-                        if in_entry:
-                            saw_desktop_entry = True
-                        continue
-                    if in_entry:
-                        key, sep, raw_value = line.partition("=")
-                        if sep:
-                            clean_key = key.strip()
-                            if clean_key in consumed_keys:
-                                self._consume_field(clean_key, raw_value.strip())
+            raw = _read_bounded_regular_file(
+                file_path, _MAX_DESKTOP_ENTRY_BYTES, kind="Desktop entry"
+            )
+            in_entry = False
+            for raw_line in raw.decode("utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if line == "[Desktop Entry]":
+                        # FreeDesktop spec: ignore duplicate [Desktop Entry] groups
+                        # so later malformed blocks cannot overwrite the primary one.
+                        in_entry = not saw_desktop_entry
+                        saw_desktop_entry = True
+                    else:
+                        in_entry = False
+                    continue
+                if in_entry:
+                    key, sep, raw_value = line.partition("=")
+                    if sep:
+                        clean_key = key.strip()
+                        if clean_key in consumed_keys:
+                            self._consume_field(clean_key, raw_value.strip())
             self._finalize_entry(saw_desktop_entry)
         except (OSError, UnicodeError, ValueError):
             self.is_nodisplay = True
@@ -416,9 +426,10 @@ class SystemDesktopIndex:
         current_desktop: str | Sequence[str] | None = None,
     ) -> DesktopEntryMetadata | None:
         """Look up an indexed desktop entry by spec Desktop File ID."""
-        entry = self.desktop_map.get(desktop_id) or self.desktop_map.get(
-            desktop_id.lower()
-        )
+        cleaned = desktop_id.strip()
+        if not cleaned:
+            return None
+        entry = self.desktop_map.get(cleaned) or self.desktop_map.get(cleaned.lower())
         if entry is None:
             return None
         if respect_desktop_environment and not entry.is_shown_in_desktop(
@@ -465,3 +476,12 @@ class SystemDesktopIndex:
                         continue
                     self.desktop_map[desktop_id] = entry
                     self.desktop_map[desktop_id.lower()] = entry
+
+
+__all__ = (
+    "DEFAULT_XDG_DATA_DIRS",
+    "DesktopEntryMetadata",
+    "SystemDesktopIndex",
+    "desktop_file_id_from_path",
+    "resolve_xdg_data_dirs",
+)

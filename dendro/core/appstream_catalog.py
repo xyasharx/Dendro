@@ -7,6 +7,7 @@ import os
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final
 
 from defusedxml import ElementTree as ET
@@ -40,8 +41,10 @@ _APPSTREAM_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     EOFError,
     ET.ParseError,
     DefusedXmlException,
+    RecursionError,
     StopIteration,
     UnicodeError,
+    ValueError,
     *_ZSTD_ERROR_TYPES,
 )
 
@@ -131,58 +134,62 @@ class AppStreamCatalog:
     _instance: AppStreamCatalog | None = None
     _lock = threading.Lock()
 
-    _CANONICAL_TYPES: Final[Mapping[str, str]] = {
-        "": "generic",
-        "generic": "generic",
-        "desktop": "desktop-application",
-        "desktop-application": "desktop-application",
-        "application": "desktop-application",
-        "webapp": "web-application",
-        "web-application": "web-application",
-        "console": "console-application",
-        "console-application": "console-application",
-        "inputmethod": "inputmethod",
-        "input-method": "inputmethod",
-        "addon": "addon",
-        "shell-extension": "addon",
-        "codec": "codec",
-        "font": "font",
-        "firmware": "firmware",
-        "driver": "driver",
-        "service": "service",
-        "localization": "localization",
-        "icon-theme": "icon-theme",
-        "theme": "icon-theme",
-        "runtime": "runtime",
-        "repository": "repository",
-        "operating-system": "operating-system",
-    }
+    _CANONICAL_TYPES: Final[Mapping[str, str]] = MappingProxyType(
+        {
+            "": "generic",
+            "generic": "generic",
+            "desktop": "desktop-application",
+            "desktop-application": "desktop-application",
+            "application": "desktop-application",
+            "webapp": "web-application",
+            "web-application": "web-application",
+            "console": "console-application",
+            "console-application": "console-application",
+            "inputmethod": "inputmethod",
+            "input-method": "inputmethod",
+            "addon": "addon",
+            "shell-extension": "addon",
+            "codec": "codec",
+            "font": "font",
+            "firmware": "firmware",
+            "driver": "driver",
+            "service": "service",
+            "localization": "localization",
+            "icon-theme": "icon-theme",
+            "theme": "icon-theme",
+            "runtime": "runtime",
+            "repository": "repository",
+            "operating-system": "operating-system",
+        }
+    )
 
-    _TYPE_TO_ATTRIBUTE: Final[Mapping[str, str]] = {
-        "desktop": "desktop_packages",
-        "desktop-application": "desktop_packages",
-        "application": "desktop_packages",
-        "webapp": "desktop_packages",
-        "web-application": "desktop_packages",
-        "console": "console_packages",
-        "console-application": "console_packages",
-        "inputmethod": "inputmethod_packages",
-        "input-method": "inputmethod_packages",
-        "addon": "addon_packages",
-        "shell-extension": "addon_packages",
-        "codec": "codec_packages",
-        "font": "font_packages",
-        "firmware": "firmware_packages",
-        "driver": "driver_packages",
-        "service": "service_packages",
-        "localization": "localization_packages",
-        "icon-theme": "icon_theme_packages",
-        "theme": "icon_theme_packages",
-        "runtime": "runtime_packages",
-        "repository": "repository_packages",
-        "operating-system": "operating_system_packages",
-        "generic": "generic_packages",
-    }
+    _TYPE_TO_ATTRIBUTE: Final[Mapping[str, str]] = MappingProxyType(
+        {
+            "desktop": "desktop_packages",
+            "desktop-application": "desktop_packages",
+            "application": "desktop_packages",
+            "webapp": "desktop_packages",
+            "web-application": "desktop_packages",
+            "console": "console_packages",
+            "console-application": "console_packages",
+            "inputmethod": "inputmethod_packages",
+            "input-method": "inputmethod_packages",
+            "addon": "addon_packages",
+            "shell-extension": "addon_packages",
+            "codec": "codec_packages",
+            "font": "font_packages",
+            "firmware": "firmware_packages",
+            "driver": "driver_packages",
+            "service": "service_packages",
+            "localization": "localization_packages",
+            "icon-theme": "icon_theme_packages",
+            "theme": "icon_theme_packages",
+            "runtime": "runtime_packages",
+            "repository": "repository_packages",
+            "operating-system": "operating_system_packages",
+            "generic": "generic_packages",
+        }
+    )
 
     _ALL_PACKAGE_TYPE_ATTRS: Final[tuple[str, ...]] = (
         "desktop_packages",
@@ -369,6 +376,20 @@ class AppStreamCatalog:
         self.backend_used = "python"
         self._loaded = True
 
+    def _clear_indexes(self) -> None:
+        """Reset all in-memory AppStream indexes before a backend fallback."""
+        for attr in self._ALL_PACKAGE_TYPE_ATTRS:
+            getattr(self, attr).clear()
+        self.pkg_xdg_categories.clear()
+        self.pkg_compulsory_desktops.clear()
+        self.pkg_source_packages.clear()
+        self.pkg_components.clear()
+        self.metainfo_components.clear()
+        self.component_id_components.clear()
+        self.desktop_id_components.clear()
+        self.source_pkg_components.clear()
+        self._gi_delegated_dirs.clear()
+
     def _load_via_gi_appstream(self) -> bool:
         """Load OS catalogs and MetaInfo via ``gi.repository.AppStream``."""
         try:
@@ -439,6 +460,7 @@ class AppStreamCatalog:
                 "Failed extracting AppStream.Pool components; falling back to Python.",
                 exc_info=True,
             )
+            self._clear_indexes()
             return False
         return True
 
@@ -725,7 +747,7 @@ class AppStreamCatalog:
             kind = launchable.get_kind()
             if service_kind is not None and kind == service_kind:
                 services.extend(launchable.get_entries() or ())
-            elif desktop_kind is None or kind == desktop_kind:
+            elif desktop_kind is not None and kind == desktop_kind:
                 desktop_ids.extend(launchable.get_entries() or ())
         return _unique_clean_strings(desktop_ids), _unique_clean_strings(services)
 
@@ -987,7 +1009,9 @@ class AppStreamCatalog:
         package_candidates: list[object] = []
         if isinstance(raw_package, str):
             package_candidates.append(raw_package)
-        elif isinstance(raw_package, Sequence):
+        elif isinstance(raw_package, Sequence) and not isinstance(
+            raw_package, (bytes, bytearray)
+        ):
             package_candidates.extend(raw_package)
         if isinstance(raw_packages, Sequence) and not isinstance(
             raw_packages, (str, bytes)
@@ -1286,21 +1310,28 @@ class AppStreamCatalog:
             if name:
                 candidates.extend(self.pkg_components.get(name, ()))
                 candidates.extend(self.source_pkg_components.get(name, ()))
+        clean_repository = repository.strip()
         seen: set[int] = set()
         for component in candidates:
+            comp_key = id(component)
             if (
-                id(component) in seen
+                comp_key in seen
                 or component.from_installed_metainfo
                 or component.metainfo_filename
             ):
                 continue
+            seen.add(comp_key)
             origin = component.catalog_origin.strip()
-            if repository and origin and origin != "os" and origin != repository:
+            if (
+                clean_repository
+                and origin
+                and origin != "os"
+                and origin != clean_repository
+            ):
                 view.excluded_remote_origin_count += 1
                 continue
-            if not repository or not origin or origin == "os":
+            if not clean_repository or not origin or origin == "os":
                 view.weak_remote_origin_count += 1
-            seen.add(id(component))
             view._register_component(component)
         return view
 
@@ -1386,3 +1417,9 @@ class AppStreamCatalog:
         ):
             desktops.update(comp.compulsory_for_desktops)
         return tuple(sorted(desktops))
+
+
+__all__ = (
+    "AppStreamCatalog",
+    "AppStreamComponent",
+)

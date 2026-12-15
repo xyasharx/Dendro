@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import configparser
 import glob
+import io
 import logging
 import os
 import re
@@ -11,19 +12,23 @@ import threading
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import astuple, dataclass
+from types import MappingProxyType
 from typing import Any, Final
 
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
 
 from dendro.core.metadata_codecs import (
+    _MAX_JSON_CACHE_BYTES,
     _ZSTD_ERROR_TYPES,
     UnsupportedMetadataCompression,
+    _compression_rank_map,
     _facade_attr,
     _first_child,
     _local_name,
     _metadata_fingerprint,
     _python_zstd_available,
+    _read_bounded_regular_file,
     _read_validated_json_cache,
     _strip_compression_suffix,
     _unlink_quietly,
@@ -43,6 +48,7 @@ _COMPS_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     EOFError,
     ET.ParseError,
     DefusedXmlException,
+    RecursionError,
     UnicodeError,
     ValueError,
     *_ZSTD_ERROR_TYPES,
@@ -79,7 +85,7 @@ class CompsMembership:
             or self.packagelist_arch
             or self.comps_arch
             or self.package_arch
-            or self.basearchonly.casefold() not in {"", "false", "0", "no"}
+            or self.basearchonly.strip().casefold() not in {"", "false", "0", "no"}
         )
 
     def matches_architecture(self, architecture: str) -> bool:
@@ -90,7 +96,7 @@ class CompsMembership:
         if not arch:
             return False
         if (
-            self.basearchonly.casefold() not in {"", "false", "0", "no"}
+            self.basearchonly.strip().casefold() not in {"", "false", "0", "no"}
             and arch == "noarch"
         ):
             return False
@@ -122,90 +128,94 @@ class FedoraCompsCatalog:
     # Broad mixed groups such as ``standard`` or desktop-spin metapackages are
     # intentionally omitted so CLI utilities, docs, or themes are not forced
     # into critical system risk.
-    COMPS_GROUP_MAP: Final[Mapping[str, str]] = {
-        "core": "fedora_core",
-        "base": "fedora_core",
-        "critical-path-base": "fedora_core",
-        "critical-path-anaconda": "fedora_core",
-        "workstation-ostree-support": "fedora_core",
-        "server-product": "fedora_core",
-        "system-tools": "cli_tools",
-        "security-lab": "cli_tools",
-        "container-management": "cli_tools",
-        "development-tools": "devel",
-        "c-development": "devel",
-        "d-development": "devel",
-        "rpm-development-tools": "devel",
-        "buildsys-build": "devel",
-        "critical-path-build": "devel",
-        "gnome-software-development": "devel",
-        "kde-software-development": "devel",
-        "kf6-software-development": "devel",
-        "x-software-development": "devel",
-        "xfce-software-development": "devel",
-        "libreoffice-development": "devel",
-        "development-libs": "c_libs",
-        "haskell": "haskell_pkgs",
-        "ocaml": "ocaml_pkgs",
-        "perl": "perl_pkgs",
-        "perl-web": "perl_pkgs",
-        "php": "php_pkgs",
-        "ruby": "ruby_pkgs",
-        "rubyonrails": "ruby_pkgs",
-        "mingw32": "mingw_pkgs",
-        "java": "jvm_pkgs",
-        "java-development": "jvm_pkgs",
-        "javaenterprise": "jvm_pkgs",
-        "base-graphical": "graphics_drivers",
-        "base-x": "graphics_drivers",
-        "fonts": "fonts",
-        "legacy-fonts": "fonts",
-        "input-methods": "desktop_addons",
-        "window-managers": "desktop_addons",
-        "swaywm": "desktop_addons",
-        "compiz": "desktop_addons",
-        "desktop-accessibility": "desktop_addons",
-        "guest-agents": "systemd_services",
-        "guest-desktop-agents": "systemd_services",
-        "networkmanager-submodules": "systemd_services",
-        "directory-server": "systemd_services",
-        "dns-server": "systemd_services",
-        "freeipa-server": "systemd_services",
-        "ftp-server": "systemd_services",
-        "ha": "systemd_services",
-        "haproxy": "systemd_services",
-        "load-balancer": "systemd_services",
-        "mail-server": "systemd_services",
-        "mysql": "systemd_services",
-        "network-server": "systemd_services",
-        "news-server": "systemd_services",
-        "printing": "systemd_services",
-        "smb-server": "systemd_services",
-        "sql-server": "systemd_services",
-        "tomcat": "systemd_services",
-        "virtualization-headless": "systemd_services",
-        "web-server": "systemd_services",
-        "headless-management": "systemd_services",
-    }
+    COMPS_GROUP_MAP: Final[Mapping[str, str]] = MappingProxyType(
+        {
+            "core": "fedora_core",
+            "base": "fedora_core",
+            "critical-path-base": "fedora_core",
+            "critical-path-anaconda": "fedora_core",
+            "workstation-ostree-support": "fedora_core",
+            "server-product": "fedora_core",
+            "system-tools": "cli_tools",
+            "security-lab": "cli_tools",
+            "container-management": "cli_tools",
+            "development-tools": "devel",
+            "c-development": "devel",
+            "d-development": "devel",
+            "rpm-development-tools": "devel",
+            "buildsys-build": "devel",
+            "critical-path-build": "devel",
+            "gnome-software-development": "devel",
+            "kde-software-development": "devel",
+            "kf6-software-development": "devel",
+            "x-software-development": "devel",
+            "xfce-software-development": "devel",
+            "libreoffice-development": "devel",
+            "development-libs": "c_libs",
+            "haskell": "haskell_pkgs",
+            "ocaml": "ocaml_pkgs",
+            "perl": "perl_pkgs",
+            "perl-web": "perl_pkgs",
+            "php": "php_pkgs",
+            "ruby": "ruby_pkgs",
+            "rubyonrails": "ruby_pkgs",
+            "mingw32": "mingw_pkgs",
+            "java": "jvm_pkgs",
+            "java-development": "jvm_pkgs",
+            "javaenterprise": "jvm_pkgs",
+            "base-graphical": "graphics_drivers",
+            "base-x": "graphics_drivers",
+            "fonts": "fonts",
+            "legacy-fonts": "fonts",
+            "input-methods": "desktop_addons",
+            "window-managers": "desktop_addons",
+            "swaywm": "desktop_addons",
+            "compiz": "desktop_addons",
+            "desktop-accessibility": "desktop_addons",
+            "guest-agents": "systemd_services",
+            "guest-desktop-agents": "systemd_services",
+            "networkmanager-submodules": "systemd_services",
+            "directory-server": "systemd_services",
+            "dns-server": "systemd_services",
+            "freeipa-server": "systemd_services",
+            "ftp-server": "systemd_services",
+            "ha": "systemd_services",
+            "haproxy": "systemd_services",
+            "load-balancer": "systemd_services",
+            "mail-server": "systemd_services",
+            "mysql": "systemd_services",
+            "network-server": "systemd_services",
+            "news-server": "systemd_services",
+            "printing": "systemd_services",
+            "smb-server": "systemd_services",
+            "sql-server": "systemd_services",
+            "tomcat": "systemd_services",
+            "virtualization-headless": "systemd_services",
+            "web-server": "systemd_services",
+            "headless-management": "systemd_services",
+        }
+    )
 
-    _DOMAIN_PRIORITY: Final[Mapping[str, int]] = {
-        "fedora_core": 100,
-        "security_pkgs": 90,
-        "haskell_pkgs": 85,
-        "ocaml_pkgs": 85,
-        "perl_pkgs": 85,
-        "php_pkgs": 85,
-        "ruby_pkgs": 85,
-        "mingw_pkgs": 85,
-        "jvm_pkgs": 85,
-        "graphics_drivers": 80,
-        "fonts": 80,
-        "desktop_addons": 75,
-        "cli_tools": 70,
-        "systemd_services": 65,
-        "c_libs": 60,
-        "devel": 50,
-    }
+    _DOMAIN_PRIORITY: Final[Mapping[str, int]] = MappingProxyType(
+        {
+            "fedora_core": 100,
+            "security_pkgs": 90,
+            "haskell_pkgs": 85,
+            "ocaml_pkgs": 85,
+            "perl_pkgs": 85,
+            "php_pkgs": 85,
+            "ruby_pkgs": 85,
+            "mingw_pkgs": 85,
+            "jvm_pkgs": 85,
+            "graphics_drivers": 80,
+            "fonts": 80,
+            "desktop_addons": 75,
+            "cli_tools": 70,
+            "systemd_services": 65,
+            "c_libs": 60,
+            "devel": 50,
+        }
+    )
 
     _REPO_CONFIG_PATTERNS: Final[tuple[str, ...]] = (
         "/usr/share/dnf5/repos.d/*.repo",
@@ -268,7 +278,9 @@ class FedoraCompsCatalog:
         states: dict[str, bool] = {}
         for pattern in cls._REPO_CONFIG_PATTERNS:
             for repo_file in sorted(glob.glob(pattern, recursive=False)):
-                parser = configparser.RawConfigParser()
+                # DNF5 accepts duplicate options in .repo files with last-wins
+                # semantics; strict=False avoids discarding the entire file.
+                parser = configparser.RawConfigParser(strict=False)
                 try:
                     with open(repo_file, encoding="utf-8", errors="replace") as handle:
                         parser.read_file(handle)
@@ -279,14 +291,8 @@ class FedoraCompsCatalog:
                     if not repoid or repoid.lower() == "main":
                         continue
                     if parser.has_option(section, "enabled"):
-                        try:
+                        with suppress(ValueError):
                             states[repoid] = parser.getboolean(section, "enabled")
-                        except ValueError:
-                            raw_val = parser.get(section, "enabled").strip().lower()
-                            if raw_val in {"1", "true", "yes", "on"}:
-                                states[repoid] = True
-                            elif raw_val in {"0", "false", "no", "off"}:
-                                states[repoid] = False
         return states
 
     @staticmethod
@@ -315,8 +321,17 @@ class FedoraCompsCatalog:
             "group_zck": 5 if zck_supported else 99,
         }
         try:
-            tree = ET.parse(repomd_path)
-        except (OSError, ET.ParseError, DefusedXmlException):
+            payload = _read_bounded_regular_file(
+                repomd_path, _MAX_JSON_CACHE_BYTES, kind="repomd.xml"
+            )
+            tree = ET.parse(io.BytesIO(payload))
+        except (
+            OSError,
+            ET.ParseError,
+            DefusedXmlException,
+            RecursionError,
+            ValueError,
+        ):
             return None
 
         root = tree.getroot()
@@ -356,17 +371,7 @@ class FedoraCompsCatalog:
 
     @staticmethod
     def _deduplicate_comps_paths(paths: Sequence[str]) -> list[str]:
-        zstd_supported = _zstd_available()
-        zck_supported = _python_zstd_available()
-        rank = {
-            ".zst": 0 if zstd_supported else 99,
-            ".zstd": 0 if zstd_supported else 99,
-            ".xz": 1,
-            ".bz2": 2,
-            ".gz": 3,
-            "": 4,
-            ".zck": 5 if zck_supported else 99,
-        }
+        rank = _compression_rank_map()
         chosen: dict[str, tuple[int, str]] = {}
         for path in sorted(paths):
             base_name, comp_suffix = _strip_compression_suffix(os.path.basename(path))
@@ -467,8 +472,9 @@ class FedoraCompsCatalog:
         return selected_files
 
     def _load_comps(self, *, use_daemon: bool | None = None) -> None:
-        if self._loaded:
-            return
+        with self._instance_lock:
+            if self._loaded:
+                return
 
         flatpak_check = _facade_attr("is_running_in_flatpak", is_running_in_flatpak)
         if use_daemon is True or (use_daemon is None and flatpak_check()):
@@ -478,7 +484,8 @@ class FedoraCompsCatalog:
                 load_available_repos=True,
             )
             if loaded_via_daemon or use_daemon is True:
-                self._loaded = True
+                with self._instance_lock:
+                    self._loaded = True
                 return
 
         files = self._discover_local_comps_files()
@@ -513,11 +520,15 @@ class FedoraCompsCatalog:
                         exc_info=True,
                     )
 
-            if fingerprint is not None and self._package_groups:
+            with self._instance_lock:
+                has_loaded_groups = bool(self._package_groups)
+            if fingerprint is not None and has_loaded_groups:
                 self._save_to_json_cache(fingerprint)
 
         if use_daemon is None and not has_repo_comps:
-            if self._package_groups:
+            with self._instance_lock:
+                has_loaded_groups = bool(self._package_groups)
+            if has_loaded_groups:
                 self.ensure_daemon_groups(
                     scope="all",
                     load_system_repo=True,
@@ -530,7 +541,8 @@ class FedoraCompsCatalog:
                     load_available_repos=False,
                 )
 
-        self._loaded = True
+        with self._instance_lock:
+            self._loaded = True
 
     def _load_from_json_cache(self, fingerprint: list[list[Any]]) -> bool:
         cached = _read_validated_json_cache(
@@ -660,9 +672,15 @@ class FedoraCompsCatalog:
                     if isinstance(group, Mapping)
                     else getattr(group, "repos", ())
                 )
+                if isinstance(repos, str):
+                    repos = (repos,)
+                elif isinstance(repos, (bytes, bytearray)):
+                    repos = ()
                 repositories = tuple(
                     sorted({str(repo) for repo in (repos or ()) if repo})
                 )
+                if isinstance(packages, (str, bytes, bytearray)):
+                    packages = ()
                 for pkg in packages or ():
                     pkg_name = (
                         pkg
@@ -683,7 +701,12 @@ class FedoraCompsCatalog:
                             return getattr(item, name, default)
 
                         raw_type = field("package_type", field("type", 0))
-                        flags = raw_type if isinstance(raw_type, int) else 0
+                        flags = (
+                            raw_type
+                            if isinstance(raw_type, int)
+                            and not isinstance(raw_type, bool)
+                            else 0
+                        )
                         type_name = (
                             raw_type.strip().lower()
                             if isinstance(raw_type, str)
@@ -787,9 +810,18 @@ class FedoraCompsCatalog:
                     element_stack.append(tag)
                     if tag == "comps" and len(element_stack) == 1:
                         comps_arch = (element.attrib.get("arch") or "").strip()
-                    elif tag == "packagelist" and len(element_stack) == 3:
+                    elif (
+                        tag == "packagelist"
+                        and len(element_stack) == 3
+                        and element_stack[0] == "comps"
+                        and element_stack[1] == "group"
+                    ):
                         list_arch = (element.attrib.get("arch") or "").strip()
-                    elif tag == "group" and len(element_stack) == 2:
+                    elif (
+                        tag == "group"
+                        and len(element_stack) == 2
+                        and element_stack[0] == "comps"
+                    ):
                         group_id = ""
                         group_arch = (element.attrib.get("arch") or "").strip()
                         pending = []
@@ -839,7 +871,7 @@ class FedoraCompsCatalog:
     ) -> tuple[CompsMembership, ...]:
         """Return source records without assuming their install conditions apply."""
         with self._instance_lock:
-            entries = self._package_memberships.get(package_name.lower(), set())
+            entries = self._package_memberships.get(package_name.strip().lower(), set())
             return tuple(sorted(entries, key=astuple))
 
     def get_conflicting_domains_for_package(
@@ -847,7 +879,7 @@ class FedoraCompsCatalog:
     ) -> tuple[str, ...]:
         """Return equally strongest possible domains, if they conflict."""
         with self._instance_lock:
-            entries = self._package_memberships.get(package_name.lower(), set())
+            entries = self._package_memberships.get(package_name.strip().lower(), set())
             if architecture:
                 entries = {
                     entry
@@ -873,13 +905,13 @@ class FedoraCompsCatalog:
 
     def get_groups_for_package(self, package_name: str) -> tuple[str, ...]:
         with self._instance_lock:
-            groups = self._package_groups.get(package_name.lower())
+            groups = self._package_groups.get(package_name.strip().lower())
             return tuple(sorted(groups)) if groups else ()
 
     def get_domain_for_package(
         self, package_name: str, *, architecture: str = ""
     ) -> str | None:
-        pkg = package_name.lower()
+        pkg = package_name.strip().lower()
         with self._instance_lock:
             direct = self.package_to_comps.get(pkg)
             if direct is not None or not architecture:
@@ -920,7 +952,9 @@ class FedoraCompsCatalog:
             "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
             "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
         }
-        normalized_lang = str(lang or "").strip().replace("-", "_")
+        normalized_lang = (
+            str(lang or "").strip().split("@", 1)[0].split(".", 1)[0].replace("-", "_")
+        )
         lang_candidates: list[str] = []
         if normalized_lang:
             lang_candidates.append(normalized_lang.casefold())
@@ -947,7 +981,11 @@ class FedoraCompsCatalog:
                         tag = _local_name(element.tag)
                         if event == "start":
                             element_stack.append(tag)
-                            if tag == "group" and len(element_stack) == 2:
+                            if (
+                                tag == "group"
+                                and len(element_stack) == 2
+                                and element_stack[0] == "comps"
+                            ):
                                 current = {
                                     "groupid": "",
                                     "name": "",
@@ -1014,7 +1052,11 @@ class FedoraCompsCatalog:
                                     current["order_int"] = int(text)
                             elif tag == "langonly" and parent_tag == "group" and text:
                                 current["langonly"] = text
-                            elif tag == "packagereq" and text:
+                            elif (
+                                tag == "packagereq"
+                                and parent_tag == "packagelist"
+                                and text
+                            ):
                                 raw_type = (
                                     (element.attrib.get("type") or "default")
                                     .strip()
@@ -1134,3 +1176,9 @@ class FedoraCompsCatalog:
             )
         result.sort(key=lambda g: (g.order_int, g.display_name.casefold(), g.groupid))
         return tuple(result)
+
+
+__all__ = (
+    "CompsMembership",
+    "FedoraCompsCatalog",
+)
