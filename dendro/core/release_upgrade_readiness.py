@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -85,13 +86,8 @@ _FEDORA_OFFICIAL_REPO_IDS: Final[frozenset[str]] = frozenset(
     }
 )
 
-_FEDORA_URL_MARKERS: Final[tuple[str, ...]] = (
-    "fedoraproject.org",
-    "download.fedoraproject.org",
-    "mirrors.fedoraproject.org",
-    "dl.fedoraproject.org",
-    "rpmfusion.org",  # intentionally NOT official Fedora; handled separately
-)
+_FEDORA_OFFICIAL_DOMAINS: Final[tuple[str, ...]] = ("fedoraproject.org",)
+_RPMFUSION_DOMAINS: Final[tuple[str, ...]] = ("rpmfusion.org",)
 
 
 class ReadinessSeverity(StrEnum):
@@ -195,22 +191,20 @@ def _normalize_repo_id(repo_id: str) -> str:
     return _safe_text(repo_id, max_length=200).casefold().strip()
 
 
-def _is_fedora_official_url(url: str) -> bool:
-    lowered = (url or "").strip().casefold()
-    if not lowered:
-        return False
-    # Explicitly exclude RPM Fusion even though it is Fedora-related.
-    if "rpmfusion.org" in lowered:
-        return False
-    return any(
-        marker in lowered
-        for marker in (
-            "fedoraproject.org",
-            "download.fedoraproject.org",
-            "mirrors.fedoraproject.org",
-            "dl.fedoraproject.org",
-        )
-    )
+def _url_host(url: str) -> str:
+    try:
+        host = urlsplit((url or "").strip()).hostname
+    except Exception:
+        return ""
+    return (host or "").casefold().rstrip(".")
+
+
+def _host_matches_domain(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def _host_matches_any(host: str, domains: tuple[str, ...]) -> bool:
+    return any(_host_matches_domain(host, domain) for domain in domains)
 
 
 def classify_repo_origin(repo: DnfRepository) -> str:
@@ -240,16 +234,20 @@ def classify_repo_origin(repo: DnfRepository) -> str:
     saw_fedora = False
     saw_other = False
     for url in urls:
-        lowered = url.strip().casefold()
-        if not lowered:
+        host = _url_host(url)
+        if not host:
+            lowered = (url or "").strip()
+            if lowered:
+                # Non-URL/local source (e.g. file:// with empty host, or path).
+                saw_other = True
             continue
-        if "rpmfusion.org" in lowered:
+        if _host_matches_any(host, _RPMFUSION_DOMAINS):
             saw_other = True
             continue
-        if _is_fedora_official_url(lowered):
+        if _host_matches_any(host, _FEDORA_OFFICIAL_DOMAINS):
             saw_fedora = True
         else:
-            # A local/file/other URL is not Fedora-official.
+            # A non-Fedora host is not official Fedora.
             saw_other = True
 
     if saw_fedora and not saw_other:

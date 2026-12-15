@@ -117,6 +117,36 @@ def test_classify_repo_origin_unknown_without_urls() -> None:
     assert classify_repo_origin(_repo("local-custom")) == "unknown"
 
 
+def test_classify_repo_origin_does_not_match_lookalike_domains() -> None:
+    assert (
+        classify_repo_origin(
+            _repo(
+                "evil-fedora-lookalike",
+                baseurl="https://fedoraproject.org.evil.example/linux/releases/43/",
+            )
+        )
+        == "third_party"
+    )
+    assert (
+        classify_repo_origin(
+            _repo(
+                "evil-rpmfusion-lookalike",
+                metalink="https://mirrors.evilrpmfusion.org/metalink?repo=free-fedora-43",
+            )
+        )
+        == "third_party"
+    )
+    assert (
+        classify_repo_origin(
+            _repo(
+                "subdomain-trick",
+                mirrorlist="https://download.fedoraproject.org.attacker.com/mirrorlist",
+            )
+        )
+        == "third_party"
+    )
+
+
 def test_summarize_repositories_keeps_enabled_flag() -> None:
     summaries = summarize_repositories(
         [
