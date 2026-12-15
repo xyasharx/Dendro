@@ -39,7 +39,9 @@ try:
 
     HAS_QTDBUS = True
 except ModuleNotFoundError as exc:
-    if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
+    # QtDBus is optional. Treat only a missing PyQt6 package or missing
+    # QtDBus submodule as unavailable; a broken PyQt6 install must fail loudly.
+    if exc.name in ("PyQt6", "PyQt6.QtDBus"):
         HAS_QTDBUS = False
     else:
         raise

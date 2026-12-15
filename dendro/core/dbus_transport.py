@@ -591,11 +591,13 @@ def _get_sip_isdeleted() -> Callable[[Any], bool] | None:
     try:
         from PyQt6.sip import isdeleted
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            _sip_isdeleted = None
-            _sip_isdeleted_loaded = True
-            return None
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        _sip_isdeleted = None
+        _sip_isdeleted_loaded = True
+        return None
     _sip_isdeleted = isdeleted
     _sip_isdeleted_loaded = True
     return _sip_isdeleted
@@ -606,9 +608,11 @@ def _create_qt_main_thread_relay() -> Any | None:
     try:
         from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal, pyqtSlot
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            return None
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        return None
     sip_isdeleted = _get_sip_isdeleted()
 
     app: Any = QCoreApplication.instance()

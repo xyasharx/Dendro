@@ -98,9 +98,11 @@ def handle_uncaught_exception(exc_type, exc_value, exc_traceback):
     try:
         from PyQt6.QtWidgets import QApplication, QMessageBox
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            return
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        return
 
     if QApplication.instance():
         msg_box = QMessageBox()
@@ -338,13 +340,15 @@ def main() -> int:
         from PyQt6.QtGui import QIcon
         from PyQt6.QtWidgets import QApplication
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            print(
-                f"Dendro cannot start because its PyQt6 GUI runtime is unavailable: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        print(
+            f"Dendro cannot start because its PyQt6 GUI runtime is unavailable: {exc}",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         from dendro.core.worker_lifecycle import WeakBoundSlot
@@ -355,11 +359,16 @@ def main() -> int:
         from dendro.ui.main_window import MainWindow
     except ModuleNotFoundError as exc:
         missing = exc.name or ""
-        if missing == "defusedxml" or missing.startswith(("PyQt6", "PyQt6.")):
+        # Only treat a missing top-level dependency package as a friendly
+        # "not installed" error. A broken/partial install must fail loudly.
+        if missing in {"defusedxml", "PyQt6"}:
             print(_application_dependency_error_message(exc), file=sys.stderr)
             return 1
         if missing == "dendro" or missing.startswith("dendro."):
             # In-project package missing or broken import path: fail loudly.
+            raise
+        if missing.startswith("PyQt6."):
+            # Broken/partial PyQt6 install: fail loudly with the real traceback.
             raise
         print(_application_dependency_error_message(exc), file=sys.stderr)
         return 1

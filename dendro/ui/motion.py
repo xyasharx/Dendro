@@ -58,9 +58,11 @@ def animations_enabled() -> bool:
     try:
         from PyQt6.QtGui import QGuiApplication
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            return False
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        return False
     app: Any = QGuiApplication.instance()
     if app is None:
         return False
@@ -76,9 +78,11 @@ def _is_deleted(obj: object) -> bool:
     try:
         from PyQt6.sip import isdeleted
     except ModuleNotFoundError as exc:
-        if exc.name == "PyQt6" or (exc.name or "").startswith("PyQt6."):
-            return False
-        raise
+        # Only treat a missing top-level PyQt6 package as unavailable.
+        # A broken/partial PyQt6 install must fail loudly.
+        if exc.name != "PyQt6":
+            raise
+        return False
     try:
         return bool(isdeleted(cast(Any, obj)))
     except (RuntimeError, TypeError):
