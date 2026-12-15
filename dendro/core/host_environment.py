@@ -464,6 +464,21 @@ class HostEnvironment:
             return title, detail
         return None
 
+    def native_workflow_handoff(self) -> str:
+        """Return plain-text native workflow handoff guidance for this host.
+
+        Returns an empty string when no constrained-host handoff applies.
+        """
+        from dendro.core.host_support import (
+            format_guidance_text,
+            native_workflow_guidance,
+        )
+
+        guidance = native_workflow_guidance(self)
+        if guidance is None:
+            return ""
+        return format_guidance_text(guidance)
+
     def dnf5_daemon_unavailable(self, action: str) -> tuple[str, str]:
         """Return ``(title, detail)`` when ``org.rpm.dnf.v0`` is disallowed."""
         # ``action`` is itself a translated phrase, so it is substituted into an

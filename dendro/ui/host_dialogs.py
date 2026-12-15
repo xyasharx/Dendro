@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.backend import LocalRpmInspectionResult, RpmSignatureState
 from dendro.core.host_environment import HostEnvironment
+from dendro.core.host_support import format_guidance_text, native_workflow_guidance
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.taxonomy import category_label, classification_evidence_label
 from dendro.ui.design_tokens import (
@@ -29,6 +30,7 @@ from dendro.ui.design_tokens import (
     SPACE_MD,
     SPACE_SM,
 )
+from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.window_placement import fit_size_to_available_geometry
@@ -354,6 +356,17 @@ class HostModeBanner(QFrame):
         self.deployment_label.setVisible(False)
         text_col.addWidget(self.deployment_label)
 
+        self.guidance_label = QLabel()
+        self.guidance_label.setObjectName("HostModeBannerDetail")
+        self.guidance_label.setTextFormat(Qt.TextFormat.RichText)
+        self.guidance_label.setWordWrap(True)
+        self.guidance_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.guidance_label.linkActivated.connect(self._open_guidance_link)
+        self.guidance_label.setVisible(False)
+        text_col.addWidget(self.guidance_label)
+
         layout.addLayout(text_col, stretch=1)
 
         self.flatpak_action_btn = QPushButton(tr("Manage Flatpaks"))
@@ -399,6 +412,9 @@ class HostModeBanner(QFrame):
         if banner is None:
             self.deployment_label.clear()
             self.deployment_label.setVisible(False)
+            self.guidance_label.clear()
+            self.guidance_label.setVisible(False)
+            self.guidance_label.setToolTip("")
             self.flatpak_action_btn.setVisible(False)
             self.appimage_action_btn.setVisible(False)
             self.setVisible(False)
@@ -408,6 +424,43 @@ class HostModeBanner(QFrame):
         self.detail_label.setText(detail)
         self.deployment_label.clear()
         self.deployment_label.setVisible(False)
+
+        guidance = native_workflow_guidance(environment)
+        if guidance is None:
+            self.guidance_label.clear()
+            self.guidance_label.setVisible(False)
+            self.guidance_label.setToolTip("")
+        else:
+            self.guidance_label.setToolTip(format_guidance_text(guidance))
+            if guidance.docs_url:
+                docs_label = html.escape(
+                    guidance.docs_label or tr("Native workflow documentation")
+                )
+                docs_url = html.escape(guidance.docs_url, quote=True)
+                link = f'<a href="{docs_url}">{docs_label}</a>'
+                self.guidance_label.setTextFormat(Qt.TextFormat.RichText)
+                self.guidance_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextBrowserInteraction
+                )
+                self.guidance_label.setText(
+                    tr("Native workflow guidance: {link}").format(link=link)
+                )
+                self.guidance_label.setVisible(True)
+            elif guidance.actions:
+                self.guidance_label.setTextFormat(Qt.TextFormat.PlainText)
+                self.guidance_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                )
+                self.guidance_label.setText(
+                    tr("Recommended native workflow: {action}").format(
+                        action=guidance.actions[0].label
+                    )
+                )
+                self.guidance_label.setVisible(True)
+            else:
+                self.guidance_label.clear()
+                self.guidance_label.setVisible(False)
+
         self.flatpak_action_btn.setVisible(
             environment.is_immutable_host and environment.supports_flatpak_management
         )
@@ -415,6 +468,13 @@ class HostModeBanner(QFrame):
             environment.is_immutable_host and environment.supports_appimage_management
         )
         self.setVisible(True)
+
+    def _open_guidance_link(self, url: str) -> None:
+        open_external_web_url(
+            self,
+            url,
+            link_label=tr("Native workflow documentation"),
+        )
 
     def retranslate(self) -> None:
         self.flatpak_action_btn.setText(tr("Manage Flatpaks"))

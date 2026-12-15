@@ -79,6 +79,7 @@ change.
 │   │   ├── flatpak_versions.py    # Available-version queries
 │   │   ├── github_api.py          # GitHub REST API client, rate-limit tracking, ETag cache & PAT storage
 │   │   ├── host_environment.py    # Kernel/VFS host mode & capability policy
+│   │   ├── host_support.py        # Read-only native-workflow handoff guidance for constrained hosts
 │   │   ├── http_utils.py          # Shared strict-HTTPS redirect handler & bounded stream helpers
 │   │   ├── i18n.py                # Locale resolution & message-catalog lookup
 │   │   ├── mark_runner.py         # Polkit-authorized pkexec runner for dendro-mark-helper

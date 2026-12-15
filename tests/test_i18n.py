@@ -233,9 +233,12 @@ def test_german_uses_real_umlauts_not_asii_transliteration() -> None:
         "erneuern",
         "erneuert",
         # Genuine German words where "ue" is not an umlaut transliteration.
+        "dauerhaften",
         "manuell",
         "manuelle",
         "manuellen",
+        "neues",
+        "Querkommunikation",
         "zuerst",
     }
     transliterations = ("ae", "oe", "ue")
