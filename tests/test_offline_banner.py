@@ -143,7 +143,7 @@ def test_offline_banner_visibility_across_phases_and_environments(qtbot) -> None
     assert banner.reboot_btn.isHidden() is True
     assert banner.poweroff_after_checkbox.isHidden() is True
     assert banner.details_btn.isHidden() is False
-    assert "no longer valid" in banner.detail_label.text().lower()
+    assert "no longer safe to apply" in banner.detail_label.text().lower()
     assert "clean" in banner.detail_label.text().lower()
 
 
