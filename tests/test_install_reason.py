@@ -356,14 +356,18 @@ def test_mark_helper_validation_and_libdnf5_system_repo_flow() -> None:
             )
 
     fake_libdnf5 = SimpleNamespace(
-        base=SimpleNamespace(Base=_FakeBase, Goal=_FakeGoal, GoalProblem_NO_PROBLEM=0),
+        base=SimpleNamespace(
+            Base=_FakeBase,
+            Goal=_FakeGoal,
+            GoalProblem_NO_PROBLEM=0,
+            Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0),
+        ),
         repo=SimpleNamespace(Repo=SimpleNamespace(Type_SYSTEM=99)),
         utils=SimpleNamespace(LockAccess_WRITE=1, LockBlocking_BLOCKING=2),
         transaction=SimpleNamespace(
             TransactionItemReason_USER=10,
             TransactionItemReason_DEPENDENCY=20,
             TransactionItemReason_WEAK_DEPENDENCY=30,
-            Transaction=SimpleNamespace(TransactionRunResult_SUCCESS=0),
         ),
     )
 
