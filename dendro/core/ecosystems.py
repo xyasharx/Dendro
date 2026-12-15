@@ -10,7 +10,9 @@ with several valid roles can expose ecosystem membership as a facet.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 PYTHON_DIST_CAPABILITY_RE: Final[re.Pattern[str]] = re.compile(
@@ -72,26 +74,43 @@ class EcosystemSpec:
 
     def matches_capability(self, capability: str) -> bool:
         cleaned = capability.strip()
+        if not cleaned:
+            return False
         normalized = cleaned.casefold()
-        if normalized.startswith(self.capability_prefixes):
+        if any(
+            normalized.startswith(norm_prefix)
+            for prefix in self.capability_prefixes
+            if (norm_prefix := prefix.casefold())
+        ):
             return True
         return any(pattern.match(cleaned) for pattern in self.capability_patterns)
 
     def matches_directory(self, directory: str) -> bool:
         cleaned = directory.strip().rstrip("/")
+        if not cleaned:
+            return False
         normalized = cleaned.casefold()
         if any(
-            normalized == prefix or normalized.startswith(f"{prefix}/")
+            normalized == norm_prefix or normalized.startswith(f"{norm_prefix}/")
             for prefix in self.directory_prefixes
+            if (norm_prefix := prefix.rstrip("/").casefold())
         ):
             return True
         return any(pattern.match(cleaned) for pattern in self.directory_patterns)
 
     def matches_package_name(self, package_name: str) -> bool:
         cleaned = package_name.strip()
+        if not cleaned:
+            return False
         normalized = cleaned.casefold()
-        if normalized in self.exact_package_names or normalized.startswith(
-            self.package_name_prefixes
+        if any(
+            normalized == norm_name
+            for name in self.exact_package_names
+            if (norm_name := name.casefold())
+        ) or any(
+            normalized.startswith(norm_prefix)
+            for prefix in self.package_name_prefixes
+            if (norm_prefix := prefix.casefold())
         ):
             return True
         return any(pattern.match(cleaned) for pattern in self.package_name_patterns)
@@ -315,15 +334,15 @@ ECOSYSTEM_SPECS: Final[tuple[EcosystemSpec, ...]] = (
 
 
 def _build_ecosystem_indices() -> tuple[
-    dict[str, frozenset[str]],
+    Mapping[str, frozenset[str]],
     tuple[tuple[str, str], ...],
     tuple[EcosystemSpec, ...],
-    dict[str, frozenset[str]],
+    Mapping[str, frozenset[str]],
     frozenset[int],
     int,
     tuple[EcosystemSpec, ...],
-    dict[str, frozenset[str]],
-    dict[str, tuple[tuple[str, str], ...]],
+    Mapping[str, frozenset[str]],
+    Mapping[str, tuple[tuple[str, str], ...]],
     tuple[EcosystemSpec, ...],
 ]:
     cap_parens_tmp: dict[str, set[str]] = {}
@@ -341,6 +360,8 @@ def _build_ecosystem_indices() -> tuple[
     for spec in ECOSYSTEM_SPECS:
         for prefix in spec.capability_prefixes:
             norm_prefix = prefix.casefold()
+            if not norm_prefix:
+                continue
             if norm_prefix.endswith("(") and norm_prefix.count("(") == 1:
                 ns = norm_prefix[:-1]
                 cap_parens_tmp.setdefault(ns, set()).add(spec.identifier)
@@ -351,13 +372,17 @@ def _build_ecosystem_indices() -> tuple[
 
         for dprefix in spec.directory_prefixes:
             clean_dir = dprefix.rstrip("/").casefold()
+            if not clean_dir:
+                continue
             dir_prefix_tmp.setdefault(clean_dir, set()).add(spec.identifier)
             dir_depths.add(clean_dir.count("/"))
         if spec.directory_patterns:
             dir_pattern_specs.append(spec)
 
         for exact_name in spec.exact_package_names:
-            exact_pkg_tmp.setdefault(exact_name.casefold(), set()).add(spec.identifier)
+            norm_exact = exact_name.casefold()
+            if norm_exact:
+                exact_pkg_tmp.setdefault(norm_exact, set()).add(spec.identifier)
         for nprefix in spec.package_name_prefixes:
             norm_nprefix = nprefix.casefold()
             if norm_nprefix:
@@ -368,15 +393,15 @@ def _build_ecosystem_indices() -> tuple[
             pkg_pattern_specs.append(spec)
 
     return (
-        {k: frozenset(v) for k, v in cap_parens_tmp.items()},
+        MappingProxyType({k: frozenset(v) for k, v in cap_parens_tmp.items()}),
         tuple(cap_raw_prefixes),
         tuple(cap_pattern_specs),
-        {k: frozenset(v) for k, v in dir_prefix_tmp.items()},
+        MappingProxyType({k: frozenset(v) for k, v in dir_prefix_tmp.items()}),
         frozenset(dir_depths),
         max(dir_depths, default=0),
         tuple(dir_pattern_specs),
-        {k: frozenset(v) for k, v in exact_pkg_tmp.items()},
-        {k: tuple(v) for k, v in pkg_prefix_tmp.items()},
+        MappingProxyType({k: frozenset(v) for k, v in exact_pkg_tmp.items()}),
+        MappingProxyType({k: tuple(v) for k, v in pkg_prefix_tmp.items()}),
         tuple(pkg_pattern_specs),
     )
 
@@ -393,6 +418,15 @@ def _build_ecosystem_indices() -> tuple[
     _PACKAGE_PREFIX_BY_FIRST_CHAR,
     _PACKAGE_PATTERN_SPECS,
 ) = _build_ecosystem_indices()
+_OTHER_CAPABILITY_PATTERN_SPECS: Final[tuple[EcosystemSpec, ...]] = tuple(
+    spec for spec in _CAPABILITY_PATTERN_SPECS if spec.identifier != "python"
+)
+_OTHER_DIR_PATTERN_SPECS: Final[tuple[EcosystemSpec, ...]] = tuple(
+    spec for spec in _DIR_PATTERN_SPECS if spec.identifier != "python"
+)
+_OTHER_PACKAGE_PATTERN_SPECS: Final[tuple[EcosystemSpec, ...]] = tuple(
+    spec for spec in _PACKAGE_PATTERN_SPECS if spec.identifier != "python"
+)
 
 
 def _ecosystem_ids_for_clean_capability(
@@ -412,15 +446,14 @@ def _ecosystem_ids_for_clean_capability(
         ]
         if extra:
             result = frozenset(extra) if result is None else result | frozenset(extra)
-    if normalized.startswith("python"):
-        if (
-            result is None or "python" not in result
-        ) and PYTHON_DIST_CAPABILITY_RE.match(cleaned):
-            result = frozenset(("python",)) if result is None else result | {"python"}
-    elif _CAPABILITY_PATTERN_SPECS:
-        for spec in _CAPABILITY_PATTERN_SPECS:
-            if spec.identifier == "python":
-                continue
+    if (
+        normalized.startswith("python")
+        and (result is None or "python" not in result)
+        and PYTHON_DIST_CAPABILITY_RE.match(cleaned)
+    ):
+        result = frozenset(("python",)) if result is None else result | {"python"}
+    if _OTHER_CAPABILITY_PATTERN_SPECS:
+        for spec in _OTHER_CAPABILITY_PATTERN_SPECS:
             if result is not None and spec.identifier in result:
                 continue
             if any(pattern.match(cleaned) for pattern in spec.capability_patterns):
@@ -447,15 +480,14 @@ def _ecosystem_ids_for_clean_directory(cleaned: str, normalized: str) -> frozens
                     hit = _DIR_PREFIX_INDEX.get(candidate)
                     if hit is not None:
                         result = hit if result is None else result | hit
-    if "/python" in normalized:
-        if (
-            result is None or "python" not in result
-        ) and _PYTHON_SITE_PACKAGES_DIR_RE.match(cleaned):
-            result = frozenset(("python",)) if result is None else result | {"python"}
-    elif _DIR_PATTERN_SPECS:
-        for spec in _DIR_PATTERN_SPECS:
-            if spec.identifier == "python":
-                continue
+    if (
+        "/python" in normalized
+        and (result is None or "python" not in result)
+        and _PYTHON_SITE_PACKAGES_DIR_RE.match(cleaned)
+    ):
+        result = frozenset(("python",)) if result is None else result | {"python"}
+    if _OTHER_DIR_PATTERN_SPECS:
+        for spec in _OTHER_DIR_PATTERN_SPECS:
             if result is not None and spec.identifier in result:
                 continue
             if any(pattern.match(cleaned) for pattern in spec.directory_patterns):
@@ -499,15 +531,14 @@ def ecosystem_ids_for_package_name(package_name: str) -> frozenset[str]:
                 if result is None
                 else result | frozenset(prefix_hits)
             )
-    if normalized.startswith("python"):
-        if (result is None or "python" not in result) and _PYTHON_PACKAGE_NAME_RE.match(
-            cleaned
-        ):
-            result = frozenset(("python",)) if result is None else result | {"python"}
-    elif _PACKAGE_PATTERN_SPECS:
-        for spec in _PACKAGE_PATTERN_SPECS:
-            if spec.identifier == "python":
-                continue
+    if (
+        normalized.startswith("python")
+        and (result is None or "python" not in result)
+        and _PYTHON_PACKAGE_NAME_RE.match(cleaned)
+    ):
+        result = frozenset(("python",)) if result is None else result | {"python"}
+    if _OTHER_PACKAGE_PATTERN_SPECS:
+        for spec in _OTHER_PACKAGE_PATTERN_SPECS:
             if result is not None and spec.identifier in result:
                 continue
             if any(pattern.match(cleaned) for pattern in spec.package_name_patterns):
@@ -539,10 +570,55 @@ def ecosystem_registry_integrity_errors() -> tuple[str, ...]:
         if not spec.tag or spec.tag in seen_tags:
             errors.append(f"duplicate or empty ecosystem tag: {spec.tag!r}")
         seen_tags.add(spec.tag)
-        if not spec.capability_prefixes and not spec.directory_prefixes:
+        if not (
+            spec.capability_prefixes
+            or spec.capability_patterns
+            or spec.directory_prefixes
+            or spec.directory_patterns
+        ):
             errors.append(f"ecosystem {spec.identifier!r} has no manifest evidence")
-        if any("(" not in prefix for prefix in spec.capability_prefixes):
-            errors.append(
-                f"ecosystem {spec.identifier!r} has an invalid capability prefix"
+        for prefix in spec.capability_prefixes:
+            if not prefix or prefix != prefix.strip().casefold():
+                errors.append(
+                    f"ecosystem {spec.identifier!r} has non-normalized capability prefix {prefix!r}"
+                )
+            elif "(" not in prefix:
+                errors.append(
+                    f"ecosystem {spec.identifier!r} has an invalid capability prefix"
+                )
+        errors.extend(
+            f"ecosystem {spec.identifier!r} has an invalid directory prefix {dprefix!r}"
+            for dprefix in spec.directory_prefixes
+            if not dprefix
+            or dprefix != dprefix.strip().casefold()
+            or not dprefix.startswith("/")
+            or dprefix.endswith("/")
+        )
+        for field_name, values in (
+            ("exact package name", spec.exact_package_names),
+            ("package name prefix", spec.package_name_prefixes),
+        ):
+            errors.extend(
+                f"ecosystem {spec.identifier!r} has non-normalized {field_name} {value!r}"
+                for value in values
+                if not value or value != value.strip().casefold()
             )
+    errors.extend(
+        f"bundled capability pattern references unknown ecosystem {ecosystem_id!r}"
+        for ecosystem_id, _pattern in BUNDLED_ECOSYSTEM_CAPABILITY_PATTERNS
+        if ecosystem_id not in seen_identifiers
+    )
     return tuple(errors)
+
+
+__all__ = (
+    "BUNDLED_ECOSYSTEM_CAPABILITY_PATTERNS",
+    "ECOSYSTEM_SPECS",
+    "PYTHON_DIST_CAPABILITY_RE",
+    "EcosystemSpec",
+    "ecosystem_ids_for_capability",
+    "ecosystem_ids_for_directory",
+    "ecosystem_ids_for_package_name",
+    "ecosystem_registry_integrity_errors",
+    "is_python_dist_capability",
+)

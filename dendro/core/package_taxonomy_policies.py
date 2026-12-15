@@ -3,516 +3,524 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from dendro.core.taxonomy import PackageArchetype, validate_classification_path
 
-DEFAULT_SYSTEM_ROOT_PILLARS: Final[set[str]] = {
-    "kernel",
-    "kernel-core",
-    "kernel-modules",
-    "grub2-common",
-    "grub2-efi-x64",
-    "dracut",
-    "systemd",
-    "systemd-udev",
-    "systemd-libs",
-    "glibc",
-    "glibc-common",
-    "coreutils",
-    "bash",
-    "sudo",
-    "shadow-utils",
-    "util-linux",
-    "polkit",
-    "pam",
-    "chrony",
-    "btrfs-progs",
-    "e2fsprogs",
-    "lvm2",
-    "cryptsetup",
-    "dosfstools",
-    "mdadm",
-    "networkmanager",
-    "firewalld",
-    "selinux-policy",
-    "audit",
-    "iptables",
-    "dnf5",
-    "dnf",
-    "rpm",
-    "shared-mime-info",
-    "glib2",
-}
+DEFAULT_SYSTEM_ROOT_PILLARS: Final[frozenset[str]] = frozenset(
+    {
+        "kernel",
+        "kernel-core",
+        "kernel-modules",
+        "grub2-common",
+        "grub2-efi-x64",
+        "dracut",
+        "systemd",
+        "systemd-udev",
+        "systemd-libs",
+        "glibc",
+        "glibc-common",
+        "coreutils",
+        "bash",
+        "sudo",
+        "shadow-utils",
+        "util-linux",
+        "polkit",
+        "pam",
+        "chrony",
+        "btrfs-progs",
+        "e2fsprogs",
+        "lvm2",
+        "cryptsetup",
+        "dosfstools",
+        "mdadm",
+        "networkmanager",
+        "firewalld",
+        "selinux-policy",
+        "audit",
+        "iptables",
+        "dnf5",
+        "dnf",
+        "rpm",
+        "shared-mime-info",
+        "glib2",
+    }
+)
 
-DEFAULT_FEDORA_CORE_PACKAGES: Final[set[str]] = {
-    "filesystem",
-    "setup",
-    "glibc",
-    "glibc-common",
-    "glibc-minimal-langpack",
-    "glibc-all-langpacks",
-    "coreutils",
-    "coreutils-common",
-    "bash",
-    "sh",
-    "util-linux",
-    "util-linux-core",
-    "systemd",
-    "systemd-udev",
-    "systemd-libs",
-    "rpm",
-    "rpm-libs",
-    "dnf",
-    "dnf5",
-    "libdnf5",
-    "dnf5-plugins",
-    "grub2-common",
-    "grub2-efi-x64",
-    "grub2-pc",
-    "dracut",
-    "btrfs-progs",
-    "e2fsprogs",
-    "lvm2",
-    "cryptsetup",
-    "dosfstools",
-    "mdadm",
-}
-FEDORA_SYSTEM_ROOT_PILLARS: Final[set[str]] = DEFAULT_SYSTEM_ROOT_PILLARS
+DEFAULT_FEDORA_CORE_PACKAGES: Final[frozenset[str]] = frozenset(
+    {
+        "filesystem",
+        "setup",
+        "glibc",
+        "glibc-common",
+        "glibc-minimal-langpack",
+        "glibc-all-langpacks",
+        "coreutils",
+        "coreutils-common",
+        "bash",
+        "sh",
+        "util-linux",
+        "util-linux-core",
+        "systemd",
+        "systemd-udev",
+        "systemd-libs",
+        "rpm",
+        "rpm-libs",
+        "dnf",
+        "dnf5",
+        "libdnf5",
+        "dnf5-plugins",
+        "grub2-common",
+        "grub2-efi-x64",
+        "grub2-pc",
+        "dracut",
+        "btrfs-progs",
+        "e2fsprogs",
+        "lvm2",
+        "cryptsetup",
+        "dosfstools",
+        "mdadm",
+    }
+)
+FEDORA_SYSTEM_ROOT_PILLARS: Final[frozenset[str]] = DEFAULT_SYSTEM_ROOT_PILLARS
 
 
 PACKAGE_TAXONOMY_OVERRIDES: Final[
-    dict[str, tuple[PackageArchetype, str, str, str, str]]
-] = {
-    # Legacy exact-name policies apply across repositories and architectures;
-    # they are not proof of RPM identity. Review new entries against package
-    # ownership, repository and version evidence before extending this list.
-    # Format: package_name_lower: (archetype, parent_pillar, primary_category, sub_category, rationale)
-    # Hardware & Audio Architecture
-    "pipewire": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "Core Linux sound server and routing infrastructure",
-    ),
-    "wireplumber": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "Session and policy manager for PipeWire",
-    ),
-    "pulseaudio": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "Sound server for POSIX systems",
-    ),
-    "pulseaudio-daemon": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "PulseAudio sound daemon",
-    ),
-    "alsa-lib": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "Advanced Linux Sound Architecture library",
-    ),
-    "alsa-ucm": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "ALSA Use Case Manager configuration",
-    ),
-    "alsa-topology": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "ALSA topology configuration",
-    ),
-    "alsa-plugins": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "ALSA sound system plugins",
-    ),
-    "jack-audio-connection-kit": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "audio_sound",
-        "audio_sound",
-        "Low-latency professional audio server",
-    ),
-    # Hardware Graphics & DRI Stack
-    "mesa-dri-drivers": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "graphics_drivers",
-        "graphics_drivers",
-        "Mesa Direct Rendering Infrastructure drivers",
-    ),
-    "mesa-vulkan-drivers": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "graphics_drivers",
-        "graphics_drivers",
-        "Mesa Vulkan graphics acceleration drivers",
-    ),
-    "libdrm": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "graphics_drivers",
-        "graphics_drivers",
-        "Direct Rendering Manager userspace library",
-    ),
-    # Hardware Kernel Modules & Drivers
-    "kernel": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "kernel_modules",
-        "kernel_modules",
-        "Linux kernel package",
-    ),
-    "kernel-core": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "kernel_modules",
-        "kernel_modules",
-        "Core Linux kernel binary and basic modules",
-    ),
-    "kernel-modules": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "kernel_modules",
-        "kernel_modules",
-        "Kernel modules for core Linux functionality",
-    ),
-    "kernel-modules-core": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "kernel_modules",
-        "kernel_modules",
-        "Standard kernel modules",
-    ),
-    "kernel-modules-extra": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "kernel_modules",
-        "kernel_modules",
-        "Extra kernel drivers and hardware modules",
-    ),
-    # Security & Access Control
-    "selinux-policy": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "SELinux policy configuration",
-    ),
-    "selinux-policy-targeted": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "SELinux targeted policy",
-    ),
-    "libselinux": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "SELinux core security library",
-    ),
-    "polkit": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Authorization manager and privilege control framework",
-    ),
-    "polkit-libs": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Polkit authorization libraries",
-    ),
-    "pam": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Pluggable Authentication Modules architecture",
-    ),
-    "pam-libs": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Pluggable Authentication Modules shared libraries",
-    ),
-    "shadow-utils": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "System password and shadow account utilities",
-    ),
-    "sudo": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Privileged command execution utility",
-    ),
-    "audit": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Linux audit framework daemon and utilities",
-    ),
-    "audit-libs": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Linux audit subsystem libraries",
-    ),
-    "firewalld": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Dynamically managed firewall daemon",
-    ),
-    "iptables": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "IPv4 packet filtering administration",
-    ),
-    "nftables": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "security_pkgs",
-        "Netfilter packet classification framework",
-    ),
-    # Desktop Environment Shells, Window Managers & Compositors
-    "plasma-desktop": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "KDE Plasma desktop shell environment",
-    ),
-    "plasma-workspace": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "KDE Plasma workspace session and tools",
-    ),
-    "gnome-shell": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "GNOME desktop environment shell and compositor",
-    ),
-    "kamera": (
-        PackageArchetype.DESKTOP_APP,
-        "pillar_apps",
-        "system_settings",
-        "system_settings",
-        "KDE digital camera configuration in System Settings",
-    ),
-    "mutter": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "Wayland display compositor and window manager for GNOME",
-    ),
-    "kwin": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "KDE Plasma window manager and Wayland compositor",
-    ),
-    "cinnamon": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "Cinnamon desktop environment shell",
-    ),
-    "mate-desktop": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "MATE desktop environment core library and interface",
-    ),
-    "xfdesktop": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "desktop_addons",
-        "Xfce desktop environment manager",
-    ),
-    # System Daemons & Services
-    "networkmanager": (
-        PackageArchetype.SYSTEM_DAEMON,
-        "pillar_system",
-        "systemd_services",
-        "systemd_services",
-        "Network management system daemon",
-    ),
-    "chrony": (
-        PackageArchetype.SYSTEM_DAEMON,
-        "pillar_system",
-        "systemd_services",
-        "systemd_services",
-        "NTP network time synchronization daemon",
-    ),
-    "localsearch": (
-        PackageArchetype.SYSTEM_DAEMON,
-        "pillar_system",
-        "systemd_services",
-        "systemd_services",
-        "GNOME desktop file indexing daemon",
-    ),
-    "tinysparql": (
-        PackageArchetype.SHARED_LIBRARY,
-        "pillar_libs",
-        "c_libs",
-        "c_libs",
-        "Low-footprint RDF database engine for desktop search",
-    ),
-    # Core Base Infrastructure
-    "systemd": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "System and Service Manager",
-    ),
-    "systemd-udev": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "Rule-based device node manager",
-    ),
-    "systemd-libs": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "systemd shared libraries",
-    ),
-    "glibc": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "The GNU C Library core system runtime",
-    ),
-    "coreutils": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "Core GNU command-line utilities",
-    ),
-    "bash": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "GNU Bourne-Again Shell and core interpreter",
-    ),
-    "rpm": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "RPM Package Manager core executable",
-    ),
-    "dnf5": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "Next-generation package manager",
-    ),
-    "shared-mime-info": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "fedora_core",
-        "Core FreeDesktop MIME-info database",
-    ),
-    # Desktop Applications with Packaging Quirks
-    "dendro": (
-        PackageArchetype.DESKTOP_APP,
-        "pillar_apps",
-        "user_apps",
-        "desktop_utilities",
-        "Native graphical package manager and dependency hierarchy explorer",
-    ),
-    # CLI Utilities with Special Packaging Quirks
-    "7zip": (
-        PackageArchetype.CLI_UTILITY,
-        "pillar_cli",
-        "cli_tools",
-        "cli_data_archiving",
-        "High-ratio file archiver CLI utility",
-    ),
-    "p7zip": (
-        PackageArchetype.CLI_UTILITY,
-        "pillar_cli",
-        "cli_tools",
-        "cli_data_archiving",
-        "POSIX port of 7-Zip archiver",
-    ),
-    "flatpak": (
-        PackageArchetype.CLI_UTILITY,
-        "pillar_cli",
-        "cli_tools",
-        "cli_general",
-        "Application sandboxing and deployment tool",
-    ),
-    "desktop-file-utils": (
-        PackageArchetype.CLI_UTILITY,
-        "pillar_cli",
-        "cli_tools",
-        "cli_search_files",
-        "Utilities for working with desktop entries",
-    ),
-    # GUI Toolkits
-    "python3-tkinter": (
-        PackageArchetype.GUI_TOOLKIT,
-        "pillar_libs",
-        "gui_toolkits",
-        "gui_toolkits",
-        "Python interface to Tcl/Tk GUI toolkit",
-    ),
-}
+    Mapping[str, tuple[PackageArchetype, str, str, str, str]]
+] = MappingProxyType(
+    {
+        # Legacy exact-name policies apply across repositories and architectures;
+        # they are not proof of RPM identity. Review new entries against package
+        # ownership, repository and version evidence before extending this list.
+        # Format: package_name_lower: (archetype, parent_pillar, primary_category, sub_category, rationale)
+        # Hardware & Audio Architecture
+        "pipewire": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "Core Linux sound server and routing infrastructure",
+        ),
+        "wireplumber": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "Session and policy manager for PipeWire",
+        ),
+        "pulseaudio": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "Sound server for POSIX systems",
+        ),
+        "pulseaudio-daemon": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "PulseAudio sound daemon",
+        ),
+        "alsa-lib": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "Advanced Linux Sound Architecture library",
+        ),
+        "alsa-ucm": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "ALSA Use Case Manager configuration",
+        ),
+        "alsa-topology": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "ALSA topology configuration",
+        ),
+        "alsa-plugins": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "ALSA sound system plugins",
+        ),
+        "jack-audio-connection-kit": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "audio_sound",
+            "audio_sound",
+            "Low-latency professional audio server",
+        ),
+        # Hardware Graphics & DRI Stack
+        "mesa-dri-drivers": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "graphics_drivers",
+            "graphics_drivers",
+            "Mesa Direct Rendering Infrastructure drivers",
+        ),
+        "mesa-vulkan-drivers": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "graphics_drivers",
+            "graphics_drivers",
+            "Mesa Vulkan graphics acceleration drivers",
+        ),
+        "libdrm": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "graphics_drivers",
+            "graphics_drivers",
+            "Direct Rendering Manager userspace library",
+        ),
+        # Hardware Kernel Modules & Drivers
+        "kernel": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "kernel_modules",
+            "kernel_modules",
+            "Linux kernel package",
+        ),
+        "kernel-core": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "kernel_modules",
+            "kernel_modules",
+            "Core Linux kernel binary and basic modules",
+        ),
+        "kernel-modules": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "kernel_modules",
+            "kernel_modules",
+            "Kernel modules for core Linux functionality",
+        ),
+        "kernel-modules-core": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "kernel_modules",
+            "kernel_modules",
+            "Standard kernel modules",
+        ),
+        "kernel-modules-extra": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "kernel_modules",
+            "kernel_modules",
+            "Extra kernel drivers and hardware modules",
+        ),
+        # Security & Access Control
+        "selinux-policy": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "SELinux policy configuration",
+        ),
+        "selinux-policy-targeted": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "SELinux targeted policy",
+        ),
+        "libselinux": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "SELinux core security library",
+        ),
+        "polkit": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Authorization manager and privilege control framework",
+        ),
+        "polkit-libs": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Polkit authorization libraries",
+        ),
+        "pam": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Pluggable Authentication Modules architecture",
+        ),
+        "pam-libs": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Pluggable Authentication Modules shared libraries",
+        ),
+        "shadow-utils": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "System password and shadow account utilities",
+        ),
+        "sudo": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Privileged command execution utility",
+        ),
+        "audit": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Linux audit framework daemon and utilities",
+        ),
+        "audit-libs": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Linux audit subsystem libraries",
+        ),
+        "firewalld": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Dynamically managed firewall daemon",
+        ),
+        "iptables": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "IPv4 packet filtering administration",
+        ),
+        "nftables": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "security_pkgs",
+            "Netfilter packet classification framework",
+        ),
+        # Desktop Environment Shells, Window Managers & Compositors
+        "plasma-desktop": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "KDE Plasma desktop shell environment",
+        ),
+        "plasma-workspace": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "KDE Plasma workspace session and tools",
+        ),
+        "gnome-shell": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "GNOME desktop environment shell and compositor",
+        ),
+        "kamera": (
+            PackageArchetype.DESKTOP_APP,
+            "pillar_apps",
+            "system_settings",
+            "system_settings",
+            "KDE digital camera configuration in System Settings",
+        ),
+        "mutter": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "Wayland display compositor and window manager for GNOME",
+        ),
+        "kwin": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "KDE Plasma window manager and Wayland compositor",
+        ),
+        "cinnamon": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "Cinnamon desktop environment shell",
+        ),
+        "mate-desktop": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "MATE desktop environment core library and interface",
+        ),
+        "xfdesktop": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "desktop_addons",
+            "Xfce desktop environment manager",
+        ),
+        # System Daemons & Services
+        "networkmanager": (
+            PackageArchetype.SYSTEM_DAEMON,
+            "pillar_system",
+            "systemd_services",
+            "systemd_services",
+            "Network management system daemon",
+        ),
+        "chrony": (
+            PackageArchetype.SYSTEM_DAEMON,
+            "pillar_system",
+            "systemd_services",
+            "systemd_services",
+            "NTP network time synchronization daemon",
+        ),
+        "localsearch": (
+            PackageArchetype.SYSTEM_DAEMON,
+            "pillar_system",
+            "systemd_services",
+            "systemd_services",
+            "GNOME desktop file indexing daemon",
+        ),
+        "tinysparql": (
+            PackageArchetype.SHARED_LIBRARY,
+            "pillar_libs",
+            "c_libs",
+            "c_libs",
+            "Low-footprint RDF database engine for desktop search",
+        ),
+        # Core Base Infrastructure
+        "systemd": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "System and Service Manager",
+        ),
+        "systemd-udev": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "Rule-based device node manager",
+        ),
+        "systemd-libs": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "systemd shared libraries",
+        ),
+        "glibc": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "The GNU C Library core system runtime",
+        ),
+        "coreutils": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "Core GNU command-line utilities",
+        ),
+        "bash": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "GNU Bourne-Again Shell and core interpreter",
+        ),
+        "rpm": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "RPM Package Manager core executable",
+        ),
+        "dnf5": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "Next-generation package manager",
+        ),
+        "shared-mime-info": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "fedora_core",
+            "Core FreeDesktop MIME-info database",
+        ),
+        # Desktop Applications with Packaging Quirks
+        "dendro": (
+            PackageArchetype.DESKTOP_APP,
+            "pillar_apps",
+            "user_apps",
+            "desktop_utilities",
+            "Native graphical package manager and dependency hierarchy explorer",
+        ),
+        # CLI Utilities with Special Packaging Quirks
+        "7zip": (
+            PackageArchetype.CLI_UTILITY,
+            "pillar_cli",
+            "cli_tools",
+            "cli_data_archiving",
+            "High-ratio file archiver CLI utility",
+        ),
+        "p7zip": (
+            PackageArchetype.CLI_UTILITY,
+            "pillar_cli",
+            "cli_tools",
+            "cli_data_archiving",
+            "POSIX port of 7-Zip archiver",
+        ),
+        "flatpak": (
+            PackageArchetype.CLI_UTILITY,
+            "pillar_cli",
+            "cli_tools",
+            "cli_general",
+            "Application sandboxing and deployment tool",
+        ),
+        "desktop-file-utils": (
+            PackageArchetype.CLI_UTILITY,
+            "pillar_cli",
+            "cli_tools",
+            "cli_search_files",
+            "Utilities for working with desktop entries",
+        ),
+        # GUI Toolkits
+        "python3-tkinter": (
+            PackageArchetype.GUI_TOOLKIT,
+            "pillar_libs",
+            "gui_toolkits",
+            "gui_toolkits",
+            "Python interface to Tcl/Tk GUI toolkit",
+        ),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,19 +547,21 @@ class PackageRoleSpec:
     def match_priority(self, package_name: str) -> tuple[int, int] | None:
         """Return an auditable specificity score, or ``None`` when unmatched."""
         normalized = package_name.strip().casefold()
+        if not normalized:
+            return None
         if normalized in self.exact_package_names:
             return (3, len(normalized))
         prefixes = tuple(
             prefix
             for prefix in self.package_name_prefixes
-            if normalized.startswith(prefix)
+            if prefix and normalized.startswith(prefix)
         )
         if prefixes:
             return (2, max(map(len, prefixes)))
         suffixes = tuple(
             suffix
             for suffix in self.package_name_suffixes
-            if normalized.endswith(suffix)
+            if suffix and normalized.endswith(suffix)
         )
         if suffixes:
             return (1, max(map(len, suffixes)))
@@ -762,12 +772,23 @@ def package_role_policy_integrity_errors() -> tuple[str, ...]:
     errors: list[str] = []
     seen_identifiers: set[str] = set()
     exact_owners: dict[str, str] = {}
+    prefix_owners: dict[str, str] = {}
+    suffix_owners: dict[str, str] = {}
+    user_facing_archetypes = {
+        PackageArchetype.CLI_UTILITY,
+        PackageArchetype.DESKTOP_APP,
+    }
+
     for spec in FALLBACK_PACKAGE_ROLE_SPECS:
         if not spec.identifier or spec.identifier in seen_identifiers:
             errors.append(
                 f"duplicate or empty package-role identifier: {spec.identifier!r}"
             )
         seen_identifiers.add(spec.identifier)
+        if not spec.rationale.strip():
+            errors.append(
+                f"package-role policy {spec.identifier!r} has an empty rationale"
+            )
         if not (
             spec.exact_package_names
             or spec.package_name_prefixes
@@ -782,19 +803,67 @@ def package_role_policy_integrity_errors() -> tuple[str, ...]:
             )
         except ValueError as exc:
             errors.append(f"package-role policy {spec.identifier!r}: {exc}")
-        for name in spec.exact_package_names:
-            previous = exact_owners.setdefault(name, spec.identifier)
-            if previous != spec.identifier:
-                errors.append(
-                    f"package-role exact name {name!r} is owned by both "
-                    f"{previous!r} and {spec.identifier!r}"
-                )
+        for label, values, owners in (
+            ("exact name", spec.exact_package_names, exact_owners),
+            ("prefix", spec.package_name_prefixes, prefix_owners),
+            ("suffix", spec.package_name_suffixes, suffix_owners),
+        ):
+            for value in values:
+                if not value or value != value.strip().casefold():
+                    errors.append(
+                        f"package-role policy {spec.identifier!r} has non-normalized "
+                        f"{label} {value!r}"
+                    )
+                    continue
+                previous = owners.setdefault(value, spec.identifier)
+                if previous != spec.identifier:
+                    errors.append(
+                        f"package-role {label} {value!r} is owned by both "
+                        f"{previous!r} and {spec.identifier!r}"
+                    )
+        if spec.archetype in user_facing_archetypes:
+            errors.extend(
+                f"protected root pillar {name!r} conflicts with fallback "
+                f"role {spec.identifier!r} archetype {spec.archetype.value!r}"
+                for name in spec.exact_package_names
+                if name in DEFAULT_SYSTEM_ROOT_PILLARS
+            )
+
+    for pkg_name, (
+        _archetype,
+        parent_pillar,
+        primary_category,
+        sub_category,
+        rationale,
+    ) in PACKAGE_TAXONOMY_OVERRIDES.items():
+        if not pkg_name or pkg_name != pkg_name.strip().casefold():
+            errors.append(f"taxonomy override key {pkg_name!r} is non-normalized")
+        if not rationale.strip():
+            errors.append(f"taxonomy override {pkg_name!r} has an empty rationale")
+        try:
+            validate_classification_path(parent_pillar, primary_category, sub_category)
+        except ValueError as exc:
+            errors.append(f"taxonomy override {pkg_name!r}: {exc}")
+        fallback_owner = exact_owners.get(pkg_name)
+        if fallback_owner is not None:
+            errors.append(
+                f"taxonomy override {pkg_name!r} duplicates fallback role "
+                f"{fallback_owner!r}"
+            )
+
+    for set_label, names in (
+        ("DEFAULT_SYSTEM_ROOT_PILLARS", DEFAULT_SYSTEM_ROOT_PILLARS),
+        ("DEFAULT_FEDORA_CORE_PACKAGES", DEFAULT_FEDORA_CORE_PACKAGES),
+    ):
+        errors.extend(
+            f"{set_label} contains non-normalized entry {name!r}"
+            for name in sorted(names)
+            if not name or name != name.strip().casefold()
+        )
+
     for protected_name in sorted(DEFAULT_SYSTEM_ROOT_PILLARS):
         override = PACKAGE_TAXONOMY_OVERRIDES.get(protected_name)
-        if override is not None and override[0] in {
-            PackageArchetype.CLI_UTILITY,
-            PackageArchetype.DESKTOP_APP,
-        }:
+        if override is not None and override[0] in user_facing_archetypes:
             errors.append(
                 f"protected root pillar {protected_name!r} conflicts with user-app "
                 f"override archetype {override[0].value!r}"

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
+from types import MappingProxyType
 from typing import Final
 
 from dendro.core.i18n import tr
@@ -67,7 +68,12 @@ class ClassificationEvidence(StrEnum):
     @property
     def legacy_confidence(self) -> float:
         """Compatibility hint only; not a calibrated probability."""
-        return {
+        return _EVIDENCE_LEGACY_CONFIDENCE[self]
+
+
+_EVIDENCE_LEGACY_CONFIDENCE: Final[Mapping[ClassificationEvidence, float]] = (
+    MappingProxyType(
+        {
             ClassificationEvidence.MANUAL_OVERRIDE: 1.0,
             ClassificationEvidence.APPSTREAM: 0.95,
             ClassificationEvidence.DESKTOP_ENTRY: 0.90,
@@ -75,7 +81,9 @@ class ClassificationEvidence(StrEnum):
             ClassificationEvidence.COMPS: 0.65,
             ClassificationEvidence.NAME_HEURISTIC: 0.45,
             ClassificationEvidence.INSUFFICIENT_METADATA: 0.0,
-        }[self]
+        }
+    )
+)
 
 
 class TaxonomyInputScope(StrEnum):
@@ -109,7 +117,7 @@ def taxonomy_input_scope_label(value: str) -> str:
     try:
         return TaxonomyInputScope(value).label
     except ValueError:
-        return "Unknown metadata scope"
+        return TaxonomyInputScope.UNKNOWN.label
 
 
 class PackageArchetype(Enum):
@@ -270,14 +278,16 @@ class SidebarRow:
         return tr(self.label)
 
 
-PILLAR_SPECS: Final[Mapping[str, PillarSpec]] = {
-    PillarId.APPS: PillarSpec(PillarId.APPS, "Desktop Applications"),
-    PillarId.CLI: PillarSpec(PillarId.CLI, "Command-Line Utilities"),
-    PillarId.HARDWARE: PillarSpec(PillarId.HARDWARE, "Hardware & Driver Stack"),
-    PillarId.SYSTEM: PillarSpec(PillarId.SYSTEM, "System Architecture"),
-    PillarId.LIBRARIES: PillarSpec(PillarId.LIBRARIES, "Libraries & Development"),
-    PillarId.MAINTENANCE: PillarSpec(PillarId.MAINTENANCE, "Maintenance & Sources"),
-}
+PILLAR_SPECS: Final[Mapping[str, PillarSpec]] = MappingProxyType(
+    {
+        PillarId.APPS: PillarSpec(PillarId.APPS, "Desktop Applications"),
+        PillarId.CLI: PillarSpec(PillarId.CLI, "Command-Line Utilities"),
+        PillarId.HARDWARE: PillarSpec(PillarId.HARDWARE, "Hardware & Driver Stack"),
+        PillarId.SYSTEM: PillarSpec(PillarId.SYSTEM, "System Architecture"),
+        PillarId.LIBRARIES: PillarSpec(PillarId.LIBRARIES, "Libraries & Development"),
+        PillarId.MAINTENANCE: PillarSpec(PillarId.MAINTENANCE, "Maintenance & Sources"),
+    }
+)
 
 SIDEBAR_SECTIONS: Final[tuple[SidebarSection, ...]] = (
     SidebarSection("apps", "1. Desktop Applications", 1),
@@ -293,23 +303,29 @@ SIDEBAR_SECTIONS: Final[tuple[SidebarSection, ...]] = (
 # classifier lookup table. These defaults cover ordinary categories; exceptions
 # document categories whose package role is safer or more critical than their
 # containing pillar would suggest.
-_DEFAULT_REMOVAL_RISK_BY_PILLAR: Final[Mapping[str, RemovalRiskLevel]] = {
-    PillarId.APPS: RemovalRiskLevel.LOW,
-    PillarId.CLI: RemovalRiskLevel.LOW,
-    PillarId.HARDWARE: RemovalRiskLevel.HIGH,
-    PillarId.SYSTEM: RemovalRiskLevel.HIGH,
-    PillarId.LIBRARIES: RemovalRiskLevel.MEDIUM,
-}
-_REMOVAL_RISK_OVERRIDES: Final[Mapping[str, RemovalRiskLevel]] = {
-    "fedora_core": RemovalRiskLevel.CRITICAL,
-    "fonts": RemovalRiskLevel.LOW,
-    "themes": RemovalRiskLevel.LOW,
-    "locales": RemovalRiskLevel.LOW,
-    "reference_data": RemovalRiskLevel.LOW,
-    "system_data": RemovalRiskLevel.MEDIUM,
-    "repository_sources": RemovalRiskLevel.HIGH,
-    "unclassified": RemovalRiskLevel.REVIEW,
-}
+_DEFAULT_REMOVAL_RISK_BY_PILLAR: Final[Mapping[str, RemovalRiskLevel]] = (
+    MappingProxyType(
+        {
+            PillarId.APPS: RemovalRiskLevel.LOW,
+            PillarId.CLI: RemovalRiskLevel.LOW,
+            PillarId.HARDWARE: RemovalRiskLevel.HIGH,
+            PillarId.SYSTEM: RemovalRiskLevel.HIGH,
+            PillarId.LIBRARIES: RemovalRiskLevel.MEDIUM,
+        }
+    )
+)
+_REMOVAL_RISK_OVERRIDES: Final[Mapping[str, RemovalRiskLevel]] = MappingProxyType(
+    {
+        "fedora_core": RemovalRiskLevel.CRITICAL,
+        "fonts": RemovalRiskLevel.LOW,
+        "themes": RemovalRiskLevel.LOW,
+        "locales": RemovalRiskLevel.LOW,
+        "reference_data": RemovalRiskLevel.LOW,
+        "system_data": RemovalRiskLevel.MEDIUM,
+        "repository_sources": RemovalRiskLevel.HIGH,
+        "unclassified": RemovalRiskLevel.REVIEW,
+    }
+)
 
 
 def _category(
@@ -327,7 +343,11 @@ def _category(
     facet_tag: str | None = None,
     removal_risk: RemovalRiskLevel | None = None,
 ) -> CategorySpec:
-    resolved_risk = removal_risk or _REMOVAL_RISK_OVERRIDES.get(identifier)
+    resolved_risk = (
+        removal_risk
+        if removal_risk is not None
+        else _REMOVAL_RISK_OVERRIDES.get(identifier)
+    )
     if resolved_risk is None and pillar is not None:
         resolved_risk = _DEFAULT_REMOVAL_RISK_BY_PILLAR.get(str(pillar))
     return CategorySpec(
@@ -360,6 +380,7 @@ __all__ = (
     "PillarSpec",
     "RemovalRiskLevel",
     "RemovalSafetyAssessment",
+    "RoleCandidate",
     "SidebarRow",
     "SidebarSection",
     "TaxonomyInputScope",
