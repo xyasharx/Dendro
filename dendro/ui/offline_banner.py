@@ -144,6 +144,7 @@ class OfflineUpdateBanner(QFrame):
     clean_requested = pyqtSignal()
     finish_action_requested = pyqtSignal(str)
     reboot_requested = pyqtSignal()
+    details_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -241,6 +242,12 @@ class OfflineUpdateBanner(QFrame):
         self.clean_btn.clicked.connect(self.clean_requested.emit)
         actions_flow.addWidget(self.clean_btn)
 
+        self.details_btn = QPushButton(tr("Details && Logs"))
+        self.details_btn.setObjectName("HeaderToolBtn")
+        self.details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.details_btn.clicked.connect(self.details_requested.emit)
+        actions_flow.addWidget(self.details_btn)
+
         layout.addWidget(self.actions_widget)
         self._apply_button_metadata()
         apply_labelled_fonts(self)
@@ -277,6 +284,13 @@ class OfflineUpdateBanner(QFrame):
             tr(
                 "Cancel any pending next-boot trigger and remove downloaded offline "
                 "packages and transaction metadata."
+            )
+        )
+        self.details_btn.setText(tr("Details && Logs"))
+        self.details_btn.setToolTip(
+            tr(
+                "Show offline transaction status details, recovery guidance, and "
+                "prior offline attempt logs."
             )
         )
 
@@ -380,8 +394,9 @@ class OfflineUpdateBanner(QFrame):
             self.phase_badge.setText(tr("SCHEDULED"))
             detail_parts = [
                 tr(
-                    "Staged packages will be installed automatically during the next "
-                    "system restart."
+                    "This staged offline transaction is still pending. The prepared "
+                    "packages will be installed automatically during the next system "
+                    "restart."
                 )
             ]
         elif status.is_pre_staged:
@@ -391,30 +406,46 @@ class OfflineUpdateBanner(QFrame):
             self.phase_badge.setText(tr("PRE-STAGED"))
             detail_parts = [
                 tr(
-                    "Packages are downloaded and verified, but not yet scheduled for "
-                    "the next boot."
+                    "Packages are downloaded and verified, but this transaction is not "
+                    "scheduled for the next boot yet. Schedule it when ready, or clean "
+                    "the staged cache to discard it."
                 )
             ]
         elif status.phase is OfflineTransactionPhase.TRANSACTION_INCOMPLETE:
             phase_prop = "warning"
             icon = theme_icon("dialog-warning", "dialog-error")
             self.title_label.setText(tr("Previous Boot Update Did Not Complete"))
-            self.phase_badge.setText(tr("INCOMPLETE"))
+            self.phase_badge.setText(tr("ATTEMPTED"))
             detail_parts = [
                 tr(
-                    "The previous offline boot transaction did not complete cleanly. "
-                    "Clean the staged cache before scheduling another update."
+                    "An offline update was attempted at boot but did not complete. "
+                    "The staged transaction is still on disk; review the offline logs, "
+                    "then clean the staged cache before scheduling another update."
                 )
             ]
         elif status.phase is OfflineTransactionPhase.DOWNLOAD_INCOMPLETE:
             phase_prop = "warning"
             icon = theme_icon("dialog-warning", "dialog-information")
             self.title_label.setText(tr("Incomplete Offline Update Download"))
-            self.phase_badge.setText(tr("INCOMPLETE"))
+            self.phase_badge.setText(tr("INTERRUPTED"))
             detail_parts = [
                 tr(
-                    "An earlier offline package download was interrupted. Clean the "
-                    "staged cache before trying again."
+                    "An earlier offline package download was interrupted before it "
+                    "was ready. No boot update is scheduled. Clean the staged cache "
+                    "before trying again."
+                )
+            ]
+        elif status.phase is OfflineTransactionPhase.INVALIDATED:
+            phase_prop = "warning"
+            icon = theme_icon("dialog-warning", "dialog-error")
+            self.title_label.setText(tr("Staged Offline Update Is No Longer Valid"))
+            self.phase_badge.setText(tr("INVALIDATED"))
+            detail_parts = [
+                tr(
+                    "The system changed after this offline transaction was prepared, so "
+                    "it is no longer safe to apply. No boot update should be scheduled "
+                    "from this stale state. Clean the staged cache, then resolve and "
+                    "stage the transaction again."
                 )
             ]
         else:
@@ -507,7 +538,8 @@ class OfflineUpdateBanner(QFrame):
             and status.is_scheduled_for_boot
             and env.supports_host_reboot_control
         )
-        self.actions_widget.setVisible(mutations)
+        self.details_btn.setVisible(True)
+        self.actions_widget.setVisible(mutations or self.details_btn.isVisible())
         self._sync_interactive_states()
         was_visible = self.isVisible()
         self.setVisible(True)

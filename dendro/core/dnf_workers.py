@@ -42,6 +42,14 @@ from dendro.core.dnf5daemon import (
 )
 from dendro.core.host_environment import HostEnvironment, detect_host_environment
 from dendro.core.i18n import tr
+from dendro.core.offline_diagnostics import (
+    OfflineBootListResult,
+    OfflineLogResult,
+    list_offline_boot_entries,
+    offline_log_unavailable_hint,
+    probe_invalidated_offline_state,
+    read_offline_boot_log,
+)
 from dendro.core.package_classifier import ProductionTaxonomyEngine
 from dendro.core.package_metadata import (
     AppStreamCatalog,
@@ -1583,11 +1591,14 @@ class OfflineStatusQueryWorker(ShutdownSafeRunnable):
         *,
         client_factory: Callable[[], Dnf5DaemonClient] = _DEFAULT_DNF5_DAEMON_CLIENT,
         reboot_client_factory: Callable[[], SystemRebootClient] | None = None,
+        state_probe: Callable[[OfflineTransactionStatus], OfflineTransactionStatus]
+        | None = None,
     ) -> None:
         super().__init__()
         self.signals = OfflineStatusSignals()
         self._client_factory = client_factory
         self._reboot_client_factory = reboot_client_factory
+        self._state_probe = state_probe or probe_invalidated_offline_state
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
@@ -1604,6 +1615,18 @@ class OfflineStatusQueryWorker(ShutdownSafeRunnable):
         try:
             client = factory()
             status = client.get_offline_status()
+            if (
+                not status.has_state
+                and not in_flatpak
+                and effective_env.supports_dnf5_daemon_queries
+            ):
+                try:
+                    status = self._state_probe(status)
+                except Exception:
+                    LOGGER.warning(
+                        "Offline state-file probe failed; keeping D-Bus status",
+                        exc_info=True,
+                    )
             if self._is_cancelled.is_set():
                 return
             if (
@@ -1637,6 +1660,85 @@ class OfflineStatusQueryWorker(ShutdownSafeRunnable):
 
         if not self._is_cancelled.is_set():
             self.signals.loaded.emit(status, reboot_capability)
+
+
+class OfflineBootListSignals(QObject):
+    """Typed signals for background offline journal boot-list queries."""
+
+    loaded = pyqtSignal(object)
+
+
+class OfflineBootListWorker(ShutdownSafeRunnable):
+    """List prior DNF5 offline-transaction boots from the systemd journal."""
+
+    def __init__(self, *, is_flatpak: bool = False) -> None:
+        super().__init__()
+        self.signals = OfflineBootListSignals()
+        self._is_flatpak = bool(is_flatpak)
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+        if self._is_flatpak:
+            result = OfflineBootListResult(
+                error=offline_log_unavailable_hint(is_flatpak=True)
+            )
+        else:
+            try:
+                result = list_offline_boot_entries()
+            except Exception as error:
+                result = OfflineBootListResult(error=f"{type(error).__name__}: {error}")
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(result)
+
+
+class OfflineBootLogSignals(QObject):
+    """Typed signals for background offline journal log reads."""
+
+    loaded = pyqtSignal(object)
+
+
+class OfflineBootLogWorker(ShutdownSafeRunnable):
+    """Read one DNF5 offline-transaction boot log from the systemd journal."""
+
+    def __init__(self, boot_id: str, *, is_flatpak: bool = False) -> None:
+        super().__init__()
+        self.signals = OfflineBootLogSignals()
+        self.boot_id = str(boot_id)
+        self._is_flatpak = bool(is_flatpak)
+        self._is_cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self._is_cancelled.set()
+
+    @pyqtSlot()
+    def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
+        if self._is_flatpak:
+            result = OfflineLogResult(
+                boot_id=self.boot_id,
+                text="",
+                command=(),
+                error=offline_log_unavailable_hint(is_flatpak=True),
+            )
+        else:
+            try:
+                result = read_offline_boot_log(self.boot_id)
+            except Exception as error:
+                result = OfflineLogResult(
+                    boot_id=self.boot_id,
+                    text="",
+                    command=(),
+                    error=f"{type(error).__name__}: {error}",
+                )
+        if not self._is_cancelled.is_set():
+            self.signals.loaded.emit(result)
 
 
 class PackageVersionsSignals(QObject):

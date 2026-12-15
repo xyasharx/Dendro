@@ -104,6 +104,7 @@ change.
 │   │   ├── settings.py            # Centralized QSettings organization/application factory
 │   │   ├── system_manifest.py     # Reproducible JSON, TOML & Kickstart manifest collector/export
 │   │   ├── manifest_import.py     # Preview-only manifest parse/validate/compare & read-only availability checks
+│   │   ├── offline_diagnostics.py # Read-only DNF5 offline state-file probe & journal log/history helpers
 │   │   ├── system_reboot.py       # Unprivileged logind CanReboot/Reboot host control
 │   │   ├── taxonomy.py            # Taxonomy lookup API, sidebar rows & integrity checks
 │   │   ├── taxonomy_registry.py   # Declarative category specification table
@@ -148,6 +149,7 @@ change.
 │       ├── manifest_export_dialog.py # System manifest export/import-compare dialog (preview-only, plan handoff)
 │       ├── motion.py              # Reduced-motion-aware opacity micro-transitions for UI state changes
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
+│       ├── offline_diagnostics_dialog.py # Offline-transaction status, recovery guidance & prior-attempt logs dialog
 │       ├── qss_controls.py        # QSS templates & SVG helpers for inputs, buttons, tabs & menus
 │       ├── qss_views.py           # QSS templates for trees, tables, banners, drawer & inspector
 │       ├── repo_dialog.py         # DNF5 repository manager & cache controls

@@ -117,12 +117,34 @@ def test_offline_banner_visibility_across_phases_and_environments(qtbot) -> None
         incomplete, HostEnvironment.traditional(), RebootCapability.UNAVAILABLE
     )
     assert banner.property("offlinePhase") == "warning"
-    assert banner.phase_badge.text() == "INCOMPLETE"
+    assert banner.phase_badge.text() == "ATTEMPTED"
     assert banner.clean_btn.isHidden() is False
     assert banner.schedule_btn.isHidden() is True
     assert banner.cancel_btn.isHidden() is True
     assert banner.reboot_btn.isHidden() is True
     assert banner.poweroff_after_checkbox.isHidden() is True
+    assert banner.details_btn.isHidden() is False
+    assert "attempted" in banner.detail_label.text().lower()
+
+    invalidated = OfflineTransactionStatus(
+        pending=False,
+        status="ready",
+        phase=OfflineTransactionPhase.INVALIDATED,
+        cmd_line="dnf5 upgrade --offline",
+    )
+    banner.update_status(
+        invalidated, HostEnvironment.traditional(), RebootCapability.UNAVAILABLE
+    )
+    assert banner.property("offlinePhase") == "warning"
+    assert banner.phase_badge.text() == "INVALIDATED"
+    assert banner.clean_btn.isHidden() is False
+    assert banner.schedule_btn.isHidden() is True
+    assert banner.cancel_btn.isHidden() is True
+    assert banner.reboot_btn.isHidden() is True
+    assert banner.poweroff_after_checkbox.isHidden() is True
+    assert banner.details_btn.isHidden() is False
+    assert "no longer valid" in banner.detail_label.text().lower()
+    assert "clean" in banner.detail_label.text().lower()
 
 
 def test_offline_banner_signals_busy_state_retranslate_and_wrapping(qtbot) -> None:
@@ -132,7 +154,7 @@ def test_offline_banner_signals_busy_state_retranslate_and_wrapping(qtbot) -> No
     QApplication.processEvents()
 
     emitted_finish: list[str] = []
-    counts = {"schedule": 0, "cancel": 0, "clean": 0, "reboot": 0}
+    counts = {"schedule": 0, "cancel": 0, "clean": 0, "reboot": 0, "details": 0}
     banner.finish_action_requested.connect(emitted_finish.append)
     banner.schedule_requested.connect(
         lambda: counts.__setitem__("schedule", counts["schedule"] + 1)
@@ -145,6 +167,9 @@ def test_offline_banner_signals_busy_state_retranslate_and_wrapping(qtbot) -> No
     )
     banner.reboot_requested.connect(
         lambda: counts.__setitem__("reboot", counts["reboot"] + 1)
+    )
+    banner.details_requested.connect(
+        lambda: counts.__setitem__("details", counts["details"] + 1)
     )
 
     # Programmatic update must not emit finish_action_requested.
@@ -162,9 +187,11 @@ def test_offline_banner_signals_busy_state_retranslate_and_wrapping(qtbot) -> No
     banner.poweroff_after_checkbox.click()
     banner.schedule_btn.click()
     banner.clean_btn.click()
+    banner.details_btn.click()
     assert emitted_finish == ["poweroff"]
     assert counts["schedule"] == 1
     assert counts["clean"] == 1
+    assert counts["details"] == 1
 
     ready = OfflineTransactionStatus(
         pending=True,
