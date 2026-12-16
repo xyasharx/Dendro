@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from typing import Any
 
-from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, pyqtSignal
 
-from dendro.core.appimage_elf import compute_file_digest
+from dendro.core.appimage_elf import compute_file_digest, sanitize_metadata_text
 from dendro.core.appimage_inventory import (
     AppImageEntry,
     ExternalAppImageTools,
@@ -26,7 +27,31 @@ from dendro.core.github_api import (
     format_rate_limit_message,
     get_cached_rate_limit,
 )
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import (
+    ShutdownSafeRunnable,
+    is_deleted_qobject_error,
+)
+
+_DEFAULT_FETCH_GITHUB_RATE_LIMIT = fetch_github_rate_limit
+_DEFAULT_RUN_EXTERNAL_COMPANION_UPDATE = run_external_companion_update
+
+
+def _safe_emit(signal: Any, *args: Any) -> bool:
+    """Emit ``signal`` and return ``False`` if its receiver ``QObject`` was deleted."""
+    try:
+        signal.emit(*args)
+    except RuntimeError as error:
+        if is_deleted_qobject_error(error):
+            return False
+        raise
+    return True
+
+
+def _format_unexpected_error(prefix: str, error: Exception) -> str:
+    detail = sanitize_metadata_text(str(error), max_length=240)
+    if detail:
+        return f"{prefix}: {type(error).__name__}: {detail}"
+    return f"{prefix}: {type(error).__name__}"
 
 
 class AppImageInventorySignals(QObject):
@@ -52,7 +77,6 @@ class AppImageInventoryWorker(ShutdownSafeRunnable):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._cancel_event.is_set():
             return
@@ -61,14 +85,19 @@ class AppImageInventoryWorker(ShutdownSafeRunnable):
                 self._scan_dirs,
                 cancel_event=self._cancel_event,
             )
+        except InterruptedError:
+            return
         except Exception as error:
             if not self.is_cancelled():
-                self.signals.failed.emit(
-                    f"Could not scan AppImage directories: {type(error).__name__}: {error}"
+                _safe_emit(
+                    self.signals.failed,
+                    _format_unexpected_error(
+                        "Could not scan AppImage directories", error
+                    ),
                 )
             return
         if not self.is_cancelled():
-            self.signals.loaded.emit(inventory)
+            _safe_emit(self.signals.loaded, inventory)
 
 
 class AppImageUpdateCheckSignals(QObject):
@@ -106,21 +135,29 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @pyqtSlot()
     def run(self) -> None:
         total = len(self._entries)
         results: list[AppImageUpdateCheckResult] = []
         hit_github_limit: AppImageUpdateCheckResult | None = None
+        hit_github_auth: AppImageUpdateCheckResult | None = None
         try:
             for index, entry in enumerate(self._entries, start=1):
                 if self.is_cancelled() or self._cancel_event.is_set():
                     return
-                self.signals.progress.emit(index - 1, total, entry.name)
+                if not _safe_emit(self.signals.progress, index - 1, total, entry.name):
+                    return
                 is_github_entry = entry.update_spec is not None and (
                     entry.update_spec.transport
                     in {"github-releases", "gh-releases-zsync"}
                 )
-                if hit_github_limit is not None and is_github_entry:
+                if hit_github_auth is not None and is_github_entry:
+                    result = AppImageUpdateCheckResult(
+                        file_path=entry.file_path,
+                        status="error",
+                        detail=hit_github_auth.detail,
+                        auth_error=True,
+                    )
+                elif hit_github_limit is not None and is_github_entry:
                     rl_info = hit_github_limit.rate_limit
                     detail = (
                         format_rate_limit_message(rl_info)
@@ -140,25 +177,39 @@ class AppImageUpdateCheckWorker(ShutdownSafeRunnable):
                         include_prereleases=self._include_prereleases,
                         cancel_event=self._cancel_event,
                     )
-                    if result.status == "rate_limited" and hit_github_limit is None:
+                    if result.auth_error and hit_github_auth is None:
+                        hit_github_auth = result
+                    elif result.status == "rate_limited" and hit_github_limit is None:
                         hit_github_limit = result
-                        if result.rate_limit is not None and not self.is_cancelled():
-                            self.signals.rate_limited.emit(result.rate_limit)
+                        if (
+                            result.rate_limit is not None
+                            and not self.is_cancelled()
+                            and not _safe_emit(
+                                self.signals.rate_limited, result.rate_limit
+                            )
+                        ):
+                            return
                 results.append(result)
-                if not self.is_cancelled():
-                    self.signals.checked.emit(result)
+                if not self.is_cancelled() and not _safe_emit(
+                    self.signals.checked, result
+                ):
+                    return
             if not self.is_cancelled():
                 latest_rl = get_cached_rate_limit()
-                if latest_rl is not None:
-                    self.signals.quota_updated.emit(latest_rl)
-                self.signals.progress.emit(total, total, "")
-                self.signals.finished.emit(tuple(results))
+                if latest_rl is not None and not _safe_emit(
+                    self.signals.quota_updated, latest_rl
+                ):
+                    return
+                if not _safe_emit(self.signals.progress, total, total, ""):
+                    return
+                _safe_emit(self.signals.finished, tuple(results))
         except InterruptedError:
             return
         except Exception as error:
             if not self.is_cancelled():
-                self.signals.failed.emit(
-                    f"AppImage update check failed: {type(error).__name__}: {error}"
+                _safe_emit(
+                    self.signals.failed,
+                    _format_unexpected_error("AppImage update check failed", error),
                 )
 
 
@@ -196,10 +247,16 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @pyqtSlot()
+    def _emit_failure(self, summaries: list[str], message: str) -> None:
+        if self.is_cancelled():
+            return
+        full_message = f"{' '.join(summaries)} {message}" if summaries else message
+        _safe_emit(self.signals.failed, full_message)
+
     def run(self) -> None:
         total_items = len(self._targets)
         summaries: list[str] = []
+        receiver_gone = False
         try:
             for idx, (entry, check_result) in enumerate(self._targets, start=1):
                 if self.is_cancelled() or self._cancel_event.is_set():
@@ -208,17 +265,34 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
                     "AppManager",
                     "AppMan",
                 }:
-                    self.signals.progress.emit(
-                        idx - 1, total_items, f"Updating {entry.name}…"
-                    )
-                    summaries.append(run_external_companion_update(entry, self._tools))
+                    if not _safe_emit(
+                        self.signals.progress,
+                        idx - 1,
+                        total_items,
+                        f"Updating {entry.name}…",
+                    ):
+                        return
+                    if (
+                        run_external_companion_update
+                        is _DEFAULT_RUN_EXTERNAL_COMPANION_UPDATE
+                    ):
+                        summary = run_external_companion_update(
+                            entry, self._tools, cancel_event=self._cancel_event
+                        )
+                    else:
+                        summary = run_external_companion_update(entry, self._tools)
+                    summaries.append(summary)
                     continue
 
                 resolved_check = check_result
                 if resolved_check is None:
-                    self.signals.progress.emit(
-                        0, 0, f"Checking {entry.name} before update…"
-                    )
+                    if not _safe_emit(
+                        self.signals.progress,
+                        0,
+                        0,
+                        f"Checking {entry.name} before update…",
+                    ):
+                        return
                     resolved_check = check_appimage_update(
                         entry,
                         tools=self._tools,
@@ -237,15 +311,24 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
                 def _on_bytes(
                     done: int, total: int, app_name: str = entry.name
                 ) -> None:
-                    if self.is_cancelled():
+                    nonlocal receiver_gone
+                    if self.is_cancelled() or receiver_gone:
                         return
                     if total > 0:
-                        pct = int(done * 100 / total)
-                        self.signals.progress.emit(
-                            pct, 100, f"Downloading {app_name} ({pct}%)…"
+                        pct = min(100, max(0, int(done * 100 / total)))
+                        ok = _safe_emit(
+                            self.signals.progress,
+                            pct,
+                            100,
+                            f"Downloading {app_name} ({pct}%)…",
                         )
                     else:
-                        self.signals.progress.emit(0, 0, f"Downloading {app_name}…")
+                        ok = _safe_emit(
+                            self.signals.progress, 0, 0, f"Downloading {app_name}…"
+                        )
+                    if not ok:
+                        receiver_gone = True
+                        self._cancel_event.set()
 
                 summary = apply_appimage_update(
                     entry,
@@ -256,18 +339,16 @@ class AppImageApplyUpdateWorker(ShutdownSafeRunnable):
                 )
                 summaries.append(summary)
 
-            if not self.is_cancelled():
-                self.signals.succeeded.emit(" ".join(summaries))
+            if not self.is_cancelled() and not receiver_gone:
+                _safe_emit(self.signals.succeeded, " ".join(summaries))
         except InterruptedError:
             return
         except AppImageError as error:
-            if not self.is_cancelled():
-                self.signals.failed.emit(error.detail)
+            self._emit_failure(summaries, error.detail)
         except Exception as error:
-            if not self.is_cancelled():
-                self.signals.failed.emit(
-                    f"AppImage update failed: {type(error).__name__}: {error}"
-                )
+            self._emit_failure(
+                summaries, _format_unexpected_error("AppImage update failed", error)
+            )
 
 
 class AppImageDigestSignals(QObject):
@@ -293,7 +374,6 @@ class AppImageDigestWorker(ShutdownSafeRunnable):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._cancel_event.is_set():
             return
@@ -307,12 +387,13 @@ class AppImageDigestWorker(ShutdownSafeRunnable):
             return
         except Exception as error:
             if not self.is_cancelled():
-                self.signals.failed.emit(
-                    f"Could not compute SHA-256: {type(error).__name__}"
+                _safe_emit(
+                    self.signals.failed,
+                    f"Could not compute SHA-256: {type(error).__name__}",
                 )
             return
         if not self.is_cancelled():
-            self.signals.computed.emit(self._file_path, digest)
+            _safe_emit(self.signals.computed, self._file_path, digest)
 
 
 class GitHubRateLimitSignals(QObject):
@@ -338,20 +419,29 @@ class GitHubRateLimitWorker(ShutdownSafeRunnable):
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._cancel_event.is_set():
             return
         try:
-            result = fetch_github_rate_limit(self._token)
+            if fetch_github_rate_limit is _DEFAULT_FETCH_GITHUB_RATE_LIMIT:
+                result = fetch_github_rate_limit(
+                    self._token, cancel_event=self._cancel_event
+                )
+            else:
+                result = fetch_github_rate_limit(self._token)
+        except InterruptedError:
+            return
         except Exception as error:
             if not self.is_cancelled():
-                self.signals.failed.emit(
-                    f"Could not check GitHub rate limit: {type(error).__name__}: {error}"
+                _safe_emit(
+                    self.signals.failed,
+                    _format_unexpected_error(
+                        "Could not check GitHub rate limit", error
+                    ),
                 )
             return
         if not self.is_cancelled():
-            self.signals.completed.emit(result)
+            _safe_emit(self.signals.completed, result)
 
 
 __all__ = (

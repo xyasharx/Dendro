@@ -13,7 +13,7 @@ import os
 import shutil
 import threading
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -22,11 +22,12 @@ from dendro.core.appimage_elf import (
     AppImageUpdateSpec,
     AppManagerRecord,
     DesktopIntegrationInfo,
+    _inspect_appimage_elf_with_stat,
     infer_name_version_arch,
-    inspect_appimage_elf,
     parse_user_update_source,
     read_app_manager_installations,
     read_desktop_entry_file,
+    resolve_xdg_data_home,
     sanitize_metadata_text,
     scan_user_desktop_entries,
 )
@@ -34,6 +35,7 @@ from dendro.core.appimage_elf import (
 APPIMAGE_SCAN_DIRS_PREFERENCE: Final[str] = "appimage/scan_dirs"
 APPIMAGE_INCLUDE_PRERELEASES_PREFERENCE: Final[str] = "appimage/include_prereleases"
 APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE: Final[str] = "appimage/custom_overrides"
+_OVERRIDES_LOCK = threading.RLock()
 _MAX_SCAN_DEPTH: Final[int] = 2
 _MAX_DISCOVERED_ENTRIES: Final[int] = 500
 _SKIP_DIR_NAMES: Final[frozenset[str]] = frozenset(
@@ -142,18 +144,26 @@ def _is_blocked_system_dir(path_str: str) -> bool:
     )
 
 
-def normalize_scan_directories(directories: Iterable[str]) -> tuple[str, ...]:
+def normalize_scan_directories(
+    directories: Iterable[str | os.PathLike[str]],
+) -> tuple[str, ...]:
     """Validate, expand, and deduplicate user-space scan directory paths."""
+    if isinstance(directories, str | bytes | os.PathLike):
+        raise TypeError(
+            "directories must be an iterable of directory paths, not a single path."
+        )
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in directories:
-        cleaned = str(raw).strip()
+        cleaned = (
+            os.fspath(raw).strip() if isinstance(raw, os.PathLike) else str(raw).strip()
+        )
         if not cleaned or "\x00" in cleaned:
             continue
         expanded = os.path.expanduser(cleaned)
         try:
             resolved = str(Path(expanded).resolve())
-        except OSError:
+        except (OSError, ValueError):
             resolved = os.path.abspath(expanded)
         if _is_blocked_system_dir(resolved):
             continue
@@ -174,14 +184,20 @@ def load_scan_directories() -> tuple[str, ...]:
         if cleaned:
             return cleaned
     elif isinstance(raw, str) and raw.strip():
-        parts = [part for part in raw.splitlines() if part.strip()]
+        parts = [
+            stripped
+            for part in raw.split("\n")
+            if (stripped := part.rstrip("\r").strip())
+        ]
         cleaned = normalize_scan_directories(parts)
         if cleaned:
             return cleaned
     return default_scan_directories()
 
 
-def save_scan_directories(directories: Iterable[str]) -> tuple[str, ...]:
+def save_scan_directories(
+    directories: Iterable[str | os.PathLike[str]],
+) -> tuple[str, ...]:
     """Persist validated user-space AppImage scan directories to ``QSettings``."""
     from dendro.core.settings import get_app_settings
 
@@ -195,10 +211,13 @@ def save_scan_directories(directories: Iterable[str]) -> tuple[str, ...]:
 
 
 def _canonical_override_key(file_path: str) -> str:
-    expanded = os.path.expanduser(str(file_path).strip())
+    raw = str(file_path).strip()
+    if "\x00" in raw:
+        raise ValueError("AppImage file path cannot contain NUL bytes.")
+    expanded = os.path.expanduser(raw)
     try:
         return str(Path(expanded).resolve())
-    except OSError:
+    except (OSError, ValueError):
         return os.path.abspath(expanded)
 
 
@@ -228,13 +247,14 @@ def load_custom_appimage_overrides() -> dict[str, CustomAppImageOverride]:
     """Load per-AppImage custom update sources and channel overrides from ``QSettings``."""
     from dendro.core.settings import get_app_settings
 
-    settings = get_app_settings()
-    raw = settings.value(APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE, "")
+    with _OVERRIDES_LOCK:
+        settings = get_app_settings()
+        raw = settings.value(APPIMAGE_CUSTOM_OVERRIDES_PREFERENCE, "")
     if not isinstance(raw, str) or not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     if not isinstance(parsed, dict):
         return {}
@@ -296,53 +316,55 @@ def save_custom_appimage_override(
     recorded_stat: str | None = None,
 ) -> CustomAppImageOverride:
     """Create or update per-AppImage custom update metadata in ``QSettings``."""
-    overrides = load_custom_appimage_overrides()
-    key = _canonical_override_key(file_path)
-    existing = (
-        overrides.get(key) or overrides.get(file_path) or CustomAppImageOverride()
-    )
+    with _OVERRIDES_LOCK:
+        overrides = load_custom_appimage_overrides()
+        key = _canonical_override_key(file_path)
+        existing = (
+            overrides.get(key) or overrides.get(file_path) or CustomAppImageOverride()
+        )
 
-    new_url = (
-        sanitize_metadata_text(update_url.strip(), max_length=512)
-        if update_url is not None
-        else existing.update_url
-    )
-    new_pre = prerelease if update_prerelease else existing.prerelease
-    new_ver = (
-        sanitize_metadata_text(recorded_version.strip(), max_length=48)
-        if recorded_version is not None
-        else existing.recorded_version
-    )
-    new_tag = (
-        sanitize_metadata_text(recorded_tag.strip(), max_length=64)
-        if recorded_tag is not None
-        else existing.recorded_tag
-    )
-    new_stat = (
-        recorded_stat.strip()[:64]
-        if recorded_stat is not None
-        else existing.recorded_stat
-    )
+        new_url = (
+            sanitize_metadata_text(update_url.strip(), max_length=512)
+            if update_url is not None
+            else existing.update_url
+        )
+        new_pre = prerelease if update_prerelease else existing.prerelease
+        new_ver = (
+            sanitize_metadata_text(recorded_version.strip(), max_length=48)
+            if recorded_version is not None
+            else existing.recorded_version
+        )
+        new_tag = (
+            sanitize_metadata_text(recorded_tag.strip(), max_length=64)
+            if recorded_tag is not None
+            else existing.recorded_tag
+        )
+        new_stat = (
+            recorded_stat.strip()[:64]
+            if recorded_stat is not None
+            else existing.recorded_stat
+        )
 
-    updated = CustomAppImageOverride(
-        update_url=new_url,
-        prerelease=new_pre,
-        recorded_version=new_ver,
-        recorded_tag=new_tag,
-        recorded_stat=new_stat,
-    )
-    if (
-        not updated.update_url
-        and updated.prerelease is None
-        and not updated.recorded_version
-        and not updated.recorded_tag
-    ):
-        overrides.pop(key, None)
-        overrides.pop(file_path, None)
-    else:
-        overrides[key] = updated
-    _persist_custom_appimage_overrides(overrides)
-    return updated
+        updated = CustomAppImageOverride(
+            update_url=new_url,
+            prerelease=new_pre,
+            recorded_version=new_ver,
+            recorded_tag=new_tag,
+            recorded_stat=new_stat,
+        )
+        if key != file_path:
+            overrides.pop(file_path, None)
+        if (
+            not updated.update_url
+            and updated.prerelease is None
+            and not updated.recorded_version
+            and not updated.recorded_tag
+        ):
+            overrides.pop(key, None)
+        else:
+            overrides[key] = updated
+        _persist_custom_appimage_overrides(overrides)
+        return updated
 
 
 def _resolve_user_tool(names: tuple[str, ...]) -> str:
@@ -421,8 +443,13 @@ def _detect_appman_marker(file_path: Path) -> bool:
     parent = file_path.parent
     if (parent / "AM-updater").exists() or (parent / "remove").exists():
         return True
-    am_dir = Path.home() / ".local" / "share" / "AM"
-    return bool(am_dir.is_dir() and str(file_path).startswith(str(am_dir)))
+    am_dir = resolve_xdg_data_home() / "AM"
+    if not am_dir.is_dir():
+        return False
+    try:
+        return file_path.resolve().is_relative_to(am_dir.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def _match_desktop_entry(
@@ -434,7 +461,7 @@ def _match_desktop_entry(
         return direct
     try:
         return desktop_index.get(str(file_path.resolve()))
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -447,7 +474,7 @@ def _match_app_manager_record(
         return direct
     try:
         return records.get(str(file_path.resolve()))
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -456,15 +483,14 @@ def _iter_scan_files(
     *,
     max_depth: int = _MAX_SCAN_DEPTH,
     cancel_event: threading.Event | None = None,
-) -> list[Path]:
-    discovered: list[Path] = []
+) -> Iterator[Path]:
     if not root.is_dir():
-        return discovered
+        return
 
     queue: deque[tuple[Path, int]] = deque([(root, 0)])
     while queue:
         if cancel_event is not None and cancel_event.is_set():
-            break
+            return
         current, depth = queue.popleft()
         try:
             with os.scandir(current) as it:
@@ -474,7 +500,7 @@ def _iter_scan_files(
 
         for dirent in entries:
             if cancel_event is not None and cancel_event.is_set():
-                break
+                return
             try:
                 if dirent.is_dir(follow_symlinks=False):
                     if depth < max_depth and (dirent.name not in _SKIP_DIR_NAMES):
@@ -483,10 +509,9 @@ def _iter_scan_files(
                 if dirent.is_file(follow_symlinks=True):
                     candidate = Path(dirent.path)
                     if _is_candidate_filename(candidate):
-                        discovered.append(candidate)
+                        yield candidate
             except OSError:
                 continue
-    return discovered
 
 
 def _match_custom_override(
@@ -495,10 +520,14 @@ def _match_custom_override(
 ) -> CustomAppImageOverride | None:
     if not overrides:
         return None
-    direct = overrides.get(str(file_path))
+    raw = str(file_path)
+    direct = overrides.get(raw)
     if direct is not None:
         return direct
-    return overrides.get(_canonical_override_key(str(file_path)))
+    try:
+        return overrides.get(_canonical_override_key(raw))
+    except ValueError:
+        return None
 
 
 def _resolve_entry_update_spec(
@@ -588,7 +617,7 @@ def _resolve_entry_update_spec(
 
 
 def scan_appimage_inventory(
-    scan_dirs: Iterable[str] | None = None,
+    scan_dirs: Iterable[str | os.PathLike[str]] | None = None,
     *,
     desktop_dir: Path | None = None,
     app_manager_registry: Path | None = None,
@@ -603,6 +632,13 @@ def scan_appimage_inventory(
     if not effective_dirs:
         effective_dirs = default_scan_directories()
 
+    if cancel_event is not None and cancel_event.is_set():
+        return AppImageInventory(
+            entries=(),
+            scan_dirs=effective_dirs,
+            tools=ExternalAppImageTools(),
+        )
+
     desktop_index = scan_user_desktop_entries(desktop_dir)
     app_manager_records = read_app_manager_installations(app_manager_registry)
     custom_overrides = load_custom_appimage_overrides()
@@ -612,6 +648,7 @@ def scan_appimage_inventory(
     entries: list[AppImageEntry] = []
     warnings: list[str] = []
 
+    limit_reached = False
     for dir_str in effective_dirs:
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -626,19 +663,19 @@ def scan_appimage_inventory(
             if cancel_event is not None and cancel_event.is_set():
                 break
             if len(entries) >= _MAX_DISCOVERED_ENTRIES:
-                warnings.append(
-                    f"Stopped after {_MAX_DISCOVERED_ENTRIES} AppImage entries."
-                )
+                if not limit_reached:
+                    warnings.append(
+                        f"Stopped after {_MAX_DISCOVERED_ENTRIES} AppImage entries."
+                    )
+                    limit_reached = True
                 break
-            try:
-                st = candidate.stat()
-            except OSError:
+            elf_meta, st = _inspect_appimage_elf_with_stat(candidate)
+            if st is None:
                 continue
             inode_key = (st.st_dev, st.st_ino)
             if inode_key in seen_inodes:
                 continue
 
-            elf_meta = inspect_appimage_elf(candidate)
             is_ext_appimage = candidate.name.lower().endswith(".appimage")
             if not elf_meta.is_appimage and not (is_ext_appimage and elf_meta.is_elf):
                 continue
