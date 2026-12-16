@@ -9,7 +9,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 # Run directly from a source checkout without installing Dendro.
 _ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,9 @@ if str(_ROOT) not in sys.path:
 
 from dendro.core.classification_audit import ClassificationAuditInputError  # noqa: E402
 from dendro.core.classification_evaluation import EvaluationCorpus, evaluate_corpus  # noqa: E402
+from dendro.core.metadata_codecs import _read_bounded_regular_file  # noqa: E402
+
+_MAX_CORPUS_BYTES: Final[int] = 64 * 1024 * 1024
 
 
 def _fraction(value: str) -> float:
@@ -57,12 +60,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        corpus_bytes = args.corpus.read_bytes()
+        corpus_bytes = _read_bounded_regular_file(
+            str(args.corpus.expanduser()),
+            _MAX_CORPUS_BYTES,
+            kind="Evaluation corpus",
+        )
         raw: Any = json.loads(corpus_bytes.decode("utf-8"))
         corpus = EvaluationCorpus.from_json_mapping(raw)
         report = evaluate_corpus(corpus)
         report["corpus_sha256"] = hashlib.sha256(corpus_bytes).hexdigest()
-    except (OSError, ValueError, ClassificationAuditInputError) as exc:
+    except (OSError, RecursionError, ValueError, ClassificationAuditInputError) as exc:
         print(f"dendro-taxonomy-evaluate: {exc}", file=sys.stderr)
         return 2
 

@@ -59,89 +59,93 @@ if TYPE_CHECKING:
     from dendro.core.backend import PackageInfo
 
 
-_COMPS_DOMAIN_RESOLUTIONS: dict[str, tuple[PackageArchetype, str, str, str]] = {
-    "fedora_core": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "fedora_core",
-        "Fedora Comps classifies package under base operating-system infrastructure",
-    ),
-    "security_pkgs": (
-        PackageArchetype.CORE_SYSTEM,
-        "pillar_system",
-        "security_pkgs",
-        "Fedora Comps classifies package under system security",
-    ),
-    "systemd_services": (
-        PackageArchetype.SYSTEM_DAEMON,
-        "pillar_system",
-        "systemd_services",
-        "Fedora Comps classifies package as a system service or daemon",
-    ),
-    "desktop_addons": (
-        PackageArchetype.DESKTOP_ADDON,
-        "pillar_system",
-        "desktop_addons",
-        "Fedora Comps classifies package as a desktop or input-method addon",
-    ),
-    "graphics_drivers": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "graphics_drivers",
-        "Fedora Comps classifies package under graphics driver infrastructure",
-    ),
-    "firmware": (
-        PackageArchetype.HARDWARE_DRIVER,
-        "pillar_hardware",
-        "firmware",
-        "Fedora Comps classifies package under hardware firmware support",
-    ),
-    "cli_tools": (
-        PackageArchetype.CLI_UTILITY,
-        "pillar_cli",
-        "cli_tools",
-        "Fedora Comps classifies package as a command-line utility",
-    ),
-    "devel": (
-        PackageArchetype.DEVELOPMENT_SDK,
-        "pillar_libs",
-        "devel",
-        "Fedora Comps classifies package under development tools",
-    ),
-    "c_libs": (
-        PackageArchetype.SHARED_LIBRARY,
-        "pillar_libs",
-        "c_libs",
-        "Fedora Comps classifies package under shared C/C++ libraries",
-    ),
-    "fonts": (
-        PackageArchetype.STATIC_ASSET,
-        "pillar_libs",
-        "fonts",
-        "Fedora Comps classifies package as font assets",
-    ),
-    "themes": (
-        PackageArchetype.STATIC_ASSET,
-        "pillar_libs",
-        "themes",
-        "Fedora Comps classifies package as desktop theme assets",
-    ),
-    "locales": (
-        PackageArchetype.STATIC_ASSET,
-        "pillar_libs",
-        "locales",
-        "Fedora Comps classifies package as locale assets",
-    ),
-    **{
-        spec.category_id: (
-            PackageArchetype.ECOSYSTEM_RUNTIME,
+_COMPS_DOMAIN_RESOLUTIONS: Final[
+    Mapping[str, tuple[PackageArchetype, str, str, str]]
+] = MappingProxyType(
+    {
+        "fedora_core": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "fedora_core",
+            "Fedora Comps classifies package under base operating-system infrastructure",
+        ),
+        "security_pkgs": (
+            PackageArchetype.CORE_SYSTEM,
+            "pillar_system",
+            "security_pkgs",
+            "Fedora Comps classifies package under system security",
+        ),
+        "systemd_services": (
+            PackageArchetype.SYSTEM_DAEMON,
+            "pillar_system",
+            "systemd_services",
+            "Fedora Comps classifies package as a system service or daemon",
+        ),
+        "desktop_addons": (
+            PackageArchetype.DESKTOP_ADDON,
+            "pillar_system",
+            "desktop_addons",
+            "Fedora Comps classifies package as a desktop or input-method addon",
+        ),
+        "graphics_drivers": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "graphics_drivers",
+            "Fedora Comps classifies package under graphics driver infrastructure",
+        ),
+        "firmware": (
+            PackageArchetype.HARDWARE_DRIVER,
+            "pillar_hardware",
+            "firmware",
+            "Fedora Comps classifies package under hardware firmware support",
+        ),
+        "cli_tools": (
+            PackageArchetype.CLI_UTILITY,
+            "pillar_cli",
+            "cli_tools",
+            "Fedora Comps classifies package as a command-line utility",
+        ),
+        "devel": (
+            PackageArchetype.DEVELOPMENT_SDK,
             "pillar_libs",
-            spec.category_id,
-            f"Fedora Comps classifies package in the {spec.label} ecosystem",
-        )
-        for spec in ECOSYSTEM_SPECS
-    },
-}
+            "devel",
+            "Fedora Comps classifies package under development tools",
+        ),
+        "c_libs": (
+            PackageArchetype.SHARED_LIBRARY,
+            "pillar_libs",
+            "c_libs",
+            "Fedora Comps classifies package under shared C/C++ libraries",
+        ),
+        "fonts": (
+            PackageArchetype.STATIC_ASSET,
+            "pillar_libs",
+            "fonts",
+            "Fedora Comps classifies package as font assets",
+        ),
+        "themes": (
+            PackageArchetype.STATIC_ASSET,
+            "pillar_libs",
+            "themes",
+            "Fedora Comps classifies package as desktop theme assets",
+        ),
+        "locales": (
+            PackageArchetype.STATIC_ASSET,
+            "pillar_libs",
+            "locales",
+            "Fedora Comps classifies package as locale assets",
+        ),
+        **{
+            spec.category_id: (
+                PackageArchetype.ECOSYSTEM_RUNTIME,
+                "pillar_libs",
+                spec.category_id,
+                f"Fedora Comps classifies package in the {spec.label} ecosystem",
+            )
+            for spec in ECOSYSTEM_SPECS
+        },
+    }
+)
 
 
 _COMPANION_SUBPACKAGE_SUFFIXES: Final[tuple[str, ...]] = (
@@ -268,8 +272,9 @@ def _extract_requirement_names(requires: Sequence[str]) -> frozenset[str]:
             if "=" in base:
                 base = base.partition("=")[0]
             base = base.strip()
-        # Strip trailing architecture qualifier on capability names like pkg(x86-64)
-        if base.endswith((")", "")):
+        # Keep capability qualifiers (such as python(abi) or xserver-abi(...))
+        # while dropping any whitespace-separated trailing version tokens.
+        if base:
             head = base.split(None, 1)[0].strip().casefold()
             if head:
                 names.add(head)
@@ -302,6 +307,21 @@ class _SignalTier(IntEnum):
     BUNDLED_MANIFEST = 25
     FEDORA_COMPS = 20
     NAME_AND_SUMMARY = 10
+
+
+_EVIDENCE_SIGNAL_TIERS: Final[Mapping[ClassificationEvidence, _SignalTier]] = (
+    MappingProxyType(
+        {
+            ClassificationEvidence.MANUAL_OVERRIDE: _SignalTier.EXPLICIT_POLICY,
+            ClassificationEvidence.APPSTREAM: _SignalTier.APPSTREAM_DESKTOP,
+            ClassificationEvidence.DESKTOP_ENTRY: _SignalTier.APPSTREAM_DESKTOP,
+            ClassificationEvidence.RPM_MANIFEST: _SignalTier.VERIFIED_RPM_MANIFEST,
+            ClassificationEvidence.COMPS: _SignalTier.FEDORA_COMPS,
+            ClassificationEvidence.NAME_HEURISTIC: _SignalTier.NAME_AND_SUMMARY,
+            ClassificationEvidence.INSUFFICIENT_METADATA: _SignalTier.NAME_AND_SUMMARY,
+        }
+    )
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,10 +446,12 @@ class ProductionTaxonomyEngine:
         an explicit package policy supplies affirmative evidence.
         """
         manifest_was_supplied = anatomy is not None
-        anatomy = anatomy or PackagePhysicalAnatomy()
-        provides = provides or []
-        appstream = appstream or AppStreamCatalog.get_instance()
-        comps = comps or FedoraCompsCatalog.get_instance()
+        anatomy = PackagePhysicalAnatomy() if anatomy is None else anatomy
+        provides = [] if provides is None else provides
+        appstream = AppStreamCatalog.get_instance() if appstream is None else appstream
+        comps = FedoraCompsCatalog.get_instance() if comps is None else comps
+        clean_name = name.strip()
+        lower_name = clean_name.lower()
         scope = cls._resolve_input_scope(input_scope, manifest_was_supplied)
         desktop_files = (
             desktop_entry_files
@@ -441,11 +463,11 @@ class ProductionTaxonomyEngine:
         ):
             related_names = [_extract_source_package_name(source_rpm)]
             for suffix in _COMPANION_SUBPACKAGE_SUFFIXES:
-                if name.lower().endswith(suffix):
-                    related_names.append(name.lower()[: -len(suffix)])
+                if lower_name.endswith(suffix):
+                    related_names.append(lower_name[: -len(suffix)])
                     break
             appstream = appstream.scoped_for_remote_package(
-                name,
+                clean_name,
                 repository=(repository or "").strip(),
                 metainfo_files=anatomy.provided_metainfo_files,
                 desktop_ids=desktop_files,
@@ -453,7 +475,7 @@ class ProductionTaxonomyEngine:
             )
         appstream_components = (
             appstream.components_for_package(
-                name,
+                clean_name,
                 metainfo_files=anatomy.provided_metainfo_files,
                 desktop_ids=desktop_files,
             )
@@ -463,13 +485,13 @@ class ProductionTaxonomyEngine:
         if hasattr(appstream, "pkg_compulsory_desktops") and hasattr(
             appstream, "components_for_package"
         ):
-            desktops = set(appstream.pkg_compulsory_desktops.get(name.lower(), ()))
+            desktops = set(appstream.pkg_compulsory_desktops.get(lower_name, ()))
             for comp in appstream_components:
                 desktops.update(comp.compulsory_for_desktops)
             compulsory_desktops = tuple(sorted(desktops))
         elif hasattr(appstream, "compulsory_desktops_for_package"):
             compulsory_desktops = appstream.compulsory_desktops_for_package(
-                name,
+                clean_name,
                 metainfo_files=anatomy.provided_metainfo_files,
                 desktop_ids=desktop_files,
             )
@@ -479,7 +501,7 @@ class ProductionTaxonomyEngine:
             anatomy.provided_desktop_ids
         )
         desktop = cls._collect_desktop_evidence(
-            name,
+            clean_name,
             desktop_files,
             appstream,
             appstream_components,
@@ -490,7 +512,7 @@ class ProductionTaxonomyEngine:
         )
         req_tuple = tuple(str(r) for r in requires if r)
         context = _ClassificationContext(
-            name=name.lower(),
+            name=lower_name,
             summary=summary,
             description=description,
             anatomy=anatomy,
@@ -627,7 +649,7 @@ class ProductionTaxonomyEngine:
         allow_host_lookup: bool = False,
         has_manifest_desktop: bool = False,
     ) -> _DesktopEvidence:
-        pkg = package_name.lower()
+        pkg = package_name.strip().lower()
         categories: set[str] = set(appstream.pkg_xdg_categories.get(pkg, set()))
         component_types: set[str] = set()
         desktop_entry_categories: set[str] = set()
@@ -765,15 +787,7 @@ class ProductionTaxonomyEngine:
             )
         if rule_name == "bundled_ecosystem":
             return _SignalTier.BUNDLED_MANIFEST
-        return {
-            ClassificationEvidence.MANUAL_OVERRIDE: _SignalTier.EXPLICIT_POLICY,
-            ClassificationEvidence.APPSTREAM: _SignalTier.APPSTREAM_DESKTOP,
-            ClassificationEvidence.DESKTOP_ENTRY: _SignalTier.APPSTREAM_DESKTOP,
-            ClassificationEvidence.RPM_MANIFEST: _SignalTier.VERIFIED_RPM_MANIFEST,
-            ClassificationEvidence.COMPS: _SignalTier.FEDORA_COMPS,
-            ClassificationEvidence.NAME_HEURISTIC: _SignalTier.NAME_AND_SUMMARY,
-            ClassificationEvidence.INSUFFICIENT_METADATA: _SignalTier.NAME_AND_SUMMARY,
-        }[evidence]
+        return _EVIDENCE_SIGNAL_TIERS[evidence]
 
     @classmethod
     def _resolve_roles(
@@ -2122,18 +2136,23 @@ class ProductionTaxonomyEngine:
     ) -> _ArchetypeResolution | None:
         """Infer role for split ``-data``/``-common`` subpackages from verified parent."""
         name = context.name
+        matched_suffix = next(
+            (
+                suffix
+                for suffix in _COMPANION_SUBPACKAGE_SUFFIXES
+                if name.endswith(suffix)
+            ),
+            None,
+        )
+        if matched_suffix is None:
+            return None
         candidates: list[str] = []
         if context.source_name and context.source_name != name:
             candidates.append(context.source_name)
-        for suffix in _COMPANION_SUBPACKAGE_SUFFIXES:
-            if name.endswith(suffix):
-                stem = name[: -len(suffix)]
-                if stem and stem not in candidates:
-                    candidates.append(stem)
-                break
-        if not candidates or not any(
-            name.endswith(suffix) for suffix in _COMPANION_SUBPACKAGE_SUFFIXES
-        ):
+        stem = name[: -len(matched_suffix)]
+        if stem and stem not in candidates:
+            candidates.append(stem)
+        if not candidates:
             return None
 
         appstream = context.appstream

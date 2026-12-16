@@ -288,6 +288,8 @@ XORG_DRIVER_DIRS: Final[tuple[str, ...]] = (
     "/usr/lib/xorg/modules/drivers",
     "/usr/lib64/xorg/modules/drivers",
 )
+_MAX_RPM_FILE_FLAG: Final[int] = 0xFFFFFFFF
+_RPMFILE_GHOST: Final[int] = 1 << 6
 
 
 def split_rpm_file_paths(value: str, separator: str) -> list[str]:
@@ -325,7 +327,7 @@ def parse_rpm_file_flags(value: str, separator: str) -> tuple[int, ...]:
         flags = tuple(int(part, 10) for part in parts)
     except ValueError:
         return ()
-    return flags if all(flag >= 0 for flag in flags) else ()
+    return flags if all(0 <= flag <= _MAX_RPM_FILE_FLAG for flag in flags) else ()
 
 
 def _matches_directory_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
@@ -843,7 +845,7 @@ class PackagePhysicalAnatomy:
                 if mimetype:
                     self.provides_mimehandler = True
                     self.provided_mimehandlers.add(mimetype)
-            elif cap_head == "application()":
+            elif cap_lower == "application()":
                 self.has_desktop_file = True
                 has_bare_application_provide = True
             elif cap_lower.startswith("application(") and cap_head.endswith(")"):
@@ -859,13 +861,14 @@ class PackagePhysicalAnatomy:
         mode: int | None,
         *,
         linkto: str = "",
+        is_ghost: bool = False,
         regular_executable_paths: frozenset[str] = frozenset(),
     ) -> None:
         """Record exact unit paths and only mode-verified executable/service facts."""
         parent, name = posixpath.dirname(path), posixpath.basename(path)
         regular = mode is not None and stat.S_ISREG(mode)
         is_symlink = mode is not None and stat.S_ISLNK(mode)
-        if parent in {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}:
+        if not is_ghost and parent in {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}:
             verified_exec = bool(regular and mode is not None and mode & 0o111)
             if not verified_exec and is_symlink and linkto:
                 resolved = (
@@ -893,7 +896,7 @@ class PackagePhysicalAnatomy:
             ):
                 if suffix == "service":
                     self.service_unit_paths.add(path)
-                    if regular:
+                    if regular and not is_ghost:
                         self.verified_service_unit_paths.add(path)
                 else:
                     self.other_unit_paths.add(path)
@@ -939,6 +942,7 @@ class PackagePhysicalAnatomy:
         clean_paths: list[str] = []
         clean_modes: list[int | None] = []
         clean_linktos: list[str] = []
+        clean_flags: list[int | None] = []
         path_has_trailing_slash: list[bool] = []
         modes_are_aligned = file_modes is not None and len(file_modes) == len(
             file_paths
@@ -967,22 +971,26 @@ class PackagePhysicalAnatomy:
                 else None
             )
             input_modes.append(norm_mode)
-            linkto = (
-                file_linktos[index].strip()
+            raw_linkto = (
+                file_linktos[index]
                 if linktos_are_aligned and file_linktos is not None
                 else ""
             )
+            linkto = raw_linkto.strip() if isinstance(raw_linkto, str) else ""
             input_linktos.append(linkto)
             flag = (
                 file_flags[index]
                 if flags_are_aligned and file_flags is not None
                 else None
             )
-            input_flags.append(
+            norm_flag = (
                 flag
-                if isinstance(flag, int) and not isinstance(flag, bool) and flag >= 0
+                if isinstance(flag, int)
+                and not isinstance(flag, bool)
+                and 0 <= flag <= _MAX_RPM_FILE_FLAG
                 else None
             )
+            input_flags.append(norm_flag)
             cleaned_path = raw_path.strip()
             if not cleaned_path:
                 continue
@@ -1001,8 +1009,11 @@ class PackagePhysicalAnatomy:
             path_has_trailing_slash.append(trailing_slash)
             clean_modes.append(norm_mode)
             clean_linktos.append(linkto)
+            clean_flags.append(norm_flag)
+            is_ghost = bool(norm_flag is not None and norm_flag & _RPMFILE_GHOST)
             if (
                 not trailing_slash
+                and not is_ghost
                 and norm_mode is not None
                 and stat.S_ISREG(norm_mode)
                 and norm_mode & 0o111
@@ -1032,10 +1043,11 @@ class PackagePhysicalAnatomy:
         anatomy.file_linktos = tuple(input_linktos) if linktos_are_aligned else ()
         anatomy.file_flags = tuple(input_flags) if flags_are_aligned else ()
         frozen_execs = frozenset(regular_executable_paths)
-        for path, mode, linkto, trailing_slash in zip(
+        for path, mode, linkto, flag, trailing_slash in zip(
             clean_paths,
             clean_modes,
             clean_linktos,
+            clean_flags,
             path_has_trailing_slash,
             strict=True,
         ):
@@ -1044,14 +1056,17 @@ class PackagePhysicalAnatomy:
                     path,
                     mode,
                     linkto=linkto,
+                    is_ghost=bool(flag is not None and flag & _RPMFILE_GHOST),
                     regular_executable_paths=frozen_execs,
                 )
         has_non_icon_theme = anatomy.has_themes_dir
         exact_desktop_ids = set(anatomy.provided_desktop_ids)
         has_icon_index_theme = False
         check_metainfo_files = anatomy.has_metainfo_dir
-        for normalized in clean_paths:
-            if normalized.lower().endswith(".desktop"):
+        for normalized, trailing_slash in zip(
+            clean_paths, path_has_trailing_slash, strict=True
+        ):
+            if not trailing_slash and normalized.lower().endswith(".desktop"):
                 desktop_id = desktop_file_id_from_path(normalized)
                 if desktop_id is not None:
                     exact_desktop_ids.add(desktop_id)
@@ -1060,13 +1075,16 @@ class PackagePhysicalAnatomy:
             if not has_icon_index_theme and norm_lower.startswith("/usr/share/icons/"):
                 parts = norm_lower.split("/")
                 if (
-                    len(parts) == 6
+                    not trailing_slash
+                    and len(parts) == 6
                     and parts[4]
                     and parts[5] in {"index.theme", "cursor.theme"}
                 ) or (len(parts) >= 6 and parts[4] and parts[5] == "cursors"):
                     has_icon_index_theme = True
-            if check_metainfo_files and norm_lower.endswith(
-                (".metainfo.xml", ".appdata.xml")
+            if (
+                not trailing_slash
+                and check_metainfo_files
+                and norm_lower.endswith((".metainfo.xml", ".appdata.xml"))
             ):
                 base_lower = posixpath.basename(norm_lower)
                 parent_lower = posixpath.dirname(norm_lower)
@@ -1116,6 +1134,8 @@ class PackagePhysicalAnatomy:
                     raw = header[tag]
                 except (KeyError, IndexError, TypeError):
                     return []
+                if isinstance(raw, (str, bytes, bytearray)):
+                    return [decode(raw)]
                 return [decode(value) for value in (raw or ())]
 
             def read_ints(tag_attr: str) -> list[int]:
@@ -1126,7 +1146,14 @@ class PackagePhysicalAnatomy:
                     raw = header[tag]
                 except (KeyError, IndexError, TypeError):
                     return []
-                return [int(value) for value in (raw or ())]
+                if isinstance(raw, (str, bytes, bytearray)):
+                    return []
+                values: list[int] = []
+                for value in raw or ():
+                    if isinstance(value, bool):
+                        raise TypeError("RPM integer tag contains a boolean value")
+                    values.append(int(value))
+                return values
 
             provs = (
                 list(raw_provides)
@@ -1141,7 +1168,10 @@ class PackagePhysicalAnatomy:
             )
             raw_dirs = read_strings("RPMTAG_DIRNAMES")
             raw_basenames = read_strings("RPMTAG_BASENAMES")
-            directory_indexes = read_ints("RPMTAG_DIRINDEXES")
+            try:
+                directory_indexes = read_ints("RPMTAG_DIRINDEXES")
+            except (TypeError, ValueError, OverflowError):
+                directory_indexes = []
             try:
                 raw_modes = read_ints("RPMTAG_FILEMODES")
             except (TypeError, ValueError, OverflowError):
@@ -1226,3 +1256,32 @@ class PackagePhysicalAnatomy:
                 "Could not inspect an RPM header's file manifest.", exc_info=True
             )
             return cls()
+
+
+__all__ = (
+    "AUDIO_DATA_DIRS",
+    "DBUS_SYSTEM_CONF_DIRS",
+    "DBUS_SYSTEM_SERVICE_DIRS",
+    "DESKTOP_PORTAL_AUTOSTART_DIRS",
+    "DESKTOP_SESSION_DIRS",
+    "DEVELOPMENT_DATA_DIRS",
+    "DICTIONARY_DIRS",
+    "GRAPHICS_DRIVER_DIRS",
+    "GUI_DATA_DIRS",
+    "GUI_TOOLKIT_DIR_KEYWORDS",
+    "HARDWARE_SUPPORT_DIRS",
+    "MEDIA_PLUGIN_DIR_KEYWORDS",
+    "METAINFO_DATA_DIRS",
+    "PAM_DIRS",
+    "POLKIT_DIRS",
+    "REFERENCE_DATA_DIRS",
+    "REPOSITORY_CONFIGURATION_DIRS",
+    "SECURITY_DATA_DIRS",
+    "SYSTEMD_CONFIG_DIRS",
+    "SYSTEM_DATA_DIRS",
+    "XORG_DRIVER_DIRS",
+    "PackagePhysicalAnatomy",
+    "parse_rpm_file_flags",
+    "parse_rpm_file_modes",
+    "split_rpm_file_paths",
+)
