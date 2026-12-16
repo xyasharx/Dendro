@@ -42,6 +42,11 @@ from dendro.core.i18n import (
 from dendro.core.worker_lifecycle import is_deleted_qobject_error, is_qobject_alive
 
 
+def _app_is_closing(app: Any) -> bool:
+    closing_down = getattr(app, "closingDown", None)
+    return bool(closing_down()) if callable(closing_down) else False
+
+
 def _note_failure(widget: QWidget, error: BaseException) -> None:
     """Record a failing hook where a crash log or a test can find it."""
 
@@ -122,7 +127,7 @@ class LocaleManager:
         if self._sweep_queued:
             return
         app: Any = QApplication.instance()
-        if app is None or app.closingDown():
+        if app is None or _app_is_closing(app):
             return
         self._sweep_queued = True
         parent = app if isinstance(app, QObject) else None
@@ -143,9 +148,11 @@ class LocaleManager:
             timer.stop()
 
     def _run_queued_sweep(self) -> None:
+        if not self._sweep_queued:
+            return
         self._sweep_queued = False
         app: Any = QApplication.instance()
-        if app is None or app.closingDown():
+        if app is None or _app_is_closing(app):
             return
         self.retranslate_all()
 
@@ -211,7 +218,12 @@ class LocaleManager:
         all_widgets = getattr(application, "allWidgets", None)
         if not callable(all_widgets):
             return []
-        return list(all_widgets())
+        try:
+            return list(all_widgets())
+        except RuntimeError as error:
+            if is_deleted_qobject_error(error):
+                return []
+            raise
 
 
 _manager = LocaleManager()

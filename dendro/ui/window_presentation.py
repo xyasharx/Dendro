@@ -15,8 +15,7 @@ than the standard library, and it is a value object.
 from __future__ import annotations
 
 import os
-
-from PyQt6.QtGui import QIcon
+from typing import Final
 
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_byte_size as format_byte_size
@@ -32,20 +31,37 @@ def window_host_environment(window: object) -> HostEnvironment:
     return HostEnvironment.traditional()
 
 
+def _is_valid_icon_theme_name(theme_name: str) -> bool:
+    """Reject empty names and path-traversal segments before joining paths."""
+    return (
+        bool(theme_name)
+        and theme_name not in (".", "..")
+        and "/" not in theme_name
+        and "\\" not in theme_name
+        and "\x00" not in theme_name
+    )
+
+
 def icon_theme_installed(theme_name: str) -> bool:
     """Return True when ``theme_name`` has an ``index.theme`` on Qt's search path."""
-    if not theme_name:
+    normalized = theme_name.strip() if isinstance(theme_name, str) else ""
+    if not _is_valid_icon_theme_name(normalized):
         return False
+    from PyQt6.QtGui import QIcon
+
     for search_root in QIcon.themeSearchPaths():
-        if not search_root:
+        if not isinstance(search_root, str) or not search_root or "\x00" in search_root:
             continue
-        candidate = os.path.join(search_root, theme_name, "index.theme")
-        if os.path.isfile(candidate):
-            return True
+        candidate = os.path.join(search_root, normalized, "index.theme")
+        try:
+            if os.path.isfile(candidate):
+                return True
+        except OSError:
+            continue
     return False
 
 
-PAIRED_ICON_THEMES: dict[str, tuple[str, str]] = {
+PAIRED_ICON_THEMES: Final[dict[str, tuple[str, str]]] = {
     "breeze": ("breeze", "breeze-dark"),
     "breeze-dark": ("breeze", "breeze-dark"),
     "papirus": ("Papirus", "Papirus-Dark"),
@@ -94,9 +110,9 @@ def describe_empty_category_view(
 ) -> tuple[str, str]:
     """Return a truthful ``(title, detail)`` empty-state message for the tree view."""
     env = environment if environment is not None else HostEnvironment.traditional()
-    normalized_category = category.strip().lower()
+    normalized_category = (category or "").strip().lower()
 
-    if search_query.strip():
+    if (search_query or "").strip():
         if search_all_packages is True and normalized_category not in ("", "all"):
             return (
                 tr("No Matching Packages"),
@@ -131,7 +147,7 @@ def describe_empty_category_view(
             ),
         )
 
-    clean_error = " ".join(catalog_error.split())
+    clean_error = " ".join((catalog_error or "").split())
     if clean_error and not catalog_loaded and normalized_category != "queued":
         if len(clean_error) > 220:
             clean_error = f"{clean_error[:217].rstrip()}…"
@@ -274,11 +290,22 @@ def refresh_window_empty_state(window: object) -> None:
         bool(effective_scope_fn()) if callable(effective_scope_fn) else None
     )
     title, detail = describe_empty_category_view(
-        getattr(proxy_model, "category_filter", "all"),
-        search_query=getattr(proxy_model, "search_query", ""),
+        str(getattr(proxy_model, "category_filter", "all") or "all"),
+        search_query=str(getattr(proxy_model, "search_query", "") or ""),
         catalog_loaded=bool(getattr(window, "_catalog_loaded", False)),
         catalog_error=str(getattr(window, "_catalog_error", "") or ""),
         environment=window_host_environment(window),
         search_all_packages=search_all_packages,
     )
     setter(title, detail)
+
+
+__all__ = (
+    "PAIRED_ICON_THEMES",
+    "describe_empty_category_view",
+    "format_byte_size",
+    "icon_theme_installed",
+    "refresh_window_empty_state",
+    "select_matching_icon_theme",
+    "window_host_environment",
+)

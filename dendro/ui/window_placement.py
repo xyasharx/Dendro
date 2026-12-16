@@ -61,17 +61,20 @@ def fit_to_available_geometry(widget: QWidget) -> bool:
         return False
 
     available = _available_geometry(widget)
-    if available is None:
+    if available is None or available.width() <= 0 or available.height() <= 0:
         return False
 
     # What the compositor draws *around* the client area: the title bar and
-    # border. It is not part of the widget's height, so a window fitted to the
-    # available height without it still overhangs by exactly this much. Before
-    # the first paint the frame does not exist yet, and 0 is then correct.
-    chrome = widget.frameGeometry().height() - widget.height()
+    # border. It is not part of the widget's size, so a window fitted to the
+    # available area without it still overhangs by that much. Before the first
+    # paint (or briefly on Wayland) the frame can be absent or unset, so clamp
+    # chrome at zero rather than inflating the budget past the screen.
+    frame = widget.frameGeometry()
+    chrome_width = max(0, frame.width() - widget.width())
+    chrome_height = max(0, frame.height() - widget.height())
 
-    limit_width = available.width()
-    limit_height = max(1, available.height() - chrome)
+    limit_width = max(1, available.width() - chrome_width)
+    limit_height = max(1, available.height() - chrome_height)
 
     new_width = min(widget.width(), limit_width)
     new_height = min(widget.height(), limit_height)
@@ -91,10 +94,16 @@ def fit_size_to_available_geometry(widget: QWidget, width: int, height: int) -> 
     geometry to honour.
     """
     available = _available_geometry(widget)
-    if available is None:
-        widget.resize(width, height)
+    if available is None or available.width() <= 0 or available.height() <= 0:
+        widget.resize(max(1, width), max(1, height))
         return
     widget.resize(
         max(1, min(width, available.width())),
         max(1, min(height, available.height())),
     )
+
+
+__all__ = (
+    "fit_size_to_available_geometry",
+    "fit_to_available_geometry",
+)
