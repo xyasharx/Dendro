@@ -27,14 +27,13 @@ from urllib.request import Request, build_opener
 from PyQt6.QtCore import (
     QObject,
     QProcess,
-    QProcessEnvironment,
     QThreadPool,
     pyqtSignal,
     pyqtSlot,
 )
 
 from dendro.core.dnf5daemon import Dnf5DaemonValidationError
-from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.host_environment import HostEnvironment
 from dendro.core.http_utils import (
     BoundedRedirectBody,
     HttpsOnlyRedirectHandler,
@@ -45,6 +44,10 @@ from dendro.core.operation_gate import HostOperationGate
 from dendro.core.repository_deletion import (
     DEFAULT_HELPER_PATH,
     DEFAULT_PKEXEC_PATH,
+    _create_sanitized_helper_process,
+    _dispose_helper_process,
+    _resolve_helper_environment,
+    _validate_shutdown_timeout_ms,
     describe_helper_exit,
 )
 from dendro.core.worker_lifecycle import (
@@ -64,11 +67,33 @@ NETWORK_TIMEOUT_SECONDS = 30
 # The socket timeout applies to each read. A server that trickles bytes can keep
 # every read below that timeout, so the whole download also has a deadline.
 NETWORK_TOTAL_TIMEOUT_SECONDS = 60
+_MAX_OS_RELEASE_BYTES = 64 * 1024
 _monotonic = time.monotonic
 _FILENAME_SAFE = re.compile(r"[^a-z0-9._-]+")
 COPR_HOST = "copr.fedorainfracloud.org"
 _COPR_SLUG_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _RELEASEVER_SAFE_PATTERN = re.compile(r"^(?:rawhide|[0-9]+)$")
+
+__all__ = (
+    "COPR_HOST",
+    "MAX_REDIRECTS",
+    "MAX_REDIRECT_BODY_BYTES",
+    "MAX_REPOSITORY_CONFIGURATION_BYTES",
+    "MAX_REPOSITORY_URL_LENGTH",
+    "NETWORK_TIMEOUT_SECONDS",
+    "NETWORK_TOTAL_TIMEOUT_SECONDS",
+    "DownloadedRepositoryConfiguration",
+    "RepositoryAdditionRunner",
+    "RepositoryConfigDownloadError",
+    "RepositoryConfigFetchSignals",
+    "RepositoryConfigFetchWorker",
+    "detect_fedora_releasever",
+    "repository_filename_for_url",
+    "resolve_copr_shorthand",
+    "resolve_repository_input",
+    "validate_downloaded_repository_configuration",
+    "validate_repository_configuration_url",
+)
 
 
 class RepositoryConfigDownloadError(Dnf5DaemonValidationError):
@@ -88,16 +113,19 @@ def detect_fedora_releasever(*, os_release_path: str = "/etc/os-release") -> str
     """Detect the host Fedora ``releasever`` (e.g. ``'44'`` or ``'rawhide'``)."""
     fields: dict[str, str] = {}
     try:
-        with open(os_release_path, encoding="utf-8", errors="replace") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, raw_val = line.split("=", 1)
-                val = raw_val.strip().strip('"').strip("'")
-                fields[key.strip()] = val
+        with open(os_release_path, "rb") as handle:
+            content = handle.read(_MAX_OS_RELEASE_BYTES).decode(
+                "utf-8", errors="replace"
+            )
     except OSError:
         return ""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        val = raw_val.strip().strip('"').strip("'")
+        fields[key.strip()] = val
 
     distro_id = fields.get("ID", "").strip().casefold()
     id_like = {part.strip().casefold() for part in fields.get("ID_LIKE", "").split()}
@@ -170,6 +198,20 @@ def resolve_copr_shorthand(
         raise RepositoryConfigDownloadError(
             "Invalid COPR repository reference",
             "COPR repository references cannot contain whitespace or control characters.",
+        )
+
+    if (
+        not isinstance(host, str)
+        or not host.strip()
+        or host != host.strip()
+        or any(
+            ch.isspace() or ch in "/\\?#" or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F
+            for ch in host
+        )
+    ):
+        raise RepositoryConfigDownloadError(
+            "Invalid COPR host",
+            "COPR host must be a valid hostname without path, whitespace, or control characters.",
         )
 
     lowered = trimmed.casefold()
@@ -540,23 +582,42 @@ class RepositoryConfigFetchWorker(ShutdownSafeRunnable):
     @pyqtSlot()
     def run(self) -> None:
         if self._cancellation.is_set():
+            self.signals.failed.emit(
+                "Repository download cancelled",
+                "The repository download was cancelled.",
+            )
             return
         try:
             configuration = _download_repository_configuration(
                 self._url, self._cancellation
             )
         except RepositoryConfigDownloadError as exc:
-            if not self._cancellation.is_set():
+            if self._cancellation.is_set():
+                self.signals.failed.emit(
+                    "Repository download cancelled",
+                    "The repository download was cancelled.",
+                )
+            else:
                 self.signals.failed.emit(exc.title, exc.detail)
         except (
             Exception
         ) as exc:  # Every QRunnable path must report one terminal result.
-            if not self._cancellation.is_set():
+            if self._cancellation.is_set():
+                self.signals.failed.emit(
+                    "Repository download cancelled",
+                    "The repository download was cancelled.",
+                )
+            else:
                 self.signals.failed.emit(
                     "Repository download failed", f"{type(exc).__name__}: {exc}"
                 )
         else:
-            if not self._cancellation.is_set():
+            if self._cancellation.is_set():
+                self.signals.failed.emit(
+                    "Repository download cancelled",
+                    "The repository download was cancelled.",
+                )
+            else:
                 self.signals.downloaded.emit(configuration)
 
 
@@ -608,22 +669,9 @@ class RepositoryAdditionRunner(QObject):
         self._gate_claimed = False
 
     def _current_environment(self) -> HostEnvironment:
-        if self._environment_detector is not None:
-            environment = self._environment_detector()
-            if (
-                self._explicit_flatpak_detector is not None
-                and self._explicit_flatpak_detector()
-                and not environment.is_flatpak
-            ):
-                return HostEnvironment.flatpak()
-            return environment
-        if self._explicit_flatpak_detector is not None:
-            return (
-                HostEnvironment.flatpak()
-                if self._explicit_flatpak_detector()
-                else HostEnvironment.traditional()
-            )
-        return detect_host_environment()
+        return _resolve_helper_environment(
+            self._environment_detector, self._explicit_flatpak_detector
+        )
 
     def _require_helper_supported(self) -> None:
         environment = self._current_environment()
@@ -637,6 +685,12 @@ class RepositoryAdditionRunner(QObject):
 
     def add_from_url(self, url: str) -> None:
         source_url = validate_repository_configuration_url(url)
+        scope = getattr(self, "_worker_scope", None)
+        if isinstance(scope, WorkerScope) and scope.is_closed:
+            raise Dnf5DaemonValidationError(
+                "Repository addition runner is shut down",
+                "This repository addition runner has been shut down and cannot start new downloads.",
+            )
         if self.is_running:
             raise Dnf5DaemonValidationError(
                 "Repository addition already active",
@@ -661,6 +715,7 @@ class RepositoryAdditionRunner(QObject):
         self.log_received.emit(
             "Downloading repository configuration as the current user…\n"
         )
+        worker: RepositoryConfigFetchWorker | None = None
         try:
             worker = RepositoryConfigFetchWorker(source_url, self._cancellation)
             connect_scoped_signal(
@@ -682,6 +737,8 @@ class RepositoryAdditionRunner(QObject):
                 raise_on_error=True,
             )
         except Exception as exc:
+            if worker is not None:
+                worker.cancel()
             self._finish(
                 False,
                 f"Could not start repository download worker: {type(exc).__name__}: {exc}",
@@ -689,22 +746,46 @@ class RepositoryAdditionRunner(QObject):
 
     def shutdown(self, *, timeout_ms: int = 2000) -> bool:
         """Cancel any active download/helper and drain an owned thread pool."""
+        clamped_timeout_ms = _validate_shutdown_timeout_ms(timeout_ms)
         self.cancel()
+        process_done = True
+        process = self._process
+        if process is not None and clamped_timeout_ms > 0:
+            process_done = bool(process.waitForFinished(clamped_timeout_ms))
+        elif process is not None:
+            process_done = process.state() == QProcess.ProcessState.NotRunning
+        owns_pool = bool(getattr(self, "_owns_thread_pool", False))
         scope = getattr(self, "_worker_scope", None)
         if isinstance(scope, WorkerScope):
-            return scope.shutdown(
-                wait=bool(getattr(self, "_owns_thread_pool", False)),
-                timeout_ms=timeout_ms,
+            pool_done = scope.shutdown(
+                wait=owns_pool,
+                timeout_ms=clamped_timeout_ms,
             )
-        if not getattr(self, "_owns_thread_pool", False):
-            return True
+            if (
+                not self._finished
+                and self._phase == "downloading"
+                and self._process is None
+                and (pool_done or not owns_pool)
+            ):
+                # Worker signals were disconnected by scope.shutdown(), so no
+                # terminal callback can arrive to clear runner state.
+                self._finished = True
+                self._phase = "idle"
+                self._cancellation = None
+                self._configuration = None
+                self._payload_offset = 0
+                self._cancel_requested = False
+                self._release_host_operation()
+            return bool(pool_done and process_done)
+        if not owns_pool:
+            return process_done
         clear_fn = getattr(self._thread_pool, "clear", None)
         if callable(clear_fn):
             clear_fn()
         wait_fn = getattr(self._thread_pool, "waitForDone", None)
         if callable(wait_fn):
-            return bool(wait_fn(timeout_ms))
-        return True
+            return bool(wait_fn(clamped_timeout_ms)) and process_done
+        return process_done
 
     def cancel(self) -> None:
         """Cancel downloading or request graceful termination of the fixed helper."""
@@ -766,20 +847,7 @@ class RepositoryAdditionRunner(QObject):
                 "No validated repository configuration is available.",
             )
 
-        process = QProcess(self)
-        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        environment: QProcessEnvironment = QProcessEnvironment.systemEnvironment()
-        for variable in (
-            "LD_AUDIT",
-            "LD_LIBRARY_PATH",
-            "LD_PRELOAD",
-            "PYTHONPATH",
-            "PYTHONHOME",
-            "QT_PLUGIN_PATH",
-            "QT_QPA_PLATFORM_PLUGIN_PATH",
-        ):
-            environment.remove(variable)
-        process.setProcessEnvironment(environment)
+        process = _create_sanitized_helper_process(self)
         process.started.connect(self._write_configuration)
         process.bytesWritten.connect(self._write_configuration)
         process.readyReadStandardOutput.connect(self._read_output)
@@ -807,6 +875,7 @@ class RepositoryAdditionRunner(QObject):
         process = self._process
         configuration = self._configuration
         if process is not None and self._cancel_requested:
+            process.closeWriteChannel()
             process.terminate()
             return
         if (
@@ -863,6 +932,8 @@ class RepositoryAdditionRunner(QObject):
             self.log_received.emit(data)
 
     def _on_process_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.Timedout:
+            return
         process = self._process
         detail = process.errorString() if process is not None else str(error)
         message = f"Repository helper process error: {detail}"
@@ -873,13 +944,19 @@ class RepositoryAdditionRunner(QObject):
         # Crashes and stream errors can be delivered before finished. Preserve
         # the failure but retain the shared gate until QProcess confirms that
         # the privileged child is terminal.
-        self._process_failure_detail = message
+        if self._process_failure_detail is None:
+            self._process_failure_detail = message
 
     def _on_process_finished(
         self, exit_code: int, exit_status: QProcess.ExitStatus
     ) -> None:
         if self._process is not None:
             self._read_output()
+        if self._cancel_requested and (
+            exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0
+        ):
+            self._finish(False, "Repository configuration installation was cancelled.")
+            return
         if self._process_failure_detail:
             self._finish(False, self._process_failure_detail)
             return
@@ -903,7 +980,6 @@ class RepositoryAdditionRunner(QObject):
         self._cancel_requested = False
         process = self._process
         self._process = None
-        if process is not None:
-            process.deleteLater()
+        _dispose_helper_process(process)
         self._release_host_operation()
         self.finished.emit(success, detail)

@@ -12,31 +12,48 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, Final, cast
 
-from PyQt6.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
+from PyQt6.QtCore import QObject, QProcess, pyqtSignal
 
 from dendro.core.dnf5daemon import Dnf5DaemonValidationError
-from dendro.core.host_environment import HostEnvironment, detect_host_environment
+from dendro.core.host_environment import HostEnvironment
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.repository_deletion import (
     DEFAULT_PKEXEC_PATH,
     PKEXEC_DISMISSED_EXIT_CODE,
     PKEXEC_NOT_AUTHORIZED_EXIT_CODE,
+    _create_sanitized_helper_process,
+    _dispose_helper_process,
+    _resolve_helper_environment,
+    _validate_shutdown_timeout_ms,
 )
 from dendro.core.versionlock import (
     validate_delete_mutation_inputs,
     validate_lock_mutation_inputs,
 )
 
-DEFAULT_VERSIONLOCK_HELPER_PATH = "/usr/libexec/dendro-versionlock-helper"
+DEFAULT_VERSIONLOCK_HELPER_PATH: Final[str] = "/usr/libexec/dendro-versionlock-helper"
+
+__all__ = (
+    "DEFAULT_VERSIONLOCK_HELPER_PATH",
+    "VersionlockRunner",
+    "describe_versionlock_helper_exit",
+    "is_versionlock_helper_installed",
+)
 
 
 def is_versionlock_helper_installed(
     helper_path: str = DEFAULT_VERSIONLOCK_HELPER_PATH,
 ) -> bool:
     """Return True when the packaged Polkit root helper is executable."""
-    return os.path.isfile(helper_path) and os.access(helper_path, os.X_OK)
+    return (
+        isinstance(helper_path, str)
+        and bool(helper_path)
+        and "\x00" not in helper_path
+        and os.path.isfile(helper_path)
+        and os.access(helper_path, os.X_OK)
+    )
 
 
 def describe_versionlock_helper_exit(exit_code: int) -> str:
@@ -80,27 +97,12 @@ class VersionlockRunner(QObject):
         self._gate_claimed = False
 
     def _current_environment(self) -> HostEnvironment:
-        if self._environment_detector is not None:
-            environment = self._environment_detector()
-            if (
-                self._explicit_flatpak_detector is not None
-                and self._explicit_flatpak_detector()
-                and not environment.is_flatpak
-            ):
-                return HostEnvironment.flatpak()
-            return environment
-        if self._explicit_flatpak_detector is not None:
-            return (
-                HostEnvironment.flatpak()
-                if self._explicit_flatpak_detector()
-                else HostEnvironment.traditional()
-            )
-        return detect_host_environment()
+        return _resolve_helper_environment(
+            self._environment_detector, self._explicit_flatpak_detector
+        )
 
     def is_helper_installed(self) -> bool:
-        return os.path.isfile(self._helper_path) and os.access(
-            self._helper_path, os.X_OK
-        )
+        return is_versionlock_helper_installed(self._helper_path)
 
     def _require_helper_supported(self) -> None:
         environment = self._current_environment()
@@ -135,11 +137,12 @@ class VersionlockRunner(QObject):
             raise Dnf5DaemonValidationError(
                 "Invalid versionlock rule", str(exc)
             ) from exc
-        args = ["add", clean_name, clean_evr]
+        args = ["add"]
         if clean_arch:
-            args.extend(["--arch", clean_arch])
+            args.append(f"--arch={clean_arch}")
         if clean_comment:
-            args.extend(["--comment", clean_comment])
+            args.append(f"--comment={clean_comment}")
+        args.extend(["--", clean_name, clean_evr])
         self._launch(args, summary=f"Adding versionlock on {clean_name} ({clean_evr})")
 
     def exclude_version(
@@ -160,11 +163,12 @@ class VersionlockRunner(QObject):
             raise Dnf5DaemonValidationError(
                 "Invalid versionlock rule", str(exc)
             ) from exc
-        args = ["exclude", clean_name, clean_evr]
+        args = ["exclude"]
         if clean_arch:
-            args.extend(["--arch", clean_arch])
+            args.append(f"--arch={clean_arch}")
         if clean_comment:
-            args.extend(["--comment", clean_comment])
+            args.append(f"--comment={clean_comment}")
+        args.extend(["--", clean_name, clean_evr])
         self._launch(
             args, summary=f"Adding versionlock exclude on {clean_name} (!= {clean_evr})"
         )
@@ -184,11 +188,12 @@ class VersionlockRunner(QObject):
             raise Dnf5DaemonValidationError(
                 "Invalid versionlock selector", str(exc)
             ) from exc
-        args = ["delete", clean_name]
+        args = ["delete"]
         if clean_evr:
-            args.extend(["--evr", clean_evr])
+            args.append(f"--evr={clean_evr}")
         if clean_index is not None:
-            args.extend(["--index", str(clean_index)])
+            args.append(f"--index={clean_index}")
+        args.extend(["--", clean_name])
         self._launch(args, summary=f"Removing versionlock rule for {clean_name}")
 
     def clear_all(self) -> None:
@@ -208,20 +213,7 @@ class VersionlockRunner(QObject):
         self._cancel_requested = False
 
         try:
-            process = QProcess(self)
-            process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-            environment: QProcessEnvironment = QProcessEnvironment.systemEnvironment()
-            for variable in (
-                "LD_AUDIT",
-                "LD_LIBRARY_PATH",
-                "LD_PRELOAD",
-                "PYTHONPATH",
-                "PYTHONHOME",
-                "QT_PLUGIN_PATH",
-                "QT_QPA_PLATFORM_PLUGIN_PATH",
-            ):
-                environment.remove(variable)
-            process.setProcessEnvironment(environment)
+            process = _create_sanitized_helper_process(self)
             process.started.connect(self._on_process_started)
             process.readyReadStandardOutput.connect(self._read_output)
             process.errorOccurred.connect(self._on_process_error)
@@ -268,12 +260,13 @@ class VersionlockRunner(QObject):
         self._process.terminate()
 
     def shutdown(self, timeout_ms: int = 2000) -> None:
+        clamped_timeout_ms = _validate_shutdown_timeout_ms(timeout_ms)
         if not self.is_running or self._process is None:
             return
         self.cancel()
         process = self._process
-        if process is not None and timeout_ms > 0:
-            process.waitForFinished(timeout_ms)
+        if process is not None and clamped_timeout_ms > 0:
+            process.waitForFinished(clamped_timeout_ms)
 
     def _on_process_started(self) -> None:
         if self._cancel_requested and self._process is not None:
@@ -289,13 +282,16 @@ class VersionlockRunner(QObject):
             self.log_received.emit(data)
 
     def _on_process_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.Timedout:
+            return
         process = self._process
         detail = (
             process.errorString()
             if process is not None
             else "Unknown subprocess error."
         )
-        self._process_failure_detail = detail
+        if self._process_failure_detail is None:
+            self._process_failure_detail = detail
         if error == QProcess.ProcessError.FailedToStart:
             self._finish(False, f"Could not launch versionlock helper: {detail}")
 
@@ -303,7 +299,9 @@ class VersionlockRunner(QObject):
         self, exit_code: int, exit_status: QProcess.ExitStatus
     ) -> None:
         self._read_output()
-        if self._cancel_requested:
+        if self._cancel_requested and (
+            exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0
+        ):
             self._finish(False, "Versionlock update was cancelled.")
             return
         if exit_status == QProcess.ExitStatus.CrashExit:
@@ -324,15 +322,20 @@ class VersionlockRunner(QObject):
                 msg = f"{msg} ({output_tail.splitlines()[-1]})"
             self._finish(False, msg)
             return
+        if self._process_failure_detail is not None:
+            self._finish(False, self._process_failure_detail)
+            return
         self._finish(True, "Updated '/etc/dnf/versionlock.toml'.")
 
     def _finish(self, success: bool, summary: str) -> None:
         if self._finished:
             return
         self._finished = True
+        self._process_failure_detail = None
+        self._last_error_output = ""
+        self._cancel_requested = False
         process = self._process
         self._process = None
-        if process is not None:
-            process.deleteLater()
+        _dispose_helper_process(process)
         self._release_host_operation()
         self.finished.emit(success, summary)

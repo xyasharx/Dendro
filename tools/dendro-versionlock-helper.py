@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import re
@@ -24,6 +26,7 @@ import signal
 import stat
 import sys
 import tomllib
+from collections.abc import Sequence
 from os import ST_RDONLY as _ST_RDONLY
 from os import statvfs as _statvfs
 from pathlib import Path
@@ -37,6 +40,7 @@ _MAX_COMMENT_LENGTH = 512
 
 _OSTREE_BOOTED_PATH = Path("/run/ostree-booted")
 _OSTREE_DIR_PATH = Path("/ostree")
+_BOOTC_RUNTIME_PATH = Path("/run/bootc")
 _SYSROOT_PATH = Path("/sysroot")
 _SYSROOT_COMPOSEFS_PATH = Path("/sysroot/composefs")
 _PROC_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
@@ -44,9 +48,17 @@ _USR_PATH = "/usr"
 _MAX_MOUNTINFO_BYTES = 128 * 1024
 
 _PACKAGE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]{0,254}$")
-_DELETE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9*?\[\]._+:~-]{1,255}$")
-_EVR_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9._+~:-]{1,255}$")
+_DELETE_NAME_PATTERN = re.compile(r"^(?!-)[A-Za-z0-9*?\[\]._+:~-]{1,255}$")
+_EVR_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~:-]{0,254}$")
 _ARCH_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+__all__ = (
+    "add_versionlock",
+    "clear_versionlocks",
+    "delete_versionlock",
+    "exclude_versionlock",
+    "main",
+)
 
 
 def _fail(message: str, exit_code: int = 2) -> int:
@@ -89,9 +101,15 @@ def _has_composefs_root_mount() -> bool:
         right_fields = right.split()
         if len(left_fields) < 5 or len(right_fields) < 2:
             continue
-        if left_fields[4] != "/" or right_fields[0] != "overlay":
+        if left_fields[4] != "/":
             continue
-        if right_fields[1].startswith(("composefs:", "transient:composefs=")):
+        fstype, source = right_fields[0], right_fields[1]
+        if fstype == "composefs":
+            return True
+        if fstype == "overlay" and (
+            source == "composefs"
+            or source.startswith(("composefs:", "transient:composefs="))
+        ):
             return True
     return False
 
@@ -110,8 +128,13 @@ def _immutable_host_rejection_reason() -> str | None:
         )
     try:
         composefs_bootc = (
-            _SYSROOT_COMPOSEFS_PATH.is_dir() and _is_distinct_mountpoint(_SYSROOT_PATH)
-        ) or _has_composefs_root_mount()
+            _BOOTC_RUNTIME_PATH.exists()
+            or (
+                _SYSROOT_COMPOSEFS_PATH.is_dir()
+                and _is_distinct_mountpoint(_SYSROOT_PATH)
+            )
+            or _has_composefs_root_mount()
+        )
     except OSError:
         composefs_bootc = False
     if composefs_bootc:
@@ -128,10 +151,22 @@ def _immutable_host_rejection_reason() -> str | None:
     return None
 
 
+def _lock_directory(descriptor: int) -> None:
+    """Serialize concurrent root helper read-modify-write operations."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP}:
+            raise
+
+
 def _open_trusted_directory(directory: str) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     descriptor = os.open(directory, flags)
     try:
         directory_status = os.fstat(descriptor)
@@ -143,16 +178,14 @@ def _open_trusted_directory(directory: str) -> int:
             raise PermissionError(
                 "configuration parent is writable by a non-root group or user"
             )
-    except Exception:
+    except BaseException:
         os.close(descriptor)
         raise
     return descriptor
 
 
 def _read_existing_packages(directory_descriptor: int) -> list[dict[str, Any]]:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         file_descriptor = os.open(_TARGET_FILENAME, flags, dir_fd=directory_descriptor)
     except FileNotFoundError:
@@ -162,6 +195,14 @@ def _read_existing_packages(directory_descriptor: int) -> list[dict[str, Any]]:
         file_status = os.fstat(file_descriptor)
         if not stat.S_ISREG(file_status.st_mode):
             raise ValueError("versionlock.toml must be a regular file, not a symlink")
+        if file_status.st_uid != 0:
+            raise PermissionError("versionlock.toml is not owned by root")
+        if file_status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError(
+                "versionlock.toml is writable by a non-root group or user"
+            )
+        if file_status.st_size > _MAX_VERSIONLOCK_BYTES:
+            raise ValueError("versionlock.toml exceeds maximum supported size")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -183,7 +224,9 @@ def _read_existing_packages(directory_descriptor: int) -> list[dict[str, Any]]:
     if not isinstance(data, dict):
         raise ValueError("versionlock.toml root must be a TOML table")
     schema_version = data.get("version")
-    if str(schema_version) != _SUPPORTED_SCHEMA_VERSION:
+    if not isinstance(schema_version, str) or (
+        schema_version != _SUPPORTED_SCHEMA_VERSION
+    ):
         raise ValueError(
             f"unsupported versionlock.toml schema version {schema_version!r}"
         )
@@ -207,24 +250,36 @@ def _toml_string(value: str) -> str:
 def _serialize_packages(packages: list[dict[str, Any]]) -> bytes:
     lines: list[str] = [f'version = "{_SUPPORTED_SCHEMA_VERSION}"', ""]
     for entry in packages:
-        name = str(entry.get("name", "") or "")
-        comment = str(entry.get("comment", "") or "")
+        raw_name = entry.get("name")
+        raw_comment = entry.get("comment", "")
         raw_conditions = entry.get("conditions", [])
-        if not name or not isinstance(raw_conditions, list):
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name
+            or not isinstance(raw_comment, str)
+            or not isinstance(raw_conditions, list)
+        ):
             raise ValueError("cannot serialize malformed versionlock entry")
         lines.append("[[packages]]")
-        lines.append(f"name = {_toml_string(name)}")
-        if comment:
-            lines.append(f"comment = {_toml_string(comment)}")
+        lines.append(f"name = {_toml_string(raw_name)}")
+        if raw_comment:
+            lines.append(f"comment = {_toml_string(raw_comment)}")
         for cond in raw_conditions:
             if not isinstance(cond, dict):
                 raise ValueError("cannot serialize non-table condition")
+            cond_key = cond.get("key")
+            cond_cmp = cond.get("comparator")
+            cond_val = cond.get("value")
+            if (
+                not isinstance(cond_key, str)
+                or not isinstance(cond_cmp, str)
+                or not isinstance(cond_val, str)
+            ):
+                raise ValueError("cannot serialize non-string condition field")
             lines.append("[[packages.conditions]]")
-            lines.append(f"key = {_toml_string(str(cond.get('key', '')))}")
-            lines.append(
-                f"comparator = {_toml_string(str(cond.get('comparator', '')))}"
-            )
-            lines.append(f"value = {_toml_string(str(cond.get('value', '')))}")
+            lines.append(f"key = {_toml_string(cond_key)}")
+            lines.append(f"comparator = {_toml_string(cond_cmp)}")
+            lines.append(f"value = {_toml_string(cond_val)}")
         lines.append("")
     rendered = "\n".join(lines).rstrip() + "\n"
     tomllib.loads(rendered)
@@ -246,9 +301,13 @@ def _atomic_write_packages(
 ) -> None:
     payload = _serialize_packages(packages)
     tmp_name = f".{_TARGET_FILENAME}.{secrets.token_hex(16)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
 
     temp_fd: int | None = None
     temp_exists = False
@@ -272,28 +331,35 @@ def _atomic_write_packages(
         os.fsync(directory_descriptor)
     finally:
         if temp_fd is not None:
-            os.close(temp_fd)
+            with contextlib.suppress(OSError):
+                os.close(temp_fd)
         if temp_exists:
-            with contextlib.suppress(FileNotFoundError):
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=directory_descriptor)
 
 
 def _validate_add_exclude_args(
     name: str, evr: str, arch: str, comment: str
 ) -> tuple[str, str, str, str]:
+    if not isinstance(name, str) or _has_disallowed_control(name):
+        raise ValueError(f"invalid package name: {name!r}")
     clean_name = name.strip()
     if not _PACKAGE_NAME_PATTERN.fullmatch(clean_name):
         raise ValueError(f"invalid package name: {name!r}")
+    if not isinstance(evr, str) or _has_disallowed_control(evr):
+        raise ValueError(f"invalid EVR value: {evr!r}")
     clean_evr = evr.strip()
     if not _EVR_VALUE_PATTERN.fullmatch(clean_evr):
         raise ValueError(f"invalid EVR value: {evr!r}")
+    if not isinstance(arch, str) or _has_disallowed_control(arch):
+        raise ValueError(f"invalid architecture: {arch!r}")
     clean_arch = arch.strip()
     if clean_arch and not _ARCH_VALUE_PATTERN.fullmatch(clean_arch):
         raise ValueError(f"invalid architecture: {arch!r}")
+    if not isinstance(comment, str) or _has_disallowed_control(comment):
+        raise ValueError("comment must be single-line UTF-8 text <= 512 chars")
     clean_comment = comment.strip()
-    if len(clean_comment) > _MAX_COMMENT_LENGTH or _has_disallowed_control(
-        clean_comment
-    ):
+    if len(clean_comment) > _MAX_COMMENT_LENGTH:
         raise ValueError("comment must be single-line UTF-8 text <= 512 chars")
     return clean_name, clean_evr, clean_arch, clean_comment
 
@@ -336,6 +402,7 @@ def add_versionlock(
     dir_fd: int | None = None
     try:
         dir_fd = _open_trusted_directory(target_dir)
+        _lock_directory(dir_fd)
         packages = _read_existing_packages(dir_fd)
         for existing in packages:
             if existing.get("name") != clean_name:
@@ -389,6 +456,7 @@ def exclude_versionlock(
     dir_fd: int | None = None
     try:
         dir_fd = _open_trusted_directory(target_dir)
+        _lock_directory(dir_fd)
         packages = _read_existing_packages(dir_fd)
         # Match libdnf5 VersionlockExcludeCommand: merge into existing
         # exclude-only entry for the same package when no arch restriction
@@ -414,6 +482,8 @@ def exclude_versionlock(
                     )
                     return 0
                 conds.append({"key": "evr", "comparator": "!=", "value": clean_evr})
+                if clean_comment and not existing.get("comment"):
+                    existing["comment"] = clean_comment
                 merged = True
                 break
 
@@ -471,18 +541,25 @@ def delete_versionlock(
     if rejection is not None:
         return _fail(rejection, 1)
 
+    if not isinstance(name, str) or _has_disallowed_control(name):
+        return _fail(f"invalid package name/pattern: {name!r}", 2)
     clean_name = name.strip()
     if not _DELETE_NAME_PATTERN.fullmatch(clean_name):
         return _fail(f"invalid package name/pattern: {name!r}", 2)
+    if not isinstance(evr, str) or _has_disallowed_control(evr):
+        return _fail(f"invalid EVR value: {evr!r}", 2)
     clean_evr = evr.strip()
     if clean_evr and not _EVR_VALUE_PATTERN.fullmatch(clean_evr):
         return _fail(f"invalid EVR value: {evr!r}", 2)
-    if index is not None and index < 0:
-        return _fail("rule index must be non-negative", 2)
+    if index is not None and (
+        isinstance(index, bool) or not isinstance(index, int) or index < 0
+    ):
+        return _fail("rule index must be a non-negative integer", 2)
 
     dir_fd: int | None = None
     try:
         dir_fd = _open_trusted_directory(target_dir)
+        _lock_directory(dir_fd)
         packages = _read_existing_packages(dir_fd)
         if not packages:
             print("No versionlock rules are configured.")
@@ -553,6 +630,7 @@ def clear_versionlocks(*, target_dir: str = _TARGET_DIRECTORY) -> int:
     dir_fd: int | None = None
     try:
         dir_fd = _open_trusted_directory(target_dir)
+        _lock_directory(dir_fd)
         _read_existing_packages(dir_fd)
         _atomic_write_packages(dir_fd, [])
     except (OSError, PermissionError, ValueError, tomllib.TOMLDecodeError) as exc:
@@ -565,12 +643,15 @@ def clear_versionlocks(*, target_dir: str = _TARGET_DIRECTORY) -> int:
     return 0
 
 
-def _handle_termination(_signum, _frame) -> None:
-    raise SystemExit(143)
+def _handle_termination(signum, _frame) -> None:
+    raise SystemExit(128 + signum)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _handle_termination)
+    signal.signal(signal.SIGINT, _handle_termination)
+    if isinstance(argv, (str, bytes, bytearray)):
+        return _fail("arguments must be provided as a sequence", 2)
     parser = argparse.ArgumentParser(
         prog="dendro-versionlock-helper",
         description="Constrained privileged helper for /etc/dnf/versionlock.toml.",
@@ -603,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
             arguments.evr,
             arch=arguments.arch,
             comment=arguments.comment,
+            target_dir=_TARGET_DIRECTORY,
         )
     if arguments.command == "exclude":
         return exclude_versionlock(
@@ -610,15 +692,17 @@ def main(argv: list[str] | None = None) -> int:
             arguments.evr,
             arch=arguments.arch,
             comment=arguments.comment,
+            target_dir=_TARGET_DIRECTORY,
         )
     if arguments.command == "delete":
         return delete_versionlock(
             arguments.package_name,
             evr=arguments.evr,
             index=arguments.index,
+            target_dir=_TARGET_DIRECTORY,
         )
     if arguments.command == "clear":
-        return clear_versionlocks()
+        return clear_versionlocks(target_dir=_TARGET_DIRECTORY)
     return _fail("unsupported operation")
 
 

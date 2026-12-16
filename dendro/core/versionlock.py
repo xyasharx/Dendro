@@ -43,11 +43,40 @@ PACKAGE_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._+~-]{0,254}$"
 )
 PACKAGE_SPEC_DELETE_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z0-9*?\[\]._+:~-]{1,255}$"
+    r"^(?!-)[A-Za-z0-9*?\[\]._+:~-]{1,255}$"
 )
-EVR_VALUE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._+~:-]{1,255}$")
+EVR_VALUE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._+~:-]{0,254}$"
+)
 ARCH_VALUE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 MAX_COMMENT_LENGTH: Final[int] = 512
+
+__all__ = (
+    "ARCH_VALID_COMPARATORS",
+    "ARCH_VALUE_PATTERN",
+    "DEFAULT_VERSIONLOCK_PATH",
+    "EVR_VALUE_PATTERN",
+    "EXCLUDE_COMPARATORS",
+    "MAX_COMMENT_LENGTH",
+    "MAX_VERSIONLOCK_BYTES",
+    "PACKAGE_NAME_PATTERN",
+    "PACKAGE_SPEC_DELETE_PATTERN",
+    "SUPPORTED_VERSIONLOCK_VERSION",
+    "VALID_COMPARATORS",
+    "VALID_CONDITION_KEYS",
+    "VersionlockCondition",
+    "VersionlockRule",
+    "VersionlockSnapshot",
+    "format_package_evr",
+    "load_versionlock_snapshot",
+    "package_evr_string",
+    "parse_versionlock_toml",
+    "serialize_versionlock_toml",
+    "split_evr_string",
+    "summarize_package_versionlocks",
+    "validate_delete_mutation_inputs",
+    "validate_lock_mutation_inputs",
+)
 
 
 def _has_disallowed_control(text: str) -> bool:
@@ -127,10 +156,29 @@ class VersionlockCondition:
                 is_valid=False,
                 errors=("condition entry is not a table",),
             )
-        key = str(raw.get("key", "") or "").strip()
-        comparator = str(raw.get("comparator", "") or "").strip()
-        value_raw = raw.get("value", "")
-        value = "" if value_raw is None else str(value_raw).strip()
+        raw_key = raw.get("key")
+        raw_comparator = raw.get("comparator")
+        raw_value = raw.get("value")
+        type_errors: list[str] = []
+        if raw_key is not None and not isinstance(raw_key, str):
+            type_errors.append("condition key must be a string")
+        if raw_comparator is not None and not isinstance(raw_comparator, str):
+            type_errors.append("condition comparison operator must be a string")
+        if raw_value is not None and not isinstance(raw_value, str):
+            type_errors.append("condition value must be a string")
+        if type_errors:
+            return cls(
+                key=raw_key.strip() if isinstance(raw_key, str) else "",
+                comparator=(
+                    raw_comparator.strip() if isinstance(raw_comparator, str) else ""
+                ),
+                value=raw_value.strip() if isinstance(raw_value, str) else "",
+                is_valid=False,
+                errors=tuple(type_errors),
+            )
+        key = (raw_key or "").strip()
+        comparator = (raw_comparator or "").strip()
+        value = (raw_value or "").strip()
         return cls.validated(key, comparator, value)
 
     @classmethod
@@ -151,7 +199,7 @@ class VersionlockCondition:
 
         if not errors:
             if key == "epoch":
-                if not value.isdigit():
+                if not (value.isascii() and value.isdigit()):
                     errors.append(
                         "epoch condition value needs to be an unsigned integer"
                     )
@@ -268,14 +316,27 @@ class VersionlockRule:
                 is_valid=False,
                 errors=("package rule entry is not a table",),
             )
-        name_raw = raw.get("name", "")
-        name = "" if name_raw is None else str(name_raw).strip()
-        comment_raw = raw.get("comment", "")
-        comment = "" if comment_raw is None else str(comment_raw).strip()
+        name_raw = raw.get("name")
+        comment_raw = raw.get("comment")
         raw_conditions = raw.get("conditions", [])
         errors: list[str] = []
-        if not name:
+        if name_raw is None:
+            name = ""
             errors.append("missing package name")
+        elif not isinstance(name_raw, str):
+            name = ""
+            errors.append("package name must be a string")
+        else:
+            name = name_raw.strip()
+            if not name:
+                errors.append("missing package name")
+        if comment_raw is None:
+            comment = ""
+        elif not isinstance(comment_raw, str):
+            comment = ""
+            errors.append("package comment must be a string")
+        else:
+            comment = comment_raw.strip()
         if not isinstance(raw_conditions, list):
             errors.append("conditions field must be an array of tables")
             conditions: tuple[VersionlockCondition, ...] = ()
@@ -401,6 +462,14 @@ def parse_versionlock_toml(
     path: str = DEFAULT_VERSIONLOCK_PATH,
 ) -> VersionlockSnapshot:
     """Parse ``versionlock.toml`` text using Python's standard ``tomllib``."""
+    if not isinstance(content, str):
+        return VersionlockSnapshot(
+            path=path,
+            exists=True,
+            schema_version="",
+            rules=(),
+            parse_error="Versionlock content must be text.",
+        )
     stripped = content.strip()
     if not stripped:
         return VersionlockSnapshot(
@@ -437,18 +506,19 @@ def parse_versionlock_toml(
             rules=(),
             parse_error='Missing required top-level `version = "1.0"` key.',
         )
-    schema_version = str(raw_version)
-    if schema_version != SUPPORTED_VERSIONLOCK_VERSION:
+    if not isinstance(raw_version, str) or raw_version != SUPPORTED_VERSIONLOCK_VERSION:
+        schema_version = raw_version if isinstance(raw_version, str) else ""
         return VersionlockSnapshot(
             path=path,
             exists=True,
             schema_version=schema_version,
             rules=(),
             parse_error=(
-                f"Unsupported versionlock schema version {schema_version!r} "
+                f"Unsupported versionlock schema version {raw_version!r} "
                 f'(expected "{SUPPORTED_VERSIONLOCK_VERSION}").'
             ),
         )
+    schema_version = raw_version
 
     raw_packages = data.get("packages", [])
     if not isinstance(raw_packages, list):
@@ -475,9 +545,15 @@ def load_versionlock_snapshot(
     path: str = DEFAULT_VERSIONLOCK_PATH,
 ) -> VersionlockSnapshot:
     """Read and parse ``/etc/dnf/versionlock.toml`` safely without elevated privileges."""
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return VersionlockSnapshot(
+            path=path if isinstance(path, str) else "",
+            exists=False,
+            schema_version="",
+            rules=(),
+            parse_error="Invalid versionlock path.",
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -514,6 +590,17 @@ def load_versionlock_snapshot(
                 schema_version="",
                 rules=(),
                 parse_error="Versionlock path is not a regular file.",
+            )
+        if st.st_size > MAX_VERSIONLOCK_BYTES:
+            return VersionlockSnapshot(
+                path=path,
+                exists=True,
+                schema_version="",
+                rules=(),
+                parse_error=(
+                    f"Versionlock file exceeds maximum supported size "
+                    f"({MAX_VERSIONLOCK_BYTES} bytes)."
+                ),
             )
         chunks: list[bytes] = []
         total = 0
@@ -578,6 +665,8 @@ def serialize_versionlock_toml(rules: Sequence[VersionlockRule]) -> str:
     """Serialize ``rules`` into canonical DNF5 ``versionlock.toml`` text."""
     lines: list[str] = [f'version = "{SUPPORTED_VERSIONLOCK_VERSION}"', ""]
     for rule in rules:
+        if not isinstance(rule.name, str) or not rule.name:
+            raise ValueError("Cannot serialize versionlock rule with empty name")
         lines.append("[[packages]]")
         lines.append(f"name = {_toml_basic_string(rule.name)}")
         if rule.comment:
@@ -601,10 +690,13 @@ def validate_lock_mutation_inputs(
     comment: str = "",
 ) -> tuple[str, str, str, str]:
     """Client-side validation for ``add`` / ``exclude`` helper invocations."""
+    if not all(isinstance(field, str) for field in (package_name, evr, arch, comment)):
+        raise ValueError("Versionlock inputs must be text")
     if (
         _has_disallowed_control(package_name)
         or _has_disallowed_control(evr)
         or _has_disallowed_control(arch)
+        or _has_disallowed_control(comment)
     ):
         raise ValueError("Versionlock inputs must not contain control characters")
     clean_name = package_name.strip()
@@ -617,9 +709,7 @@ def validate_lock_mutation_inputs(
     if clean_arch and not ARCH_VALUE_PATTERN.fullmatch(clean_arch):
         raise ValueError(f"Invalid RPM architecture: {arch!r}")
     clean_comment = comment.strip()
-    if len(clean_comment) > MAX_COMMENT_LENGTH or _has_disallowed_control(
-        clean_comment
-    ):
+    if len(clean_comment) > MAX_COMMENT_LENGTH:
         raise ValueError("Versionlock comment must be single-line text <= 512 chars")
     return clean_name, clean_evr, clean_arch, clean_comment
 
@@ -631,6 +721,8 @@ def validate_delete_mutation_inputs(
     index: int | None = None,
 ) -> tuple[str, str, int | None]:
     """Client-side validation for ``delete`` helper invocations."""
+    if not isinstance(package_name, str) or not isinstance(evr, str):
+        raise ValueError("Versionlock inputs must be text")
     if _has_disallowed_control(package_name) or _has_disallowed_control(evr):
         raise ValueError("Versionlock inputs must not contain control characters")
     clean_name = package_name.strip()
@@ -639,6 +731,8 @@ def validate_delete_mutation_inputs(
     clean_evr = evr.strip()
     if clean_evr and not EVR_VALUE_PATTERN.fullmatch(clean_evr):
         raise ValueError(f"Invalid RPM EVR value: {evr!r}")
-    if index is not None and index < 0:
-        raise ValueError("Rule index must be non-negative")
+    if index is not None and (
+        isinstance(index, bool) or not isinstance(index, int) or index < 0
+    ):
+        raise ValueError("Rule index must be a non-negative integer")
     return clean_name, clean_evr, index
