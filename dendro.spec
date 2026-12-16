@@ -1,6 +1,6 @@
 Name:           dendro
-Version:        2.27.0
-Release:        2%{?dist}
+Version:        2.28.0
+Release:        1%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
 License:        GPL-3.0-or-later
@@ -180,6 +180,15 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Wed Dec 16 2026 Dendro maintainers <yashar@duck.com> - 2.28.0-1
+- Add offline HiDPI app icons and package logos across the main package tree, inspector, local RPM dialog, Flatpak inventory/remotes (viewport-lazy), and AppImage manager/metadata views, decoded asynchronously from local AppStream 1.0/DEP-11 (cache v4), .desktop, XDG icon theme, Flatpak cache, and optional non-executing unsquashfs AppImage sources with bundled category-glyph fallbacks.
+- Keep the newest remote search candidate per (name, arch, repository) and pin queued installs on concrete remote candidate rows to that candidate's NEVRA and repository.
+- Add preview-only system manifest import and comparison (JSON/TOML) against the current host with optional read-only availability checks and explicit handoff into the standard reviewable DNF5 transaction plan.
+- Add richer offline transaction recovery diagnostics (distinguishing scheduled, pre-staged, interrupted, and invalidated states plus prior-attempt journal logs) and pre-stage release-upgrade readiness safeguards (host, network, disk-space, and third-party repository checks).
+- Add read-only native-workflow guidance for constrained hosts (Atomic/OSTree, composefs bootc, read-only /usr, and unbooted containers) and a read-only CLI (diagnostics, manifest export, repos, search, updates, and list).
+- Fix dendro-mark-helper to compare against libdnf5.base.Transaction.TransactionRunResult_SUCCESS, enforce owner-only (0700) permissions on installed AppImages, download upstream Source0 in COPR SRPM builds, update pinned AppImage/CI CPython to 3.15.3, and harden workflows, permissions, and PyQt6 missing-vs-broken import checks.
+- Complete a full 33-component codebase audit and hardening sweep across core modules, D-Bus/DNF5/Flatpak/AppImage backends (including Flatpak session-bus/system-bus socket parity), UI lifecycle/dialogs/theming, CLI/man/completion, packaging, landing-site CSP/docs, and test suite hygiene.
+
 * Thu Dec 10 2026 Dendro maintainers <yashar@duck.com> - 2.27.0-2
 - Remove obsolete gtk-update-icon-cache, hicolor touch, and update-desktop-database scriptlets; modern Fedora file triggers handle icon and desktop database cache updates.
 - Use the canonical python3dist(libdnf5) runtime dependency name.
