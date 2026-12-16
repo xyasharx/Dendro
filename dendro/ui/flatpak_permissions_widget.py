@@ -10,9 +10,11 @@ Models static permissions (``flatpak info --show-permissions`` /
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Final, cast
 
-from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, pyqtSlot
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -57,6 +59,7 @@ from dendro.core.i18n import tr
 from dendro.core.worker_lifecycle import (
     WorkerScope,
     connect_scoped_signal,
+    is_qobject_alive,
     start_scoped_worker,
 )
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
@@ -124,20 +127,26 @@ class FlatpakPermissionsWidget(QWidget):
         *,
         thread_pool: QThreadPool | None = None,
         worker_scope: WorkerScope | None = None,
-    ):
+    ) -> None:
+        # PyQt6 6.12 stubs annotate QWidget.__init__(parent: Self).
         super().__init__(cast(Any, parent_dialog))
+        self.setObjectName("FlatpakPermissionsWidget")
         self._load_serial = 0
         self._action_serial = 0
         self._loading = False
         self._applying = False
+        self._closing = False
         self._updating_ui = False
         self._apps: tuple[FlatpakEntry, ...] = ()
         self._current_perms: FlatpakAppPermissions | None = None
+        self._current_scope = ""
         self._well_known_fs_keys = frozenset(k for k, _ in FILESYSTEM_WELL_KNOWN)
         self._checkboxes: dict[tuple[str, str], QCheckBox] = {}
+        self._owns_thread_pool = thread_pool is None
+        self._owns_worker_scope = worker_scope is None
         self._thread_pool = thread_pool or QThreadPool()
         self._worker_scope = worker_scope or WorkerScope(
-            self, thread_pool=self._thread_pool if thread_pool is None else None
+            self, thread_pool=self._thread_pool if self._owns_thread_pool else None
         )
 
         self._init_ui()
@@ -157,13 +166,16 @@ class FlatpakPermissionsWidget(QWidget):
         self.app_combo = QComboBox()
         self.app_combo.setAccessibleName(tr("Flatpak application for permissions"))
         self.app_combo.currentIndexChanged.connect(self._on_app_changed)
+        self.app_label.setBuddy(self.app_combo)
 
         self.reload_btn = QPushButton(tr("Reload"))
+        self.reload_btn.setAutoDefault(False)
         self.reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reload_btn.clicked.connect(self.reload_current)
 
         self.reset_overrides_btn = QPushButton(tr("Reset Overrides…"))
         self.reset_overrides_btn.setObjectName("FlatpakUninstallButton")
+        self.reset_overrides_btn.setAutoDefault(False)
         self.reset_overrides_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reset_overrides_btn.clicked.connect(self._on_reset_overrides_clicked)
 
@@ -229,10 +241,10 @@ class FlatpakPermissionsWidget(QWidget):
             fs_grid.addWidget(cb, idx // 3, idx % 3)
         fs_layout.addLayout(fs_grid)
 
-        custom_fs_label = QLabel(tr("Custom filesystem paths:"))
-        custom_fs_label.setTextFormat(Qt.TextFormat.PlainText)
-        custom_fs_label.setFont(scaled_font(DETAIL_PT_DELTA))
-        fs_layout.addWidget(custom_fs_label)
+        self._custom_fs_label = QLabel(tr("Custom filesystem paths:"))
+        self._custom_fs_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._custom_fs_label.setFont(scaled_font(DETAIL_PT_DELTA))
+        fs_layout.addWidget(self._custom_fs_label)
 
         self.custom_fs_list = QListWidget()
         self.custom_fs_list.setMaximumHeight(90)
@@ -245,8 +257,10 @@ class FlatpakPermissionsWidget(QWidget):
             tr("Path or XDG folder (e.g. ~/Projects or /mnt/data:ro)")
         )
         self.add_fs_btn = QPushButton(tr("Add Path"))
+        self.add_fs_btn.setAutoDefault(False)
         self.add_fs_btn.clicked.connect(self._on_add_custom_fs_clicked)
         self.remove_fs_btn = QPushButton(tr("Revoke Selected"))
+        self.remove_fs_btn.setAutoDefault(False)
         self.remove_fs_btn.clicked.connect(self._on_remove_custom_fs_clicked)
         fs_add_row.addWidget(self.custom_fs_input, stretch=1)
         fs_add_row.addWidget(self.add_fs_btn)
@@ -254,16 +268,17 @@ class FlatpakPermissionsWidget(QWidget):
         fs_layout.addLayout(fs_add_row)
 
         persist_row = QHBoxLayout()
-        persist_label = QLabel(tr("Persistent home paths:"))
-        persist_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._persist_label = QLabel(tr("Persistent home paths:"))
+        self._persist_label.setTextFormat(Qt.TextFormat.PlainText)
         self.persist_display = QLabel("—")
         self.persist_display.setTextFormat(Qt.TextFormat.PlainText)
         self.persist_display.setWordWrap(True)
         self.persist_input = QLineEdit()
         self.persist_input.setPlaceholderText(tr("Relative path (e.g. .config/app)"))
         self.add_persist_btn = QPushButton(tr("Add Persistent"))
+        self.add_persist_btn.setAutoDefault(False)
         self.add_persist_btn.clicked.connect(self._on_add_persist_clicked)
-        persist_row.addWidget(persist_label)
+        persist_row.addWidget(self._persist_label)
         persist_row.addWidget(self.persist_display, stretch=1)
         persist_row.addWidget(self.persist_input, stretch=1)
         persist_row.addWidget(self.add_persist_btn)
@@ -296,8 +311,10 @@ class FlatpakPermissionsWidget(QWidget):
         self.env_val_input = QLineEdit()
         self.env_val_input.setPlaceholderText(tr("Value"))
         self.set_env_btn = QPushButton(tr("Set Variable"))
+        self.set_env_btn.setAutoDefault(False)
         self.set_env_btn.clicked.connect(self._on_set_env_clicked)
         self.unset_env_btn = QPushButton(tr("Unset Selected"))
+        self.unset_env_btn.setAutoDefault(False)
         self.unset_env_btn.clicked.connect(self._on_unset_env_clicked)
         env_bar.addWidget(self.env_key_input, stretch=1)
         env_bar.addWidget(self.env_val_input, stretch=2)
@@ -339,8 +356,10 @@ class FlatpakPermissionsWidget(QWidget):
             tr("D-Bus name (e.g. org.freedesktop.Notifications)")
         )
         self.apply_bus_btn = QPushButton(tr("Apply Bus Rule"))
+        self.apply_bus_btn.setAutoDefault(False)
         self.apply_bus_btn.clicked.connect(self._on_apply_bus_clicked)
         self.revoke_bus_btn = QPushButton(tr("Revoke Selected"))
+        self.revoke_bus_btn.setAutoDefault(False)
         self.revoke_bus_btn.clicked.connect(self._on_revoke_bus_clicked)
         bus_bar.addWidget(self.bus_scope_combo)
         bus_bar.addWidget(self.bus_policy_combo)
@@ -385,15 +404,16 @@ class FlatpakPermissionsWidget(QWidget):
         self.portal_table.setMaximumHeight(120)
         self.portal_table.itemSelectionChanged.connect(self._update_controls)
         self._portal_row_fitter = WholeRowFitter(self.portal_table)
-        cast(Any, self.portal_table).installEventFilter(self._portal_row_fitter)
         portal_layout.addWidget(self.portal_table)
 
         portal_bar = QHBoxLayout()
         portal_bar.addStretch(1)
         self.portal_remove_btn = QPushButton(tr("Revoke Portal Entry"))
+        self.portal_remove_btn.setAutoDefault(False)
         self.portal_remove_btn.clicked.connect(self._on_portal_remove_clicked)
         self.portal_reset_btn = QPushButton(tr("Reset Portal Permissions…"))
         self.portal_reset_btn.setObjectName("FlatpakUninstallButton")
+        self.portal_reset_btn.setAutoDefault(False)
         self.portal_reset_btn.clicked.connect(self._on_portal_reset_clicked)
         portal_bar.addWidget(self.portal_remove_btn)
         portal_bar.addWidget(self.portal_reset_btn)
@@ -401,7 +421,37 @@ class FlatpakPermissionsWidget(QWidget):
         self._content_layout.addWidget(self.portal_group)
 
         self.scroll_area.setWidget(content)
+        content.setAutoFillBackground(False)
+        if (viewport := self.scroll_area.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
         layout.addWidget(self.scroll_area, stretch=1)
+
+    def shutdown(self) -> None:
+        """Stop accepting new work and invalidate in-flight callbacks."""
+        self._closing = True
+        self._load_serial += 1
+        self._action_serial += 1
+        if self._owns_worker_scope:
+            self._worker_scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
+
+    def closeEvent(self, a0: QCloseEvent | None) -> None:
+        if self._owns_worker_scope:
+            self.shutdown()
+        if a0 is None:
+            return
+        super().closeEvent(a0)
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            detail_font = scaled_font(DETAIL_PT_DELTA)
+            self.status_label.setFont(detail_font)
+            self._custom_fs_label.setFont(detail_font)
+            self.extra_policies_display.setFont(detail_font)
+            self._portal_row_fitter.fit()
 
     def _build_toggle_group(
         self,
@@ -427,36 +477,72 @@ class FlatpakPermissionsWidget(QWidget):
     def set_installed_entries(self, entries: tuple[FlatpakEntry, ...]) -> None:
         apps = tuple(e for e in entries if e.kind == "app")
         current_id = self.selected_app_id()
+        current_scope = self.selected_app_scope()
         self._apps = apps
-        self.app_combo.blockSignals(True)
-        self.app_combo.clear()
-        for entry in apps:
-            label = f"{entry.name} ({entry.application_id} · {entry.installation})"
-            self.app_combo.addItem(label, (entry.application_id, entry.installation))
-        if current_id:
-            for idx in range(self.app_combo.count()):
-                data = self.app_combo.itemData(idx)
-                if isinstance(data, tuple) and data[0] == current_id:
-                    self.app_combo.setCurrentIndex(idx)
-                    break
-        self.app_combo.blockSignals(False)
+        with QSignalBlocker(self.app_combo):
+            self.app_combo.clear()
+            for entry in apps:
+                label = f"{entry.name} ({entry.application_id} · {entry.installation})"
+                self.app_combo.addItem(
+                    label, (entry.application_id, entry.installation)
+                )
+            if current_id:
+                fallback_idx = -1
+                for idx in range(self.app_combo.count()):
+                    data = self.app_combo.itemData(idx)
+                    if isinstance(data, tuple) and len(data) >= 2:
+                        if data[0] == current_id and data[1] == current_scope:
+                            self.app_combo.setCurrentIndex(idx)
+                            fallback_idx = -1
+                            break
+                        if data[0] == current_id and fallback_idx < 0:
+                            fallback_idx = idx
+                if fallback_idx >= 0:
+                    self.app_combo.setCurrentIndex(fallback_idx)
         if not apps:
+            self._load_serial += 1
+            self._loading = False
             self._current_perms = None
+            self._current_scope = ""
             self._render_permissions(None)
             self.status_label.setText(tr("No Flatpak applications are installed."))
-        elif self._current_perms is None:
-            self.reload_current()
+        else:
+            new_id = self.selected_app_id()
+            new_scope = self.selected_app_scope()
+            selection_changed = (
+                self._current_perms is None
+                or self._current_perms.app_id != new_id
+                or (bool(self._current_scope) and self._current_scope != new_scope)
+            )
+            if selection_changed and not self._closing:
+                self._current_perms = None
+                self._current_scope = ""
+                self._render_permissions(None)
+                self.reload_current()
         self._update_controls()
 
-    def select_app(self, application_id: str) -> None:
+    def select_app(self, application_id: str, *, installation: str = "") -> None:
+        target_idx = -1
         for idx in range(self.app_combo.count()):
             data = self.app_combo.itemData(idx)
-            if isinstance(data, tuple) and data[0] == application_id:
-                if self.app_combo.currentIndex() != idx:
-                    self.app_combo.setCurrentIndex(idx)
-                else:
-                    self.reload_current()
-                return
+            if isinstance(data, tuple) and data and data[0] == application_id:
+                if installation and len(data) >= 2 and data[1] == installation:
+                    target_idx = idx
+                    break
+                if target_idx < 0:
+                    target_idx = idx
+        if target_idx < 0:
+            return
+        if self.app_combo.currentIndex() != target_idx:
+            self.app_combo.setCurrentIndex(target_idx)
+            return
+        already_loaded = (
+            self._current_perms is not None
+            and self._current_perms.app_id == application_id
+            and (not installation or self._current_scope == installation)
+        )
+        if not self._loading and not already_loaded:
+            self.reload_current()
 
     def selected_app_id(self) -> str:
         data = self.app_combo.currentData()
@@ -470,14 +556,22 @@ class FlatpakPermissionsWidget(QWidget):
             return str(data[1])
         return ""
 
-    def _on_app_changed(self, _index: int) -> None:
+    def _on_app_changed(self, index: int) -> None:
+        if index < 0 or self._closing:
+            return
         self.reload_current()
 
     def reload_current(self) -> None:
+        if self._closing:
+            return
         app_id = self.selected_app_id()
         if not app_id:
+            self._load_serial += 1
+            self._loading = False
             self._current_perms = None
+            self._current_scope = ""
             self._render_permissions(None)
+            self._update_controls()
             return
         self._load_serial += 1
         serial = self._load_serial
@@ -490,10 +584,16 @@ class FlatpakPermissionsWidget(QWidget):
             serial, app_id, installation=self.selected_app_scope()
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.loaded, self._on_permissions_loaded
+            self._worker_scope,
+            worker.signals.loaded,
+            self._on_permissions_loaded,
+            worker=worker,
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.failed, self._on_permissions_failed
+            self._worker_scope,
+            worker.signals.failed,
+            self._on_permissions_failed,
+            worker=worker,
         )
         try:
             start_scoped_worker(
@@ -502,6 +602,7 @@ class FlatpakPermissionsWidget(QWidget):
         except Exception as error:
             self._loading = False
             self._current_perms = None
+            self._current_scope = ""
             self._render_permissions(None)
             self.status_label.setText(
                 tr(
@@ -511,11 +612,19 @@ class FlatpakPermissionsWidget(QWidget):
             self._update_controls()
 
     @pyqtSlot(int, object)
-    def _on_permissions_loaded(self, serial: int, perms: FlatpakAppPermissions) -> None:
-        if serial != self._load_serial:
+    def _on_permissions_loaded(self, serial: int, perms: object) -> None:
+        if self._closing or serial != self._load_serial:
+            return
+        if not isinstance(perms, FlatpakAppPermissions):
+            self._loading = False
+            self._current_perms = None
+            self._current_scope = ""
+            self._render_permissions(None)
+            self._update_controls()
             return
         self._loading = False
         self._current_perms = perms
+        self._current_scope = self.selected_app_scope()
         self._render_permissions(perms)
         if perms.has_user_overrides:
             self.status_label.setText(
@@ -533,10 +642,11 @@ class FlatpakPermissionsWidget(QWidget):
 
     @pyqtSlot(int, str)
     def _on_permissions_failed(self, serial: int, detail: str) -> None:
-        if serial != self._load_serial:
+        if self._closing or serial != self._load_serial:
             return
         self._loading = False
         self._current_perms = None
+        self._current_scope = ""
         self._render_permissions(None)
         self.status_label.setText(detail)
         self._update_controls()
@@ -581,34 +691,52 @@ class FlatpakPermissionsWidget(QWidget):
                 cb.setChecked(checked)
 
             # Custom filesystems (anything outside well-known tokens)
-            self.custom_fs_list.clear()
-            if perms is not None:
-                for tok in perms.filesystems:
-                    base, _mode = strip_filesystem_mode(tok)
-                    if base not in self._well_known_fs_keys:
-                        item = QListWidgetItem(tok)
-                        item.setData(Qt.ItemDataRole.UserRole, tok)
-                        self.custom_fs_list.addItem(item)
-                self.persist_display.setText(
-                    ", ".join(perms.persistent) if perms.persistent else "—"
-                )
-            else:
-                self.persist_display.setText("—")
+            fs_sel = self.custom_fs_list.selectionModel()
+            with (
+                QSignalBlocker(self.custom_fs_list),
+                QSignalBlocker(fs_sel) if fs_sel is not None else nullcontext(),
+            ):
+                self.custom_fs_list.clearSelection()
+                self.custom_fs_list.clear()
+                if perms is not None:
+                    for tok in perms.filesystems:
+                        base, _mode = strip_filesystem_mode(tok)
+                        if base not in self._well_known_fs_keys:
+                            item = QListWidgetItem(tok)
+                            item.setData(Qt.ItemDataRole.UserRole, tok)
+                            self.custom_fs_list.addItem(item)
+            self.persist_display.setText(
+                ", ".join(perms.persistent)
+                if perms is not None and perms.persistent
+                else "—"
+            )
 
             # Environment table
             env_rows = perms.environment if perms is not None else ()
-            self.env_table.setRowCount(len(env_rows))
-            for row, (key, val) in enumerate(env_rows):
-                k_item = QTableWidgetItem(key)
-                k_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                v_item = QTableWidgetItem(val)
-                v_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                self.env_table.setItem(row, 0, k_item)
-                self.env_table.setItem(row, 1, v_item)
+            env_sorting = self.env_table.isSortingEnabled()
+            env_sel = self.env_table.selectionModel()
+            with (
+                QSignalBlocker(self.env_table),
+                QSignalBlocker(env_sel) if env_sel is not None else nullcontext(),
+            ):
+                self.env_table.setSortingEnabled(False)
+                try:
+                    self.env_table.clearSelection()
+                    self.env_table.clearContents()
+                    self.env_table.setRowCount(len(env_rows))
+                    for row, (key, val) in enumerate(env_rows):
+                        k_item = QTableWidgetItem(key)
+                        k_item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                        )
+                        v_item = QTableWidgetItem(val)
+                        v_item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                        )
+                        self.env_table.setItem(row, 0, k_item)
+                        self.env_table.setItem(row, 1, v_item)
+                finally:
+                    self.env_table.setSortingEnabled(env_sorting)
 
             # D-Bus table
             bus_rows = (
@@ -616,21 +744,33 @@ class FlatpakPermissionsWidget(QWidget):
                 if perms is not None
                 else ()
             )
-            self.bus_table.setRowCount(len(bus_rows))
-            for row, rule in enumerate(bus_rows):
-                items = (
-                    rule.bus,
-                    rule.name,
-                    f"{rule.policy} *" if rule.overridden else rule.policy,
-                )
-                for col, txt in enumerate(items):
-                    it = QTableWidgetItem(txt)
-                    it.setFlags(
-                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                    )
-                    if col == 0:
-                        it.setData(Qt.ItemDataRole.UserRole, rule)
-                    self.bus_table.setItem(row, col, it)
+            bus_sorting = self.bus_table.isSortingEnabled()
+            bus_sel = self.bus_table.selectionModel()
+            with (
+                QSignalBlocker(self.bus_table),
+                QSignalBlocker(bus_sel) if bus_sel is not None else nullcontext(),
+            ):
+                self.bus_table.setSortingEnabled(False)
+                try:
+                    self.bus_table.clearSelection()
+                    self.bus_table.clearContents()
+                    self.bus_table.setRowCount(len(bus_rows))
+                    for row, rule in enumerate(bus_rows):
+                        items = (
+                            rule.bus,
+                            rule.name,
+                            f"{rule.policy} *" if rule.overridden else rule.policy,
+                        )
+                        for col, txt in enumerate(items):
+                            it = QTableWidgetItem(txt)
+                            it.setFlags(
+                                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                            )
+                            if col == 0:
+                                it.setData(Qt.ItemDataRole.UserRole, rule)
+                            self.bus_table.setItem(row, col, it)
+                finally:
+                    self.bus_table.setSortingEnabled(bus_sorting)
 
             extra_lines: list[str] = []
             if perms is not None:
@@ -648,33 +788,61 @@ class FlatpakPermissionsWidget(QWidget):
 
             # Portal table
             portal_rows = perms.portal_permissions if perms is not None else ()
-            self.portal_table.setRowCount(len(portal_rows))
-            for row, entry in enumerate(portal_rows):
-                values = (
-                    entry.table,
-                    entry.obj_id,
-                    ", ".join(entry.permissions) or "—",
-                    entry.data or "—",
-                )
-                for col, txt in enumerate(values):
-                    it = QTableWidgetItem(txt)
-                    it.setFlags(
-                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                    )
-                    if col == 0:
-                        it.setData(Qt.ItemDataRole.UserRole, entry)
-                    self.portal_table.setItem(row, col, it)
+            portal_sorting = self.portal_table.isSortingEnabled()
+            portal_sel = self.portal_table.selectionModel()
+            with (
+                QSignalBlocker(self.portal_table),
+                QSignalBlocker(portal_sel) if portal_sel is not None else nullcontext(),
+            ):
+                self.portal_table.setSortingEnabled(False)
+                try:
+                    self.portal_table.clearSelection()
+                    self.portal_table.clearContents()
+                    self.portal_table.setRowCount(len(portal_rows))
+                    for row, entry in enumerate(portal_rows):
+                        values = (
+                            entry.table,
+                            entry.obj_id,
+                            ", ".join(entry.permissions) or "—",
+                            entry.data or "—",
+                        )
+                        for col, txt in enumerate(values):
+                            it = QTableWidgetItem(txt)
+                            it.setFlags(
+                                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                            )
+                            if col == 0:
+                                it.setData(Qt.ItemDataRole.UserRole, entry)
+                            self.portal_table.setItem(row, col, it)
+                finally:
+                    self.portal_table.setSortingEnabled(portal_sorting)
             self._portal_row_fitter.fit()
         finally:
             self._updating_ui = False
 
+    def _selected_bus_rule(self) -> object | None:
+        items = self.bus_table.selectedItems()
+        if not items:
+            return None
+        col0 = self.bus_table.item(items[0].row(), 0)
+        return col0.data(Qt.ItemDataRole.UserRole) if col0 is not None else None
+
+    def _selected_portal_entry(self) -> FlatpakPortalPermission | None:
+        items = self.portal_table.selectedItems()
+        if not items:
+            return None
+        col0 = self.portal_table.item(items[0].row(), 0)
+        if col0 is None:
+            return None
+        entry = col0.data(Qt.ItemDataRole.UserRole)
+        return entry if isinstance(entry, FlatpakPortalPermission) else None
+
     def _update_controls(self) -> None:
         has_app = bool(self.selected_app_id())
-        interactive = has_app and not self._loading and not self._applying
-        self.app_combo.setEnabled(
-            not self._loading and not self._applying and bool(self._apps)
-        )
-        self.reload_btn.setEnabled(has_app and not self._loading and not self._applying)
+        idle = not self._loading and not self._applying and not self._closing
+        interactive = has_app and idle
+        self.app_combo.setEnabled(idle and bool(self._apps))
+        self.reload_btn.setEnabled(interactive)
         self.reset_overrides_btn.setEnabled(
             interactive
             and self._current_perms is not None
@@ -687,17 +855,14 @@ class FlatpakPermissionsWidget(QWidget):
         self.unset_env_btn.setEnabled(
             interactive and bool(self.env_table.selectedItems())
         )
-        bus_items = self.bus_table.selectedItems()
-        selected_bus_rule = (
-            bus_items[0].data(Qt.ItemDataRole.UserRole) if bus_items else None
-        )
+        selected_bus_rule = self._selected_bus_rule()
         self.revoke_bus_btn.setEnabled(
             interactive
             and selected_bus_rule is not None
             and getattr(selected_bus_rule, "bus", "") in {"session", "system"}
         )
         self.portal_remove_btn.setEnabled(
-            interactive and bool(self.portal_table.selectedItems())
+            interactive and self._selected_portal_entry() is not None
         )
         self.portal_reset_btn.setEnabled(
             interactive
@@ -715,7 +880,9 @@ class FlatpakPermissionsWidget(QWidget):
         action_noun: str,
         target_name: str,
         success_message: str,
-    ) -> None:
+    ) -> bool:
+        if self._closing or self._applying or self._loading:
+            return False
         self._action_serial += 1
         serial = self._action_serial
         self._applying = True
@@ -731,10 +898,16 @@ class FlatpakPermissionsWidget(QWidget):
             ),
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.succeeded, self._on_change_succeeded
+            self._worker_scope,
+            worker.signals.succeeded,
+            self._on_change_succeeded,
+            worker=worker,
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.failed, self._on_change_failed
+            self._worker_scope,
+            worker.signals.failed,
+            self._on_change_failed,
+            worker=worker,
         )
         try:
             start_scoped_worker(
@@ -748,26 +921,33 @@ class FlatpakPermissionsWidget(QWidget):
                 ).format(error_type=type(error).__name__, error=error)
             )
             self._update_controls()
+            return False
+        return True
 
     @pyqtSlot(int, str)
     def _on_change_succeeded(self, serial: int, message: str) -> None:
-        if serial != self._action_serial:
+        if self._closing or serial != self._action_serial:
             return
         self._applying = False
         self.status_label.setText(message)
+        self._update_controls()
         self.reload_current()
 
     @pyqtSlot(int, str)
     def _on_change_failed(self, serial: int, detail: str) -> None:
-        if serial != self._action_serial:
+        if self._closing or serial != self._action_serial:
             return
         self._applying = False
         self.status_label.setText(detail)
+        self._update_controls()
         self.reload_current()
 
     @pyqtSlot(bool)
     def _on_checkbox_toggled(self, checked: bool) -> None:
         if self._updating_ui:
+            return
+        if self._closing or self._loading or self._applying:
+            self._render_permissions(self._current_perms)
             return
         cb = self.sender()
         if not isinstance(cb, QCheckBox):
@@ -785,16 +965,19 @@ class FlatpakPermissionsWidget(QWidget):
             self.status_label.setText(str(error))
             self._render_permissions(self._current_perms)
             return
-        self._run_permission_change(
+        if not self._run_permission_change(
             cmd,
             action_noun="updating Flatpak permissions for",
             target_name=app_id,
             success_message=tr("Updated {category} override for {app_id}.").format(
                 category=category, app_id=app_id
             ),
-        )
+        ):
+            self._render_permissions(self._current_perms)
 
     def _on_add_custom_fs_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         path = self.custom_fs_input.text().strip()
         if not app_id or not path:
@@ -806,17 +989,19 @@ class FlatpakPermissionsWidget(QWidget):
         except ValueError as error:
             self.status_label.setText(str(error))
             return
-        self.custom_fs_input.clear()
-        self._run_permission_change(
+        if self._run_permission_change(
             cmd,
             action_noun="adding filesystem permission for",
             target_name=app_id,
             success_message=tr("Added filesystem permission for {app_id}.").format(
                 app_id=app_id
             ),
-        )
+        ):
+            self.custom_fs_input.clear()
 
     def _on_remove_custom_fs_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         selected = self.custom_fs_list.selectedItems()
         if not app_id or not selected:
@@ -839,6 +1024,8 @@ class FlatpakPermissionsWidget(QWidget):
         )
 
     def _on_add_persist_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         rel = self.persist_input.text().strip()
         if not app_id or not rel:
@@ -848,17 +1035,19 @@ class FlatpakPermissionsWidget(QWidget):
         except ValueError as error:
             self.status_label.setText(str(error))
             return
-        self.persist_input.clear()
-        self._run_permission_change(
+        if self._run_permission_change(
             cmd,
             action_noun="adding persistent path for",
             target_name=app_id,
             success_message=tr("Added persistent path for {app_id}.").format(
                 app_id=app_id
             ),
-        )
+        ):
+            self.persist_input.clear()
 
     def _on_set_env_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         key = self.env_key_input.text().strip()
         val = self.env_val_input.text()
@@ -869,18 +1058,20 @@ class FlatpakPermissionsWidget(QWidget):
         except ValueError as error:
             self.status_label.setText(str(error))
             return
-        self.env_key_input.clear()
-        self.env_val_input.clear()
-        self._run_permission_change(
+        if self._run_permission_change(
             cmd,
             action_noun="setting environment variable for",
             target_name=app_id,
             success_message=tr("Set environment variable for {app_id}.").format(
                 app_id=app_id
             ),
-        )
+        ):
+            self.env_key_input.clear()
+            self.env_val_input.clear()
 
     def _on_unset_env_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         items = self.env_table.selectedItems()
         if not app_id or not items:
@@ -902,6 +1093,8 @@ class FlatpakPermissionsWidget(QWidget):
         )
 
     def _on_apply_bus_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         bus = str(self.bus_scope_combo.currentData() or "session")
         policy = str(self.bus_policy_combo.currentData() or "talk")
@@ -913,26 +1106,29 @@ class FlatpakPermissionsWidget(QWidget):
         except ValueError as error:
             self.status_label.setText(str(error))
             return
-        self.bus_name_input.clear()
-        self._run_permission_change(
+        if self._run_permission_change(
             cmd,
             action_noun="updating D-Bus policy for",
             target_name=app_id,
             success_message=tr("Updated D-Bus policy for {app_id}.").format(
                 app_id=app_id
             ),
-        )
+        ):
+            self.bus_name_input.clear()
 
     def _on_revoke_bus_clicked(self) -> None:
-        app_id = self.selected_app_id()
-        items = self.bus_table.selectedItems()
-        if not app_id or not items:
+        if self._closing or self._loading or self._applying:
             return
-        rule = items[0].data(Qt.ItemDataRole.UserRole)
-        if rule is None:
+        app_id = self.selected_app_id()
+        rule = self._selected_bus_rule()
+        if not app_id or rule is None:
+            return
+        rule_bus = str(getattr(rule, "bus", ""))
+        rule_name = str(getattr(rule, "name", ""))
+        if not rule_bus or not rule_name:
             return
         try:
-            cmd = build_override_bus_command(app_id, rule.bus, rule.name, "none")
+            cmd = build_override_bus_command(app_id, rule_bus, rule_name, "none")
         except ValueError as error:
             self.status_label.setText(str(error))
             return
@@ -941,11 +1137,13 @@ class FlatpakPermissionsWidget(QWidget):
             action_noun="revoking D-Bus access for",
             target_name=app_id,
             success_message=tr("Revoked D-Bus access to {name}.").format(
-                name=rule.name
+                name=rule_name
             ),
         )
 
     def _on_reset_overrides_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         if not app_id:
             return
@@ -960,7 +1158,19 @@ class FlatpakPermissionsWidget(QWidget):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        cmd = build_reset_overrides_command(app_id)
+        if (
+            not is_qobject_alive(self)
+            or self._closing
+            or self._loading
+            or self._applying
+            or self.selected_app_id() != app_id
+        ):
+            return
+        try:
+            cmd = build_reset_overrides_command(app_id)
+        except ValueError as error:
+            self.status_label.setText(str(error))
+            return
         self._run_permission_change(
             cmd,
             action_noun="resetting overrides for",
@@ -971,12 +1181,11 @@ class FlatpakPermissionsWidget(QWidget):
         )
 
     def _on_portal_remove_clicked(self) -> None:
-        app_id = self.selected_app_id()
-        items = self.portal_table.selectedItems()
-        if not app_id or not items:
+        if self._closing or self._loading or self._applying:
             return
-        entry = items[0].data(Qt.ItemDataRole.UserRole)
-        if not isinstance(entry, FlatpakPortalPermission):
+        app_id = self.selected_app_id()
+        entry = self._selected_portal_entry()
+        if not app_id or entry is None:
             return
         try:
             cmd = build_portal_remove_command(entry.table, entry.obj_id, app_id)
@@ -993,6 +1202,8 @@ class FlatpakPermissionsWidget(QWidget):
         )
 
     def _on_portal_reset_clicked(self) -> None:
+        if self._closing or self._loading or self._applying:
+            return
         app_id = self.selected_app_id()
         if not app_id:
             return
@@ -1007,7 +1218,19 @@ class FlatpakPermissionsWidget(QWidget):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        cmd = build_portal_reset_command(app_id)
+        if (
+            not is_qobject_alive(self)
+            or self._closing
+            or self._loading
+            or self._applying
+            or self.selected_app_id() != app_id
+        ):
+            return
+        try:
+            cmd = build_portal_reset_command(app_id)
+        except ValueError as error:
+            self.status_label.setText(str(error))
+            return
         self._run_permission_change(
             cmd,
             action_noun="resetting portal permissions for",
@@ -1027,12 +1250,42 @@ class FlatpakPermissionsWidget(QWidget):
         self.devices_group.setTitle(tr("Devices"))
         self.features_group.setTitle(tr("Allow Features"))
         self.fs_group.setTitle(tr("Filesystem Access"))
+        self._custom_fs_label.setText(tr("Custom filesystem paths:"))
+        self.custom_fs_input.setPlaceholderText(
+            tr("Path or XDG folder (e.g. ~/Projects or /mnt/data:ro)")
+        )
+        self.add_fs_btn.setText(tr("Add Path"))
+        self.remove_fs_btn.setText(tr("Revoke Selected"))
+        self._persist_label.setText(tr("Persistent home paths:"))
+        self.persist_input.setPlaceholderText(tr("Relative path (e.g. .config/app)"))
+        self.add_persist_btn.setText(tr("Add Persistent"))
         self.env_group.setTitle(tr("Environment Variables"))
+        self.env_key_input.setPlaceholderText(tr("Variable name"))
+        self.env_val_input.setPlaceholderText(tr("Value"))
+        self.set_env_btn.setText(tr("Set Variable"))
+        self.unset_env_btn.setText(tr("Unset Selected"))
         self.bus_group.setTitle(tr("D-Bus Policy (Session & System)"))
+        self.bus_scope_combo.setItemText(0, tr("Session bus"))
+        self.bus_scope_combo.setItemText(1, tr("System bus"))
+        self.bus_name_input.setPlaceholderText(
+            tr("D-Bus name (e.g. org.freedesktop.Notifications)")
+        )
+        self.apply_bus_btn.setText(tr("Apply Bus Rule"))
+        self.revoke_bus_btn.setText(tr("Revoke Selected"))
         self.extra_policies_group.setTitle(tr("Conditional and Subsystem Policies"))
         self.portal_group.setTitle(tr("Dynamic Portal Permissions (PermissionStore)"))
+        self.portal_remove_btn.setText(tr("Revoke Portal Entry"))
+        self.portal_reset_btn.setText(tr("Reset Portal Permissions…"))
         self.env_table.setHorizontalHeaderLabels([tr(h) for h in ENV_HEADERS])
         self.bus_table.setHorizontalHeaderLabels([tr(h) for h in BUS_HEADERS])
         self.portal_table.setHorizontalHeaderLabels([tr(h) for h in PORTAL_HEADERS])
         self._render_permissions(self._current_perms)
         self._update_controls()
+
+
+__all__ = (
+    "BUS_HEADERS",
+    "ENV_HEADERS",
+    "PORTAL_HEADERS",
+    "FlatpakPermissionsWidget",
+)

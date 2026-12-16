@@ -15,12 +15,14 @@ widget update runs on the UI thread, and results from superseded requests are dr
 
 from __future__ import annotations
 
+import logging
 import weakref
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final
 
-from PyQt6.QtCore import QEvent, QRunnable, Qt, QThreadPool, pyqtSlot
+from PyQt6.QtCore import QEvent, QRunnable, QSignalBlocker, Qt, QThreadPool, pyqtSlot
 from PyQt6.QtGui import QCloseEvent, QFont, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -83,6 +85,7 @@ from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.worker_lifecycle import (
     WorkerScope,
     connect_scoped_signal,
+    is_qobject_alive,
     start_scoped_worker,
 )
 from dendro.ui.design_tokens import (
@@ -107,6 +110,8 @@ from dendro.ui.table_rows import (
     fit_table_columns,
 )
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+_logger = logging.getLogger(__name__)
 
 SCOPE_NOTICE = (
     "Flatpak apps and runtimes are managed by Flatpak, not by DNF. They are not part "
@@ -193,9 +198,11 @@ class _UninstallConfirmDialog(QDialog):
         entry: FlatpakEntry,
         runtime: FlatpakEntry | None,
         parent: QWidget | None,
-    ):
+    ) -> None:
         super().__init__(parent)
+        self.setObjectName("FlatpakUninstallConfirmDialog")
         self.setWindowTitle(tr("Uninstall Flatpak App"))
+        self.setModal(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
@@ -221,7 +228,9 @@ class _UninstallConfirmDialog(QDialog):
 
         self.runtime_box: QCheckBox | None = None
         if runtime is not None:
-            layout.addWidget(QLabel(""))
+            spacer = QLabel("")
+            spacer.setTextFormat(Qt.TextFormat.PlainText)
+            layout.addWidget(spacer)
             runtime_info = QLabel(describe_runtime_removal(runtime))
             runtime_info.setWordWrap(True)
             runtime_info.setTextFormat(Qt.TextFormat.PlainText)
@@ -253,6 +262,13 @@ class _UninstallConfirmDialog(QDialog):
         self.setTabOrder(cancel_button, uninstall_button)
         apply_labelled_fonts(self)
 
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+
     def choice(self) -> UninstallChoice:
         return UninstallChoice(
             delete_data=self.delete_box.isChecked(),
@@ -265,10 +281,13 @@ class _UninstallConfirmDialog(QDialog):
 class _UnusedRuntimesDialog(QDialog):
     """Preview unused Flatpak runtimes and reclaimable space before cleanup."""
 
-    def __init__(self, preview: UnusedRuntimesPreview, parent: QWidget | None):
+    def __init__(self, preview: UnusedRuntimesPreview, parent: QWidget | None) -> None:
         super().__init__(parent)
+        self.setObjectName("FlatpakUnusedRuntimesDialog")
         self.setWindowTitle(tr("Clean Unused Flatpak Runtimes"))
+        self.setModal(True)
         fit_size_to_available_geometry(self, 860, 480)
+        self.setMinimumSize(min(700, self.width()), min(400, self.height()))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
@@ -326,7 +345,6 @@ class _UnusedRuntimesDialog(QDialog):
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 self.table.setItem(row, col, item)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=1)
         self._fit_table_columns()
 
@@ -352,15 +370,28 @@ class _UnusedRuntimesDialog(QDialog):
             row_fitter=self._row_fitter,
         )
 
-    def showEvent(self, event: QShowEvent | None) -> None:
-        super().showEvent(event)
+    def showEvent(self, a0: QShowEvent | None) -> None:
+        if a0 is None:
+            return
+        super().showEvent(a0)
         if hasattr(self, "table"):
             self._fit_table_columns()
 
-    def resizeEvent(self, event: QResizeEvent | None) -> None:
-        super().resizeEvent(event)
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        if a0 is None:
+            return
+        super().resizeEvent(a0)
         if hasattr(self, "table"):
             self._fit_table_columns()
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "table"):
+                self._fit_table_columns()
 
 
 class _UpdateAllScopeDialog(QDialog):
@@ -372,9 +403,11 @@ class _UpdateAllScopeDialog(QDialog):
         has_user: bool,
         has_system: bool,
         parent: QWidget | None,
-    ):
+    ) -> None:
         super().__init__(parent)
+        self.setObjectName("FlatpakUpdateAllScopeDialog")
         self.setWindowTitle(tr("Update All Flatpaks"))
+        self.setModal(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
@@ -400,15 +433,32 @@ class _UpdateAllScopeDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addStretch(1)
         cancel_btn = QPushButton(tr("Cancel"))
+        cancel_btn.setAutoDefault(False)
         cancel_btn.clicked.connect(self.reject)
-        update_btn = QPushButton(tr("Update All"))
-        update_btn.setObjectName("FlatpakUpdateButton")
-        update_btn.setDefault(True)
-        update_btn.clicked.connect(self.accept)
+        self.update_btn = QPushButton(tr("Update All"))
+        self.update_btn.setObjectName("FlatpakUpdateButton")
+        self.update_btn.setDefault(True)
+        self.update_btn.clicked.connect(self.accept)
         buttons.addWidget(cancel_btn)
-        buttons.addWidget(update_btn)
+        buttons.addWidget(self.update_btn)
         layout.addLayout(buttons)
+
+        self.user_box.toggled.connect(self._sync_update_enabled)
+        self.system_box.toggled.connect(self._sync_update_enabled)
+        self._sync_update_enabled()
         apply_labelled_fonts(self)
+
+    def _sync_update_enabled(self) -> None:
+        self.update_btn.setEnabled(
+            self.user_box.isChecked() or self.system_box.isChecked()
+        )
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
 
     def selected_scopes(self) -> tuple[str, ...]:
         scopes: list[str] = []
@@ -429,9 +479,12 @@ def confirm_uninstall(
     ``runtime`` is set only when removing the app would leave that runtime unused.
     """
     dialog = _UninstallConfirmDialog(entry, runtime, parent)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return dialog.choice()
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.choice()
+    finally:
+        dialog.deleteLater()
 
 
 def _count_label(count: int, noun: str) -> str:
@@ -450,10 +503,12 @@ def _count_label(count: int, noun: str) -> str:
 class FlatpakInventoryDialog(QDialog):
     """Shows installed Flatpak inventory, remotes/app installer, and sandbox permissions."""
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("FlatpakInventoryDialog")
         self.setWindowTitle(tr("Flatpak Apps & Runtimes"))
         fit_size_to_available_geometry(self, 1260, 760)
+        self.setMinimumSize(min(860, self.width()), min(540, self.height()))
         self._request_serial = 0
         # Active async action: "refresh", "uninstall", "update", "update_all",
         # "cleanup_preview", "cleanup", "install", "remote", or None.
@@ -469,6 +524,7 @@ class FlatpakInventoryDialog(QDialog):
         self._cancel_requested = False
         self._close_after_action = False
         self._warned_non_cancellable_close = False
+        self._closing = False
         self._thread_pool = QThreadPool()
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
         # The main window owns the shared gate that serializes host operations.
@@ -484,9 +540,9 @@ class FlatpakInventoryDialog(QDialog):
 
         header_layout = QHBoxLayout()
         header_layout.setSpacing(SPACE_SM)
-        icon = QLabel(self)
         flatpak_icon = theme_icon("application-x-flatpak", "system-software-install")
         if not flatpak_icon.isNull():
+            icon = QLabel(self)
             icon.setPixmap(
                 flatpak_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
             )
@@ -494,7 +550,9 @@ class FlatpakInventoryDialog(QDialog):
 
         self.title_label = QLabel(tr("Flatpak Apps & Runtimes"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.refresh_btn = QPushButton(tr("Refresh"))
+        self.refresh_btn.setAutoDefault(False)
         refresh_icon = theme_icon("view-refresh")
         if not refresh_icon.isNull():
             self.refresh_btn.setIcon(refresh_icon)
@@ -502,6 +560,7 @@ class FlatpakInventoryDialog(QDialog):
         self.refresh_btn.clicked.connect(self._on_refresh_clicked)
         self.uninstall_btn = QPushButton(tr("Uninstall…"))
         self.uninstall_btn.setObjectName("FlatpakUninstallButton")
+        self.uninstall_btn.setAutoDefault(False)
         uninstall_icon = theme_icon("edit-delete", "user-trash")
         if not uninstall_icon.isNull():
             self.uninstall_btn.setIcon(uninstall_icon)
@@ -510,6 +569,7 @@ class FlatpakInventoryDialog(QDialog):
         self.uninstall_btn.clicked.connect(self._on_uninstall_clicked)
         self.update_btn = QPushButton(tr("Update"))
         self.update_btn.setObjectName("FlatpakUpdateButton")
+        self.update_btn.setAutoDefault(False)
         update_icon = theme_icon("software-update-available", "view-refresh")
         if not update_icon.isNull():
             self.update_btn.setIcon(update_icon)
@@ -521,6 +581,7 @@ class FlatpakInventoryDialog(QDialog):
         header_layout.addWidget(self.uninstall_btn)
         self.cancel_btn = QPushButton(tr("Cancel"))
         self.cancel_btn.setObjectName("FlatpakCancelButton")
+        self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.setToolTip(
             tr(
@@ -584,6 +645,7 @@ class FlatpakInventoryDialog(QDialog):
         bulk_bar.setSpacing(SPACE_SM)
         self.permissions_btn = QPushButton(tr("Permissions…"))
         self.permissions_btn.setObjectName("FlatpakPermissionsButton")
+        self.permissions_btn.setAutoDefault(False)
         self.permissions_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.permissions_btn.setToolTip(
             tr(
@@ -594,6 +656,7 @@ class FlatpakInventoryDialog(QDialog):
 
         self.update_all_btn = QPushButton(tr("Update All…"))
         self.update_all_btn.setObjectName("FlatpakUpdateButton")
+        self.update_all_btn.setAutoDefault(False)
         self.update_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update_all_btn.setToolTip(
             tr("Update all installed Flatpak apps and runtimes.")
@@ -602,6 +665,7 @@ class FlatpakInventoryDialog(QDialog):
 
         self.clean_unused_btn = QPushButton(tr("Clean Unused…"))
         self.clean_unused_btn.setObjectName("FlatpakCleanUnusedButton")
+        self.clean_unused_btn.setAutoDefault(False)
         self.clean_unused_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clean_unused_btn.setToolTip(
             tr("Preview and remove Flatpak runtimes no longer used by any app.")
@@ -610,6 +674,7 @@ class FlatpakInventoryDialog(QDialog):
 
         self.masks_btn = QPushButton(tr("Masks…"))
         self.masks_btn.setObjectName("FlatpakMasksButton")
+        self.masks_btn.setAutoDefault(False)
         self.masks_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.masks_btn.setToolTip(
             tr("Pin or mask Flatpak refs to skip updates (flatpak mask).")
@@ -618,6 +683,7 @@ class FlatpakInventoryDialog(QDialog):
 
         self.history_btn = QPushButton(tr("History…"))
         self.history_btn.setObjectName("FlatpakHistoryButton")
+        self.history_btn.setAutoDefault(False)
         self.history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.history_btn.setToolTip(
             tr("Browse Flatpak transaction history from the systemd journal.")
@@ -626,6 +692,7 @@ class FlatpakInventoryDialog(QDialog):
 
         self.repair_btn = QPushButton(tr("Repair…"))
         self.repair_btn.setObjectName("FlatpakRepairButton")
+        self.repair_btn.setAutoDefault(False)
         self.repair_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.repair_btn.setToolTip(
             tr("Verify OSTree integrity and repair user Flatpak installations.")
@@ -661,16 +728,13 @@ class FlatpakInventoryDialog(QDialog):
             header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             header.setStretchLastSection(False)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         installed_layout.addWidget(self.table, stretch=1)
 
         # Tab 1: Remotes and App Browser
         self.remotes_widget = FlatpakRemotesWidget(
             self,
             on_begin_action=self.begin_external_action,
-            on_action_progress=cast(
-                Callable[[int, object], bool], self.show_update_progress_if_current
-            ),
+            on_action_progress=self.show_update_progress_if_current,
             on_action_done=self.finish_external_done_if_current,
             on_action_failed=self.finish_external_failed_if_current,
             thread_pool=self._thread_pool,
@@ -692,6 +756,7 @@ class FlatpakInventoryDialog(QDialog):
         button_row = QHBoxLayout()
         button_row.addStretch(1)
         self.close_btn = QPushButton(tr("Close"))
+        self.close_btn.setAutoDefault(False)
         self.close_btn.clicked.connect(self.close)
         button_row.addWidget(self.close_btn)
         layout.addLayout(button_row)
@@ -734,6 +799,15 @@ class FlatpakInventoryDialog(QDialog):
         return True
 
     def _shutdown_workers(self) -> None:
+        self._closing = True
+        self._request_serial += 1
+        self._mask_serial += 1
+        remotes = getattr(self, "remotes_widget", None)
+        if remotes is not None:
+            remotes.shutdown()
+        perms = getattr(self, "permissions_widget", None)
+        if perms is not None:
+            perms.shutdown()
         scope = getattr(self, "_worker_scope", None)
         if scope is not None:
             scope.shutdown(wait=True, timeout_ms=2000)
@@ -768,7 +842,10 @@ class FlatpakInventoryDialog(QDialog):
         items = self.table.selectedItems()
         if not items:
             return None
-        entry = items[0].data(Qt.ItemDataRole.UserRole)
+        col0 = self.table.item(items[0].row(), 0)
+        if col0 is None:
+            return None
+        entry = col0.data(Qt.ItemDataRole.UserRole)
         return entry if isinstance(entry, FlatpakEntry) else None
 
     def _update_controls(self) -> None:
@@ -804,6 +881,8 @@ class FlatpakInventoryDialog(QDialog):
         self.remotes_widget.set_parent_busy(not idle)
 
     def _on_tab_changed(self, index: int) -> None:
+        if index < 0 or self._closing:
+            return
         if index == 0:
             self._fit_table_columns()
         elif index == 1:
@@ -812,16 +891,24 @@ class FlatpakInventoryDialog(QDialog):
         elif index == 2:
             entry = self.selected_entry()
             if entry is not None and entry.kind == "app":
-                self.permissions_widget.select_app(entry.application_id)
+                self.permissions_widget.select_app(
+                    entry.application_id, installation=entry.installation
+                )
 
     def _on_open_permissions_clicked(self) -> None:
+        if self._closing:
+            return
         entry = self.selected_entry()
         if entry is None or entry.kind != "app":
             return
-        self.permissions_widget.select_app(entry.application_id)
+        self.permissions_widget.select_app(
+            entry.application_id, installation=entry.installation
+        )
         self.tab_widget.setCurrentIndex(2)
 
     def _on_open_masks_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         entry = self.selected_entry()
         prefill_pattern = entry.application_id if entry is not None else ""
         prefill_scope = (
@@ -834,34 +921,59 @@ class FlatpakInventoryDialog(QDialog):
         dlg = FlatpakMasksDialog(
             self,
             operation_gate=self.host_operation_gate,
+            thread_pool=self._thread_pool,
             prefill_pattern=prefill_pattern,
             prefill_scope=prefill_scope,
         )
         dlg.masks_changed.connect(self._start_masks_refresh)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_open_history_clicked(self) -> None:
-        dlg = FlatpakHistoryDialog(self)
-        dlg.exec()
+        if self._pending is not None or self._closing:
+            return
+        dlg = FlatpakHistoryDialog(self, thread_pool=self._thread_pool)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_open_repair_clicked(self) -> None:
-        dlg = FlatpakRepairDialog(self)
+        if self._pending is not None or self._closing:
+            return
+        dlg = FlatpakRepairDialog(self, thread_pool=self._thread_pool)
         dlg.repair_completed.connect(self._on_refresh_clicked)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     @pyqtSlot()
     def _start_masks_refresh(self) -> None:
+        if self._closing:
+            return
         self._mask_serial += 1
         serial = self._mask_serial
         worker = FlatpakMasksWorker(serial)
-        _connect_dialog_worker(self, worker.signals.loaded, self._on_masks_loaded)
-        _start_dialog_worker(self, self._thread_pool, worker)
+        _connect_dialog_worker(
+            self, worker.signals.loaded, self._on_masks_loaded, worker=worker
+        )
+        try:
+            _start_dialog_worker(self, self._thread_pool, worker)
+        except Exception:
+            _logger.debug("Could not start Flatpak masks refresh", exc_info=True)
 
     @pyqtSlot(int, object)
     def _on_masks_loaded(self, serial: int, masks: object) -> None:
-        if serial != self._mask_serial:
+        if self._closing or serial != self._mask_serial:
             return
-        self._masks = tuple(masks) if isinstance(masks, (list, tuple)) else ()
+        self._masks = (
+            tuple(item for item in masks if isinstance(item, FlatpakMaskEntry))
+            if isinstance(masks, (list, tuple))
+            else ()
+        )
         if self._entries:
             self._fill_table(self._entries)
 
@@ -890,19 +1002,21 @@ class FlatpakInventoryDialog(QDialog):
         self.tab_widget.setTabText(0, tr("Installed"))
         self.tab_widget.setTabText(1, tr("Remotes and Apps"))
         self.tab_widget.setTabText(2, tr("Permissions"))
+        self.tab_widget.sync_tab_bar_geometry(relayout=True)
         self.remotes_widget.retranslate()
         self.permissions_widget.retranslate()
         self.close_btn.setText(tr("Close"))
         if self._entries:
             self._fill_table(self._entries)
-            apps = sum(1 for entry in self._entries if entry.kind == "app")
-            runtimes = len(self._entries) - apps
-            self.status_label.setText(
-                tr("{apps}, {runtimes} installed.").format(
-                    apps=_count_label(apps, "app"),
-                    runtimes=_count_label(runtimes, "runtime"),
+            if self._pending is None:
+                apps = sum(1 for entry in self._entries if entry.kind == "app")
+                runtimes = len(self._entries) - apps
+                self.status_label.setText(
+                    tr("{apps}, {runtimes} installed.").format(
+                        apps=_count_label(apps, "app"),
+                        runtimes=_count_label(runtimes, "runtime"),
+                    )
                 )
-            )
         self._update_controls()
         self._fit_table_columns()
 
@@ -924,6 +1038,8 @@ class FlatpakInventoryDialog(QDialog):
         return self._request_serial
 
     def _on_refresh_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         self._last_result = ""
         start_flatpak_refresh(self, self._thread_pool)
 
@@ -936,12 +1052,16 @@ class FlatpakInventoryDialog(QDialog):
             bar.setFont(tab_font)
         self.tab_widget.sync_tab_bar_geometry(relayout=True)
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
+    def showEvent(self, a0: QShowEvent | None) -> None:
+        if a0 is None:
+            return
+        super().showEvent(a0)
         self._fit_table_columns()
 
-    def resizeEvent(self, event: QResizeEvent | None) -> None:
-        super().resizeEvent(event)
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        if a0 is None:
+            return
+        super().resizeEvent(a0)
         if not hasattr(self, "tab_widget"):
             return
         if self.tab_widget.currentIndex() == 0:
@@ -949,18 +1069,22 @@ class FlatpakInventoryDialog(QDialog):
         elif self.tab_widget.currentIndex() == 1:
             self.remotes_widget.fit_columns()
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
             self._apply_tab_font()
-        if event.type() == QEvent.Type.FontChange and hasattr(self, "table"):
-            self._fit_table_columns()
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "table"):
+                self._fit_table_columns()
 
     @pyqtSlot(int, object)
-    def show_inventory_if_current(
-        self, serial: int, inventory: FlatpakInventory
-    ) -> bool:
-        if serial != self._request_serial:
+    def show_inventory_if_current(self, serial: int, inventory: object) -> bool:
+        if self._closing or serial != self._request_serial:
+            return False
+        if not isinstance(inventory, FlatpakInventory):
             return False
         self._pending = None
         self._entries = inventory.entries
@@ -984,12 +1108,25 @@ class FlatpakInventoryDialog(QDialog):
 
     @pyqtSlot(int, str)
     def show_error_if_current(self, serial: int, detail: str) -> bool:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return False
         self._pending = None
         self._entries = ()
         self._masks = ()
-        self.table.setRowCount(0)
+        self._mask_serial += 1
+        was_sorting = self.table.isSortingEnabled()
+        sel_model = self.table.selectionModel()
+        with (
+            QSignalBlocker(self.table),
+            QSignalBlocker(sel_model) if sel_model is not None else nullcontext(),
+        ):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.clearContents()
+                self.table.setRowCount(0)
+            finally:
+                self.table.setSortingEnabled(was_sorting)
         self.permissions_widget.set_installed_entries(())
         self.status_label.setText(detail)
         self.status_label.setToolTip(detail)
@@ -1067,22 +1204,21 @@ class FlatpakInventoryDialog(QDialog):
         self.progress_steps_label.setVisible(False)
 
     @pyqtSlot(int, object)
-    def show_update_progress_if_current(
-        self, serial: int, snapshot: FlatpakProgress
-    ) -> bool:
+    def show_update_progress_if_current(self, serial: int, snapshot: object) -> bool:
         """Show one progress snapshot of the pending update or install."""
-        if serial != self._request_serial or self._pending not in {
-            "update",
-            "update_all",
-            "install",
-        }:
+        if (
+            self._closing
+            or serial != self._request_serial
+            or self._pending not in {"update", "update_all", "install"}
+            or not isinstance(snapshot, FlatpakProgress)
+        ):
             return False
         overall = snapshot.overall_percent
         if overall is None:
             self.progress_bar.setRange(0, 0)
         else:
             self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(overall)
+            self.progress_bar.setValue(max(0, min(100, int(overall))))
         self.progress_bar.setVisible(True)
         steps = snapshot.steps_text
         self.progress_steps_label.setText(steps)
@@ -1098,18 +1234,29 @@ class FlatpakInventoryDialog(QDialog):
         return self.begin_action(entry, "update")
 
     def _on_update_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         entry = self.selected_entry()
         if entry is None or not (is_user_app(entry) or is_system_app(entry)):
             return
         start_flatpak_update(self, self._thread_pool, entry)
 
     def _on_uninstall_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         entry = self.selected_entry()
         if entry is None or not (is_user_app(entry) or is_system_app(entry)):
             return
         runtime = runtime_left_unused(entry, self._entries)
         choice = confirm_uninstall(entry, self, runtime=runtime)
         if choice is None:
+            return
+        if (
+            not is_qobject_alive(self)
+            or self._closing
+            or self._pending is not None
+            or entry not in self._entries
+        ):
             return
         start_flatpak_uninstall(
             self,
@@ -1120,30 +1267,46 @@ class FlatpakInventoryDialog(QDialog):
         )
 
     def _on_update_all_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         has_user = any(e.installation == "user" for e in self._entries)
         has_system = any(e.installation in ("system", "default") for e in self._entries)
         dlg = _UpdateAllScopeDialog(
             has_user=has_user, has_system=has_system, parent=self
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        scopes = dlg.selected_scopes()
-        if not scopes:
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            scopes = dlg.selected_scopes()
+        finally:
+            dlg.deleteLater()
+        if (
+            not scopes
+            or not is_qobject_alive(self)
+            or self._closing
+            or self._pending is not None
+        ):
             return
         start_flatpak_update_all(self, self._thread_pool, scopes)
 
     def _on_clean_unused_clicked(self) -> None:
+        if self._pending is not None or self._closing:
+            return
         start_flatpak_unused_preview(self, self._thread_pool)
 
     @pyqtSlot(int, object)
-    def show_unused_preview_if_current(
-        self, serial: int, preview: UnusedRuntimesPreview
-    ) -> bool:
-        if serial != self._request_serial or self._pending != "cleanup_preview":
+    def show_unused_preview_if_current(self, serial: int, preview: object) -> bool:
+        if (
+            self._closing
+            or serial != self._request_serial
+            or self._pending != "cleanup_preview"
+        ):
             return False
         self._pending = None
         self._clear_cancel()
         self._update_controls()
+        if not isinstance(preview, UnusedRuntimesPreview):
+            return False
         warning_note = " ".join(preview.warnings).strip()
         if not preview.entries:
             message = tr("No unused Flatpak runtimes were found.")
@@ -1153,16 +1316,29 @@ class FlatpakInventoryDialog(QDialog):
             self.status_label.setToolTip(warning_note)
             return True
         dlg = _UnusedRuntimesDialog(preview, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            self.status_label.setText(tr("Unused runtime cleanup cancelled."))
-            self.status_label.setToolTip("")
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            dlg.deleteLater()
+        if not is_qobject_alive(self) or self._closing:
+            return True
+        if not accepted:
+            if self._pending is None:
+                self.status_label.setText(tr("Unused runtime cleanup cancelled."))
+                self.status_label.setToolTip("")
+            return True
+        if self._pending is not None:
             return True
         start_flatpak_unused_cleanup(self, self._thread_pool, preview.scopes)
         return True
 
     @pyqtSlot(int, str)
     def show_unused_preview_failed_if_current(self, serial: int, detail: str) -> bool:
-        if serial != self._request_serial or self._pending != "cleanup_preview":
+        if (
+            self._closing
+            or serial != self._request_serial
+            or self._pending != "cleanup_preview"
+        ):
             return False
         self._pending = None
         self._clear_cancel()
@@ -1185,7 +1361,11 @@ class FlatpakInventoryDialog(QDialog):
         self._cancel_requested = False
 
     def _finish_done(self, serial: int, operation: str, message: str) -> bool:
-        if serial != self._request_serial or self._pending != operation:
+        if (
+            self._closing
+            or serial != self._request_serial
+            or self._pending != operation
+        ):
             return False
         self._pending = None
         self._clear_cancel()
@@ -1204,7 +1384,11 @@ class FlatpakInventoryDialog(QDialog):
         return True
 
     def _finish_failed(self, serial: int, operation: str, detail: str) -> bool:
-        if serial != self._request_serial or self._pending != operation:
+        if (
+            self._closing
+            or serial != self._request_serial
+            or self._pending != operation
+        ):
             return False
         self._pending = None
         self._clear_cancel()
@@ -1278,60 +1462,118 @@ class FlatpakInventoryDialog(QDialog):
         )
 
     def _fill_table(self, entries: tuple[FlatpakEntry, ...]) -> None:
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(entries))
-        for row, entry in enumerate(entries):
-            size_text = entry.installed_size_text or "—"
-            is_masked = flatpak_entry_is_masked(entry, self._masks)
-            kind_label = (
-                tr("App")
-                if entry.kind == "app"
-                else tr("Runtime")
-                if entry.kind == "runtime"
-                else entry.kind.capitalize()
+        previous = self.selected_entry()
+        previous_key = (
+            (
+                previous.application_id,
+                previous.installation,
+                previous.branch,
+                previous.arch,
             )
-            values = (
-                kind_label,
-                entry.name,
-                entry.application_id,
-                entry.version,
-                entry.branch,
-                entry.arch,
-                entry.origin,
-                entry.installation,
-                size_text,
-            )
-            for column, text in enumerate(values):
-                if column == _SIZE_COLUMN:
-                    item: QTableWidgetItem = _SizeItem(text, entry.installed_size_bytes)
-                else:
-                    item = QTableWidgetItem(text)
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                item.setToolTip(
-                    f"{text} — {tr('Pinned (masked)')}" if is_masked else text
-                )
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, entry)
-                    if is_masked:
-                        item.setIcon(
-                            app_icon(
-                                "category-versionlocked",
-                                "changes-prevent",
-                                "emblem-readonly",
+            if previous is not None
+            else None
+        )
+        mask_icon = app_icon(
+            "category-versionlocked", "changes-prevent", "emblem-readonly"
+        )
+        was_sorting = self.table.isSortingEnabled()
+        sel_model = self.table.selectionModel()
+        with (
+            QSignalBlocker(self.table),
+            QSignalBlocker(sel_model) if sel_model is not None else nullcontext(),
+        ):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.clearContents()
+                self.table.setRowCount(len(entries))
+                for row, entry in enumerate(entries):
+                    size_text = entry.installed_size_text or "—"
+                    is_masked = flatpak_entry_is_masked(entry, self._masks)
+                    kind_label = (
+                        tr("App")
+                        if entry.kind == "app"
+                        else tr("Runtime")
+                        if entry.kind == "runtime"
+                        else entry.kind.capitalize()
+                    )
+                    values = (
+                        kind_label,
+                        entry.name,
+                        entry.application_id,
+                        entry.version,
+                        entry.branch,
+                        entry.arch,
+                        entry.origin,
+                        entry.installation,
+                        size_text,
+                    )
+                    for column, text in enumerate(values):
+                        if column == _SIZE_COLUMN:
+                            item: QTableWidgetItem = _SizeItem(
+                                text, entry.installed_size_bytes
                             )
+                        else:
+                            item = QTableWidgetItem(text)
+                        item.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
                         )
-                self.table.setItem(row, column, item)
-        self.table.setSortingEnabled(True)
+                        item.setToolTip(
+                            f"{text} — {tr('Pinned (masked)')}" if is_masked else text
+                        )
+                        if column == 0:
+                            item.setData(Qt.ItemDataRole.UserRole, entry)
+                            if is_masked and not mask_icon.isNull():
+                                item.setIcon(mask_icon)
+                        self.table.setItem(row, column, item)
+            finally:
+                self.table.setSortingEnabled(was_sorting)
+            if previous_key is not None:
+                for row in range(self.table.rowCount()):
+                    col0 = self.table.item(row, 0)
+                    row_entry = (
+                        col0.data(Qt.ItemDataRole.UserRole)
+                        if col0 is not None
+                        else None
+                    )
+                    if (
+                        isinstance(row_entry, FlatpakEntry)
+                        and (
+                            row_entry.application_id,
+                            row_entry.installation,
+                            row_entry.branch,
+                            row_entry.arch,
+                        )
+                        == previous_key
+                    ):
+                        self.table.selectRow(row)
+                        break
         self._fit_table_columns()
         self._update_controls()
 
 
+def _weak_progress_callback(worker: Any) -> Callable[[FlatpakProgress], None]:
+    """Forward progress snapshots without a worker -> runner -> worker cycle."""
+    worker_ref = weakref.ref(worker)
+
+    def _forward(snapshot: FlatpakProgress) -> None:
+        active = worker_ref()
+        if active is not None:
+            active.report_progress(snapshot)
+
+    return _forward
+
+
 def _connect_dialog_worker(
-    dialog: object, signal: Any, slot: Callable[..., Any]
+    dialog: object,
+    signal: Any,
+    slot: Callable[..., Any],
+    *,
+    worker: QRunnable | None = None,
 ) -> None:
     scope = getattr(dialog, "_worker_scope", None)
     if scope is not None:
-        connect_scoped_signal(scope, signal, slot)
+        connect_scoped_signal(scope, signal, slot, worker=worker)
     else:
         signal.connect(slot)
 
@@ -1351,12 +1593,16 @@ def start_flatpak_refresh(
     thread_pool: QThreadPool,
 ) -> None:
     """Begin one identified refresh and route its single result to the dialog."""
+    if getattr(dialog, "_closing", False):
+        return
     serial = dialog.begin_loading()
     worker = FlatpakInventoryWorker(serial)
     _connect_dialog_worker(
-        dialog, worker.signals.loaded, dialog.show_inventory_if_current
+        dialog, worker.signals.loaded, dialog.show_inventory_if_current, worker=worker
     )
-    _connect_dialog_worker(dialog, worker.signals.failed, dialog.show_error_if_current)
+    _connect_dialog_worker(
+        dialog, worker.signals.failed, dialog.show_error_if_current, worker=worker
+    )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
@@ -1377,6 +1623,8 @@ def start_flatpak_action(
     delete_data: bool = False,
 ) -> None:
     """Begin one identified uninstall or update and route its single result."""
+    if getattr(dialog, "_closing", False):
+        return
     if operation == "update":
         runner = CancellableRunner()
         serial = dialog.begin_action(entry, operation, cancel=runner.cancel)
@@ -1388,9 +1636,12 @@ def start_flatpak_action(
         )
         # Preserve signature compatibility with tests monkeypatching __init__.
         worker._cancellable = runner
-        runner.set_on_line(progress_line_handler(worker.report_progress))
+        runner.set_on_line(progress_line_handler(_weak_progress_callback(worker)))
         _connect_dialog_worker(
-            dialog, worker.signals.progress, dialog.show_update_progress_if_current
+            dialog,
+            worker.signals.progress,
+            dialog.show_update_progress_if_current,
+            worker=worker,
         )
         done_slot = dialog.show_update_done_if_current
         failed_slot = dialog.show_update_failed_if_current
@@ -1401,8 +1652,8 @@ def start_flatpak_action(
         )
         done_slot = dialog.show_uninstall_done_if_current
         failed_slot = dialog.show_uninstall_failed_if_current
-    _connect_dialog_worker(dialog, worker.signals.succeeded, done_slot)
-    _connect_dialog_worker(dialog, worker.signals.failed, failed_slot)
+    _connect_dialog_worker(dialog, worker.signals.succeeded, done_slot, worker=worker)
+    _connect_dialog_worker(dialog, worker.signals.failed, failed_slot, worker=worker)
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
     except Exception as error:
@@ -1424,6 +1675,8 @@ def start_flatpak_system_uninstall(
     delete_data: bool,
 ) -> None:
     """Begin one identified system-wide uninstall through Flatpak's helper and Polkit."""
+    if getattr(dialog, "_closing", False):
+        return
     runner = CancellableRunner()
     serial = dialog.begin_action(entry, "uninstall", cancel=runner.cancel)
     gate = dialog.host_operation_gate
@@ -1438,10 +1691,16 @@ def start_flatpak_system_uninstall(
         cancellable=runner,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.succeeded, dialog.show_uninstall_done_if_current
+        dialog,
+        worker.signals.succeeded,
+        dialog.show_uninstall_done_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_uninstall_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_uninstall_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1463,11 +1722,14 @@ def start_flatpak_uninstall_with_runtime(
     delete_data: bool,
 ) -> None:
     """Uninstall one app, then its unused runtime, as one identified action."""
+    if getattr(dialog, "_closing", False):
+        return
     gate = dialog.host_operation_gate
     runner = CancellableRunner() if is_system_app(entry) else None
     serial = dialog.begin_action(
         entry, "uninstall", cancel=runner.cancel if runner else None
     )
+    worker: FlatpakSystemUninstallWorker | FlatpakUserActionWorker
     if runner is not None:
 
         def remove_app() -> str:
@@ -1475,7 +1737,7 @@ def start_flatpak_uninstall_with_runtime(
                 entry, delete_data=delete_data, gate=gate, runner=runner
             )
 
-        worker: Any = FlatpakSystemUninstallWorker(
+        worker = FlatpakSystemUninstallWorker(
             serial,
             entry,
             delete_data=delete_data,
@@ -1499,10 +1761,16 @@ def start_flatpak_uninstall_with_runtime(
             ),
         )
     _connect_dialog_worker(
-        dialog, worker.signals.succeeded, dialog.show_uninstall_done_if_current
+        dialog,
+        worker.signals.succeeded,
+        dialog.show_uninstall_done_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_uninstall_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_uninstall_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1544,6 +1812,8 @@ def start_flatpak_system_update(
     entry: FlatpakEntry,
 ) -> None:
     """Begin one identified system-wide update through Flatpak's helper and Polkit."""
+    if getattr(dialog, "_closing", False):
+        return
     runner = CancellableRunner()
     serial = dialog.begin_action(entry, "update", cancel=runner.cancel)
     gate = dialog.host_operation_gate
@@ -1554,15 +1824,24 @@ def start_flatpak_system_update(
         action=lambda: run_flatpak_system_update(entry, gate=gate, runner=runner),
         cancellable=runner,
     )
-    runner.set_on_line(progress_line_handler(worker.report_progress))
+    runner.set_on_line(progress_line_handler(_weak_progress_callback(worker)))
     _connect_dialog_worker(
-        dialog, worker.signals.progress, dialog.show_update_progress_if_current
+        dialog,
+        worker.signals.progress,
+        dialog.show_update_progress_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.succeeded, dialog.show_system_update_done_if_current
+        dialog,
+        worker.signals.succeeded,
+        dialog.show_system_update_done_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_update_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_update_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1590,6 +1869,8 @@ def start_flatpak_unused_preview(
     dialog: FlatpakInventoryDialog,
     thread_pool: QThreadPool,
 ) -> None:
+    if getattr(dialog, "_closing", False):
+        return
     serial = dialog.begin_external_action(
         "cleanup_preview",
         tr("Checking for unused Flatpak runtimes…"),
@@ -1597,10 +1878,16 @@ def start_flatpak_unused_preview(
     )
     worker = FlatpakUnusedPreviewWorker(serial)
     _connect_dialog_worker(
-        dialog, worker.signals.loaded, dialog.show_unused_preview_if_current
+        dialog,
+        worker.signals.loaded,
+        dialog.show_unused_preview_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_unused_preview_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_unused_preview_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1618,6 +1905,8 @@ def start_flatpak_unused_cleanup(
     thread_pool: QThreadPool,
     scopes: tuple[str, ...],
 ) -> None:
+    if getattr(dialog, "_closing", False):
+        return
     runner = CancellableRunner()
     serial = dialog.begin_external_action(
         "cleanup",
@@ -1635,10 +1924,16 @@ def start_flatpak_unused_cleanup(
         cancellable=runner,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.succeeded, dialog.show_cleanup_done_if_current
+        dialog,
+        worker.signals.succeeded,
+        dialog.show_cleanup_done_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_cleanup_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_cleanup_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1656,6 +1951,8 @@ def start_flatpak_update_all(
     thread_pool: QThreadPool,
     scopes: tuple[str, ...],
 ) -> None:
+    if getattr(dialog, "_closing", False):
+        return
     runner = CancellableRunner()
     serial = dialog.begin_external_action(
         "update_all",
@@ -1664,14 +1961,12 @@ def start_flatpak_update_all(
         show_progress=True,
     )
     gate = dialog.host_operation_gate
-    worker_ref_holder: list[weakref.ref[FlatpakMaintenanceWorker]] = []
+    worker_ref_holder: list[Callable[[FlatpakProgress], None]] = []
 
     def _run_update() -> str:
         def _progress(snapshot: FlatpakProgress) -> None:
             if worker_ref_holder:
-                active_worker = worker_ref_holder[0]()
-                if active_worker is not None:
-                    active_worker.report_progress(snapshot)
+                worker_ref_holder[0](snapshot)
 
         return run_flatpak_update_all(
             scopes,
@@ -1683,15 +1978,24 @@ def start_flatpak_update_all(
     worker = FlatpakMaintenanceWorker(
         serial, "update_all", action=_run_update, cancellable=runner
     )
-    worker_ref_holder.append(weakref.ref(worker))
+    worker_ref_holder.append(_weak_progress_callback(worker))
     _connect_dialog_worker(
-        dialog, worker.signals.progress, dialog.show_update_progress_if_current
+        dialog,
+        worker.signals.progress,
+        dialog.show_update_progress_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.succeeded, dialog.show_update_all_done_if_current
+        dialog,
+        worker.signals.succeeded,
+        dialog.show_update_all_done_if_current,
+        worker=worker,
     )
     _connect_dialog_worker(
-        dialog, worker.signals.failed, dialog.show_update_all_failed_if_current
+        dialog,
+        worker.signals.failed,
+        dialog.show_update_all_failed_if_current,
+        worker=worker,
     )
     try:
         _start_dialog_worker(dialog, thread_pool, worker)
@@ -1702,3 +2006,25 @@ def start_flatpak_update_all(
                 error_type=type(error).__name__, error=error
             ),
         )
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "RUNTIME_REASON",
+    "SCOPE_NOTICE",
+    "UNSUPPORTED_REASON",
+    "FlatpakInventoryDialog",
+    "UninstallChoice",
+    "confirm_uninstall",
+    "start_flatpak_action",
+    "start_flatpak_refresh",
+    "start_flatpak_system_uninstall",
+    "start_flatpak_system_update",
+    "start_flatpak_uninstall",
+    "start_flatpak_uninstall_with_runtime",
+    "start_flatpak_unused_cleanup",
+    "start_flatpak_unused_preview",
+    "start_flatpak_update",
+    "start_flatpak_update_all",
+    "unavailable_reason",
+)
