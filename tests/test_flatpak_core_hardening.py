@@ -167,8 +167,24 @@ def test_all_c14_modules_export_defined_sorted_symbols() -> None:
 
 
 def test_c14_modules_import_without_qtgui() -> None:
-    assert "PyQt6.QtGui" not in sys.modules
-    assert "PyQt6.QtWidgets" not in sys.modules
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    names = [module.__name__ for module in _ALL_C14_MODULES]
+    code = (
+        "import importlib, sys\n"
+        f"sys.path.insert(0, {repo_root!r})\n"
+        f"for name in {names!r}:\n"
+        "    importlib.import_module(name)\n"
+        "assert 'PyQt6.QtGui' not in sys.modules, 'PyQt6.QtGui loaded'\n"
+        "assert 'PyQt6.QtWidgets' not in sys.modules, 'PyQt6.QtWidgets loaded'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 # ----------------------------------------------------------------------
