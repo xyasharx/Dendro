@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -43,7 +42,11 @@ from dendro.core.dnf5daemon import (
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.models import DependencyTreeModel, PackageFilterProxyModel
 from dendro.core.restart_awareness import PlanChangeSnapshot, snapshot_plan_items
-from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
+from dendro.core.worker_lifecycle import (
+    connect_scoped_signal,
+    is_qobject_alive,
+    start_scoped_worker,
+)
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
 from dendro.ui.flatpak_dialog import FlatpakInventoryDialog, start_flatpak_refresh
 from dendro.ui.groups_dialog import CompsGroupsDialog
@@ -51,6 +54,11 @@ from dendro.ui.history_dialog import DnfHistoryDialog
 from dendro.ui.host_dialogs import LocalRpmInstallDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.main_window_dialogs import MainWindowDialogsMixin
+from dendro.ui.main_window_maintenance_dialogs import (
+    _delete_dialog_later,
+    _live_tracked_dialog,
+    _mw_hook,
+)
 from dendro.ui.repo_dialog import RepoManagerDialog
 from dendro.ui.system_upgrade_dialog import SystemReleaseUpgradeDialog
 from dendro.ui.transaction_plan_dialog import TransactionPlanReviewDialog
@@ -79,15 +87,40 @@ _OFFLINE_MAINTENANCE_ACTIONS = frozenset(
 )
 
 
-def _mw_hook(name: str, default: Any) -> Any:
-    """Resolve optional monkeypatches applied to ``ui.main_window`` or transactions."""
-    for mod_name in ("dendro.ui.main_window", __name__):
-        module = sys.modules.get(mod_name)
-        if module is not None and hasattr(module, name):
-            candidate = getattr(module, name)
-            if candidate is not default:
-                return candidate
-    return default
+def _window_still_active(window: object) -> bool:
+    """Return True while ``window`` is alive and has not entered shutdown."""
+    return is_qobject_alive(window) and not getattr(window, "_is_closing", False)
+
+
+def _finish_repo_runner_operation(
+    owner: Any,
+    *,
+    success: bool,
+    detail: str,
+    success_message: str,
+    failure_title: str,
+    clear_address: bool = False,
+) -> None:
+    """Update drawer, live repo dialog, caches, and close flow after a repo runner exits."""
+    owner._repo_dialog_op_kind = ""
+    owner.transaction_drawer.finish_execution_mode(success)
+    dialog = _live_tracked_dialog(owner, "_active_repo_dialog")
+    if success:
+        owner._reset_metadata_catalogs()
+        owner.status_bar.showMessage(success_message)
+        if dialog is not None:
+            if clear_address:
+                dialog.clear_repository_address()
+            dialog.finish_operation(True, success_message)
+    else:
+        owner.status_bar.showMessage(detail)
+        if dialog is not None:
+            dialog.finish_operation(False, failure_title, detail=detail)
+        else:
+            owner._show_transaction_error(failure_title, detail)
+    if dialog is not None and not getattr(owner, "_close_after_transaction", False):
+        owner._load_repositories_from_daemon()
+    owner._continue_close_if_requested()
 
 
 class MainWindowTransactionsMixin(MainWindowDialogsMixin):
@@ -168,7 +201,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply == QMessageBox.StandardButton.Yes and _window_still_active(self):
             self._begin_transaction_resolution(
                 TransactionRequest.from_values(upgrade_all=True),
                 "system_upgrade",
@@ -184,7 +217,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             )
             QMessageBox.information(cast(QWidget, self), title, detail)
             return
-        if not self._orphan_cache:
+        orphans = sorted(self._orphan_cache)
+        if not orphans:
             QMessageBox.information(
                 cast(QWidget, self),
                 tr("No Leaf Orphans"),
@@ -192,7 +226,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             )
             return
 
-        count = len(self._orphan_cache)
+        count = len(orphans)
         reply = QMessageBox.question(
             cast(QWidget, self),
             tr("Review Unneeded Package Removal"),
@@ -208,15 +242,17 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            self._begin_transaction_resolution(
-                TransactionRequest.from_values(removals=sorted(self._orphan_cache)),
-                "orphan_cleanup",
-            )
+        if reply == QMessageBox.StandardButton.Yes and _window_still_active(self):
+            try:
+                request = TransactionRequest.from_values(removals=orphans)
+            except Dnf5DaemonError as error:
+                self._show_transaction_error(error.title, error.detail)
+                return
+            self._begin_transaction_resolution(request, "orphan_cleanup")
 
     def _on_transaction_log_received(self, text: str) -> None:
         self.transaction_drawer.append_log(text)
-        dialog = getattr(self, "_active_repo_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         if dialog is not None and getattr(self, "_repo_dialog_op_kind", "") in {
             "clean_cache",
             "toggle",
@@ -225,7 +261,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
 
     def _on_repo_runner_log_received(self, text: str) -> None:
         self.transaction_drawer.append_log(text)
-        dialog = getattr(self, "_active_repo_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         if dialog is not None and getattr(self, "_repo_dialog_op_kind", "") in {
             "add",
             "remove",
@@ -305,7 +341,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
 
         set_queued_fn = (
             getattr(dialog, "set_queued_name_arches", None)
-            if dialog is not None
+            if is_qobject_alive(dialog)
             else None
         )
         if callable(set_queued_fn):
@@ -357,7 +393,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
 
     def _on_manifest_install_plan_requested(self, specs: object) -> None:
         """Build a reviewable DNF5 install plan from an imported manifest comparison."""
-        if not isinstance(specs, list):
+        if not isinstance(specs, (list, tuple)):
             return
         cleaned = [str(spec).strip() for spec in specs if str(spec).strip()]
         if not cleaned:
@@ -416,14 +452,17 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             )
             return
         if not plan.has_changes:
-            QMessageBox.information(
-                cast(QWidget, self),
-                tr("No Package Changes"),
-                tr(
-                    "DNF resolved the request successfully, but no package changes are required."
-                ),
-            )
-            self.transaction_controller.discard_ready_plan()
+            try:
+                QMessageBox.information(
+                    cast(QWidget, self),
+                    tr("No Package Changes"),
+                    tr(
+                        "DNF resolved the request successfully, but no package changes are required."
+                    ),
+                )
+            finally:
+                if is_qobject_alive(self):
+                    self.transaction_controller.discard_ready_plan()
             return
 
         plan_dialog_cls = _mw_hook(
@@ -448,7 +487,39 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             if "readiness_report" not in str(exc):
                 raise
             dialog = plan_dialog_cls(plan=plan, parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+
+        accepted = False
+        comment = ""
+        stage_for_boot = False
+        download_only = False
+        finish_action = "reboot"
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if accepted and is_qobject_alive(dialog):
+                comment_fn = getattr(dialog, "transaction_comment", None)
+                comment = str(comment_fn()).strip() if callable(comment_fn) else ""
+                stage_for_boot = bool(
+                    dialog.stage_for_next_boot() or plan.request.is_system_upgrade
+                )
+                if stage_for_boot:
+                    download_only_fn = getattr(dialog, "stage_download_only", None)
+                    finish_action_fn = getattr(dialog, "stage_finish_action", None)
+                    download_only = (
+                        bool(download_only_fn())
+                        if callable(download_only_fn)
+                        else False
+                    )
+                    finish_action = (
+                        str(finish_action_fn())
+                        if callable(finish_action_fn)
+                        else "reboot"
+                    )
+        finally:
+            _delete_dialog_later(dialog)
+
+        if not is_qobject_alive(self):
+            return
+        if not accepted or getattr(self, "_is_closing", False):
             self._last_transaction_plan_items = ()
             self.transaction_controller.discard_ready_plan()
             return
@@ -464,17 +535,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 installs, removals, upgrades
             )
         self.transaction_drawer.start_execution_mode()
-        comment_fn = getattr(dialog, "transaction_comment", None)
-        comment = str(comment_fn()).strip() if callable(comment_fn) else ""
-        if dialog.stage_for_next_boot() or plan.request.is_system_upgrade:
-            download_only_fn = getattr(dialog, "stage_download_only", None)
-            finish_action_fn = getattr(dialog, "stage_finish_action", None)
-            download_only = (
-                bool(download_only_fn()) if callable(download_only_fn) else False
-            )
-            finish_action = (
-                str(finish_action_fn()) if callable(finish_action_fn) else "reboot"
-            )
+        if stage_for_boot:
             self._pending_transaction_kind = (
                 "stage_download_only" if download_only else "stage_offline"
             )
@@ -499,6 +560,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                     )
             except Dnf5DaemonError as error:
                 self._pending_transaction_kind = ""
+                self._last_transaction_plan_items = ()
                 self.transaction_drawer.finish_execution_mode(False)
                 self._show_transaction_error(error.title, error.detail)
             return
@@ -509,6 +571,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             else:
                 self.transaction_controller.execute_ready_plan()
         except Dnf5DaemonError as error:
+            self._pending_transaction_kind = ""
+            self._last_transaction_plan_items = ()
             self.transaction_drawer.finish_execution_mode(False)
             self._show_transaction_error(error.title, error.detail)
 
@@ -552,6 +616,14 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             return
         if self.repository_deletion_runner.is_running:
             self.repository_deletion_runner.cancel()
+            return
+        versionlock_runner = getattr(self, "versionlock_runner", None)
+        if versionlock_runner is not None and versionlock_runner.is_running:
+            versionlock_runner.cancel()
+            return
+        mark_runner = getattr(self, "mark_runner", None)
+        if mark_runner is not None and mark_runner.is_running:
+            mark_runner.cancel()
             return
         if (
             self.transaction_controller.is_busy
@@ -657,9 +729,13 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                 restart_check = getattr(self, "_start_restart_impact_check", None)
                 if callable(restart_check):
                     restart_check(plan_items)
-                kernel_dialog = getattr(self, "_active_kernel_dialog", None)
+                kernel_dialog = _live_tracked_dialog(self, "_active_kernel_dialog")
                 load_kernels = getattr(self, "_load_installed_kernels", None)
-                if kernel_dialog is not None and callable(load_kernels):
+                if (
+                    kernel_dialog is not None
+                    and callable(load_kernels)
+                    and not getattr(self, "_close_after_transaction", False)
+                ):
                     load_kernels()
         else:
             self.status_bar.showMessage(
@@ -673,6 +749,9 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             } and callable(refresh_offline):
                 refresh_offline(prompt_reboot_if_ready=False)
         self._pending_transaction_kind = ""
+        self._last_transaction_upgrades = []
+        self._last_transaction_removals = []
+        self._last_transaction_plan_items = ()
         self._continue_close_if_requested()
 
     def _on_maintenance_finished(self, action: str, success: bool, detail: str) -> None:
@@ -683,7 +762,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             offline_banner.set_busy(False)
         if success and action not in _OFFLINE_MAINTENANCE_ACTIONS:
             self._reset_metadata_catalogs()
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         if dialog is not None and action not in _OFFLINE_MAINTENANCE_ACTIONS:
             if success:
                 dialog.finish_operation(
@@ -696,7 +775,8 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
                     tr("Failed to {action}").format(action=action),
                     detail=detail,
                 )
-            self._load_repositories_from_daemon()
+            if not getattr(self, "_close_after_transaction", False):
+                self._load_repositories_from_daemon()
         if action in _OFFLINE_MAINTENANCE_ACTIONS:
             if success:
                 offline_messages = {
@@ -784,7 +864,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        if reply != QMessageBox.StandardButton.Yes or not _window_still_active(self):
             return
         self._run_offline_maintenance_action(
             self.transaction_controller.clean_offline_transaction,
@@ -823,7 +903,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply == QMessageBox.StandardButton.Yes and _window_still_active(self):
             self._start_system_reboot()
 
     def _prompt_reboot_to_apply_offline_update(
@@ -852,7 +932,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply == QMessageBox.StandardButton.Yes and _window_still_active(self):
             self._start_system_reboot()
 
     def _start_system_reboot(self) -> None:
@@ -885,26 +965,27 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
         self.status_bar.showMessage(tr("Requesting system restart via systemd-logind…"))
 
         worker_cls = _mw_hook("SystemRebootWorker", SystemRebootWorker)
-        worker = worker_cls()
-        self.current_reboot_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.succeeded,
-            self._on_system_reboot_succeeded,
-            worker,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            self._on_system_reboot_failed,
-            worker,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls()
+            self.current_reboot_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.succeeded,
+                self._on_system_reboot_succeeded,
+                worker,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                self._on_system_reboot_failed,
+                worker,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            if worker is getattr(self, "current_reboot_worker", None):
+            if worker is None or worker is getattr(self, "current_reboot_worker", None):
                 self.current_reboot_worker = None
             if offline_banner is not None:
                 offline_banner.set_busy(False)
@@ -937,51 +1018,23 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
         self._show_transaction_error(title, detail)
 
     def _on_repository_addition_finished(self, success: bool, detail: str) -> None:
-        self._repo_dialog_op_kind = ""
-        self.transaction_drawer.finish_execution_mode(success)
-        dialog = self._active_repo_dialog
-        if success:
-            self._reset_metadata_catalogs()
-            self.status_bar.showMessage(tr("Repository configuration file added."))
-            if dialog is not None:
-                dialog.clear_repository_address()
-                dialog.finish_operation(
-                    True, tr("Repository configuration file added.")
-                )
-        else:
-            self.status_bar.showMessage(detail)
-            if dialog is not None:
-                dialog.finish_operation(
-                    False, tr("Repository addition failed"), detail=detail
-                )
-            else:
-                self._show_transaction_error(tr("Repository addition failed"), detail)
-        if dialog is not None:
-            self._load_repositories_from_daemon()
-        self._continue_close_if_requested()
+        _finish_repo_runner_operation(
+            self,
+            success=success,
+            detail=detail,
+            success_message=tr("Repository configuration file added."),
+            failure_title=tr("Repository addition failed"),
+            clear_address=True,
+        )
 
     def _on_repository_deletion_finished(self, success: bool, detail: str) -> None:
-        self._repo_dialog_op_kind = ""
-        self.transaction_drawer.finish_execution_mode(success)
-        dialog = self._active_repo_dialog
-        if success:
-            self._reset_metadata_catalogs()
-            self.status_bar.showMessage(tr("Repository configuration file deleted."))
-            if dialog is not None:
-                dialog.finish_operation(
-                    True, tr("Repository configuration file deleted.")
-                )
-        else:
-            self.status_bar.showMessage(detail)
-            if dialog is not None:
-                dialog.finish_operation(
-                    False, tr("Repository deletion failed"), detail=detail
-                )
-            else:
-                self._show_transaction_error(tr("Repository deletion failed"), detail)
-        if dialog is not None:
-            self._load_repositories_from_daemon()
-        self._continue_close_if_requested()
+        _finish_repo_runner_operation(
+            self,
+            success=success,
+            detail=detail,
+            success_message=tr("Repository configuration file deleted."),
+            failure_title=tr("Repository deletion failed"),
+        )
 
     def _on_dnf_resolution_failed(self, request: object, error: object) -> None:
         if not isinstance(error, Dnf5DaemonResolutionError):
@@ -1018,7 +1071,11 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if not is_qobject_alive(self):
+            return
+        if reply == QMessageBox.StandardButton.Yes and not getattr(
+            self, "_is_closing", False
+        ):
             self._begin_transaction_resolution(
                 request, transaction_kind, allow_erasing=True
             )
@@ -1027,6 +1084,7 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
         self._pending_transaction_kind = ""
         self._last_transaction_upgrades = []
         self._last_transaction_removals = []
+        self._last_transaction_plan_items = ()
         self._continue_close_if_requested()
 
     def _on_dnf_operation_failed(self, title: str, detail: str) -> None:
@@ -1043,9 +1101,11 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
             self._pending_transaction_kind = ""
             self._last_transaction_upgrades = []
             self._last_transaction_removals = []
+            self._last_transaction_plan_items = ()
         self.status_bar.showMessage(f"{title}: {detail}")
         self._show_transaction_error(title, detail)
-        self._continue_close_if_requested()
+        if is_qobject_alive(self):
+            self._continue_close_if_requested()
 
     def _show_transaction_error(self, title: str, detail: str) -> None:
         QMessageBox.critical(cast(QWidget, self), title, detail)
