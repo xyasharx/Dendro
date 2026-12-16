@@ -413,10 +413,10 @@ def test_wire_errors_and_depth_bounds_map_cleanly(tmp_path: Path) -> None:
         finally:
             transport.close()
 
+    nested_py: Any = "x"
+    for _ in range(30):
+        nested_py = {"k": nested_py}
     with pytest.raises(ValueError, match="maximum nesting depth"):
-        nested_py: Any = "x"
-        for _ in range(30):
-            nested_py = {"k": nested_py}
         _unwrap_dbus_value(nested_py)
 
 

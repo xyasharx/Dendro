@@ -553,6 +553,7 @@ def _run_apprun_in_temp_appdir(
         env=base_env,
         capture_output=True,
         check=True,
+        timeout=30,
     )
     captured: dict[str, str] = {}
     for entry in completed.stdout.split(b"\x00"):

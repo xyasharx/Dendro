@@ -20,6 +20,8 @@ from typing import Any
 
 import pytest
 
+from tests._qt_helpers import skip_if_missing_qt_native_lib
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -350,10 +352,7 @@ def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     try:
         from PyQt6.QtWidgets import QApplication
     except ImportError as exc:
-        msg = str(exc)
-        if any(lib in msg for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Headless QtGui system library unavailable: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     app: Any = QApplication.instance()
     if app is None:
         app = QApplication([])

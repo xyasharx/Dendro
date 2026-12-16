@@ -38,6 +38,7 @@ def _run_without_site_packages(*arguments: str) -> subprocess.CompletedProcess[s
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
 
@@ -64,6 +65,7 @@ def test_package_module_entrypoint_reports_version_without_gui_runtime() -> None
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
     assert result.returncode == 0
@@ -109,6 +111,7 @@ def test_source_bundle_version_path_uses_stamped_build_info(tmp_path: Path) -> N
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
     assert result.returncode == 0

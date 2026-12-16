@@ -50,6 +50,8 @@ exclude_dirs = ["tests", ".venv", "build", "dist"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+xfail_strict = true
+addopts = ["--strict-markers", "--strict-config"]
 
 [tool.mypy]
 python_version = "3.12"

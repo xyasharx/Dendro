@@ -52,7 +52,7 @@ def qapp():
     if app is None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication(sys.argv)
-    yield app
+    return app
 
 
 @pytest.fixture

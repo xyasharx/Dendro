@@ -511,6 +511,7 @@ def test_update_pins_cli_flags_and_error_exit(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert result.returncode == 2
     assert "Release pin update failed" in result.stderr
@@ -571,7 +572,12 @@ def test_apprun_passes_minus_s_without_setting_pythonnousersite(tmp_path: Path) 
 
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     proc = subprocess.run(
-        [str(apprun), "--version"], env=env, capture_output=True, text=True, check=True
+        [str(apprun), "--version"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
     )
     lines = proc.stdout.splitlines()
     assert lines[0] == "USERSITE=UNSET"
@@ -595,6 +601,7 @@ def test_smoke_test_isolates_xdg_and_kills_sigterm_ignoring_appimage(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert bad.returncode == 1
     assert "not executable" in bad.stderr
@@ -710,6 +717,7 @@ def test_build_appimage_and_copr_makefile_harden_curl_and_locales(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc.returncode != 0
     assert not target.exists()

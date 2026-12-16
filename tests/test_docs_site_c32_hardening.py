@@ -354,7 +354,7 @@ def test_site_js_modern_apis_and_state_machine() -> None:
     if node is None:
         pytest.skip("node executable is not installed in this environment")
 
-    subprocess.run([node, "--check", str(SITE_JS)], check=True)
+    subprocess.run([node, "--check", str(SITE_JS)], check=True, timeout=30)
 
     harness = textwrap.dedent(
         """\
@@ -573,7 +573,7 @@ def test_site_js_modern_apis_and_state_machine() -> None:
         });
         """
     )
-    subprocess.run([node, "-e", harness, str(SITE_JS)], check=True)
+    subprocess.run([node, "-e", harness, str(SITE_JS)], check=True, timeout=30)
 
 
 def test_markdown_docs_relative_links_and_accuracy() -> None:

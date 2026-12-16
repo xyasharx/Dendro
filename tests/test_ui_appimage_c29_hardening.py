@@ -22,9 +22,9 @@ from dendro.core.appimage_inventory import (
 )
 from dendro.core.appimage_updater import AppImageError, AppImageUpdateCheckResult
 from dendro.core.github_api import GitHubRateLimitCheckResult, GitHubRateLimitInfo
+from tests._qt_helpers import skip_if_missing_qt_native_lib
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "dendro/ui/appimage_dialog.py"
-_MISSING_QT_LIB_MARKERS = ("libxkbcommon", "libGL", "libEGL")
 
 
 def _parse_module() -> tuple[str, ast.Module]:
@@ -53,10 +53,7 @@ def _import_qt_widgets_or_skip() -> tuple[Any, Any, Any, Any]:
 
         import dendro.ui.appimage_dialog as dialog_mod
     except ImportError as exc:
-        msg = str(exc)
-        if any(marker in msg for marker in _MISSING_QT_LIB_MARKERS):
-            pytest.skip(f"Headless GUI library unavailable: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     return QtCore, QtGui, QtWidgets, dialog_mod
 
 

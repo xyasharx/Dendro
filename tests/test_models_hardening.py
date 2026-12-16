@@ -210,6 +210,7 @@ def test_package_filter_model_imports_cleanly_before_models_and_shares_constants
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
     assert QUEUED_INSTALLED_STATES is filter_mod.QUEUED_INSTALLED_STATES

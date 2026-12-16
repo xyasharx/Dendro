@@ -294,13 +294,12 @@ def test_gsettings_fallback_skips_non_gtk_desktops_and_flatpak(
     )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     called: list[object] = []
-    monkeypatch.setattr(
-        styles.subprocess,
-        "run",
-        lambda cmd, **_kwargs: (
-            called.append(cmd) or SimpleNamespace(returncode=1, stdout="")
-        ),
-    )
+
+    def _fake_run(cmd: object, **_kwargs: object) -> SimpleNamespace:
+        called.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(styles.subprocess, "run", _fake_run)
 
     monkeypatch.setenv("XDG_CURRENT_DESKTOP", "KDE")
     monkeypatch.setattr(styles, "is_running_in_flatpak", lambda: False)

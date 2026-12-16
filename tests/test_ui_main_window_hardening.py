@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from tests._qt_helpers import skip_if_missing_qt_native_lib
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -72,10 +74,7 @@ def _require_qt_widgets() -> tuple[Any, Any, Any, Any, Any]:
     try:
         from PyQt6 import QtCore, QtGui, QtWidgets, sip
     except ImportError as exc:
-        msg = str(exc)
-        if any(lib in msg for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Headless environment lacks native Qt GUI library: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     app: Any = QtWidgets.QApplication.instance()
     if app is None:
         app = QtWidgets.QApplication([])

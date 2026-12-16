@@ -28,6 +28,7 @@ fi
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.splitlines()

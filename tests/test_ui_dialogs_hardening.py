@@ -13,11 +13,12 @@ from __future__ import annotations
 import ast
 import math
 import os
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from tests._qt_helpers import skip_if_missing_qt_native_lib
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -191,19 +192,16 @@ def test_c25_advisory_dialog_uses_gui_clipboard_and_stops_timer_on_done() -> Non
 
 
 @pytest.fixture
-def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     try:
         from PyQt6.QtWidgets import QApplication
     except ImportError as exc:
-        msg = str(exc)
-        if any(lib in msg for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Headless QtGui system library unavailable: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     app: Any = QApplication.instance()
     if app is None:
         app = QApplication([])
-    yield app
+    return app
 
 
 def test_key_import_dialog_plain_text_empty_details_and_reject_reset(

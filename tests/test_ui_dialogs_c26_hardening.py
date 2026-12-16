@@ -13,12 +13,13 @@ from __future__ import annotations
 import ast
 import math
 import os
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from tests._qt_helpers import skip_if_missing_qt_native_lib
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -251,19 +252,16 @@ def test_c26_cross_dialog_contracts_preserved() -> None:
 
 
 @pytest.fixture
-def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     try:
         from PyQt6.QtWidgets import QApplication
     except ImportError as exc:
-        msg = str(exc)
-        if any(lib in msg for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Headless QtGui system library unavailable: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     app: Any = QApplication.instance()
     if app is None:
         app = QApplication([])
-    yield app
+    return app
 
 
 def test_transaction_plan_dialog_modal_comment_finish_and_critical_default(

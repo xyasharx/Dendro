@@ -12,6 +12,7 @@ import contextlib
 import os
 import socket
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,9 @@ HandlerFn = Callable[
 class FakeDBusDaemon:
     """Minimal multi-connection Unix-socket D-Bus daemon for wire-protocol tests."""
 
+    _MAX_SASL_LINE_BYTES = 4096
+    _SASL_TIMEOUT_S = 2.0
+
     def __init__(
         self,
         socket_path: Path,
@@ -93,9 +97,13 @@ class FakeDBusDaemon:
         self._client_counter = 100
         self._connections: list[_ServerWireConnection] = []
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._server.bind(str(socket_path))
-        self._server.listen(16)
-        self._server.settimeout(0.05)
+        try:
+            self._server.bind(str(socket_path))
+            self._server.listen(16)
+            self._server.settimeout(0.05)
+        except BaseException:
+            self._server.close()
+            raise
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
             name="dendro-fake-dbus-accept",
@@ -151,20 +159,56 @@ class FakeDBusDaemon:
             with contextlib.suppress(OSError):
                 conn.send_message(msg)
 
+    def _spawn_worker(
+        self,
+        target: Callable[..., Any],
+        *,
+        args: tuple[Any, ...] = (),
+        name: str,
+    ) -> threading.Thread | None:
+        thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+        with self._lock:
+            if self._stop.is_set():
+                return None
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+            self._worker_threads.append(thread)
+            thread.start()
+        return thread
+
     def close(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
+            conns = list(self._connections)
         with contextlib.suppress(OSError):
             self._server.close()
-        with self._lock:
-            conns = list(self._connections)
         for conn in conns:
             with contextlib.suppress(OSError):
                 conn.close()
+        deadline = time.monotonic() + 2.0
         if self._accept_thread.is_alive():
-            self._accept_thread.join(timeout=2.0)
-        for thread in list(self._worker_threads):
-            if thread.is_alive():
-                thread.join(timeout=2.0)
+            self._accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        joined: set[int] = set()
+        while True:
+            with self._lock:
+                pending = [
+                    t
+                    for t in self._worker_threads
+                    if id(t) not in joined and t.is_alive()
+                ]
+            if not pending:
+                break
+            for thread in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                thread.join(timeout=remaining)
+                joined.add(id(thread))
+            if time.monotonic() >= deadline:
+                break
+        with self._lock:
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+        with contextlib.suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
@@ -174,15 +218,17 @@ class FakeDBusDaemon:
                 continue
             except OSError:
                 return
-            thread = threading.Thread(
-                target=self._serve_client,
-                args=(client_sock,),
-                name="dendro-fake-dbus-client",
-                daemon=True,
-            )
-            with self._lock:
-                self._worker_threads.append(thread)
-            thread.start()
+            if (
+                self._spawn_worker(
+                    self._serve_client,
+                    args=(client_sock,),
+                    name="dendro-fake-dbus-client",
+                )
+                is None
+            ):
+                with contextlib.suppress(OSError):
+                    client_sock.close()
+                return
 
     def _perform_sasl(self, sock: socket.socket) -> bool:
         """Read SASL negotiation lines up to ``BEGIN\\r\\n`` without over-reading.
@@ -191,16 +237,27 @@ class FakeDBusDaemon:
         one byte at a time stops on the exact ``\\n`` boundary so the first
         D-Bus frame stays intact in the socket buffer for ``DBusConnection``.
         """
-        sock.settimeout(2.0)
+        deadline = time.monotonic() + self._SASL_TIMEOUT_S
         buf = bytearray()
-        while True:
+        while not self._stop.is_set():
             while not buf.endswith(b"\r\n"):
-                byte = sock.recv(1)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.is_set():
+                    return False
+                sock.settimeout(min(0.05, remaining))
+                try:
+                    byte = sock.recv(1)
+                except TimeoutError:
+                    continue
                 if not byte:
                     return False
                 if not buf and byte == b"\x00":
                     continue
                 buf.extend(byte)
+                if len(buf) > self._MAX_SASL_LINE_BYTES:
+                    with contextlib.suppress(OSError):
+                        sock.sendall(b"ERROR SASL line too long\r\n")
+                    return False
             line = bytes(buf[:-2]).decode("ascii", errors="replace")
             buf.clear()
             if line.startswith("AUTH EXTERNAL "):
@@ -213,6 +270,7 @@ class FakeDBusDaemon:
                 return True
             else:
                 sock.sendall(b"ERROR Unsupported SASL command\r\n")
+        return False
 
     def _serve_client(self, sock: socket.socket) -> None:
         try:
@@ -224,6 +282,10 @@ class FakeDBusDaemon:
             return
 
         with self._lock:
+            if self._stop.is_set():
+                with contextlib.suppress(OSError):
+                    sock.close()
+                return
             self._client_counter += 1
             client_name = f":1.{self._client_counter}"
             conn = _ServerWireConnection(sock, enable_fds=True)
@@ -265,11 +327,10 @@ class FakeDBusDaemon:
                             with contextlib.suppress(OSError):
                                 conn.send_message(err_msg)
 
-                    threading.Thread(
-                        target=_run_and_reply,
+                    self._spawn_worker(
+                        _run_and_reply,
                         name="dendro-fake-dbus-dispatch",
-                        daemon=True,
-                    ).start()
+                    )
         except OSError:
             pass
         finally:

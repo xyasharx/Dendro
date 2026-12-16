@@ -37,6 +37,7 @@ from dendro.ui import (
     stylesheet_builder,
     theme_palettes,
 )
+from tests._qt_helpers import MISSING_QT_DBUS_LIBS, is_missing_qt_native_lib
 
 _RealQColor: Any = None
 try:
@@ -45,7 +46,9 @@ try:
 
     _RealQColor = _QColor
     _HAS_REAL_QTGUI = _QApplication is not None
-except ImportError:
+except ImportError as exc:
+    if not is_missing_qt_native_lib(exc):
+        raise
     _HAS_REAL_QTGUI = False
 
 _RealQDBusVariant: Any = None
@@ -54,7 +57,9 @@ try:
 
     _RealQDBusVariant = _QDBusVariant
     _HAS_REAL_QTDBUS = True
-except ImportError:
+except ImportError as exc:
+    if not is_missing_qt_native_lib(exc, markers=MISSING_QT_DBUS_LIBS):
+        raise
     _HAS_REAL_QTDBUS = False
 
 
@@ -458,6 +463,7 @@ print("OK")
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert missing_res.returncode == 0, missing_res.stderr
     assert "OK" in missing_res.stdout
@@ -467,6 +473,7 @@ print("OK")
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert broken_res.returncode != 0
     assert "broken_internal_dep" in broken_res.stderr

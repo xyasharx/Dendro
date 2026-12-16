@@ -209,6 +209,7 @@ def test_audit_tool_reads_jsonl_and_writes_a_stable_report(tmp_path: Path) -> No
         capture_output=True,
         encoding="utf-8",
         check=False,
+        timeout=30,
     )
 
     assert completed.returncode == 0, completed.stderr
