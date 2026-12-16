@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import html
+from typing import Final
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -52,6 +53,14 @@ def _field_name(text: str) -> QLabel:
     return label
 
 
+_SIGNATURE_TONES: Final[dict[RpmSignatureState, str]] = {
+    RpmSignatureState.TRUSTED: "verified",
+    RpmSignatureState.UNTRUSTED_OR_MISSING_KEY: "warning",
+    RpmSignatureState.UNSIGNED: "unsigned",
+    RpmSignatureState.INVALID_OR_TAMPERED: "error",
+}
+
+
 class LocalRpmInstallDialog(QDialog):
     """
     Dedicated dialog for inspecting and installing a local standalone .rpm file.
@@ -66,8 +75,9 @@ class LocalRpmInstallDialog(QDialog):
         parent: QWidget | None = None,
         *,
         host_environment: HostEnvironment | None = None,
-    ):
+    ) -> None:
         super().__init__(parent)
+        self.setModal(True)
         self.inspection_result = result
         self._host_environment = (
             host_environment
@@ -97,7 +107,7 @@ class LocalRpmInstallDialog(QDialog):
         # The package name is host metadata: translating it would be wrong.
         self.setWindowTitle(f"{caption}: {self.inspection_result.name}")
 
-    def _init_ui(self):
+    def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
@@ -109,11 +119,11 @@ class LocalRpmInstallDialog(QDialog):
         card_layout.setContentsMargins(*CARD_MARGINS)
         card_layout.setSpacing(SPACE_SM)
 
-        pkg_icon = QLabel()
         icon = theme_icon("package-x-generic", "application-x-rpm")
         if not icon.isNull():
+            pkg_icon = QLabel()
             pkg_icon.setPixmap(icon.pixmap(ICON_SIZE_HERO, ICON_SIZE_HERO))
-        card_layout.addWidget(pkg_icon)
+            card_layout.addWidget(pkg_icon)
 
         title_layout = QVBoxLayout()
         esc_name = html.escape(self.inspection_result.name, quote=True)
@@ -123,6 +133,7 @@ class LocalRpmInstallDialog(QDialog):
         )
         title_lbl = QLabel(f"<b>{esc_name}</b> {esc_ver}")
         title_lbl.setTextFormat(Qt.TextFormat.RichText)
+        title_lbl.setWordWrap(True)
         summary_lbl = QLabel(self.inspection_result.summary or tr("Local RPM Package"))
         summary_lbl.setObjectName("LocalRpmSummaryLabel")
         summary_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -133,21 +144,22 @@ class LocalRpmInstallDialog(QDialog):
 
         layout.addWidget(header_card)
 
+        status_heading = html.escape(tr("Status:"))
         if self.inspection_result.is_already_installed:
             esc_installed = html.escape(
                 self.inspection_result.installed_version, quote=True
             )
             status_box = QLabel(
-                f"<b>{tr('Status:')}</b> "
-                + tr("Already installed (currently installed: {version}).").format(
-                    version=f"<code>{esc_installed}</code>"
-                )
+                f"<b>{status_heading}</b> "
+                + html.escape(
+                    tr("Already installed (currently installed: {version}).")
+                ).format(version=f"<code>{esc_installed}</code>")
             )
             status_box.setProperty("statusKind", "installed")
         else:
             status_box = QLabel(
-                f"<b>{tr('Status:')}</b> "
-                + tr("Not currently installed on this system.")
+                f"<b>{status_heading}</b> "
+                + html.escape(tr("Not currently installed on this system."))
             )
             status_box.setProperty("statusKind", "available")
         status_box.setObjectName("LocalRpmStatusNotice")
@@ -157,19 +169,11 @@ class LocalRpmInstallDialog(QDialog):
 
         sig_report = getattr(self.inspection_result, "signature_report", None)
         if sig_report is not None:
-            sig_tone = "neutral"
-            if sig_report.state == RpmSignatureState.TRUSTED:
-                sig_tone = "verified"
-            elif sig_report.state == RpmSignatureState.UNTRUSTED_OR_MISSING_KEY:
-                sig_tone = "warning"
-            elif sig_report.state == RpmSignatureState.UNSIGNED:
-                sig_tone = "unsigned"
-            elif sig_report.state == RpmSignatureState.INVALID_OR_TAMPERED:
-                sig_tone = "error"
+            sig_tone = _SIGNATURE_TONES.get(sig_report.state, "neutral")
 
             esc_sig = html.escape(sig_report.summary, quote=True)
             self.signature_notice_label = QLabel(
-                f"<b>{tr('GPG Signature:')}</b> {esc_sig}"
+                f"<b>{html.escape(tr('GPG Signature:'))}</b> {esc_sig}"
             )
             self.signature_notice_label.setObjectName("LocalRpmSignatureNotice")
             self.signature_notice_label.setProperty("sigTone", sig_tone)
@@ -216,14 +220,13 @@ class LocalRpmInstallDialog(QDialog):
             grid.addWidget(_field_name(tr("Evidence:")), 2, 2)
             grid.addWidget(evidence, 2, 3)
         else:
-            grid.addWidget(_field_name(tr("Classification:")), 2, 0)
-            grid.addWidget(
-                QLabel(tr("Unavailable (package header remains inspectable)")),
-                2,
-                1,
-                1,
-                3,
+            unavailable_lbl = QLabel(
+                tr("Unavailable (package header remains inspectable)")
             )
+            unavailable_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            unavailable_lbl.setWordWrap(True)
+            grid.addWidget(_field_name(tr("Classification:")), 2, 0)
+            grid.addWidget(unavailable_lbl, 2, 1, 1, 3)
         grid.addWidget(_field_name(tr("File Path:")), 3, 0)
         path_lbl = QLabel(self.inspection_result.file_path)
         path_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -234,6 +237,7 @@ class LocalRpmInstallDialog(QDialog):
         req_title_row = QHBoxLayout()
         req_title = QLabel(tr("Package Dependencies (Requirements):"))
         req_title.setObjectName("SectionHeadingLabel")
+        req_title.setTextFormat(Qt.TextFormat.PlainText)
         req_title_row.addWidget(req_title, stretch=1)
         caps = getattr(self.inspection_result, "capabilities", None)
         provides_count = (
@@ -259,9 +263,9 @@ class LocalRpmInstallDialog(QDialog):
         self.req_box.setAccessibleName(tr("Package dependencies"))
         self.req_box.setReadOnly(True)
         self.req_box.setFont(scaled_fixed_font())
+        requires = self.inspection_result.requires or ()
         self.req_box.setPlainText(
-            "\n".join(self.inspection_result.requires[:40])
-            or tr("No explicit dependencies.")
+            "\n".join(requires[:40]) or tr("No explicit dependencies.")
         )
         layout.addWidget(self.req_box, stretch=1)
 
@@ -280,13 +284,18 @@ class LocalRpmInstallDialog(QDialog):
         btn_bar.setSpacing(SPACE_SM)
         btn_cancel = QPushButton(tr("Cancel") if allows_install else tr("Close"))
         btn_cancel.clicked.connect(self.reject)
+        self.btn_cancel = btn_cancel
 
+        file_path = self.inspection_result.file_path
+        has_valid_path = isinstance(file_path, str) and bool(
+            file_path and "\x00" not in file_path
+        )
         self.btn_install = QPushButton(tr("Install Local Package"))
         self.btn_install.setObjectName("ApplyButton")
         self.btn_install.setIcon(
             theme_icon("system-software-install", "dialog-ok-apply")
         )
-        self.btn_install.setEnabled(allows_install)
+        self.btn_install.setEnabled(allows_install and has_valid_path)
         if not allows_install:
             self.btn_install.setToolTip(self.environment_notice_label.text())
         self.btn_install.clicked.connect(self._on_install_clicked)
@@ -298,15 +307,28 @@ class LocalRpmInstallDialog(QDialog):
         self.setTabOrder(self.req_box, btn_cancel)
         self.setTabOrder(btn_cancel, self.btn_install)
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange and hasattr(self, "req_box"):
-            self.req_box.setFont(scaled_fixed_font())
-
-    def _on_install_clicked(self):
-        if not self._host_environment.supports_dnf5_daemon_mutations:
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
             return
-        self.install_requested.emit(self.inspection_result.file_path)
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "req_box"):
+                self.req_box.setFont(scaled_fixed_font())
+        elif event.type() == QEvent.Type.LanguageChange:
+            self._refresh_window_title()
+
+    def _on_install_clicked(self) -> None:
+        file_path = self.inspection_result.file_path
+        if (
+            not self._host_environment.supports_dnf5_daemon_mutations
+            or not isinstance(file_path, str)
+            or not file_path
+            or "\x00" in file_path
+        ):
+            return
+        self.btn_install.setEnabled(False)
+        self.install_requested.emit(file_path)
         self.accept()
 
 
@@ -319,6 +341,7 @@ class HostModeBanner(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._environment: HostEnvironment | None = None
+        self._deployment_summary = ""
         self.setObjectName("HostModeBanner")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 7, 14, 7)
@@ -332,6 +355,8 @@ class HostModeBanner(QFrame):
                 Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter
             )
             layout.addWidget(self.icon_label)
+        else:
+            self.icon_label.hide()
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
@@ -359,6 +384,7 @@ class HostModeBanner(QFrame):
         self.guidance_label = QLabel()
         self.guidance_label.setObjectName("HostModeBannerDetail")
         self.guidance_label.setTextFormat(Qt.TextFormat.RichText)
+        self.guidance_label.setOpenExternalLinks(False)
         self.guidance_label.setWordWrap(True)
         self.guidance_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextBrowserInteraction
@@ -410,6 +436,9 @@ class HostModeBanner(QFrame):
         self._environment = environment
         banner = environment.mode_banner()
         if banner is None:
+            self.title_label.clear()
+            self.detail_label.clear()
+            self._deployment_summary = ""
             self.deployment_label.clear()
             self.deployment_label.setVisible(False)
             self.guidance_label.clear()
@@ -422,6 +451,7 @@ class HostModeBanner(QFrame):
         title, detail = banner
         self.title_label.setText(title)
         self.detail_label.setText(detail)
+        self._deployment_summary = ""
         self.deployment_label.clear()
         self.deployment_label.setVisible(False)
 
@@ -439,11 +469,14 @@ class HostModeBanner(QFrame):
                 docs_url = html.escape(guidance.docs_url, quote=True)
                 link = f'<a href="{docs_url}">{docs_label}</a>'
                 self.guidance_label.setTextFormat(Qt.TextFormat.RichText)
+                self.guidance_label.setOpenExternalLinks(False)
                 self.guidance_label.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextBrowserInteraction
                 )
                 self.guidance_label.setText(
-                    tr("Native workflow guidance: {link}").format(link=link)
+                    html.escape(tr("Native workflow guidance: {link}")).format(
+                        link=link
+                    )
                 )
                 self.guidance_label.setVisible(True)
             elif guidance.actions:
@@ -490,10 +523,23 @@ class HostModeBanner(QFrame):
             )
         )
         if self._environment is not None:
+            saved_deployment = self._deployment_summary
             self.configure(self._environment)
+            if saved_deployment and self._environment.mode_banner() is not None:
+                self.set_deployment_summary(saved_deployment)
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+        elif event.type() == QEvent.Type.LanguageChange:
+            self.retranslate()
 
     def set_deployment_summary(self, summary: str) -> None:
         clean = summary.strip()
+        self._deployment_summary = clean
         self.deployment_label.setText(clean)
         self.deployment_label.setVisible(bool(clean))
 

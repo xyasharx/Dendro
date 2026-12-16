@@ -19,10 +19,11 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from html import escape
-from typing import Any, Final, cast
+from typing import Final
 from urllib.parse import quote
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -47,7 +48,10 @@ from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+_ADVISORY_ROLE: Final[int] = int(Qt.ItemDataRole.UserRole) + 1
 
 # How a severity is coloured reuses the delegate palette so the badge stays
 # consistent with the rest of the window instead of inventing new colours.
@@ -119,16 +123,38 @@ def advisory_references(
     user tabbing through the list needs it to hold still.
     """
     references: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for kind, identifiers in (
         ("cve", advisory.cve_ids),
         ("bugzilla", advisory.bugzilla_ids),
     ):
-        references.extend(
-            (kind, stripped)
-            for identifier in identifiers
-            if (stripped := identifier.strip())
-        )
+        for identifier in identifiers:
+            if not isinstance(identifier, str):
+                continue
+            stripped = identifier.strip()
+            entry = (kind, stripped)
+            if stripped and entry not in seen:
+                seen.add(entry)
+                references.append(entry)
     return tuple(references)
+
+
+def _current_theme_choice() -> str:
+    """Read the persisted theme key safely, guarding against non-string values."""
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _set_dynamic_property(widget: QWidget, name: str, value: bool) -> None:
+    """Update a boolean QSS dynamic property and repolish only when it changed."""
+    flag = bool(value)
+    if bool(widget.property(name)) == flag:
+        return
+    widget.setProperty(name, flag)
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
 
 
 class SecurityAdvisoryDialog(QDialog):
@@ -140,13 +166,13 @@ class SecurityAdvisoryDialog(QDialog):
     _COPY_FEEDBACK_MS = 1800
 
     def __init__(
-        self, advisories: tuple[SecurityAdvisory, ...], parent: QWidget | None = None
+        self, advisories: Iterable[SecurityAdvisory], parent: QWidget | None = None
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Security Advisories"))
         fit_size_to_available_geometry(self, 940, 640)
-        self.setMinimumSize(720, 460)
-        self._advisories = advisories
+        self.setMinimumSize(min(720, self.width()), min(460, self.height()))
+        self._advisories: tuple[SecurityAdvisory, ...] = tuple(advisories)
         self._references: tuple[tuple[str, str], ...] = ()
         self._read_only = False
         self._read_only_reason = ""
@@ -154,7 +180,7 @@ class SecurityAdvisoryDialog(QDialog):
         # The count is kept on the widget so ``retranslate`` can rebuild the
         # label: a one-off ``tr()`` would lose the number, and an f-string would
         # never translate at all.
-        self._total = len(advisories)
+        self._total = len(self._advisories)
         self._copy_feedback_timer = QTimer(self)
         self._copy_feedback_timer.setSingleShot(True)
         self._copy_feedback_timer.setInterval(self._COPY_FEEDBACK_MS)
@@ -173,10 +199,12 @@ class SecurityAdvisoryDialog(QDialog):
 
         self.heading = QLabel()
         self.heading.setObjectName("DialogTitleLabel")
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
         self.heading.setWordWrap(True)
         layout.addWidget(self.heading)
 
         self.explanation = QLabel()
+        self.explanation.setTextFormat(Qt.TextFormat.PlainText)
         self.explanation.setWordWrap(True)
         self.explanation.setObjectName("SubtleHelpLabel")
         layout.addWidget(self.explanation)
@@ -184,6 +212,7 @@ class SecurityAdvisoryDialog(QDialog):
 
         self.empty_hint = QLabel()
         self.empty_hint.setObjectName("SubtleHelpLabel")
+        self.empty_hint.setTextFormat(Qt.TextFormat.PlainText)
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_hint.setText(
@@ -221,7 +250,6 @@ class SecurityAdvisoryDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._on_reference_activated)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=3)
 
         # A rich-text view so each reference in the detail pane is clickable in
@@ -368,6 +396,19 @@ class SecurityAdvisoryDialog(QDialog):
         )
         self.table.setAccessibleName(tr("Security advisories"))
         self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
+        for row in range(self.table.rowCount()):
+            advisory = self._advisory_at_row(row)
+            if advisory is None:
+                continue
+            if (sev_item := self.table.item(row, 0)) is not None:
+                sev_item.setText(self._severity_text(advisory.severity))
+                sev_item.setToolTip(advisory.advisory_type or tr("security advisory"))
+            if (ref_item := self.table.item(row, 3)) is not None:
+                ref_item.setToolTip(
+                    tr("Double-click to open this advisory's security page.")
+                    if ref_item.text()
+                    else ""
+                )
         self.detail.setAccessibleName(tr("Advisory description and references"))
         self.detail.setPlaceholderText(
             tr("Select an advisory to read its description.")
@@ -376,60 +417,94 @@ class SecurityAdvisoryDialog(QDialog):
         self.close_button.setText(tr("Close"))
         self._on_selection_changed()
 
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+        elif event.type() == QEvent.Type.LanguageChange:
+            self.retranslate()
+
+    def done(self, a0: int) -> None:
+        self._copy_feedback_timer.stop()
+        super().done(a0)
+
     # -------------------------------------------------------------------------
     # Population
     # -------------------------------------------------------------------------
     def _populate(self) -> None:
-        palette = get_delegate_palette(
-            get_app_settings().value("theme", "auto", type=str)
-        )
-        self.table.setRowCount(len(self._advisories))
-        for row, advisory in enumerate(self._advisories):
-            severity = self._severity_text(advisory.severity)
-            severity_item = QTableWidgetItem(severity)
-            tone = _SEVERITY_TONE.get(advisory.severity.strip().casefold())
-            if tone:
-                severity_item.setForeground(palette[f"badge_fg_{tone}"])
-            severity_item.setToolTip(advisory.advisory_type or tr("security advisory"))
-            self.table.setItem(row, 0, severity_item)
+        palette = get_delegate_palette(_current_theme_choice())
+        sorting_enabled = self.table.isSortingEnabled()
+        with QSignalBlocker(self.table):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.setRowCount(0)
+                self.table.setRowCount(len(self._advisories))
+                for row, advisory in enumerate(self._advisories):
+                    severity = self._severity_text(advisory.severity)
+                    severity_item = QTableWidgetItem(severity)
+                    tone = _SEVERITY_TONE.get(advisory.severity.strip().casefold())
+                    if tone:
+                        severity_item.setForeground(palette[f"badge_fg_{tone}"])
+                    severity_item.setToolTip(
+                        advisory.advisory_type or tr("security advisory")
+                    )
+                    self.table.setItem(row, 0, severity_item)
 
-            title = advisory.title or advisory.advisory_id
-            title_item = QTableWidgetItem(title)
-            title_item.setToolTip(f"{advisory.advisory_id}\n{title}")
-            title_item.setData(Qt.ItemDataRole.UserRole, advisory.advisory_id)
-            self.table.setItem(row, 1, title_item)
+                    title = advisory.title or advisory.advisory_id
+                    title_item = QTableWidgetItem(title)
+                    title_item.setToolTip(f"{advisory.advisory_id}\n{title}")
+                    title_item.setData(Qt.ItemDataRole.UserRole, advisory.advisory_id)
+                    title_item.setData(_ADVISORY_ROLE, advisory)
+                    self.table.setItem(row, 1, title_item)
 
-            packages = ", ".join(advisory.affected_packages)
-            package_item = QTableWidgetItem(packages)
-            package_item.setToolTip(packages)
-            self.table.setItem(row, 2, package_item)
+                    packages = ", ".join(advisory.affected_packages)
+                    package_item = QTableWidgetItem(packages)
+                    package_item.setToolTip(packages)
+                    self.table.setItem(row, 2, package_item)
 
-            references = ", ".join(
-                identifier for _kind, identifier in advisory_references(advisory)
-            )
-            reference_item = QTableWidgetItem(references)
-            if references:
-                # Say what a double-click does only where it does something.
-                reference_item.setToolTip(
-                    tr("Double-click to open this advisory's security page.")
-                )
-            self.table.setItem(row, 3, reference_item)
+                    references = ", ".join(
+                        identifier
+                        for _kind, identifier in advisory_references(advisory)
+                    )
+                    reference_item = QTableWidgetItem(references)
+                    if references:
+                        # Say what a double-click does only where it does something.
+                        reference_item.setToolTip(
+                            tr("Double-click to open this advisory's security page.")
+                        )
+                    self.table.setItem(row, 3, reference_item)
+            finally:
+                self.table.setSortingEnabled(sorting_enabled)
+
+            if self._advisories:
+                self.table.selectRow(0)
 
         if self._advisories:
-            self.table.selectRow(0)
+            self._row_fitter.fit()
+        self._on_selection_changed()
 
     # -------------------------------------------------------------------------
     # Selection
     # -------------------------------------------------------------------------
+    def _advisory_at_row(self, row: int) -> SecurityAdvisory | None:
+        if row < 0 or row >= self.table.rowCount():
+            return None
+        title_item = self.table.item(row, 1)
+        if title_item is not None:
+            stored = title_item.data(_ADVISORY_ROLE)
+            if isinstance(stored, SecurityAdvisory):
+                return stored
+        return None
+
     def _selected_advisory(self) -> SecurityAdvisory | None:
         selection_model = self.table.selectionModel()
         rows = selection_model.selectedRows() if selection_model else []
         if not rows:
             return None
-        index = rows[0].row()
-        if 0 <= index < len(self._advisories):
-            return self._advisories[index]
-        return None
+        return self._advisory_at_row(rows[0].row())
 
     def configure_host_read_only(self, read_only: bool, reason: str = "") -> None:
         """Disable remediation queue actions when host mutations are unsupported."""
@@ -448,14 +523,17 @@ class SecurityAdvisoryDialog(QDialog):
     def _advisory_target_name_arches(advisory: SecurityAdvisory) -> tuple[str, ...]:
         targets: list[str] = []
         for nevra in advisory.affected_packages:
-            parsed = split_rpm_nevra(nevra)
+            stripped = nevra.strip()
+            if not stripped:
+                continue
+            parsed = split_rpm_nevra(stripped)
             if parsed is not None:
                 pkg_name, _epoch, _ver, _rel, pkg_arch = parsed
                 selector = f"{pkg_name}.{pkg_arch}" if pkg_arch else pkg_name
-                if selector not in targets:
-                    targets.append(selector)
-            elif nevra.strip() and nevra.strip() not in targets:
-                targets.append(nevra.strip())
+            else:
+                selector = stripped
+            if selector not in targets:
+                targets.append(selector)
         return tuple(targets)
 
     def _security_advisories(self) -> tuple[SecurityAdvisory, ...]:
@@ -467,13 +545,7 @@ class SecurityAdvisoryDialog(QDialog):
 
     @staticmethod
     def _set_button_queued_property(button: QPushButton, queued: bool) -> None:
-        if bool(button.property("queued")) == bool(queued):
-            return
-        button.setProperty("queued", bool(queued))
-        style = button.style()
-        if style is not None:
-            style.unpolish(button)
-            style.polish(button)
+        _set_dynamic_property(button, "queued", queued)
 
     def _sync_queue_buttons(self, advisory: SecurityAdvisory | None) -> None:
         if not hasattr(self, "queue_affected_button"):
@@ -635,9 +707,7 @@ class SecurityAdvisoryDialog(QDialog):
         so it is untrusted text as far as this widget is concerned; the only
         markup is the emphasis and anchors written here.
         """
-        palette = get_delegate_palette(
-            get_app_settings().value("theme", "auto", type=str)
-        )
+        palette = get_delegate_palette(_current_theme_choice())
         if (doc := self.detail.document()) is not None:
             doc.setDefaultStyleSheet(
                 f"a {{ color: {palette['accent'].name()}; text-decoration: underline; }}"
@@ -692,12 +762,14 @@ class SecurityAdvisoryDialog(QDialog):
     # -------------------------------------------------------------------------
     # Actions
     # -------------------------------------------------------------------------
-    def _on_anchor_clicked(self, url: QUrl) -> None:
+    def _on_anchor_clicked(self, url: QUrl | None) -> None:
         """Open one of the reference links rendered in the detail pane."""
+        if url is None or not url.isValid():
+            return
         open_external_web_url(self, url.toString(), link_label=tr("security page"))
 
     def _on_reference_activated(self, row: int, _column: int) -> None:
-        if not (0 <= row < len(self._advisories)):
+        if self._advisory_at_row(row) is None:
             return
         self.table.selectRow(row)
         self._open_selected_reference()
@@ -722,32 +794,22 @@ class SecurityAdvisoryDialog(QDialog):
             return
         self.copy_button.setText(tr("Copy Advisory ID"))
         self.copy_button.setToolTip("")
-        if self.copy_button.property("copied"):
-            self.copy_button.setProperty("copied", False)
-            style = self.copy_button.style()
-            if style is not None:
-                style.unpolish(self.copy_button)
-                style.polish(self.copy_button)
+        _set_dynamic_property(self.copy_button, "copied", False)
 
     def _copy_advisory_id(self) -> None:
         """Put the selected advisory's identifier on the clipboard."""
         advisory = self._selected_advisory()
         if advisory is None:
             return
-        from PyQt6.QtWidgets import QApplication
-
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(advisory.advisory_id)
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return
+        clipboard.setText(advisory.advisory_id)
         self.copy_button.setText(tr("Copied"))
         self.copy_button.setToolTip(
             tr("Copied '{text}' to clipboard.").format(text=advisory.advisory_id)
         )
-        self.copy_button.setProperty("copied", True)
-        style = self.copy_button.style()
-        if style is not None:
-            style.unpolish(self.copy_button)
-            style.polish(self.copy_button)
+        _set_dynamic_property(self.copy_button, "copied", True)
         self._copy_feedback_timer.start()
         self.advisory_copied.emit(advisory.advisory_id)
 
@@ -783,3 +845,11 @@ def _kind_label(kind: str) -> str:
     if kind == "bugzilla":
         return "Bugzilla"
     return kind
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "SecurityAdvisoryDialog",
+    "advisory_references",
+    "reference_url",
+)

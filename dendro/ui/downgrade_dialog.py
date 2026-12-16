@@ -8,9 +8,9 @@ let the user pick an exact `(NEVRA, repository)` build to stage in the queue.
 
 from __future__ import annotations
 
-from typing import Any, Final, cast
+from typing import Final
 
-from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -71,11 +71,13 @@ class _BasePackageVersionDialog(QDialog):
 
         self.heading = QLabel()
         self.heading.setObjectName("DialogTitleLabel")
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
         self.heading.setWordWrap(True)
         layout.addWidget(self.heading)
 
         self.summary_label = QLabel()
         self.summary_label.setObjectName("SubtleHelpLabel")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
 
@@ -105,11 +107,11 @@ class _BasePackageVersionDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=1)
 
         self.status_label = QLabel()
         self.status_label.setObjectName("SubtleHelpLabel")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
@@ -180,35 +182,56 @@ class _BasePackageVersionDialog(QDialog):
         self._records = self._extract_records(versions)
 
         self.progress_bar.hide()
-        self.table.setRowCount(len(self._records))
-        for row, record in enumerate(self._records):
-            ver_item = QTableWidgetItem(record.evr)
-            ver_item.setData(Qt.ItemDataRole.UserRole, record)
-            arch_item = QTableWidgetItem(record.arch)
-            repo_item = QTableWidgetItem(record.repository or tr("Unknown"))
-            size_bytes = record.download_size_bytes or record.size_bytes
-            size_text = format_byte_size(size_bytes) if size_bytes > 0 else "-"
-            size_item = QTableWidgetItem(size_text)
-            size_item.setTextAlignment(
-                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            )
-            self.table.setItem(row, 0, ver_item)
-            self.table.setItem(row, 1, arch_item)
-            self.table.setItem(row, 2, repo_item)
-            self.table.setItem(row, 3, size_item)
-
+        sorting_enabled = self.table.isSortingEnabled()
         has_choices = bool(self._records)
-        self.table.setVisible(has_choices)
+        with QSignalBlocker(self.table):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.setRowCount(0)
+                self.table.setRowCount(len(self._records))
+                for row, record in enumerate(self._records):
+                    ver_item = QTableWidgetItem(record.evr)
+                    ver_item.setData(Qt.ItemDataRole.UserRole, record)
+                    arch_item = QTableWidgetItem(record.arch)
+                    repo_item = QTableWidgetItem(record.repository or tr("Unknown"))
+                    size_bytes = record.download_size_bytes or record.size_bytes
+                    size_text = format_byte_size(size_bytes) if size_bytes > 0 else "-"
+                    size_item = QTableWidgetItem(size_text)
+                    size_item.setTextAlignment(
+                        int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    )
+                    self.table.setItem(row, 0, ver_item)
+                    self.table.setItem(row, 1, arch_item)
+                    self.table.setItem(row, 2, repo_item)
+                    self.table.setItem(row, 3, size_item)
+            finally:
+                self.table.setSortingEnabled(sorting_enabled)
+
+            self.table.setVisible(has_choices)
+            if has_choices:
+                target_idx = max(
+                    0,
+                    min(
+                        self._initial_selected_row(self._records),
+                        len(self._records) - 1,
+                    ),
+                )
+                target_record = self._records[target_idx]
+                target_row = target_idx
+                if sorting_enabled:
+                    for row in range(self.table.rowCount()):
+                        if self._record_at_row(row) == target_record:
+                            target_row = row
+                            break
+                self.table.selectRow(target_row)
+
         if has_choices:
-            target_row = max(
-                0,
-                min(self._initial_selected_row(self._records), len(self._records) - 1),
-            )
-            self.table.selectRow(target_row)
+            self._row_fitter.fit()
             self.table.setFocus(Qt.FocusReason.OtherFocusReason)
-        else:
-            self._selected_record = None
-            self.queue_button.setEnabled(False)
+        # Re-sync even when target_row stayed identical across reloads so
+        # _selected_record cannot point at a stale DnfPackageRecord.
+        self._on_selection_changed()
         self.retranslate()
 
     def set_error(self, detail: str) -> None:
@@ -217,17 +240,32 @@ class _BasePackageVersionDialog(QDialog):
         self._versions = None
         self._records = []
         self._selected_record = None
-        self._error_detail = detail.strip()
+        self._error_detail = detail.strip() or tr("Unknown")
         self.progress_bar.hide()
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            self.table.setRowCount(0)
         self.table.hide()
         self.queue_button.setEnabled(False)
         self.retranslate()
 
+    def _record_at_row(self, row: int) -> DnfPackageRecord | None:
+        if row < 0 or row >= self.table.rowCount():
+            return None
+        ver_item = self.table.item(row, 0)
+        if ver_item is None:
+            return None
+        record = ver_item.data(Qt.ItemDataRole.UserRole)
+        return record if isinstance(record, DnfPackageRecord) else None
+
     def _current_row_record(self) -> DnfPackageRecord | None:
-        row = self.table.currentRow()
-        if 0 <= row < len(self._records):
-            return self._records[row]
-        return None
+        selection_model = self.table.selectionModel()
+        if selection_model is not None:
+            rows = selection_model.selectedRows()
+            if not rows:
+                return None
+            return self._record_at_row(rows[0].row())
+        return self._record_at_row(self.table.currentRow())
 
     def _on_selection_changed(self) -> None:
         record = self._current_row_record()
@@ -235,9 +273,10 @@ class _BasePackageVersionDialog(QDialog):
         self.queue_button.setEnabled(record is not None)
 
     def _on_row_double_clicked(self, row: int, _column: int) -> None:
-        if 0 <= row < len(self._records):
+        record = self._record_at_row(row)
+        if record is not None:
             self.table.selectRow(row)
-            self._selected_record = self._records[row]
+            self._selected_record = record
             self.accept()
 
     def _accept_selected(self) -> None:
@@ -247,12 +286,21 @@ class _BasePackageVersionDialog(QDialog):
         self._selected_record = record
         self.accept()
 
+    def reject(self) -> None:
+        self._selected_record = None
+        super().reject()
+
     def retranslate(self) -> None:
         """Refresh all dialog labels when initialized or after a locale switch."""
         self.setWindowTitle(self._dialog_title())
         self.heading.setText(self._heading_text())
         self.summary_label.setText(self._summary_text())
         self.table.setHorizontalHeaderLabels([tr(col) for col in COLUMN_HEADERS])
+        for row in range(self.table.rowCount()):
+            record = self._record_at_row(row)
+            repo_item = self.table.item(row, 2)
+            if record is not None and repo_item is not None:
+                repo_item.setText(record.repository or tr("Unknown"))
         self.cancel_button.setText(tr("Cancel"))
         self.queue_button.setText(self._queue_button_text())
 
@@ -276,10 +324,12 @@ class _BasePackageVersionDialog(QDialog):
             self.status_label.show()
 
     def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if event is not None and event.type() == QEvent.Type.FontChange:
+        if event.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
-        elif event is not None and event.type() == QEvent.Type.LanguageChange:
+        elif event.type() == QEvent.Type.LanguageChange:
             self.retranslate()
 
 

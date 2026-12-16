@@ -10,7 +10,7 @@ than a bare "yes/no".
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtCore import QEvent, QSettings, Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -65,6 +65,7 @@ class RepositoryKeyImportDialog(QDialog):
 
         heading = QLabel(tr("A repository wants to add its signing key"))
         heading.setObjectName("DialogTitleLabel")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
         heading.setWordWrap(True)
         layout.addWidget(heading)
 
@@ -76,6 +77,7 @@ class RepositoryKeyImportDialog(QDialog):
                 "changes."
             )
         )
+        explanation.setTextFormat(Qt.TextFormat.PlainText)
         explanation.setWordWrap(True)
         explanation.setObjectName("SubtleHelpLabel")
         layout.addWidget(explanation)
@@ -88,27 +90,39 @@ class RepositoryKeyImportDialog(QDialog):
         details_layout.setVerticalSpacing(SPACE_SM)
 
         rows: list[tuple[str, str]] = []
-        if self._prompt.user_ids:
-            rows.append((tr("Signed by"), "\n".join(self._prompt.user_ids)))
-        if self._prompt.fingerprint:
-            rows.append(
-                (tr("Fingerprint"), _format_fingerprint(self._prompt.fingerprint))
-            )
-        if self._prompt.key_url:
-            rows.append((tr("Downloaded from"), self._prompt.key_url))
-        if self._prompt.key_id:
-            rows.append((tr("Key ID"), self._prompt.key_id))
+        user_ids = [
+            uid.strip()
+            for uid in self._prompt.user_ids
+            if isinstance(uid, str) and uid.strip()
+        ]
+        if user_ids:
+            rows.append((tr("Signed by"), "\n".join(user_ids)))
+        formatted_fingerprint = _format_fingerprint(self._prompt.fingerprint or "")
+        if formatted_fingerprint:
+            rows.append((tr("Fingerprint"), formatted_fingerprint))
+        key_url = (self._prompt.key_url or "").strip()
+        if key_url:
+            rows.append((tr("Downloaded from"), key_url))
+        key_id = (self._prompt.key_id or "").strip()
+        if key_id:
+            rows.append((tr("Key ID"), key_id))
 
         for index, (label_text, value_text) in enumerate(rows):
             label = QLabel(label_text)
             label.setObjectName("SubtleHelpLabel")
+            label.setTextFormat(Qt.TextFormat.PlainText)
             label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             value = QLabel(value_text)
+            # OpenPGP user IDs carry "<email@host>" and are untrusted metadata;
+            # Qt's default AutoText would parse HTML tags inside them.
+            value.setTextFormat(Qt.TextFormat.PlainText)
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             details_layout.addWidget(label, index, 0)
             details_layout.addWidget(value, index, 1)
         details_layout.setColumnStretch(1, 1)
+        details.setVisible(bool(rows))
+        self._details_frame = details
         layout.addWidget(details)
 
         verification = QLabel(
@@ -117,6 +131,7 @@ class RepositoryKeyImportDialog(QDialog):
                 "Importing a key is only as safe as the source you checked it against."
             )
         )
+        verification.setTextFormat(Qt.TextFormat.PlainText)
         verification.setWordWrap(True)
         verification.setObjectName("SubtleHelpLabel")
         layout.addWidget(verification)
@@ -168,6 +183,17 @@ class RepositoryKeyImportDialog(QDialog):
         self._accepted = True
         self.accept()
 
+    def reject(self) -> None:
+        self._accepted = False
+        super().reject()
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+
     def apply_remembered_choice(self) -> None:
         """Persist the "stop asking" choice, but only for a trusted key.
 
@@ -175,5 +201,18 @@ class RepositoryKeyImportDialog(QDialog):
         the user just said no to this key, and a rejected key is exactly the case
         where silently trusting the next one would be worst.
         """
-        if self._accepted and self.remember_checkbox.isChecked():
+        if (
+            self._accepted
+            and self.result() == QDialog.DialogCode.Accepted
+            and self.remember_checkbox.isChecked()
+        ):
             self._settings.setValue(AUTOMATIC_KEY_IMPORT_PREFERENCE, True)
+            sync_fn = getattr(self._settings, "sync", None)
+            if callable(sync_fn):
+                sync_fn()
+
+
+__all__ = (
+    "RepositoryKeyImportDialog",
+    "_format_fingerprint",
+)
