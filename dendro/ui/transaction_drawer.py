@@ -45,6 +45,7 @@ class TransactionDrawer(QWidget):
         self.setObjectName("TransactionDrawer")
         self._cancel_state = "cancel"
         self._summary_state = "empty"
+        self._pending_carriage_return = False
         self._preview_data: (
             tuple[list[str], list[str], list[str], list[str], list[str]] | None
         ) = None
@@ -145,8 +146,11 @@ class TransactionDrawer(QWidget):
         self.console.setFont(scaled_fixed_font())
 
     def changeEvent(self, event) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
         if event.type() == QEvent.Type.FontChange and hasattr(self, "console"):
+            apply_labelled_fonts(self)
             self._sync_scaled_chrome()
 
     def _render_preview(self) -> None:
@@ -161,7 +165,8 @@ class TransactionDrawer(QWidget):
                 shown = tr("{shown}, and {remainder} more").format(
                     shown=shown, remainder=format_number(remainder)
                 )
-            return f"<b>{heading} ({format_number(len(items))}):</b> {shown}"
+            safe_heading = html.escape(heading, quote=True)
+            return f"<b>{safe_heading} ({format_number(len(items))}):</b> {shown}"
 
         parts = []
         if upgrades:
@@ -224,41 +229,63 @@ class TransactionDrawer(QWidget):
         self.commit_btn.setEnabled(False)
         self._cancel_state = "abort"
         self.cancel_btn.setText(tr("Abort"))
+        self._pending_carriage_return = False
         self.console.clear()
 
     def set_progress(self, percent: int):
-        self.progress_bar.setValue(percent)
+        clamped = max(0, min(100, int(percent)))
+        self.progress_bar.setValue(clamped)
+
+    @staticmethod
+    def _clear_current_block_text(cursor: QTextCursor) -> None:
+        """Remove text in the active block without deleting the prior line break."""
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.movePosition(
+            QTextCursor.MoveOperation.StartOfBlock,
+            QTextCursor.MoveMode.KeepAnchor,
+        )
+        cursor.removeSelectedText()
 
     def append_log(self, text: str):
         """Handles carriage return cleanups for DNF live progress rendering."""
         if not text:
             return
 
-        # Guarantee insertion occurs strictly at the end of the document, even if user clicked in the console
+        # Normalize CRLF line endings so ``\r\n`` does not overwrite the line
+        # preceding it, and handle a CRLF split across consecutive chunks.
+        normalized = text.replace("\r\n", "\n")
         cursor = self.console.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.beginEditBlock()
+        try:
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            if self._pending_carriage_return:
+                self._pending_carriage_return = False
+                if not normalized.startswith("\n"):
+                    self._clear_current_block_text(cursor)
+
+            if "\r" in normalized:
+                parts = normalized.split("\r")
+                if parts[0]:
+                    cursor.insertText(parts[0])
+                for part in parts[1:]:
+                    if part:
+                        self._pending_carriage_return = False
+                        self._clear_current_block_text(cursor)
+                        cursor.insertText(part)
+                    else:
+                        self._pending_carriage_return = True
+            else:
+                cursor.insertText(normalized)
+        finally:
+            cursor.endEditBlock()
+
         self.console.setTextCursor(cursor)
-
-        # Replace active block in place if carriage return is present
-        if "\r" in text:
-            lines = text.split("\r")
-            for i, line in enumerate(lines):
-                if i == 0 and line:
-                    self.console.insertPlainText(line)
-                elif line:
-                    cur = self.console.textCursor()
-                    cur.movePosition(QTextCursor.MoveOperation.End)
-                    cur.select(QTextCursor.SelectionType.BlockUnderCursor)
-                    cur.removeSelectedText()
-                    cur.insertText(line)
-        else:
-            self.console.insertPlainText(text)
-
         self.console.ensureCursorVisible()
 
     def finish_execution_mode(self, success: bool):
         self.progress_bar.setValue(100 if success else 0)
         self._cancel_state = "close"
+        self._pending_carriage_return = False
         self.cancel_btn.setText(tr("Close"))
         self.commit_btn.setEnabled(False)
         if success:
@@ -271,8 +298,12 @@ class TransactionDrawer(QWidget):
         self.progress_bar.hide()
         self.progress_bar.setValue(0)
         self._cancel_state = "cancel"
+        self._summary_state = "empty"
+        self._preview_data = None
+        self._pending_carriage_return = False
         self.cancel_btn.setText(tr("Cancel"))
-        self.commit_btn.setEnabled(True)
+        self.summary_label.setText(tr("No operations queued."))
+        self.commit_btn.setEnabled(False)
         self.console.clear()
 
     def show_animated(self) -> None:
@@ -308,3 +339,6 @@ class TransactionDrawer(QWidget):
             self.summary_label.setText(tr("No changes queued."))
         else:
             self.summary_label.setText(tr("No operations queued."))
+
+
+__all__ = ("TransactionDrawer",)

@@ -123,187 +123,201 @@ class SidebarItemDelegate(QStyledItemDelegate):
     def paint(
         self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex
     ):
-        if painter is None:
+        if painter is None or not index.isValid() or option.rect.isEmpty():
             return
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Use precomputed palette (zero disk/subprocess overhead during scrolling)
-        pal = self.pal
-        rect = option.rect
-        is_header = bool(index.data(SidebarRoles.IsHeaderRole))
+            # Use precomputed palette (zero disk/subprocess overhead during scrolling)
+            pal = self.pal
+            rect = option.rect
+            is_header = bool(index.data(SidebarRoles.IsHeaderRole))
 
-        # ---------------------------------------------------------------------
-        # 1. Render Typographic Section Header
-        # ---------------------------------------------------------------------
-        if is_header:
-            # Hairline divider above header (skip for the very first item)
-            if index.row() > 0:
-                painter.setPen(QPen(pal["border_subtle"], 1))
-                painter.drawLine(
-                    rect.left() + 8, rect.top() + 4, rect.right() - 8, rect.top() + 4
+            # -----------------------------------------------------------------
+            # 1. Render Typographic Section Header
+            # -----------------------------------------------------------------
+            if is_header:
+                # Hairline divider above header (skip for the very first item)
+                if index.row() > 0:
+                    painter.setPen(QPen(pal["border_subtle"], 1))
+                    painter.drawLine(
+                        rect.left() + 8,
+                        rect.top() + 4,
+                        rect.right() - 8,
+                        rect.top() + 4,
+                    )
+
+                header_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").upper()
+                painter.setFont(self.header_font)
+                painter.setPen(pal["text_dim"])
+
+                text_rect = QRect(
+                    rect.left() + 10,
+                    rect.top() + 8,
+                    max(0, rect.width() - 20),
+                    max(0, rect.height() - 8),
+                )
+                elided_header = self.fm_header.elidedText(
+                    header_text, Qt.TextElideMode.ElideRight, text_rect.width()
+                )
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    elided_header,
+                )
+                return
+
+            # -----------------------------------------------------------------
+            # 2. Render Interactive Category Item
+            # -----------------------------------------------------------------
+            is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            is_focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+            is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            is_active = bool(option.state & QStyle.StateFlag.State_Active)
+            widget_has_focus = (
+                option.widget.hasFocus() if option.widget is not None else is_active
+            )
+            is_active_selection = is_selected and is_active and widget_has_focus
+            is_sub = bool(index.data(SidebarRoles.IsSubcategoryRole))
+
+            item_rect = QRectF(
+                rect.left() + 4,
+                rect.top() + 1,
+                max(0.0, rect.width() - 8),
+                max(0.0, rect.height() - 2),
+            )
+
+            # Background Pill Highlight (Active Focus vs Inactive Window/Focus vs Hover)
+            if is_active_selection:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(pal["bg_selected"]))
+                painter.drawRoundedRect(item_rect, 6.0, 6.0)
+
+                # Left Accent Bar
+                accent_h = max(0.0, rect.height() - 12)
+                if accent_h > 0.0:
+                    accent_bar = QRectF(rect.left() + 4, rect.top() + 6, 3.5, accent_h)
+                    painter.setBrush(QBrush(pal["accent"]))
+                    painter.drawRoundedRect(accent_bar, 1.5, 1.5)
+            elif is_selected:
+                painter.setPen(
+                    QPen(pal["border_strong"], 1.0)
+                    if self._is_high_contrast
+                    else Qt.PenStyle.NoPen
+                )
+                painter.setBrush(QBrush(pal["bg_hover"]))
+                painter.drawRoundedRect(item_rect, 6.0, 6.0)
+
+                # Subdued Left Indicator Bar for Inactive Selection
+                accent_h = max(0.0, rect.height() - 14)
+                if accent_h > 0.0:
+                    accent_bar = QRectF(rect.left() + 4, rect.top() + 7, 3.0, accent_h)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(pal["text_dim"]))
+                    painter.drawRoundedRect(accent_bar, 1.5, 1.5)
+            elif is_hover:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(pal["bg_hover"]))
+                painter.drawRoundedRect(item_rect, 6.0, 6.0)
+
+            # Indentation for Subcategories (scales proportionally with icon size)
+            icon_size = self.icon_size
+            left_offset = rect.left() + (max(26, icon_size + 10) if is_sub else 12)
+
+            # Draw Category Vector Icon
+            icon = index.data(Qt.ItemDataRole.DecorationRole)
+            icon_y = int(rect.top() + (rect.height() - icon_size) / 2)
+            if isinstance(icon, QIcon) and not icon.isNull():
+                icon_rect = QRect(left_offset, icon_y, icon_size, icon_size)
+                icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
+                text_x = left_offset + icon_size + 8
+            else:
+                text_x = left_offset
+
+            # -----------------------------------------------------------------
+            # 3. Draw Right-Aligned Counter Pill Badge
+            # -----------------------------------------------------------------
+            raw_count = index.data(SidebarRoles.CountRole)
+            count = (
+                raw_count
+                if isinstance(raw_count, int) and not isinstance(raw_count, bool)
+                else 0
+            )
+            pill_width = 0
+
+            if count > 0:
+                count_str = format_number(count)
+                badge_text_w = self.fm_badge.horizontalAdvance(count_str)
+                pill_width = badge_text_w + 12
+                pill_height = min(
+                    max(1, rect.height() - 4), max(18, self.fm_badge.height() + 4)
+                )
+                pill_x = max(rect.left() + 4, rect.right() - pill_width - 10)
+                pill_y = rect.top() + (rect.height() - pill_height) // 2
+
+                pill_rect = QRectF(pill_x, pill_y, pill_width, pill_height)
+
+                # Subtle rounded badge background
+                if is_active_selection:
+                    badge_bg = pal["accent"]
+                    badge_fg = pal["accent_text"]
+                else:
+                    badge_bg = pal["bg_card"]
+                    badge_fg = pal["text_secondary"]
+
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(badge_bg))
+                radius = pill_height / 2.0
+                painter.drawRoundedRect(pill_rect, radius, radius)
+
+                # Draw Counter Text
+                painter.setFont(self.badge_font)
+                painter.setPen(badge_fg)
+                painter.drawText(
+                    QRect(int(pill_x), int(pill_y), int(pill_width), int(pill_height)),
+                    Qt.AlignmentFlag.AlignCenter,
+                    count_str,
                 )
 
-            header_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").upper()
-            painter.setFont(self.header_font)
-            painter.setPen(pal["text_dim"])
+            # -----------------------------------------------------------------
+            # 4. Draw Category Title (Guaranteed Zero Overlap with Badge)
+            # -----------------------------------------------------------------
+            label_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+            painter.setFont(self.selected_font if is_selected else self.item_font)
 
-            text_rect = QRect(
-                rect.left() + 10,
-                rect.top() + 8,
-                max(0, rect.width() - 20),
-                rect.height() - 8,
-            )
-            elided_header = self.fm_header.elidedText(
-                header_text, Qt.TextElideMode.ElideRight, text_rect.width()
-            )
+            if is_active_selection:
+                painter.setPen(pal["text_selected"])
+            elif is_selected or is_hover:
+                painter.setPen(pal["text_main"])
+            else:
+                painter.setPen(pal["text_secondary"])
+
+            # Truncate text cleanly before the pill badge using the active font metrics
+            active_fm = self.fm_selected if is_selected else self.fm_item
+            avail_width = max(0, (rect.right() - pill_width - 18) - text_x)
+            text_rect = QRect(text_x, rect.top(), avail_width, rect.height())
             painter.drawText(
                 text_rect,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                elided_header,
+                active_fm.elidedText(
+                    label_text, Qt.TextElideMode.ElideRight, avail_width
+                ),
             )
 
+            # -----------------------------------------------------------------
+            # 5. Crisp Focus Ring for Keyboard Navigation
+            # -----------------------------------------------------------------
+            if is_focused and item_rect.width() > 2.0 and item_rect.height() > 2.0:
+                focus_pen = QPen(pal["accent"], 2.0)
+                focus_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(focus_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(
+                    item_rect.adjusted(1.0, 1.0, -1.0, -1.0), 5.0, 5.0
+                )
+        finally:
             painter.restore()
-            return
-
-        # ---------------------------------------------------------------------
-        # 2. Render Interactive Category Item
-        # ---------------------------------------------------------------------
-        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        is_focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
-        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        is_active = bool(option.state & QStyle.StateFlag.State_Active)
-        widget_has_focus = (
-            option.widget.hasFocus() if option.widget is not None else is_active
-        )
-        is_active_selection = is_selected and is_active and widget_has_focus
-        is_sub = bool(index.data(SidebarRoles.IsSubcategoryRole))
-
-        item_rect = QRectF(
-            rect.left() + 4, rect.top() + 1, rect.width() - 8, rect.height() - 2
-        )
-
-        # Background Pill Highlight (Active Focus vs Inactive Window/Focus vs Hover)
-        if is_active_selection:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(pal["bg_selected"]))
-            painter.drawRoundedRect(item_rect, 6.0, 6.0)
-
-            # Left Accent Bar
-            accent_bar = QRectF(
-                rect.left() + 4, rect.top() + 6, 3.5, rect.height() - 12
-            )
-            painter.setBrush(QBrush(pal["accent"]))
-            painter.drawRoundedRect(accent_bar, 1.5, 1.5)
-        elif is_selected:
-            painter.setPen(
-                QPen(pal["border_strong"], 1.0)
-                if self._is_high_contrast
-                else Qt.PenStyle.NoPen
-            )
-            painter.setBrush(QBrush(pal["bg_hover"]))
-            painter.drawRoundedRect(item_rect, 6.0, 6.0)
-
-            # Subdued Left Indicator Bar for Inactive Selection
-            accent_bar = QRectF(
-                rect.left() + 4, rect.top() + 7, 3.0, rect.height() - 14
-            )
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(pal["text_dim"]))
-            painter.drawRoundedRect(accent_bar, 1.5, 1.5)
-        elif is_hover:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(pal["bg_hover"]))
-            painter.drawRoundedRect(item_rect, 6.0, 6.0)
-
-        # Indentation for Subcategories (scales proportionally with icon size)
-        icon_size = self.icon_size
-        left_offset = rect.left() + (max(26, icon_size + 10) if is_sub else 12)
-
-        # Draw Category Vector Icon
-        icon: QIcon = index.data(Qt.ItemDataRole.DecorationRole)
-        icon_y = int(rect.top() + (rect.height() - icon_size) / 2)
-        if icon and not icon.isNull():
-            icon_rect = QRect(left_offset, icon_y, icon_size, icon_size)
-            icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
-            text_x = left_offset + icon_size + 8
-        else:
-            text_x = left_offset
-
-        # ---------------------------------------------------------------------
-        # 3. Draw Right-Aligned Counter Pill Badge
-        # ---------------------------------------------------------------------
-        count = index.data(SidebarRoles.CountRole) or 0
-        pill_width = 0
-
-        if count > 0:
-            count_str = format_number(count)
-            badge_text_w = self.fm_badge.horizontalAdvance(count_str)
-            pill_width = badge_text_w + 12
-            pill_height = min(
-                max(1, rect.height() - 4), max(18, self.fm_badge.height() + 4)
-            )
-            pill_x = rect.right() - pill_width - 10
-            pill_y = rect.top() + (rect.height() - pill_height) // 2
-
-            pill_rect = QRectF(pill_x, pill_y, pill_width, pill_height)
-
-            # Subtle rounded badge background
-            if is_active_selection:
-                badge_bg = pal["accent"]
-                badge_fg = pal["accent_text"]
-            else:
-                badge_bg = pal["bg_card"]
-                badge_fg = pal["text_secondary"]
-
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(badge_bg))
-            radius = pill_height / 2.0
-            painter.drawRoundedRect(pill_rect, radius, radius)
-
-            # Draw Counter Text
-            painter.setFont(self.badge_font)
-            painter.setPen(badge_fg)
-            painter.drawText(
-                QRect(int(pill_x), int(pill_y), int(pill_width), int(pill_height)),
-                Qt.AlignmentFlag.AlignCenter,
-                count_str,
-            )
-
-        # ---------------------------------------------------------------------
-        # 4. Draw Category Title (Guaranteed Zero Overlap with Badge)
-        # ---------------------------------------------------------------------
-        label_text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        painter.setFont(self.selected_font if is_selected else self.item_font)
-
-        if is_active_selection:
-            painter.setPen(pal["text_selected"])
-        elif is_selected or is_hover:
-            painter.setPen(pal["text_main"])
-        else:
-            painter.setPen(pal["text_secondary"])
-
-        # Truncate text cleanly before the pill badge using the active font metrics
-        active_fm = self.fm_selected if is_selected else self.fm_item
-        avail_width = max(0, (rect.right() - pill_width - 18) - text_x)
-        text_rect = QRect(text_x, rect.top(), avail_width, rect.height())
-        painter.drawText(
-            text_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            active_fm.elidedText(label_text, Qt.TextElideMode.ElideRight, avail_width),
-        )
-
-        # ---------------------------------------------------------------------
-        # 5. Crisp Focus Ring for Keyboard Navigation
-        # ---------------------------------------------------------------------
-        if is_focused:
-            focus_pen = QPen(pal["accent"], 2.0)
-            focus_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(focus_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(item_rect.adjusted(1.0, 1.0, -1.0, -1.0), 5.0, 5.0)
-
-        painter.restore()
 
 
 # =============================================================================
@@ -362,8 +376,10 @@ class CategorySidebar(QListWidget):
         has to be told when the type scale moves. Without this the sidebar keeps
         painting rows at the font it was built with and the text clips.
         """
+        if event is None:
+            return
         super().changeEvent(event)
-        if event is None or event.type() != QEvent.Type.FontChange:
+        if event.type() != QEvent.Type.FontChange:
             return
         delegate = getattr(self, "sidebar_delegate", None)
         refresh = getattr(delegate, "refresh_fonts", None)
@@ -478,14 +494,13 @@ class CategorySidebar(QListWidget):
             if spec is not None:
                 self._apply_item_description(item, spec.tooltip_text, row.parent_tag)
 
-        # Section headers are the non-selectable rows. They are matched by
-        # position within that subsequence, in registry order, so no extra
-        # per-item state is needed.
+        # Section headers are tagged explicitly with IsHeaderRole. Match them
+        # in registry order so disabled category rows are never misclassified.
         headers = [
             item
             for index in range(self.count())
             if (item := self.item(index)) is not None
-            and not (item.flags() & Qt.ItemFlag.ItemIsSelectable)
+            and bool(item.data(SidebarRoles.IsHeaderRole))
         ]
         for item, section in zip(headers, SIDEBAR_SECTIONS, strict=False):
             item.setText(section.label_text)
@@ -530,7 +545,8 @@ class CategorySidebar(QListWidget):
 
     def update_category_counts(self, counts: dict[str, int]):
         """Update right-aligned badges using registry category IDs."""
-        self._counts.update(counts)
+        for tag, value in counts.items():
+            self._counts[tag] = max(0, int(value))
         for tag, item in self._category_items.items():
             item.setData(SidebarRoles.CountRole, self._counts.get(tag, 0))
         vp = self.viewport()
@@ -552,22 +568,23 @@ class CategorySidebar(QListWidget):
             self.category_selected.emit(tag)
         return True
 
-    def _on_current_item_changed(
-        self,
-        current: QListWidgetItem | None,
-        _previous: QListWidgetItem | None,
-    ) -> None:
-        if current is None or bool(current.data(SidebarRoles.IsHeaderRole)):
-            return
-        tag = current.data(SidebarRoles.TagRole)
-        if isinstance(tag, str) and tag and tag != self._last_emitted_tag:
-            self._last_emitted_tag = tag
-            self.category_selected.emit(tag)
-
-    def _on_item_clicked(self, item: QListWidgetItem):
-        if bool(item.data(SidebarRoles.IsHeaderRole)):
+    def _emit_item_tag(self, item: QListWidgetItem | None) -> None:
+        if item is None or bool(item.data(SidebarRoles.IsHeaderRole)):
             return
         tag = item.data(SidebarRoles.TagRole)
         if isinstance(tag, str) and tag and tag != self._last_emitted_tag:
             self._last_emitted_tag = tag
             self.category_selected.emit(tag)
+
+    def _on_current_item_changed(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        self._emit_item_tag(current)
+
+    def _on_item_clicked(self, item: QListWidgetItem | None) -> None:
+        self._emit_item_tag(item)
+
+
+__all__ = ("CategorySidebar", "SidebarItemDelegate", "SidebarRoles")
