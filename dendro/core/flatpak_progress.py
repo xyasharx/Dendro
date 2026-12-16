@@ -26,24 +26,35 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Final
+
+from dendro.core.flatpak_common import sanitize_display_text, strip_ansi_escapes
 
 STAGE_WAITING = "waiting"
 STAGE_LOOKING = "looking"
 STAGE_UPDATING = "updating"
 STAGE_COMPLETE = "complete"
 
-_STEP_PATTERN = re.compile(r"^\s*(\d+)\.\t(.*)$")
-_PERCENT_PATTERN = re.compile(r"(\d{1,3})%")
+_MAX_STEPS: Final[int] = 4096
+_OP_SHORTHANDS: Final[frozenset[str]] = frozenset({"i", "u", "r"})
+
+_STEP_PATTERN = re.compile(r"^\s*(\d{1,6})\.\t(.*)$", re.ASCII)
+_PERCENT_PATTERN = re.compile(r"(\d{1,3})%", re.ASCII)
 _SPEED_PATTERN = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s?(bytes|B|kB|MB|GB|TB|KiB|MiB|GiB|TiB)/s"
+    r"(\d+(?:[.,]\d+)?)[ \t\u00a0\u202f]?"
+    r"(bytes|byte|B|kB|MB|GB|TB|PB|KiB|MiB|GiB|TiB|PiB)/s",
+    re.ASCII,
 )
 _REF_PATTERN = re.compile(
-    r"^(?:Updating|Installing|Uninstalling)\s+(?:app|runtime)?/?([A-Za-z0-9_.\-]+)/"
+    r"^(?:Updating|Installing|Uninstalling)\s+(?:app|runtime)?/?([A-Za-z0-9_.\-]+)/",
+    re.ASCII,
 )
 _OPERATION_LINE_PATTERN = re.compile(
-    r"^(Updating|Installing|Uninstalling)(?:\s+\d+/\d+[.…]|\s+(?:app|runtime)/|[.…]|\s*$)"
+    r"^(Updating|Installing|Uninstalling)"
+    r"(?:\s+(\d{1,6})/(\d{1,6})[.…]|\s+(?:app|runtime)/|[.…]|\s*$)",
+    re.ASCII,
 )
-_ETA_PATTERN = re.compile(r"(\d{2}:\d{2}(?::\d{2})?)\s*$")
+_ETA_PATTERN = re.compile(r"(\d{2,}:\d{2}(?::\d{2})?)\s*$", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -69,8 +80,9 @@ class FlatpakProgress:
         if self.stage != STAGE_UPDATING or self.percent is None:
             return None
         if not self.steps:
-            return self.percent
-        fraction = (self.completed_steps + self.percent / 100) / len(self.steps)
+            return max(0, min(100, self.percent))
+        clamped = max(0, min(100, self.percent))
+        fraction = (self.completed_steps + clamped / 100) / len(self.steps)
         return max(0, min(99, int(fraction * 100)))
 
     @property
@@ -155,6 +167,7 @@ class ProgressTracker:
     _stage: str = STAGE_WAITING
     _completed: int = 0
     _last_percent: int | None = None
+    _last_op_index: int | None = None
     _speed: str | None = None
     _eta: str | None = None
     _percent: int | None = None
@@ -162,49 +175,72 @@ class ProgressTracker:
     _name: str = ""
     _mode: str = "update"
 
+    def _reset_for_new_transaction(self, mode: str) -> None:
+        if self._stage == STAGE_COMPLETE:
+            self._steps.clear()
+            self._completed = 0
+            self._last_percent = None
+            self._last_op_index = None
+            self._percent = None
+            self._speed = None
+            self._eta = None
+            self._finished_ok = False
+            self._name = ""
+        self._stage = STAGE_LOOKING
+        self._mode = mode
+
+    def _finish(
+        self, *, mode: str | None = None, mark_complete: bool = True
+    ) -> FlatpakProgress:
+        self._stage = STAGE_COMPLETE
+        if mode is not None:
+            self._mode = mode
+        self._finished_ok = True
+        self._speed = None
+        self._eta = None
+        self._last_percent = None
+        self._last_op_index = None
+        if mark_complete:
+            self._completed = len(self._steps)
+            self._percent = 100
+        return self._snapshot()
+
     def feed(self, line: str) -> FlatpakProgress | None:
-        text = line.strip()
+        if not isinstance(line, str):
+            return None
+        cleaned_line = strip_ansi_escapes(line)
+        text = cleaned_line.strip()
         if not text:
             return None
         if text.startswith("Looking for updates"):
-            self._stage = STAGE_LOOKING
-            self._mode = "update"
+            self._reset_for_new_transaction("update")
             return self._snapshot()
         if text.startswith("Looking for matches"):
-            self._stage = STAGE_LOOKING
-            self._mode = "install"
+            self._reset_for_new_transaction("install")
             return self._snapshot()
+        if text.startswith("Nothing to update"):
+            # Flatpak PR #6521 (2026) replaced "Nothing to do." in flatpak update.
+            return self._finish(mode="update", mark_complete=False)
         if text.startswith("Nothing to do"):
-            self._stage = STAGE_COMPLETE
-            self._finished_ok = True
-            return self._snapshot()
+            return self._finish(mark_complete=False)
         if text.startswith("Updates complete"):
-            self._stage = STAGE_COMPLETE
-            self._mode = "update"
-            self._finished_ok = True
-            self._percent = 100
-            return self._snapshot()
+            return self._finish(mode="update")
         if text.startswith("Installation complete"):
-            self._stage = STAGE_COMPLETE
-            self._mode = "install"
-            self._finished_ok = True
-            self._percent = 100
-            return self._snapshot()
+            return self._finish(mode="install")
         if text.startswith("Uninstall complete"):
-            self._stage = STAGE_COMPLETE
-            self._mode = "uninstall"
-            self._finished_ok = True
-            self._percent = 100
-            return self._snapshot()
+            return self._finish(mode="uninstall")
         if text.startswith("Changes complete"):
-            self._stage = STAGE_COMPLETE
-            self._mode = "changes"
-            self._finished_ok = True
-            self._percent = 100
-            return self._snapshot()
-        step = _STEP_PATTERN.match(line)
+            return self._finish(mode="changes")
+        step = _STEP_PATTERN.match(cleaned_line)
         if step is not None and self._stage in (STAGE_LOOKING, STAGE_WAITING):
-            self._steps.append(_describe_step(step.group(2)))
+            described = _describe_step(step.group(2))
+            if not described:
+                return None
+            # Flatpak reprints the numbered plan starting at 1 after interaction/auth.
+            if int(step.group(1)) == 1 and self._steps:
+                self._steps.clear()
+            if len(self._steps) < _MAX_STEPS:
+                self._steps.append(described)
             return self._snapshot()
         op_match = _OPERATION_LINE_PATTERN.match(text)
         if op_match is not None:
@@ -216,15 +252,40 @@ class ProgressTracker:
                 if verb == "Uninstalling"
                 else "update"
             )
-            return self._feed_updating(text, mode=mode)
+            op_index: int | None = None
+            op_total: int | None = None
+            if op_match.group(2) is not None and op_match.group(3) is not None:
+                parsed_index = int(op_match.group(2))
+                parsed_total = int(op_match.group(3))
+                if 1 <= parsed_index <= parsed_total:
+                    op_index = parsed_index
+                    op_total = parsed_total
+            return self._feed_updating(
+                text, mode=mode, op_index=op_index, op_total=op_total
+            )
         return None
 
-    def _feed_updating(self, text: str, *, mode: str = "update") -> FlatpakProgress:
+    def _feed_updating(
+        self,
+        text: str,
+        *,
+        mode: str = "update",
+        op_index: int | None = None,
+        op_total: int | None = None,
+    ) -> FlatpakProgress:
+        if self._stage == STAGE_COMPLETE:
+            self._finished_ok = False
         self._stage = STAGE_UPDATING
         self._mode = mode
+        if op_index is not None and op_total is not None:
+            if self._last_op_index != op_index:
+                self._last_op_index = op_index
+                self._last_percent = None
+                self._name = ""
+            self._completed = max(self._completed, op_index - 1)
         ref = _REF_PATTERN.match(text)
         if ref is not None:
-            self._name = ref.group(1)
+            self._name = sanitize_display_text(ref.group(1))
         percent_match = _PERCENT_PATTERN.search(text)
         if percent_match is None:
             # Start of an operation, or a --noninteractive run with no percentage.
@@ -233,9 +294,11 @@ class ProgressTracker:
             self._eta = None
             return self._snapshot()
         percent = min(100, int(percent_match.group(1)))
-        # A drop from 100% means the previous operation finished and a new one began.
+        # When Flatpak prints no explicit N/M counter, a drop from 100% means the
+        # previous operation finished and a new one began.
         if (
-            self._last_percent is not None
+            op_index is None
+            and self._last_percent is not None
             and self._last_percent >= 100
             and percent < 100
         ):
@@ -287,11 +350,24 @@ def progress_line_handler(
 
 
 def _describe_step(raw: str) -> str:
-    """Return ``"<app id> <branch>"`` from one planned-step row, else the raw text."""
-    fields = [part.strip() for part in raw.split("\t") if part.strip()]
+    """Return ``"<app id> <branch>"`` from one planned-step row, else cleaned text.
+
+    When all planned operations share the host architecture, Flatpak prints
+    ``id, branch, op, remote, download``. When a non-default architecture is
+    included (such as ``i386``), it inserts an ``arch`` column before ``branch``.
+    """
+    fields = [
+        cleaned for part in raw.split("\t") if (cleaned := sanitize_display_text(part))
+    ]
+    if (
+        len(fields) >= 4
+        and fields[3] in _OP_SHORTHANDS
+        and fields[2] not in _OP_SHORTHANDS
+    ):
+        return f"{fields[0]} {fields[2]}"
     if len(fields) >= 2:
         return f"{fields[0]} {fields[1]}"
-    return raw.strip()
+    return fields[0] if fields else ""
 
 
 __all__ = (
