@@ -312,6 +312,15 @@ def test_c27_real_core_settings_and_theme_palette_tokens(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
+def _flush_deferred_deletes(app: Any) -> None:
+    """Deliver queued ``QObject.deleteLater()`` events outside ``exec()`` loops."""
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    for _ in range(2):
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
 @pytest.fixture
 def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
@@ -326,7 +335,7 @@ def qt_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     if app is None:
         app = QApplication([])
     yield app
-    app.processEvents()
+    _flush_deferred_deletes(app)
 
 
 def test_versionlock_dialog_guards_busy_nested_modal_and_wildcards(
@@ -653,13 +662,13 @@ def test_manifest_export_dialog_worker_recovery_serials_and_save_snapshot(
             assert dlg._active_compare_worker is None
             dlg.changeEvent(None)
         finally:
-            dlg.close()
+            dlg.reject()
             dlg.deleteLater()
         return weak
 
     with monkeypatch.context() as scoped_mp:
         ref = _run_save_and_guard_checks(scoped_mp)
-    qt_env.processEvents()
+    _flush_deferred_deletes(qt_env)
     assert ref() is None
 
 
@@ -878,5 +887,5 @@ def test_system_upgrade_dialog_stale_readiness_scroll_bg_and_palette(
         dlg.close()
         dlg.deleteLater()
     del dlg
-    qt_env.processEvents()
+    _flush_deferred_deletes(qt_env)
     assert ref() is None
