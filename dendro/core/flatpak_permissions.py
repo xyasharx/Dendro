@@ -23,25 +23,32 @@ import configparser
 import re
 import subprocess
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from dendro.core.flatpak_cancel import CancellableRunner, FlatpakCancelled
 from dendro.core.flatpak_common import (
     APP_ID_PATTERN,
     FLATPAK_BINARY,
     FlatpakUninstallError,
+    Runner,
     flatpak_binary_present,
     run_flatpak_action_subprocess,
-    sanitize_stderr_excerpt,
+    sanitize_display_text,
+    validate_timeout,
 )
 from dendro.core.flatpak_inventory import (
-    MAX_FLATPAK_OUTPUT_BYTES,
     FlatpakInventoryError,
 )
-from dendro.core.flatpak_maintenance import normalize_scope
+from dendro.core.flatpak_maintenance import (
+    _remaining_timeout,
+    _run_readonly_flatpak,
+    normalize_scope,
+)
 from dendro.core.process_utils import (
     flatpak_read_only_unavailable,
     get_clean_env,
@@ -61,8 +68,8 @@ SOCKET_PERMISSIONS: Final[tuple[tuple[str, str], ...]] = (
     ("x11", "X11 windowing system"),
     ("fallback-x11", "Fallback to X11 windowing system"),
     ("pulseaudio", "PulseAudio sound server"),
-    ("session-dbus", "D-Bus session bus"),
-    ("system-dbus", "D-Bus system bus"),
+    ("session-bus", "D-Bus session bus"),
+    ("system-bus", "D-Bus system bus"),
     ("ssh-auth", "Secure Shell agent"),
     ("pcsc", "Smart cards"),
     ("cups", "Printing system"),
@@ -108,19 +115,24 @@ VALID_SOCKETS: Final[frozenset[str]] = frozenset(k for k, _ in SOCKET_PERMISSION
 VALID_DEVICES: Final[frozenset[str]] = frozenset(k for k, _ in DEVICE_PERMISSIONS)
 VALID_FEATURES: Final[frozenset[str]] = frozenset(k for k, _ in FEATURE_PERMISSIONS)
 
-ENV_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-DBUS_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]{0,254}(\.\*)?$"
+ENV_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]{0,127}$", re.ASCII
 )
-PORTAL_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
+DBUS_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]{0,254}(\.\*)?$", re.ASCII
+)
+PORTAL_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9._:/-]{1,256}$", re.ASCII
+)
 USB_QUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^(?:all|vnd:[0-9A-Fa-f]{4}|dev:[0-9A-Fa-f]{4}|cls:(?:[0-9A-Fa-f]{2}):(?:[0-9A-Fa-f]{2}|\*))"
-    r"(?:\+(?:all|vnd:[0-9A-Fa-f]{4}|dev:[0-9A-Fa-f]{4}|cls:(?:[0-9A-Fa-f]{2}):(?:[0-9A-Fa-f]{2}|\*)))*$"
+    r"(?:\+(?:all|vnd:[0-9A-Fa-f]{4}|dev:[0-9A-Fa-f]{4}|cls:(?:[0-9A-Fa-f]{2}):(?:[0-9A-Fa-f]{2}|\*)))*$",
+    re.ASCII,
 )
 
 _FS_SUFFIXES: Final[tuple[str, ...]] = (":ro", ":rw", ":create")
-
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
+_MAX_ENV_VALUE_LENGTH: Final[int] = 4096
+_MAX_USB_QUERY_LENGTH: Final[int] = 64
 
 
 @dataclass(frozen=True)
@@ -175,15 +187,26 @@ class FlatpakAppPermissions:
     generic_policies: tuple[tuple[str, str, str], ...] = ()
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
 def validate_app_id(app_id: str) -> str:
-    cleaned = str(app_id or "").strip()
-    if not APP_ID_PATTERN.fullmatch(cleaned):
+    if not isinstance(app_id, str):
+        raise ValueError(f"Invalid Flatpak application id: {app_id!r}")
+    cleaned = app_id.strip()
+    if len(cleaned) > 255 or not APP_ID_PATTERN.fullmatch(cleaned):
         raise ValueError(f"Invalid Flatpak application id: {app_id!r}")
     return cleaned
 
 
 def validate_env_key(key: str) -> str:
-    cleaned = str(key or "").strip()
+    if not isinstance(key, str):
+        raise ValueError(
+            "Environment variable name must start with a letter or '_' and use "
+            "only letters, digits, and '_'."
+        )
+    cleaned = key.strip()
     if not ENV_KEY_PATTERN.fullmatch(cleaned):
         raise ValueError(
             "Environment variable name must start with a letter or '_' and use "
@@ -193,19 +216,32 @@ def validate_env_key(key: str) -> str:
 
 
 def validate_env_value(value: str) -> str:
-    raw = str(value)
-    if any(ord(ch) < 32 for ch in raw):
+    if not isinstance(value, str):
+        raise ValueError("Environment variable value must be a string.")
+    if len(value) > _MAX_ENV_VALUE_LENGTH:
+        raise ValueError(
+            f"Environment variable value is too long (max {_MAX_ENV_VALUE_LENGTH} chars)."
+        )
+    if _has_control_chars(value):
         raise ValueError(
             "Environment variable value must not contain control characters."
         )
-    if "\x00" in raw or "\n" in raw or "\r" in raw:
-        raise ValueError("Environment variable value must be single-line.")
-    return raw
+    return value
 
 
 def validate_dbus_name(name: str) -> str:
-    cleaned = str(name or "").strip()
-    if cleaned.startswith("-") or not DBUS_NAME_PATTERN.fullmatch(cleaned):
+    if not isinstance(name, str):
+        raise ValueError(
+            "D-Bus name must be a valid dotted name (optionally ending in '.*')."
+        )
+    cleaned = name.strip()
+    if (
+        cleaned.startswith("-")
+        or "." not in cleaned
+        or ".." in cleaned
+        or cleaned.endswith(".")
+        or not DBUS_NAME_PATTERN.fullmatch(cleaned)
+    ):
         raise ValueError(
             "D-Bus name must be a valid dotted name (optionally ending in '.*')."
         )
@@ -213,12 +249,14 @@ def validate_dbus_name(name: str) -> str:
 
 
 def validate_filesystem_token(token: str) -> str:
-    cleaned = str(token or "").strip()
+    if not isinstance(token, str):
+        raise ValueError("Filesystem path must not be empty.")
+    cleaned = token.strip()
     if not cleaned:
         raise ValueError("Filesystem path must not be empty.")
     if cleaned.startswith(("-", "!")):
         raise ValueError("Filesystem path must not start with '-' or '!'.")
-    if ";" in cleaned or any(ord(ch) < 32 for ch in cleaned):
+    if ";" in cleaned or _has_control_chars(cleaned):
         raise ValueError("Filesystem path must not contain ';' or control characters.")
     if len(cleaned) > 512:
         raise ValueError("Filesystem path is too long.")
@@ -226,14 +264,21 @@ def validate_filesystem_token(token: str) -> str:
 
 
 def validate_persist_token(token: str) -> str:
-    cleaned = str(token or "").strip()
+    if not isinstance(token, str):
+        raise ValueError("Persistent directory path must not be empty.")
+    cleaned = token.strip()
     if not cleaned:
         raise ValueError("Persistent directory path must not be empty.")
+    if len(cleaned) > 512:
+        raise ValueError("Persistent directory path is too long.")
+    segments = cleaned.split("/")
     if (
         cleaned.startswith(("-", "/"))
-        or ".." in cleaned.split("/")
+        or "\\" in cleaned
+        or ".." in segments
+        or cleaned == "."
         or ";" in cleaned
-        or any(ord(ch) < 32 for ch in cleaned)
+        or _has_control_chars(cleaned)
     ):
         raise ValueError(
             "Persistent directory must be a relative path inside the home directory."
@@ -242,11 +287,25 @@ def validate_persist_token(token: str) -> str:
 
 
 def validate_usb_query(query: str) -> str:
-    cleaned = str(query or "").strip()
-    if not USB_QUERY_PATTERN.fullmatch(cleaned):
+    """Validate a Flatpak USB portal query matching ``flatpak_usb_parse_usb``."""
+    if not isinstance(query, str):
         raise ValueError(
             "USB query must match Flatpak syntax (e.g. 'vnd:1234+dev:5678', 'cls:03:*', or 'all')."
         )
+    cleaned = query.strip()
+    if len(cleaned) > _MAX_USB_QUERY_LENGTH or not USB_QUERY_PATTERN.fullmatch(cleaned):
+        raise ValueError(
+            "USB query must match Flatpak syntax (e.g. 'vnd:1234+dev:5678', 'cls:03:*', or 'all')."
+        )
+    rule_types = [part.partition(":")[0] for part in cleaned.split("+")]
+    if len(set(rule_types)) != len(rule_types):
+        raise ValueError(
+            "USB query must not repeat the same rule type (e.g. two 'vnd:' rules)."
+        )
+    if "all" in rule_types and len(rule_types) > 1:
+        raise ValueError("USB query 'all' cannot be combined with extra rules.")
+    if "dev" in rule_types and "vnd" not in rule_types:
+        raise ValueError("USB query with 'dev:' must also specify a 'vnd:' rule.")
     return cleaned
 
 
@@ -282,13 +341,38 @@ def _parse_conditional_tokens(category: str, raw_value: str) -> tuple[str, ...]:
     return tuple(tokens)
 
 
+def _merge_unique_tokens(
+    first: tuple[str, ...], second: tuple[str, ...]
+) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for token in (*first, *second):
+        if token not in seen:
+            seen.add(token)
+            merged.append(token)
+    return tuple(merged)
+
+
 def parse_flatpak_permissions_ini(text: str) -> dict[str, dict[str, str]]:
     """Parse INI output from ``flatpak info --show-permissions`` or ``override --show``."""
-    parser = configparser.RawConfigParser(strict=False, delimiters=("=",))
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak permissions output must be text.")
+    parser = configparser.RawConfigParser(
+        strict=False,
+        delimiters=("=",),
+        comment_prefixes=("#",),
+        inline_comment_prefixes=None,
+        empty_lines_in_values=False,
+    )
     cast(
         Any, parser
     ).optionxform = str  # preserve exact case for ENV vars and D-Bus names
-    parser.read_string(text or "")
+    try:
+        parser.read_string(text)
+    except configparser.Error as error:
+        raise FlatpakInventoryError(
+            "Flatpak permissions output could not be parsed."
+        ) from error
     parsed: dict[str, dict[str, str]] = {}
     for section in parser.sections():
         parsed[section] = dict(parser.items(section))
@@ -297,24 +381,35 @@ def parse_flatpak_permissions_ini(text: str) -> dict[str, dict[str, str]]:
 
 def parse_flatpak_permission_show(text: str) -> tuple[FlatpakPortalPermission, ...]:
     """Parse ``flatpak permission-show <app_id>`` tabular lines."""
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak permission-show output must be text.")
     entries: list[FlatpakPortalPermission] = []
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
+    for raw_line in text.split("\n"):
+        if not raw_line.strip():
             continue
+        line = raw_line.rstrip("\r")
         parts = (
             [p.strip() for p in line.split("\t")]
             if "\t" in line
-            else line.split(None, 4)
+            else line.strip().split(None, 4)
         )
         if len(parts) < 4:
             continue
         if parts[0].lower() == "table" and parts[1].lower() == "object":
             continue
-        table, obj_id, app_id, raw_perms = parts[0], parts[1], parts[2], parts[3]
-        data = parts[4].strip() if len(parts) >= 5 else ""
+        table = sanitize_display_text(parts[0], max_chars=256)
+        obj_id = sanitize_display_text(parts[1], max_chars=256)
+        app_id = sanitize_display_text(parts[2], max_chars=256)
+        if not table or not obj_id or not app_id:
+            continue
+        raw_perms = parts[3]
+        data = (
+            sanitize_display_text(parts[4], max_chars=1024) if len(parts) >= 5 else ""
+        )
         perms = tuple(
-            p.strip() for p in raw_perms.split(",") if p.strip() and p.strip() != "-"
+            cleaned
+            for p in raw_perms.split(",")
+            if (cleaned := sanitize_display_text(p, max_chars=128)) and cleaned != "-"
         )
         entries.append(
             FlatpakPortalPermission(
@@ -369,8 +464,9 @@ def combine_permissions(
         for tok in _parse_semicolon_tokens(eff_ctx.get("persistent", ""))
         if not tok.startswith("!")
     )
-    unset_env = _parse_semicolon_tokens(
-        ovr_ctx.get("unset-environment", eff_ctx.get("unset-environment", ""))
+    unset_env = _merge_unique_tokens(
+        _parse_semicolon_tokens(eff_ctx.get("unset-environment", "")),
+        _parse_semicolon_tokens(ovr_ctx.get("unset-environment", "")),
     )
 
     env_section = eff.get("Environment", {})
@@ -403,11 +499,13 @@ def combine_permissions(
 
     eff_usb = eff.get("USB Devices", {})
     ovr_usb = ovr.get("USB Devices", {})
-    usb_enumerable = _parse_semicolon_tokens(
-        eff_usb.get("enumerable-devices", ovr_usb.get("enumerable-devices", ""))
+    usb_enumerable = _merge_unique_tokens(
+        _parse_semicolon_tokens(eff_usb.get("enumerable-devices", "")),
+        _parse_semicolon_tokens(ovr_usb.get("enumerable-devices", "")),
     )
-    usb_hidden = _parse_semicolon_tokens(
-        eff_usb.get("hidden-devices", ovr_usb.get("hidden-devices", ""))
+    usb_hidden = _merge_unique_tokens(
+        _parse_semicolon_tokens(eff_usb.get("hidden-devices", "")),
+        _parse_semicolon_tokens(ovr_usb.get("hidden-devices", "")),
     )
 
     generic_policies: list[tuple[str, str, str]] = []
@@ -443,6 +541,9 @@ def combine_permissions(
         conditional_permissions=tuple(conditional_entries),
         usb_enumerable=usb_enumerable,
         usb_hidden=usb_hidden,
+        # Upstream Flatpak #7038: ``info --show-permissions`` omits this group
+        # because ``flatpak_context_load_metadata`` skips it, while
+        # ``override --show`` does print it; merging both preserves saved rules.
         a11y_bus=_bus_entries("Accessibility Bus Policy", "a11y"),
         generic_policies=tuple(generic_policies),
     )
@@ -454,6 +555,8 @@ def build_show_permissions_command(
     installation: str = "",
 ) -> list[str]:
     valid_id = validate_app_id(app_id)
+    if not isinstance(installation, str):
+        raise ValueError(f"Invalid Flatpak installation scope: {installation!r}")
     cmd = [FLATPAK_BINARY]
     if installation.strip():
         cmd.append(f"--{normalize_scope(installation)}")
@@ -480,6 +583,10 @@ def build_override_toggle_command(
 ) -> list[str]:
     """Build validated ``flatpak --user override ... <app_id>`` argv."""
     valid_id = validate_app_id(app_id)
+    if not isinstance(category, str):
+        raise ValueError(f"Unsupported Flatpak permission category: {category!r}")
+    if not isinstance(value, str):
+        raise ValueError(f"Unsupported {category!r} permission value: {value!r}")
     cat = category.strip().lower()
     if cat == "shared":
         if value not in VALID_SHARES:
@@ -550,6 +657,10 @@ def build_override_bus_command(
 ) -> list[str]:
     valid_id = validate_app_id(app_id)
     valid_name = validate_dbus_name(name)
+    if not isinstance(bus, str):
+        raise ValueError(f"Invalid D-Bus bus type: {bus!r}")
+    if not isinstance(policy, str):
+        raise ValueError(f"Invalid D-Bus policy: {policy!r}")
     norm_bus = bus.strip().lower()
     norm_policy = policy.strip().lower()
     if norm_bus == "a11y":
@@ -605,8 +716,12 @@ def build_portal_reset_command(app_id: str) -> list[str]:
 
 def build_portal_remove_command(table: str, obj_id: str, app_id: str) -> list[str]:
     valid_id = validate_app_id(app_id)
-    clean_table = str(table or "").strip()
-    clean_obj = str(obj_id or "").strip()
+    if not isinstance(table, str):
+        raise ValueError(f"Invalid portal table name: {table!r}")
+    if not isinstance(obj_id, str):
+        raise ValueError(f"Invalid portal object id: {obj_id!r}")
+    clean_table = table.strip()
+    clean_obj = obj_id.strip()
     if clean_table.startswith("-") or not PORTAL_TOKEN_PATTERN.fullmatch(clean_table):
         raise ValueError(f"Invalid portal table name: {table!r}")
     if clean_obj.startswith("-") or not PORTAL_TOKEN_PATTERN.fullmatch(clean_obj):
@@ -614,42 +729,25 @@ def build_portal_remove_command(table: str, obj_id: str, app_id: str) -> list[st
     return [FLATPAK_BINARY, "permission-remove", clean_table, clean_obj, valid_id]
 
 
-def _run_readonly_query(
+def _run_permissions_query(
     cmd: list[str],
     *,
     runner: Runner,
-    timeout: float,
+    deadline: float,
+    total_timeout: float,
     env: dict[str, str],
 ) -> tuple[int, str, str]:
-    try:
-        proc = runner(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-            env=env,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise FlatpakInventoryError(
-            f"Flatpak permissions query did not finish within {int(timeout)} seconds."
-        ) from error
-    except OSError as error:
-        raise FlatpakInventoryError(
-            f"Could not start Flatpak: {type(error).__name__}."
-        ) from error
-
-    raw_stdout = proc.stdout or b""
-    if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES:
-        raise FlatpakInventoryError("Flatpak permissions output exceeded safe limit.")
-    try:
-        stdout_text = raw_stdout.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise FlatpakInventoryError(
-            "Flatpak permissions output was not valid UTF-8."
-        ) from error
-    stderr_excerpt = sanitize_stderr_excerpt(proc.stderr or b"")
-    return proc.returncode, stdout_text, stderr_excerpt
+    remaining = _remaining_timeout(deadline, total_timeout, "Flatpak permissions query")
+    return _run_readonly_flatpak(
+        cmd,
+        runner=runner,
+        timeout=remaining,
+        total_timeout=total_timeout,
+        env=env,
+        query_label="Flatpak permissions query",
+        size_error="Flatpak permissions output exceeded safe limit.",
+        utf8_error="Flatpak permissions output was not valid UTF-8.",
+    )
 
 
 def load_flatpak_app_permissions(
@@ -662,6 +760,7 @@ def load_flatpak_app_permissions(
     timeout: float = PERMISSIONS_TIMEOUT_SECONDS,
 ) -> FlatpakAppPermissions:
     """Load effective permissions, per-user overrides, and portal permissions."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(
             flatpak_read_only_unavailable("Flatpak permissions inspection")
@@ -677,9 +776,14 @@ def load_flatpak_app_permissions(
         raise FlatpakInventoryError(str(error)) from error
 
     clean_env = get_clean_env()
+    deadline = time.monotonic() + total_timeout
 
-    rc_perm, perm_out, perm_err = _run_readonly_query(
-        perm_cmd, runner=runner, timeout=timeout, env=clean_env
+    rc_perm, perm_out, perm_err = _run_permissions_query(
+        perm_cmd,
+        runner=runner,
+        deadline=deadline,
+        total_timeout=total_timeout,
+        env=clean_env,
     )
     if rc_perm != 0:
         detail = f"Flatpak could not read permissions for {valid_id}."
@@ -687,13 +791,21 @@ def load_flatpak_app_permissions(
             detail = f"{detail} {perm_err}"
         raise FlatpakInventoryError(detail)
 
-    rc_ovr, ovr_out, _ovr_err = _run_readonly_query(
-        ovr_cmd, runner=runner, timeout=timeout, env=clean_env
+    rc_ovr, ovr_out, _ovr_err = _run_permissions_query(
+        ovr_cmd,
+        runner=runner,
+        deadline=deadline,
+        total_timeout=total_timeout,
+        env=clean_env,
     )
     overrides_text = ovr_out if rc_ovr == 0 else ""
 
-    rc_portal, portal_out, _portal_err = _run_readonly_query(
-        portal_cmd, runner=runner, timeout=timeout, env=clean_env
+    rc_portal, portal_out, _portal_err = _run_permissions_query(
+        portal_cmd,
+        runner=runner,
+        deadline=deadline,
+        total_timeout=total_timeout,
+        env=clean_env,
     )
     portal_entries = parse_flatpak_permission_show(portal_out) if rc_portal == 0 else ()
 
@@ -701,7 +813,7 @@ def load_flatpak_app_permissions(
 
 
 def run_flatpak_permission_command(
-    command: list[str],
+    command: Sequence[str],
     *,
     action_noun: str,
     target_name: str,
@@ -712,6 +824,15 @@ def run_flatpak_permission_command(
     timeout: float = PERMISSIONS_TIMEOUT_SECONDS,
 ) -> str:
     """Execute one validated per-user override or portal store command."""
+    limit = validate_timeout(timeout)
+    if (
+        isinstance(command, (str, bytes, bytearray))
+        or not command
+        or command[0] != FLATPAK_BINARY
+    ):
+        raise ValueError(
+            f"Permission command must execute {FLATPAK_BINARY} as argv[0]."
+        )
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("Flatpak permission changes")
@@ -722,7 +843,7 @@ def run_flatpak_permission_command(
         )
     run_flatpak_action_subprocess(
         command,
-        timeout=timeout,
+        timeout=limit,
         env=get_clean_env(),
         action_noun=action_noun,
         target_name=target_name,
@@ -744,17 +865,30 @@ class FlatpakPermissionsWorker(ShutdownSafeRunnable):
         *,
         installation: str = "",
         loader: Callable[[], FlatpakAppPermissions] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.signals = FlatpakPermissionsSignals()
-        self._loader = loader or (
-            lambda: load_flatpak_app_permissions(app_id, installation=installation)
-        )
+        if loader is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader = loader
+        else:
+            runner_arg: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
+            )
+            self._loader = lambda: load_flatpak_app_permissions(
+                app_id, installation=installation, runner=runner_arg
+            )
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -762,7 +896,7 @@ class FlatpakPermissionsWorker(ShutdownSafeRunnable):
             return
         try:
             perms = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -788,15 +922,20 @@ class FlatpakPermissionActionWorker(ShutdownSafeRunnable):
         request_serial: int,
         *,
         action: Callable[[], str],
+        cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.signals = FlatpakPermissionActionSignals()
         self._action = action
+        self._cancellable = cancellable
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:

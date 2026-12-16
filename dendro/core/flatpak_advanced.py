@@ -8,9 +8,10 @@ Scope & Safety Rules:
   closed stdin (``DEVNULL``), and ``get_clean_env()``. No shell is ever used.
 - Refuses immediately inside a Flatpak sandbox (``is_running_in_flatpak()``).
 - Per-user actions pass ``--user``. System-wide mask mutations pass ``--system``,
-  verify ``Flatpak >= SYSTEM_MIN_VERSION``, claim ``HostOperationGate``, and
-  deliberately omit ``--noninteractive`` so Flatpak's own Polkit helper handles
-  authorization.
+  verify ``Flatpak >= SYSTEM_MIN_VERSION``, and claim ``HostOperationGate``
+  with a unique per-run owner via ``system_flatpak_operation`` (``flatpak mask``
+  has no ``-y`` flag, so interactive Polkit prompts work via
+  ``org.freedesktop.Flatpak.configure``).
 - ``flatpak repair --system`` has no Polkit helper upstream and falls back to
   ``--dry-run`` unless run as root. Dendro therefore runs only ``--dry-run`` for
   system repair verification and surfaces an explicit copyable ``sudo`` command
@@ -19,35 +20,48 @@ Scope & Safety Rules:
 
 from __future__ import annotations
 
-import fnmatch
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from dendro.core.flatpak_cancel import CancellableRunner
+from dendro.core.flatpak_cancel import (
+    MAX_CAPTURE_BYTES,
+    CancellableRunner,
+    FlatpakCancelled,
+)
 from dendro.core.flatpak_common import (
     FLATPAK_BINARY,
     FlatpakUninstallError,
+    Runner,
     flatpak_binary_present,
+    format_timeout_seconds,
     run_flatpak_action_subprocess,
-    sanitize_stderr_excerpt,
+    sanitize_display_text,
+    validate_timeout,
 )
 from dendro.core.flatpak_inventory import (
-    MAX_FLATPAK_OUTPUT_BYTES,
     FlatpakEntry,
     FlatpakInventoryError,
 )
-from dendro.core.flatpak_maintenance import VALID_SCOPES, normalize_scope
+from dendro.core.flatpak_maintenance import (
+    VALID_SCOPES,
+    _remaining_timeout,
+    _run_readonly_flatpak,
+    _select_runner,
+    normalize_scope,
+    normalize_scopes,
+)
 from dendro.core.flatpak_system_update import (
-    GATE_OWNER,
-    SYSTEM_MIN_VERSION,
-    _probe_version,
-    format_version,
+    SYSTEM_INSTALLATIONS,
+    Version,
+    system_flatpak_operation,
 )
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.process_utils import (
@@ -55,17 +69,17 @@ from dendro.core.process_utils import (
     get_clean_env,
     is_running_in_flatpak,
 )
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import ShutdownSafeRunnable, is_deleted_qobject_error
 
 MASK_TIMEOUT_SECONDS: Final[int] = 60
 HISTORY_TIMEOUT_SECONDS: Final[int] = 45
 REPAIR_TIMEOUT_SECONDS: Final[int] = 900
 
 MASK_PATTERN_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z0-9*][A-Za-z0-9._/*-]{0,255}$"
+    r"^[A-Za-z0-9*][A-Za-z0-9._/*-]{0,255}$", re.ASCII
 )
 SINCE_VALUE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9 _.:+-]{0,63}$"
+    r"^[A-Za-z0-9][A-Za-z0-9 _.:+-]{0,63}$", re.ASCII
 )
 
 _HISTORY_COLUMNS: Final[tuple[str, ...]] = (
@@ -96,9 +110,8 @@ _REPAIR_ISSUE_HINTS: Final[tuple[str, ...]] = (
     "warning:",
     "uninstalled",
     "not deployed",
+    "can't load",
 )
-
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +190,9 @@ class FlatpakRepairReport:
 
 def validate_mask_pattern(pattern: str) -> str:
     """Validate a ``flatpak mask`` pattern strictly against option/path injection."""
-    clean = str(pattern or "").strip()
+    if not isinstance(pattern, str):
+        raise ValueError("Mask pattern cannot be empty.")
+    clean = pattern.strip()
     if not clean:
         raise ValueError("Mask pattern cannot be empty.")
     if any(ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in clean):
@@ -186,6 +201,8 @@ def validate_mask_pattern(pattern: str) -> str:
         )
     if ".." in clean:
         raise ValueError("Mask pattern cannot contain parent-directory traversal.")
+    if clean.count("/") > 3:
+        raise ValueError("Mask pattern may have at most four '/'-separated segments.")
     if not MASK_PATTERN_RE.fullmatch(clean):
         raise ValueError(
             "Mask pattern may only use letters, digits, '.', '_', '-', '/', and '*'."
@@ -194,46 +211,83 @@ def validate_mask_pattern(pattern: str) -> str:
 
 
 def _sanitize_line(raw_line: str, *, max_chars: int = 512) -> str:
-    cleaned = "".join(
-        ch if ch.isprintable() or ch == " " else " " for ch in raw_line
-    ).strip()
-    return cleaned[:max_chars]
+    return sanitize_display_text(raw_line, max_chars=max_chars)
+
+
+def _canonical_scope_label(installation: str) -> str:
+    inst = installation.strip().lower()
+    if inst in SYSTEM_INSTALLATIONS:
+        return "system"
+    return inst
 
 
 def _entry_scope(entry: FlatpakEntry) -> str:
-    inst = entry.installation.strip().lower()
-    return "user" if inst == "user" else "system"
+    return _canonical_scope_label(entry.installation)
+
+
+def _star_match(text: str, pattern: str) -> bool:
+    """Match one ref segment where only ``*`` acts as a wildcard (linear backtrack)."""
+    ti = 0
+    pi = 0
+    star_pi = -1
+    match_ti = 0
+    t_len = len(text)
+    p_len = len(pattern)
+    while ti < t_len:
+        if pi < p_len and pattern[pi] != "*" and pattern[pi] == text[ti]:
+            ti += 1
+            pi += 1
+        elif pi < p_len and pattern[pi] == "*":
+            star_pi = pi
+            match_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            match_ti += 1
+            ti = match_ti
+        else:
+            return False
+    while pi < p_len and pattern[pi] == "*":
+        pi += 1
+    return pi == p_len
 
 
 def flatpak_entry_is_masked(
     entry: FlatpakEntry, masks: Sequence[FlatpakMaskEntry]
 ) -> bool:
-    """Return True when any active mask pattern matches ``entry`` in its scope."""
+    """Return True when any active mask pattern matches ``entry`` in its scope.
+
+    Matches Flatpak's ``flatpak_filter_glob_to_regexp`` segment model: only
+    ``*`` is treated as a wildcard (never ``?`` or ``[...]``), and omitted
+    trailing ``arch`` / ``branch`` segments match any value.
+    """
     entry_scope = _entry_scope(entry)
     for mask in masks:
-        if mask.scope != entry_scope:
+        if _canonical_scope_label(mask.scope) != entry_scope:
             continue
         pat = mask.pattern.strip()
         if not pat:
             continue
         if pat.startswith(("app/", "runtime/")):
-            if fnmatch.fnmatchcase(entry.ref, pat):
-                return True
-            continue
-        if "/" not in pat:
-            if fnmatch.fnmatchcase(entry.application_id, pat):
-                return True
-            continue
-        parts = pat.split("/")
-        if len(parts) > 3:
-            continue
-        p_id = parts[0] or "*"
-        p_arch = parts[1] if len(parts) > 1 and parts[1] else "*"
-        p_branch = parts[2] if len(parts) > 2 and parts[2] else "*"
+            parts = pat.split("/")
+            if len(parts) < 2 or len(parts) > 4 or not parts[1]:
+                continue
+            if parts[0] != entry.kind:
+                continue
+            p_id = parts[1]
+            p_arch = parts[2] if len(parts) > 2 and parts[2] else "*"
+            p_branch = parts[3] if len(parts) > 3 and parts[3] else "*"
+        else:
+            parts = pat.split("/")
+            if len(parts) > 3 or not parts[0]:
+                continue
+            p_id = parts[0]
+            p_arch = parts[1] if len(parts) > 1 and parts[1] else "*"
+            p_branch = parts[2] if len(parts) > 2 and parts[2] else "*"
         if (
-            fnmatch.fnmatchcase(entry.application_id, p_id)
-            and fnmatch.fnmatchcase(entry.arch, p_arch)
-            and fnmatch.fnmatchcase(entry.branch, p_branch)
+            _star_match(entry.application_id, p_id)
+            and _star_match(entry.arch, p_arch)
+            and _star_match(entry.branch, p_branch)
         ):
             return True
     return False
@@ -262,16 +316,16 @@ def build_mask_remove_command(pattern: str, scope: str) -> list[str]:
 
 
 def parse_flatpak_mask_output(text: str, scope: str) -> tuple[FlatpakMaskEntry, ...]:
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak mask output must be text.")
     norm = normalize_scope(scope)
     if not text.strip():
         return ()
     entries: list[FlatpakMaskEntry] = []
     seen: set[str] = set()
-    for raw_line in text.splitlines():
-        line = _sanitize_line(raw_line, max_chars=256)
-        if not line:
-            continue
-        if line in seen:
+    for raw_line in text.split("\n"):
+        line = _sanitize_line(raw_line.rstrip("\r"), max_chars=256)
+        if not line or line in seen:
             continue
         seen.add(line)
         entries.append(FlatpakMaskEntry(pattern=line, scope=norm))
@@ -287,58 +341,44 @@ def load_flatpak_masks(
     timeout: float = MASK_TIMEOUT_SECONDS,
 ) -> tuple[FlatpakMaskEntry, ...]:
     """List active Flatpak update masks across requested scopes."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(flatpak_read_only_unavailable("Flatpak masks"))
     if not binary_present():
         raise FlatpakInventoryError(f"Flatpak is not installed at {FLATPAK_BINARY}.")
 
-    normalized_scopes: list[str] = []
-    for scope in scopes:
-        norm = normalize_scope(scope)
-        if norm not in normalized_scopes:
-            normalized_scopes.append(norm)
+    normalized_scopes = normalize_scopes(scopes)
+    if not normalized_scopes:
+        return ()
 
     results: list[FlatpakMaskEntry] = []
+    seen: set[tuple[str, str]] = set()
     warnings: list[str] = []
     clean_env = get_clean_env()
+    deadline = time.monotonic() + total_timeout
 
     for scope in normalized_scopes:
+        remaining = _remaining_timeout(deadline, total_timeout, "Flatpak mask query")
         cmd = build_mask_list_command(scope)
-        try:
-            proc = runner(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=timeout,
-                env=clean_env,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise FlatpakInventoryError(
-                f"Flatpak mask query did not finish within {int(timeout)} seconds."
-            ) from error
-        except OSError as error:
-            raise FlatpakInventoryError(
-                f"Could not start Flatpak: {type(error).__name__}."
-            ) from error
-
-        if proc.returncode != 0:
-            excerpt = sanitize_stderr_excerpt(proc.stderr or b"")
-            warnings.append(
-                f"{scope}: {excerpt or f'exited with status {proc.returncode}.'}"
-            )
+        rc, text, excerpt = _run_readonly_flatpak(
+            cmd,
+            runner=runner,
+            timeout=remaining,
+            total_timeout=total_timeout,
+            env=clean_env,
+            query_label="Flatpak mask query",
+            size_error="Flatpak mask output was too large.",
+            utf8_error="Flatpak mask output was not valid UTF-8.",
+        )
+        if rc != 0:
+            warnings.append(f"{scope}: {excerpt or f'exited with status {rc}.'}")
             continue
 
-        raw_stdout = proc.stdout or b""
-        if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES:
-            raise FlatpakInventoryError("Flatpak mask output was too large.")
-        try:
-            text = raw_stdout.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise FlatpakInventoryError(
-                "Flatpak mask output was not valid UTF-8."
-            ) from error
-        results.extend(parse_flatpak_mask_output(text, scope))
+        for entry in parse_flatpak_mask_output(text, scope):
+            key = (entry.scope, entry.pattern)
+            if key not in seen:
+                seen.add(key)
+                results.append(entry)
 
     if warnings and not results and len(warnings) == len(normalized_scopes):
         raise FlatpakInventoryError(" ".join(warnings))
@@ -352,11 +392,13 @@ def run_flatpak_mask_change(
     remove: bool = False,
     gate: HostOperationGate | None = None,
     runner: Runner = subprocess.run,
+    cancellable: CancellableRunner | None = None,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
     timeout: float = MASK_TIMEOUT_SECONDS,
 ) -> str:
     """Add or remove one ``flatpak mask`` pattern in ``user`` or ``system`` scope."""
+    limit = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("Flatpak mask management")
@@ -379,45 +421,28 @@ def run_flatpak_mask_change(
     )
     action_noun = "removing mask for" if remove else "masking"
     clean_env = get_clean_env()
+    effective_runner = _select_runner(runner, cancellable)
 
-    if norm == "system":
-        if gate is None:
-            raise FlatpakUninstallError(
-                "Dendro could not confirm that no other system operation is running. "
-                "Nothing was changed."
-            )
-        conflict = gate.claim(GATE_OWNER, "System-wide Flatpak mask change")
-        if conflict is not None:
-            raise FlatpakUninstallError(
-                f"Another operation is already changing system packages ({conflict.label}). "
-                "Wait for it to finish before changing system Flatpak masks."
-            )
-        try:
-            version = _probe_version(runner=runner)
-            if version < SYSTEM_MIN_VERSION:
-                raise FlatpakUninstallError(
-                    f"Flatpak {format_version(version)} is installed; changing "
-                    f"system-wide masks requires Flatpak {format_version(SYSTEM_MIN_VERSION)} "
-                    "or newer."
-                )
-            run_flatpak_action_subprocess(
-                cmd,
-                timeout=timeout,
-                env=clean_env,
-                action_noun=action_noun,
-                target_name=clean_pattern,
-                runner=runner,
-            )
-        finally:
-            gate.release(GATE_OWNER)
-    else:
+    gate_label = "System-wide Flatpak mask change"
+    scope_ctx: AbstractContextManager[Version | None] = (
+        system_flatpak_operation(
+            gate=gate,
+            label=gate_label,
+            runner=effective_runner,
+        )
+        if norm == "system"
+        else nullcontext(None)
+    )
+    # ``flatpak mask`` does not take ``-y``, so interactive Polkit prompts stay
+    # enabled across Flatpak versions via ``org.freedesktop.Flatpak.configure``.
+    with scope_ctx:
         run_flatpak_action_subprocess(
             cmd,
-            timeout=timeout,
+            timeout=limit,
             env=clean_env,
             action_noun=action_noun,
             target_name=clean_pattern,
-            runner=runner,
+            runner=effective_runner,
         )
 
     verb = "Removed mask" if remove else "Pinned (masked)"
@@ -437,11 +462,16 @@ def build_flatpak_history_command(
 ) -> list[str]:
     """Build argv for ``flatpak history --columns=...``."""
     cmd = [FLATPAK_BINARY]
-    if scope is not None and scope.strip():
-        cmd.append(f"--{normalize_scope(scope)}")
+    if scope is not None:
+        if not isinstance(scope, str):
+            raise ValueError(f"Invalid Flatpak installation scope: {scope!r}")
+        if scope.strip():
+            cmd.append(f"--{normalize_scope(scope)}")
     cmd.append("history")
     if reverse:
         cmd.append("--reverse")
+    if not isinstance(since, str):
+        raise ValueError("Invalid '--since' timestamp filter.")
     clean_since = since.strip()
     if clean_since:
         if not SINCE_VALUE_RE.fullmatch(clean_since):
@@ -454,10 +484,12 @@ def build_flatpak_history_command(
 
 def parse_flatpak_history_output(text: str) -> tuple[FlatpakHistoryEntry, ...]:
     """Parse tab-separated ``flatpak history`` output strictly."""
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak history output must be text.")
     if not text.strip():
         return ()
     entries: list[FlatpakHistoryEntry] = []
-    for idx, raw_line in enumerate(text.splitlines(), start=1):
+    for idx, raw_line in enumerate(text.split("\n"), start=1):
         line = raw_line.rstrip("\r")
         if not line.strip():
             continue
@@ -500,6 +532,7 @@ def load_flatpak_history(
     timeout: float = HISTORY_TIMEOUT_SECONDS,
 ) -> tuple[FlatpakHistoryEntry, ...]:
     """Read Flatpak transaction history from systemd journal via ``flatpak history``."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(flatpak_read_only_unavailable("Flatpak history"))
     if not binary_present():
@@ -510,40 +543,19 @@ def load_flatpak_history(
     except ValueError as error:
         raise FlatpakInventoryError(str(error)) from error
 
-    try:
-        proc = runner(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-            env=get_clean_env(),
-        )
-    except subprocess.TimeoutExpired as error:
-        raise FlatpakInventoryError(
-            f"Flatpak history query did not finish within {int(timeout)} seconds."
-        ) from error
-    except OSError as error:
-        raise FlatpakInventoryError(
-            f"Could not start Flatpak: {type(error).__name__}."
-        ) from error
-
-    if proc.returncode != 0:
-        excerpt = sanitize_stderr_excerpt(proc.stderr or b"")
+    rc, text, excerpt = _run_readonly_flatpak(
+        cmd,
+        runner=runner,
+        timeout=total_timeout,
+        total_timeout=total_timeout,
+        env=get_clean_env(),
+        query_label="Flatpak history query",
+        size_error="Flatpak history output was too large.",
+        utf8_error="Flatpak history output was not valid UTF-8.",
+    )
+    if rc != 0:
         suffix = f" {excerpt}" if excerpt else ""
-        raise FlatpakInventoryError(
-            f"Flatpak history exited with status {proc.returncode}.{suffix}"
-        )
-
-    raw_stdout = proc.stdout or b""
-    if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES:
-        raise FlatpakInventoryError("Flatpak history output was too large.")
-    try:
-        text = raw_stdout.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise FlatpakInventoryError(
-            "Flatpak history output was not valid UTF-8."
-        ) from error
+        raise FlatpakInventoryError(f"Flatpak history exited with status {rc}.{suffix}")
     return parse_flatpak_history_output(text)
 
 
@@ -587,6 +599,13 @@ def _count_repair_issues(lines: Sequence[str]) -> int:
     return count
 
 
+def _decode_bounded_stream(raw: Any, *, max_bytes: int | None = None) -> str:
+    if not isinstance(raw, (bytes, bytearray, memoryview)) or not raw:
+        return ""
+    limit = MAX_CAPTURE_BYTES if max_bytes is None else max_bytes
+    return bytes(memoryview(raw)[:limit]).decode("utf-8", errors="replace")
+
+
 def run_flatpak_repair(
     scope: str,
     *,
@@ -600,6 +619,7 @@ def run_flatpak_repair(
     timeout: float = REPAIR_TIMEOUT_SECONDS,
 ) -> FlatpakRepairReport:
     """Run ``flatpak repair`` verification or user repair and return diagnostics."""
+    limit = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakUninstallError(flatpak_read_only_unavailable("Flatpak repair"))
     if not binary_present():
@@ -627,54 +647,42 @@ def run_flatpak_repair(
         if on_line is not None:
             on_line(cleaned)
 
-    if cancellable is not None and runner is subprocess.run:
-        cancellable.set_on_line(_collect_line)
-        try:
-            proc = cancellable(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=timeout,
-                env=clean_env,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise FlatpakUninstallError(
-                f"Flatpak repair did not finish within {int(timeout)} seconds."
-            ) from error
-        except OSError as error:
-            raise FlatpakUninstallError(
-                f"Could not start Flatpak: {type(error).__name__}."
-            ) from error
-        finally:
-            cancellable.set_on_line(None)
-        returncode = proc.returncode
-        for raw_line in (
-            (proc.stderr or b"").decode("utf-8", errors="replace").splitlines()
-        ):
-            _collect_line(raw_line)
-    else:
-        try:
-            proc = runner(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=timeout,
-                env=clean_env,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise FlatpakUninstallError(
-                f"Flatpak repair did not finish within {int(timeout)} seconds."
-            ) from error
-        except OSError as error:
-            raise FlatpakUninstallError(
-                f"Could not start Flatpak: {type(error).__name__}."
-            ) from error
-        returncode = proc.returncode
-        combined = (proc.stdout or b"") + b"\n" + (proc.stderr or b"")
-        for raw_line in combined.decode("utf-8", errors="replace").splitlines():
-            _collect_line(raw_line)
+    effective_runner = _select_runner(runner, cancellable)
+    stream_runner = (
+        effective_runner if isinstance(effective_runner, CancellableRunner) else None
+    )
+    if stream_runner is not None:
+        stream_runner.set_on_line(_collect_line)
+    try:
+        proc = effective_runner(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=limit,
+            env=clean_env,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise FlatpakUninstallError(
+            f"Flatpak repair did not finish within "
+            f"{format_timeout_seconds(limit)} seconds."
+        ) from error
+    except OSError as error:
+        raise FlatpakUninstallError(
+            f"Could not start Flatpak: {type(error).__name__}."
+        ) from error
+    finally:
+        if stream_runner is not None:
+            stream_runner.set_on_line(None)
+
+    returncode = proc.returncode
+    # ``flatpak repair`` writes fsck errors (missing/invalid objects and refs)
+    # to stderr via ``g_printerr``, while ``CancellableRunner`` streams stdout.
+    if stream_runner is None:
+        for raw_line in _decode_bounded_stream(proc.stdout).split("\n"):
+            _collect_line(raw_line.rstrip("\r"))
+    for raw_line in _decode_bounded_stream(proc.stderr).split("\n"):
+        _collect_line(raw_line.rstrip("\r"))
 
     if returncode != 0 and not lines:
         raise FlatpakUninstallError(f"Flatpak repair exited with status {returncode}.")
@@ -720,16 +728,31 @@ class FlatpakMasksWorker(ShutdownSafeRunnable):
         *,
         scopes: Sequence[str] = VALID_SCOPES,
         loader: Callable[[], tuple[FlatpakMaskEntry, ...]] | None = None,
+        cancellable: Any | None = None,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(True)
+        if isinstance(scopes, (str, bytes, bytearray)):
+            raise ValueError("scopes must be a sequence of scope names, not a string.")
         self.request_serial = request_serial
         self.scopes = tuple(scopes)
         self.signals = FlatpakMasksSignals()
-        self._loader = loader or (lambda: load_flatpak_masks(self.scopes))
+        if loader is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader = loader
+        else:
+            runner_arg: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
+            )
+            self._loader = lambda: load_flatpak_masks(self.scopes, runner=runner_arg)
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -737,7 +760,7 @@ class FlatpakMasksWorker(ShutdownSafeRunnable):
             return
         try:
             masks = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -769,23 +792,34 @@ class FlatpakMaskActionWorker(ShutdownSafeRunnable):
         remove: bool = False,
         gate: HostOperationGate | None = None,
         action: Callable[[], str] | None = None,
+        cancellable: CancellableRunner | None = None,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.pattern = pattern
         self.scope = scope
         self.remove = remove
         self.gate = gate
         self.signals = FlatpakMaskActionSignals()
+        if action is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
         self._action = action or (
             lambda: run_flatpak_mask_change(
-                self.pattern, self.scope, remove=self.remove, gate=self.gate
+                self.pattern,
+                self.scope,
+                remove=self.remove,
+                gate=self.gate,
+                cancellable=self._cancellable,
             )
         )
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -823,19 +857,32 @@ class FlatpakHistoryWorker(ShutdownSafeRunnable):
         scope: str | None = None,
         since: str = "",
         loader: Callable[[], tuple[FlatpakHistoryEntry, ...]] | None = None,
+        cancellable: Any | None = None,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.scope = scope
         self.since = since
         self.signals = FlatpakHistorySignals()
-        self._loader = loader or (
-            lambda: load_flatpak_history(self.scope, since=self.since)
-        )
+        if loader is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader = loader
+        else:
+            runner_arg: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
+            )
+            self._loader = lambda: load_flatpak_history(
+                self.scope, since=self.since, runner=runner_arg
+            )
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -843,7 +890,7 @@ class FlatpakHistoryWorker(ShutdownSafeRunnable):
             return
         try:
             entries = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -875,14 +922,18 @@ class FlatpakRepairWorker(ShutdownSafeRunnable):
         dry_run: bool = True,
         reinstall_all: bool = False,
         action: Callable[[Callable[[str], None]], FlatpakRepairReport] | None = None,
+        cancellable: CancellableRunner | None = None,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.scope = scope
         self.dry_run = dry_run
         self.reinstall_all = reinstall_all
         self.signals = FlatpakRepairSignals()
-        self.cancellable = CancellableRunner()
+        self.cancellable = (
+            cancellable if cancellable is not None else CancellableRunner()
+        )
         self._action = action
         self._is_cancelled = threading.Event()
 
@@ -896,8 +947,13 @@ class FlatpakRepairWorker(ShutdownSafeRunnable):
             return
 
         def _emit_line(line: str) -> None:
-            if not self._is_cancelled.is_set():
+            if self._is_cancelled.is_set():
+                return
+            try:
                 self.signals.line_received.emit(self.request_serial, line)
+            except RuntimeError as error:
+                if not is_deleted_qobject_error(error):
+                    raise
 
         try:
             if self._action is not None:
