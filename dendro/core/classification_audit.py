@@ -9,10 +9,10 @@ remain.  It is therefore suitable for reproducible CI and corpus reviews.
 
 from __future__ import annotations
 
+import posixpath
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any, Final
 
 from dendro.core.package_classifier import ProductionTaxonomyEngine
@@ -28,6 +28,29 @@ from dendro.core.taxonomy import (
 )
 
 AUDIT_SCHEMA_VERSION: Final = 1
+_KNOWN_RECORD_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "name",
+        "summary",
+        "description",
+        "directories",
+        "basenames",
+        "file_paths",
+        "file_modes",
+        "file_linktos",
+        "file_flags",
+        "provides",
+        "requires",
+        "supplements",
+        "enhances",
+        "architecture",
+        "source_rpm",
+        "repository",
+        "vendor",
+        "packager",
+        "input_scope",
+    }
+)
 
 
 class ClassificationAuditInputError(ValueError):
@@ -80,7 +103,7 @@ class PackageClassificationRecord:
                 field_name,
                 _normalise_optional_text(getattr(self, field_name), field_name),
             )
-        if self.file_modes and (
+        if (self.file_modes or self.file_linktos or self.file_flags) and (
             not isinstance(self.file_paths, (list, tuple))
             or any(
                 not isinstance(path, str) or not path.strip()
@@ -88,7 +111,8 @@ class PackageClassificationRecord:
             )
         ):
             raise ClassificationAuditInputError(
-                "file_paths must not contain empty entries when file_modes are supplied"
+                "file_paths must not contain empty entries when aligned file metadata "
+                "(file_modes, file_linktos, or file_flags) is supplied"
             )
         for field_name in (
             "directories",
@@ -104,7 +128,7 @@ class PackageClassificationRecord:
                 field_name,
                 _normalise_text_sequence(getattr(self, field_name), field_name),
             )
-        if isinstance(self.file_linktos, (str, bytes)) or not isinstance(
+        if isinstance(self.file_linktos, (str, bytes, bytearray)) or not isinstance(
             self.file_linktos, Sequence
         ):
             raise ClassificationAuditInputError(
@@ -158,28 +182,7 @@ class PackageClassificationRecord:
         """Validate and construct one record from the JSONL interchange schema."""
         if not isinstance(raw, Mapping):
             raise ClassificationAuditInputError("each JSONL row must be an object")
-        known_fields = {
-            "name",
-            "summary",
-            "description",
-            "directories",
-            "basenames",
-            "file_paths",
-            "file_modes",
-            "file_linktos",
-            "file_flags",
-            "provides",
-            "requires",
-            "supplements",
-            "enhances",
-            "architecture",
-            "source_rpm",
-            "repository",
-            "vendor",
-            "packager",
-            "input_scope",
-        }
-        unexpected = sorted(set(raw).difference(known_fields))
+        unexpected = sorted(str(key) for key in set(raw) - _KNOWN_RECORD_FIELDS)
         if unexpected:
             raise ClassificationAuditInputError(
                 "unknown audit field(s): " + ", ".join(unexpected)
@@ -370,13 +373,15 @@ def audit_taxonomy_records(
     deterministic.  A caller that wants host catalogs can explicitly pass their
     loaded instances; the default deliberately performs no host metadata I/O.
     """
-    if cluster_limit < 1:
+    if isinstance(cluster_limit, bool) or cluster_limit < 1:
         raise ValueError("cluster_limit must be at least one")
-    if examples_per_cluster < 1:
+    if isinstance(examples_per_cluster, bool) or examples_per_cluster < 1:
         raise ValueError("examples_per_cluster must be at least one")
 
-    appstream = appstream or AppStreamCatalog(load_catalog=False)
-    comps = comps or FedoraCompsCatalog(load_comps=False)
+    if appstream is None:
+        appstream = AppStreamCatalog(load_catalog=False)
+    if comps is None:
+        comps = FedoraCompsCatalog(load_comps=False)
     by_scope: Counter[str] = Counter()
     by_category: Counter[str] = Counter()
     by_evidence: Counter[str] = Counter()
@@ -469,7 +474,7 @@ def _normalise_optional_text(value: object, field_name: str) -> str:
 
 
 def _normalise_text_sequence(value: object, field_name: str) -> tuple[str, ...]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
         raise ClassificationAuditInputError(f"{field_name} must be an array of strings")
     values: list[str] = []
     for item in value:
@@ -521,10 +526,10 @@ def _capability_namespace(capability: str) -> str | None:
 
 
 def _directory_root(directory: str) -> str | None:
-    path = PurePosixPath(directory)
-    if not path.is_absolute():
+    if not directory.startswith("/"):
         return None
-    components = path.parts[1:4]
+    normalized = posixpath.normpath(directory)
+    components = [part for part in normalized.split("/") if part][:3]
     if not components:
         return "/"
     return "/" + "/".join(components)
@@ -564,3 +569,13 @@ def _sorted_clusters(
 
 def _counter_mapping(counts: tuple[tuple[str, int], ...]) -> dict[str, int]:
     return dict(counts)
+
+
+__all__ = (
+    "AUDIT_SCHEMA_VERSION",
+    "AuditCluster",
+    "ClassificationAuditInputError",
+    "PackageClassificationRecord",
+    "TaxonomyAuditReport",
+    "audit_taxonomy_records",
+)

@@ -114,7 +114,7 @@ def _only_fields(raw: Mapping[str, Any], allowed: set[str], where: str) -> None:
     extra = set(raw) - allowed
     if extra:
         raise ClassificationAuditInputError(
-            f"unknown {where} field(s): {', '.join(sorted(extra))}"
+            f"unknown {where} field(s): {', '.join(sorted(str(k) for k in extra))}"
         )
 
 
@@ -207,7 +207,10 @@ def _parse_case(raw: object, status: str) -> EvaluationCase:
         # The sidebar's subcategory flag is a presentation property, not a
         # primary-role constraint: hardware and security roles can use such IDs
         # as both primary and leaf. Do not reject those valid labels.
-        assert primary_spec is not None  # _expected already validates the ID
+        if primary_spec is None:
+            raise ClassificationAuditInputError(
+                "expected_primary must be a registered taxonomy label"
+            )
         if case.expected_leaf is not None and case.expected_leaf != ABSTAIN:
             leaf_spec = category_spec(case.expected_leaf)
             if leaf_spec is None or leaf_spec.pillar != primary_spec.pillar:
@@ -236,10 +239,11 @@ def _ratio(numerator: int, denominator: int) -> float | None:
 
 
 def _score(rows: Sequence[tuple[str | None, str]]) -> dict[str, Any]:
-    scored = [(truth, pred) for truth, pred in rows if truth is not None]
+    scored: list[tuple[str, str]] = [
+        (truth, pred) for truth, pred in rows if truth is not None
+    ]
     matrix: dict[str, Counter[str]] = defaultdict(Counter)
     for truth, pred in scored:
-        assert truth is not None
         matrix[truth][pred] += 1
     labels = sorted({x for pair in scored for x in pair if x != ABSTAIN})
     by_label: dict[str, dict[str, int | float | None]] = {}
@@ -295,8 +299,10 @@ def evaluate_corpus(
     comps: FedoraCompsCatalog | None = None,
 ) -> dict[str, Any]:
     """Score supplied labels; callers are responsible for evidence reproducibility."""
-    appstream = appstream or AppStreamCatalog(load_catalog=False)
-    comps = comps or FedoraCompsCatalog(load_comps=False)
+    if appstream is None:
+        appstream = AppStreamCatalog(load_catalog=False)
+    if comps is None:
+        comps = FedoraCompsCatalog(load_comps=False)
     primary: list[tuple[str | None, str]] = []
     leaf: list[tuple[str | None, str]] = []
     by_evidence: dict[str, list[tuple[str | None, str]]] = defaultdict(list)
@@ -392,3 +398,12 @@ def evaluate_corpus(
             if len(rows) > 1
         },
     }
+
+
+__all__ = (
+    "ABSTAIN",
+    "EVALUATION_SCHEMA_VERSION",
+    "EvaluationCase",
+    "EvaluationCorpus",
+    "evaluate_corpus",
+)

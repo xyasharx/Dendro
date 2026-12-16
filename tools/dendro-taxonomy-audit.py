@@ -41,6 +41,7 @@ from dendro.core.package_anatomy import (
     split_rpm_file_paths,
 )
 from dendro.core.package_metadata import AppStreamCatalog, FedoraCompsCatalog
+from dendro.core.process_utils import get_clean_env
 from dendro.core.taxonomy import TaxonomyInputScope
 
 # Unit Separator is safe between fixed fields. Bell is deliberately used inside
@@ -121,15 +122,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             cluster_limit=args.top,
             examples_per_cluster=args.examples,
         )
+        payload = json.dumps(report.to_json_mapping(), indent=2, sort_keys=True) + "\n"
+        if args.output is None:
+            sys.stdout.write(payload)
+        else:
+            _write_atomically(args.output, payload)
     except (ClassificationAuditInputError, OSError, RuntimeError, ValueError) as exc:
         print(f"dendro-taxonomy-audit: {exc}", file=sys.stderr)
         return 2
 
-    payload = json.dumps(report.to_json_mapping(), indent=2, sort_keys=True) + "\n"
-    if args.output is None:
-        sys.stdout.write(payload)
-    else:
-        _write_atomically(args.output, payload)
     return 0
 
 
@@ -140,7 +141,7 @@ def _iter_jsonl_records(input_path: Path) -> Iterator[PackageClassificationRecor
     try:
         with input_path.open(encoding="utf-8") as stream:
             yield from _parse_jsonl_rows(stream, str(input_path))
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise RuntimeError(f"could not read JSONL input {input_path}: {exc}") from exc
 
 
@@ -155,6 +156,10 @@ def _parse_jsonl_rows(
         except json.JSONDecodeError as exc:
             raise ClassificationAuditInputError(
                 f"{source_name}:{line_number}: invalid JSON: {exc.msg}"
+            ) from exc
+        except RecursionError as exc:
+            raise ClassificationAuditInputError(
+                f"{source_name}:{line_number}: invalid JSON: maximum nesting depth exceeded"
             ) from exc
         try:
             yield PackageClassificationRecord.from_json_mapping(raw)
@@ -280,17 +285,14 @@ def _split_rpm_list(value: str) -> tuple[str, ...]:
 
 
 def _clean_rpm_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    for unsafe_name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME"):
-        environment.pop(unsafe_name, None)
-    return environment
+    return get_clean_env()
 
 
 def _write_atomically(output_path: Path, payload: str) -> None:
     output_path = output_path.expanduser()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             "w",
             encoding="utf-8",
@@ -299,18 +301,20 @@ def _write_atomically(output_path: Path, payload: str) -> None:
             suffix=".tmp",
             delete=False,
         ) as temporary:
+            temporary_path = Path(temporary.name)
             temporary.write(payload)
             temporary.flush()
             os.fsync(temporary.fileno())
-            temporary_path = Path(temporary.name)
         os.replace(temporary_path, output_path)
-    except OSError as exc:
+    except BaseException as exc:
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"could not write audit report {output_path}: {exc}"
-        ) from exc
+        if isinstance(exc, OSError):
+            raise RuntimeError(
+                f"could not write audit report {output_path}: {exc}"
+            ) from exc
+        raise
 
 
 def _positive_int(value: str) -> int:

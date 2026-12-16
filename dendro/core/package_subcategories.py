@@ -142,9 +142,13 @@ _CLI_NETWORK_TOKENS: Final[frozenset[str]] = frozenset(
         "whois",
         "wireguard",
         "wireshark",
-        "wpa_supplicant",
         "xh",
     }
+)
+_CLI_NETWORK_NAMES: Final[tuple[str, ...]] = (
+    "net-tools",
+    "bind-utils",
+    "wpa_supplicant",
 )
 _CLI_MONITORING_TOKENS: Final[frozenset[str]] = frozenset(
     {
@@ -206,10 +210,13 @@ _CLI_SEARCH_TOKENS: Final[frozenset[str]] = frozenset(
         "ripgrep",
         "skim",
         "stow",
-        "the_silver_searcher",
         "tree",
         "yazi",
     }
+)
+_CLI_SEARCH_NAMES: Final[tuple[str, ...]] = (
+    "fd-find",
+    "the_silver_searcher",
 )
 
 _DESKTOP_SUMMARY_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
@@ -251,14 +258,14 @@ _DESKTOP_SUMMARY_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     (
         "desktop_development",
         re.compile(
-            r"\b(?:integrated development environment|\bide\b|code editor|source code editor|git client|graphical debugger|hex editor)\b",
+            r"\b(?:integrated development environment|ide|code editor|source code editor|git client|graphical debugger|hex editor)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "desktop_science",
         re.compile(
-            r"\b(?:astronomy|planetarium|scientific|chemistry|physics|mathematics|\bcad\b|schematic|pcb layout|educational|flashcard|language learning|fitness tracker|health tracker)\b",
+            r"\b(?:astronomy|planetarium|scientific|chemistry|physics|mathematics|cad|schematic|pcb layout|educational|flashcard|language learning|fitness tracker|health tracker)\b",
             re.IGNORECASE,
         ),
     ),
@@ -364,6 +371,10 @@ def desktop_subcategory(
 ) -> str:
     if is_settings_panel:
         return "system_settings"
+    if categories:
+        categories = frozenset(
+            cleaned for raw in categories if (cleaned := raw.strip().casefold())
+        )
     # Main XDG categories are memberships, not ranked claims of primary purpose.
     main_domains = {
         domain
@@ -586,26 +597,28 @@ def cli_subcategory(
         return "cli_shells"
     if tokens & _CLI_ARCHIVE_TOKENS:
         return "cli_data_archiving"
-    if (
-        tokens & _CLI_NETWORK_TOKENS
-        or normalized in {"net-tools", "bind-utils"}
-        or normalized.startswith(("net-tools-", "bind-utils-"))
+    if tokens & _CLI_NETWORK_TOKENS or any(
+        normalized == item or normalized.startswith((f"{item}-", f"{item}_"))
+        for item in _CLI_NETWORK_NAMES
     ):
         return "cli_networking"
     if tokens & _CLI_MONITORING_TOKENS:
         return "cli_monitoring"
-    if (
-        tokens & _CLI_SEARCH_TOKENS
-        or normalized == "fd-find"
-        or normalized.startswith("fd-find-")
+    if tokens & _CLI_SEARCH_TOKENS or any(
+        normalized == item or normalized.startswith((f"{item}-", f"{item}_"))
+        for item in _CLI_SEARCH_NAMES
     ):
         return "cli_search_files"
 
     summary_text = f"{summary} {description}".strip()
     if summary_text:
-        for category_id, pattern in _CLI_SUMMARY_PATTERNS:
-            if pattern.search(summary_text):
-                return category_id
+        matched = {
+            category_id
+            for category_id, pattern in _CLI_SUMMARY_PATTERNS
+            if pattern.search(summary_text)
+        }
+        if len(matched) == 1:
+            return next(iter(matched))
     return "cli_general"
 
 
@@ -621,6 +634,12 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
     category_risk = category_risk or category_removal_risk(
         getattr(pkg, "sub_category", "")
     )
+    if category_risk == RemovalRiskLevel.CRITICAL:
+        return RemovalSafetyAssessment(
+            RemovalRiskLevel.CRITICAL,
+            "Removal Risk: CRITICAL (Core System Category)",
+            "This category represents core Fedora infrastructure. Review the DNF-resolved plan carefully before removal.",
+        )
     if any(
         getattr(pkg, attribute, False)
         for attribute in (
@@ -637,12 +656,6 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
             RemovalRiskLevel.HIGH,
             "Removal Risk: HIGH (Hardware Driver or Core Service)",
             "Removing this package may disable networking, audio, graphics acceleration, or the desktop session.",
-        )
-    if category_risk == RemovalRiskLevel.CRITICAL:
-        return RemovalSafetyAssessment(
-            RemovalRiskLevel.CRITICAL,
-            "Removal Risk: CRITICAL (Core System Category)",
-            "This category represents core Fedora infrastructure. Review the DNF-resolved plan carefully before removal.",
         )
     if category_risk == RemovalRiskLevel.HIGH:
         return RemovalSafetyAssessment(
@@ -730,7 +743,11 @@ def assess_package_removal_safety(pkg: PackageInfo) -> RemovalSafetyAssessment:
 
 
 __all__ = (
+    "MIME_DOMAIN_CONFLICT_RATIONALE",
     "assess_package_removal_safety",
+    "classification_rationale_text",
     "cli_subcategory",
+    "desktop_mime_domains",
     "desktop_subcategory",
+    "desktop_summary_domains",
 )
