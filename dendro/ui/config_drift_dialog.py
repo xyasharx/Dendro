@@ -3,11 +3,18 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
-from typing import Any, Final, cast
+from typing import Final
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QGuiApplication, QSyntaxHighlighter, QTextCharFormat
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+    QTextDocument,
+)
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -41,6 +48,7 @@ from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -52,18 +60,32 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
 )
 
 
+def _normalize_theme_choice(candidate: object) -> str:
+    """Return a clean non-empty theme key, falling back to ``"auto"``."""
+    return (
+        candidate.strip()
+        if isinstance(candidate, str) and candidate.strip()
+        else "auto"
+    )
+
+
+def _item_key(item: ConfigDriftItem) -> tuple[str, str, ConfigDriftKind]:
+    return (item.config_path, item.sibling_path, item.kind)
+
+
 class _UnifiedDiffHighlighter(QSyntaxHighlighter):
     """Theme-aware read-only unified diff highlighter."""
 
-    def __init__(self, document: Any, theme: str = "auto") -> None:
+    def __init__(self, document: QTextDocument | None, theme: str = "auto") -> None:
         super().__init__(document)
-        self._theme = theme
+        self._theme = _normalize_theme_choice(theme)
         self._rebuild_formats()
 
     def set_theme(self, theme: str) -> None:
-        self._theme = theme
+        self._theme = _normalize_theme_choice(theme)
         self._rebuild_formats()
-        self.rehighlight()
+        if self.document() is not None:
+            self.rehighlight()
 
     def _rebuild_formats(self) -> None:
         pal = get_delegate_palette(self._theme)
@@ -95,7 +117,7 @@ class _UnifiedDiffHighlighter(QSyntaxHighlighter):
 
 
 def _format_mtime(mtime: float | None) -> str:
-    if mtime is None or mtime <= 0:
+    if mtime is None or not math.isfinite(mtime) or mtime <= 0:
         return "—"
     try:
         return (
@@ -114,18 +136,19 @@ class ConfigDriftDialog(QDialog):
     inspect_package_requested = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(cast(Any, parent))
+        super().__init__(parent)
         self.setObjectName("ConfigDriftDialog")
         self.setModal(False)
         self._report: ConfigDriftScanReport | None = None
         self._filtered_items: list[ConfigDriftItem] = []
         self._current_diff: ConfigDriftDiff | None = None
+        self._diff_error_active = False
         self._busy = False
-        self._theme = str(get_app_settings().value("theme", "auto", type=str) or "auto")
+        self._theme = _normalize_theme_choice(_read_theme_setting(get_app_settings()))
         self._init_ui()
         apply_labelled_fonts(self)
-        self.setMinimumSize(680, 480)
         fit_size_to_available_geometry(self, 960, 680)
+        self.setMinimumSize(min(680, self.width()), min(480, self.height()))
         self.retranslate()
         self._sync_action_states()
 
@@ -138,19 +161,21 @@ class ConfigDriftDialog(QDialog):
         header_row.setSpacing(SPACE_SM)
         self.title_label = QLabel()
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.btn_rescan = QPushButton()
         self.btn_rescan.setObjectName("HeaderToolBtn")
         refresh_icon = theme_icon("view-refresh")
         if not refresh_icon.isNull():
             self.btn_rescan.setIcon(refresh_icon)
         self.btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_rescan.clicked.connect(self.rescan_requested.emit)
+        self.btn_rescan.clicked.connect(self._on_rescan_clicked)
         header_row.addWidget(self.title_label, stretch=1)
         header_row.addWidget(self.btn_rescan)
         layout.addLayout(header_row)
 
         self.summary_label = QLabel()
         self.summary_label.setObjectName("SubtleHelpLabel")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
 
@@ -163,6 +188,7 @@ class ConfigDriftDialog(QDialog):
 
         self.error_label = QLabel()
         self.error_label.setObjectName("RepoOperationStatus")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setWordWrap(True)
         self.error_label.setVisible(False)
         layout.addWidget(self.error_label)
@@ -215,11 +241,13 @@ class ConfigDriftDialog(QDialog):
 
         self.diff_header_label = QLabel()
         self.diff_header_label.setObjectName("InspectorSectionTitle")
+        self.diff_header_label.setTextFormat(Qt.TextFormat.PlainText)
         self.diff_header_label.setWordWrap(True)
         diff_layout.addWidget(self.diff_header_label)
 
         self.diff_meta_label = QLabel()
         self.diff_meta_label.setObjectName("SubtleHelpLabel")
+        self.diff_meta_label.setTextFormat(Qt.TextFormat.PlainText)
         self.diff_meta_label.setWordWrap(True)
         diff_layout.addWidget(self.diff_meta_label)
 
@@ -280,33 +308,40 @@ class ConfigDriftDialog(QDialog):
         self.btn_copy_diff.setText(tr("Copy Diff"))
         self.btn_close.setText(tr("Close"))
         self._refresh_summary()
+        if self._filtered_items:
+            self._populate_table(recompute_diff=False)
         if self._current_diff is None:
-            self.diff_header_label.setText(tr("Read-Only Diff Preview"))
-            self.diff_meta_label.setText(
-                tr(
-                    "Select an entry above to compare the active configuration with its .rpmnew or .rpmsave file."
-                )
-            )
+            self._render_empty_diff()
+        else:
+            self._render_diff(self._current_diff)
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            self.diff_viewer.setFont(scaled_fixed_font())
+        elif event.type() == QEvent.Type.LanguageChange:
+            self.retranslate()
 
     def set_theme(self, theme_choice: str) -> None:
-        self._theme = theme_choice
-        self._diff_highlighter.set_theme(theme_choice)
-        self._populate_table()
+        self._theme = _normalize_theme_choice(theme_choice)
+        self._diff_highlighter.set_theme(self._theme)
+        self._populate_table(recompute_diff=False)
 
     def set_scanning(self, scanning: bool) -> None:
-        self._busy = scanning
-        self.progress_bar.setVisible(scanning)
-        self.btn_rescan.setEnabled(not scanning)
-        if scanning:
+        self._busy = bool(scanning)
+        self.progress_bar.setVisible(self._busy)
+        self.btn_rescan.setEnabled(not self._busy)
+        if self._busy:
             self.error_label.hide()
-            self.summary_label.setText(
-                tr(
-                    "Scanning installed RPM %config headers for .rpmnew and .rpmsave files…"
-                )
-            )
+            self._refresh_summary()
 
     def set_error(self, message: str) -> None:
+        self._diff_error_active = False
         self.set_scanning(False)
+        self._refresh_summary()
         self.error_label.setText(message)
         self.error_label.setProperty("statusTone", "error")
         if (st := self.error_label.style()) is not None:
@@ -315,7 +350,9 @@ class ConfigDriftDialog(QDialog):
         self.error_label.show()
 
     def set_report(self, report: ConfigDriftScanReport) -> None:
+        self._diff_error_active = False
         self.set_scanning(False)
+        self.error_label.hide()
         self._report = report
         self._refresh_summary()
         self._apply_filter()
@@ -324,15 +361,27 @@ class ConfigDriftDialog(QDialog):
         """Pre-filter the drift table to a specific package name."""
         self.search_input.setText(package_name)
 
+    def _on_rescan_clicked(self) -> None:
+        if not self._busy:
+            self.rescan_requested.emit()
+
     def _refresh_summary(self) -> None:
+        if self._busy:
+            self.summary_label.setToolTip("")
+            self.summary_label.setText(
+                tr(
+                    "Scanning installed RPM %config headers for .rpmnew and .rpmsave files…"
+                )
+            )
+            return
         report = self._report
         if report is None:
-            if not self._busy:
-                self.summary_label.setText(
-                    tr(
-                        "Read-only scan of RPM %config files for unmerged .rpmnew and .rpmsave siblings."
-                    )
+            self.summary_label.setToolTip("")
+            self.summary_label.setText(
+                tr(
+                    "Read-only scan of RPM %config files for unmerged .rpmnew and .rpmsave siblings."
                 )
+            )
             return
         base = tr(
             "Scanned {pkgs} packages ({configs} %config paths): {rpmnew} .rpmnew, {rpmsave} .rpmsave, {unreadable} unreadable."
@@ -388,51 +437,93 @@ class ConfigDriftDialog(QDialog):
             return f"{suffix} [{tr('UNREADABLE')}]"
         return suffix
 
-    def _populate_table(self) -> None:
+    def _populate_table(self, *, recompute_diff: bool = True) -> None:
         pal = get_delegate_palette(self._theme)
-        self.table.setRowCount(len(self._filtered_items))
-        for row, item in enumerate(self._filtered_items):
-            pkg_item = QTableWidgetItem(item.package_name)
-            pkg_item.setData(Qt.ItemDataRole.UserRole, item)
-            pkg_item.setToolTip(item.package_nevra)
+        previous_item = self._selected_item()
+        previous_key = _item_key(previous_item) if previous_item is not None else None
+        sorting_enabled = self.table.isSortingEnabled()
 
-            kind_item = QTableWidgetItem(self._kind_label(item))
-            artifact_item = QTableWidgetItem(item.display_path)
-            cfg_item = QTableWidgetItem(item.config_path)
-            mtime_item = QTableWidgetItem(_format_mtime(item.sibling_mtime))
-            if item.sibling_size_bytes is not None:
-                artifact_item.setToolTip(
-                    f"{item.display_path} ({format_byte_size(item.sibling_size_bytes)})"
-                )
+        with QSignalBlocker(self.table):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.setRowCount(0)
+                self.table.setRowCount(len(self._filtered_items))
+                for row, item in enumerate(self._filtered_items):
+                    pkg_item = QTableWidgetItem(item.package_name)
+                    pkg_item.setData(Qt.ItemDataRole.UserRole, item)
+                    pkg_item.setToolTip(item.package_nevra)
 
-            if item.is_unreadable:
-                fg: QColor = (
-                    pal["badge_fg_queued_in"]
-                    if item.kind is ConfigDriftKind.UNREADABLE
-                    else pal["badge_fg_missing"]
-                )
-                kind_item.setForeground(fg)
-                artifact_item.setForeground(fg)
-            elif item.kind is ConfigDriftKind.RPMNEW:
-                kind_item.setForeground(pal["badge_fg_update"])
-            else:
-                kind_item.setForeground(pal["badge_fg_queued_in"])
+                    kind_item = QTableWidgetItem(self._kind_label(item))
+                    artifact_item = QTableWidgetItem(item.display_path)
+                    cfg_item = QTableWidgetItem(item.config_path)
+                    mtime_item = QTableWidgetItem(_format_mtime(item.sibling_mtime))
+                    if item.sibling_size_bytes is not None:
+                        artifact_item.setToolTip(
+                            f"{item.display_path} ({format_byte_size(item.sibling_size_bytes)})"
+                        )
 
-            self.table.setItem(row, 0, pkg_item)
-            self.table.setItem(row, 1, kind_item)
-            self.table.setItem(row, 2, artifact_item)
-            self.table.setItem(row, 3, cfg_item)
-            self.table.setItem(row, 4, mtime_item)
+                    if item.is_unreadable:
+                        fg: QColor = (
+                            pal["badge_fg_queued_in"]
+                            if item.kind is ConfigDriftKind.UNREADABLE
+                            else pal["badge_fg_missing"]
+                        )
+                        kind_item.setForeground(fg)
+                        artifact_item.setForeground(fg)
+                    elif item.kind is ConfigDriftKind.RPMNEW:
+                        kind_item.setForeground(pal["badge_fg_update"])
+                    else:
+                        kind_item.setForeground(pal["badge_fg_queued_in"])
+
+                    self.table.setItem(row, 0, pkg_item)
+                    self.table.setItem(row, 1, kind_item)
+                    self.table.setItem(row, 2, artifact_item)
+                    self.table.setItem(row, 3, cfg_item)
+                    self.table.setItem(row, 4, mtime_item)
+            finally:
+                self.table.setSortingEnabled(sorting_enabled)
+
+            if self._filtered_items:
+                target_row = 0
+                if previous_key is not None:
+                    for row in range(self.table.rowCount()):
+                        cell = self.table.item(row, 0)
+                        val = (
+                            cell.data(Qt.ItemDataRole.UserRole)
+                            if cell is not None
+                            else None
+                        )
+                        if (
+                            isinstance(val, ConfigDriftItem)
+                            and _item_key(val) == previous_key
+                        ):
+                            target_row = row
+                            break
+                self.table.selectRow(target_row)
 
         self._row_fitter.fit()
-        if self._filtered_items and self.table.currentRow() < 0:
-            self.table.selectRow(0)
-        elif not self._filtered_items:
+        current_item = self._selected_item()
+        current_key = _item_key(current_item) if current_item is not None else None
+        if not self._filtered_items:
             self._render_empty_diff()
-        self._sync_action_states()
+            self._sync_action_states()
+        elif (
+            recompute_diff or current_key != previous_key or self._current_diff is None
+        ):
+            self._on_selection_changed()
+        else:
+            self._sync_action_states()
 
     def _selected_item(self) -> ConfigDriftItem | None:
-        row = self.table.currentRow()
+        selection_model = self.table.selectionModel()
+        if selection_model is not None:
+            rows = selection_model.selectedRows()
+            if not rows:
+                return None
+            row = rows[0].row()
+        else:
+            row = self.table.currentRow()
         if row < 0:
             return None
         cell = self.table.item(row, 0)
@@ -444,7 +535,14 @@ class ConfigDriftDialog(QDialog):
     def _render_empty_diff(self) -> None:
         self._current_diff = None
         self.diff_header_label.setText(tr("Read-Only Diff Preview"))
-        if self._report is not None and not self._report.items:
+        if self._report is None:
+            self.diff_meta_label.setText(
+                tr(
+                    "Select an entry above to compare the active configuration with its .rpmnew or .rpmsave file."
+                )
+            )
+            self.diff_viewer.setPlainText("")
+        elif not self._report.items:
             self.diff_meta_label.setText(
                 tr("No unmerged .rpmnew or .rpmsave configuration files were found.")
             )
@@ -455,14 +553,7 @@ class ConfigDriftDialog(QDialog):
             )
             self.diff_viewer.setPlainText("")
 
-    def _on_selection_changed(self) -> None:
-        item = self._selected_item()
-        if item is None:
-            self._render_empty_diff()
-            self._sync_action_states()
-            return
-        diff = compute_config_drift_diff(item)
-        self._current_diff = diff
+    def _render_diff(self, diff: ConfigDriftDiff) -> None:
         self.diff_header_label.setText(f"{diff.left_label}  ↔  {diff.right_label}")
         if diff.left_unreadable or diff.right_unreadable:
             self.diff_meta_label.setText(
@@ -494,6 +585,26 @@ class ConfigDriftDialog(QDialog):
                 notes.append(tr("truncated at 512 KiB"))
             self.diff_meta_label.setText(" · ".join(notes))
             self.diff_viewer.setPlainText(diff.diff_text)
+
+    def _on_selection_changed(self) -> None:
+        item = self._selected_item()
+        if item is None:
+            self._render_empty_diff()
+            self._sync_action_states()
+            return
+        try:
+            diff = compute_config_drift_diff(item)
+        except (OSError, ValueError) as exc:
+            self._render_empty_diff()
+            self.set_error(str(exc))
+            self._diff_error_active = True
+            self._sync_action_states()
+            return
+        if self._diff_error_active:
+            self._diff_error_active = False
+            self.error_label.hide()
+        self._current_diff = diff
+        self._render_diff(diff)
         self._sync_action_states()
 
     def _sync_action_states(self) -> None:
@@ -514,3 +625,9 @@ class ConfigDriftDialog(QDialog):
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self._current_diff.diff_text)
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "ConfigDriftDialog",
+)
