@@ -16,6 +16,10 @@ if [[ ! -f "$APPIMAGE" ]]; then
     printf 'AppImage does not exist: %s\n' "$APPIMAGE" >&2
     exit 1
 fi
+if [[ ! -x "$APPIMAGE" ]]; then
+    printf 'AppImage is not executable: %s\n' "$APPIMAGE" >&2
+    exit 1
+fi
 
 for command in Xvfb xdotool timeout; do
     if ! command -v "$command" >/dev/null 2>&1; then
@@ -24,9 +28,30 @@ for command in Xvfb xdotool timeout; do
     fi
 done
 
-readonly TEMP_DIR="$(mktemp -d)"
+TEMP_DIR=$(mktemp -d)
+readonly TEMP_DIR
+mkdir -p "${TEMP_DIR}/xdg-config" "${TEMP_DIR}/xdg-cache"
 app_pid=''
 xvfb_pid=''
+display_fd=''
+
+terminate_pid() {
+    local pid=$1
+    local attempt=0
+
+    if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    kill -TERM "$pid" 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null && (( attempt < 50 )); do
+        sleep 0.1
+        attempt=$((attempt + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null
+}
 
 after_exit() {
     local status=$?
@@ -34,14 +59,10 @@ after_exit() {
     trap - EXIT
     set +e
 
-    if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
-        kill -TERM "$app_pid" 2>/dev/null
-        wait "$app_pid" 2>/dev/null
-    fi
-
-    if [[ -n "$xvfb_pid" ]] && kill -0 "$xvfb_pid" 2>/dev/null; then
-        kill -TERM "$xvfb_pid" 2>/dev/null
-        wait "$xvfb_pid" 2>/dev/null
+    terminate_pid "$app_pid"
+    terminate_pid "$xvfb_pid"
+    if [[ -n "$display_fd" ]]; then
+        exec {display_fd}<&- 2>/dev/null
     fi
 
     if (( status != 0 )); then
@@ -67,6 +88,7 @@ mkfifo "${TEMP_DIR}/display-number"
 exec {display_fd}<>"${TEMP_DIR}/display-number"
 
 Xvfb -displayfd 3 -screen 0 800x600x24 \
+    >/dev/null \
     3>"${TEMP_DIR}/display-number" \
     2>"${TEMP_DIR}/xvfb.stderr" &
 xvfb_pid=$!
@@ -75,6 +97,8 @@ if ! IFS= read -r -t 15 display_number <&"$display_fd"; then
     printf '%s\n' 'Xvfb did not report a ready display within 15 seconds.' >&2
     exit 1
 fi
+exec {display_fd}<&-
+display_fd=''
 case "$display_number" in
     ''|*[!0-9]*)
         printf 'Xvfb reported an invalid display number: %s\n' "$display_number" >&2
@@ -82,7 +106,13 @@ case "$display_number" in
         ;;
 esac
 
-readonly version_output="$(APPIMAGE_EXTRACT_AND_RUN=1 env -u WAYLAND_DISPLAY -u QT_QPA_PLATFORM "$APPIMAGE" --version)"
+version_output=$(
+    APPIMAGE_EXTRACT_AND_RUN=1 \
+        XDG_CONFIG_HOME="${TEMP_DIR}/xdg-config" \
+        XDG_CACHE_HOME="${TEMP_DIR}/xdg-cache" \
+        timeout 20s env -u WAYLAND_DISPLAY -u QT_QPA_PLATFORM "$APPIMAGE" --version
+)
+readonly version_output
 case "$version_output" in
     dendro\ *)
         ;;
@@ -92,7 +122,10 @@ case "$version_output" in
         ;;
 esac
 
-APPIMAGE_EXTRACT_AND_RUN=1 env -u WAYLAND_DISPLAY -u QT_QPA_PLATFORM DISPLAY=":${display_number}" "$APPIMAGE" \
+APPIMAGE_EXTRACT_AND_RUN=1 \
+    XDG_CONFIG_HOME="${TEMP_DIR}/xdg-config" \
+    XDG_CACHE_HOME="${TEMP_DIR}/xdg-cache" \
+    env -u WAYLAND_DISPLAY -u QT_QPA_PLATFORM DISPLAY=":${display_number}" "$APPIMAGE" \
     >"${TEMP_DIR}/app.stdout" \
     2>"${TEMP_DIR}/app.stderr" &
 app_pid=$!

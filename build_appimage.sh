@@ -64,9 +64,19 @@ download_verified() {
     local destination=$2
     local expected_sha256=$3
 
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        --retry 5 --retry-delay 2 --output "$destination" "$url"
-    printf '%s  %s\n' "$expected_sha256" "$destination" | sha256sum --check --status
+    if ! curl --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --connect-timeout 30 --max-time 600 \
+        --retry 5 --retry-delay 2 --retry-connrefused \
+        --output "$destination" "$url"; then
+        rm -f "$destination"
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$expected_sha256" "$destination" | sha256sum --check --status; then
+        rm -f "$destination"
+        printf 'SHA-256 verification failed for %s\n' "$url" >&2
+        return 1
+    fi
 }
 
 bundle_qt_xcb_runtime() {
@@ -208,8 +218,13 @@ find "$APPDIR/usr/app" -type f -name '*.py[co]' -delete
 
 # Translation catalogs travel inside the copied dendro/ package under
 # $APPDIR/usr/app/dendro/locales/. Verify none were dropped during copy.
-if [[ "$(ls -1 dendro/locales/*.json | wc -l)" -ne "$(ls -1 "$APPDIR/usr/app/dendro/locales"/*.json | wc -l)" ]]; then
-    printf 'Bundled locale catalog count mismatch in %s/usr/app/dendro/locales.\n' "$APPDIR" >&2
+shopt -s nullglob
+src_locales=(dendro/locales/*.json)
+dst_locales=("$APPDIR"/usr/app/dendro/locales/*.json)
+shopt -u nullglob
+if (( ${#src_locales[@]} == 0 || ${#src_locales[@]} != ${#dst_locales[@]} )); then
+    printf 'Bundled locale catalog count mismatch in %s/usr/app/dendro/locales (%d vs %d).\n' \
+        "$APPDIR" "${#dst_locales[@]}" "${#src_locales[@]}" >&2
     exit 1
 fi
 

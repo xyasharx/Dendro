@@ -62,4 +62,6 @@ if [[ -d "${PYQT6_DIR}/Qt6/plugins" ]]; then
     export QT_QPA_PLATFORM_PLUGIN_PATH="${PYQT6_DIR}/Qt6/plugins/platforms"
 fi
 
-exec "$PYTHON_BIN" -m dendro "$@"
+# Isolate the bundled interpreter from ~/.local user-site packages without
+# adding an environment variable that child host-desktop processes would see.
+exec "$PYTHON_BIN" -s -m dendro "$@"

@@ -126,6 +126,8 @@ export QT_QPA_PLATFORM=offscreen
 export PYTHONPATH=%{buildroot}%{python3_sitelib}:.
 export XDG_CONFIG_HOME=%{_builddir}/dendro-xdg-config
 export XDG_CACHE_HOME=%{_builddir}/dendro-xdg-cache
+rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 # rpmbuild abstracts %%check into a script and reports only "Bad exit status",
 # which names neither the test nor the file. Run one file per process so a Qt
 # fault in one file is attributed to that file and the rest still report, then
@@ -155,6 +157,7 @@ fi
 # failures: launcher and AppStream metadata are part of the runtime contract.
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.Dendro.metainfo.xml
+%{python3} -c 'import defusedxml.ElementTree as ET; ET.parse("%{buildroot}%{_datadir}/polkit-1/actions/org.dendro.policy")'
 
 %files -f %{pyproject_files}
 %doc README.md
@@ -336,7 +339,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
   downloader, generic shell bridge, or DNF command execution.
 - Bundle the Qt XCB/XKB runtime closure required by the AppImage and verify
   offline graphical startup in release CI.
-  
+
 * Fri Oct 16 2026 Dendro maintainers <yashar@duck.com> - 2.11.0-1
 - Route package-changing operations through the Fedora DNF5 system daemon and its Polkit-mediated authority.
 - Display and execute one retained daemon-resolved transaction plan rather than a generic privileged DNF command.

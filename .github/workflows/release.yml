@@ -13,6 +13,7 @@ on:
       - 'data/**'
       - 'dendro/**'
       - 'pyproject.toml'
+      - 'setup.py'
       - 'tools/verify_release_tag.py'
   workflow_dispatch:
     inputs:
@@ -20,6 +21,12 @@ on:
         description: Existing or new vX.Y.Z tag whose exact source will be built and published.
         required: true
         type: string
+
+# Serialize runs per release target; only cancel superseded pull-request builds
+# so an in-flight tag publish or recovery dispatch is never aborted mid-release.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Build and validation jobs need only repository reads. Publishing is granted
 # the narrow write token below, after every artifact-producing job has passed.
@@ -87,13 +94,16 @@ jobs:
           status=$?
           cat /tmp/build_appimage.log
           if [ $status -ne 0 ]; then
-            errors=$(tail -30 /tmp/build_appimage.log | tr '\n' '~')
+            errors=$(tail -30 /tmp/build_appimage.log)
+            errors=${errors//'%'/'%25'}
+            errors=${errors//$'\r'/'%0D'}
+            errors=${errors//$'\n'/'%0A'}
             echo "::error title=appimage-build-failed::build_appimage.sh exited $status: $errors"
             exit $status
           fi
 
       - name: Smoke-test AppImage GUI startup
-        run: bash ci/smoke_test_appimage.sh ./Dendro-x86_64.AppImage
+        run: bash .release-control/ci/smoke_test_appimage.sh ./Dendro-x86_64.AppImage
 
       - name: Checksum AppImage
         run: sha256sum Dendro-x86_64.AppImage > Dendro-x86_64.AppImage.sha256
@@ -142,7 +152,15 @@ jobs:
           python -m build --no-isolation
           python -m pip install --disable-pip-version-check --no-deps --force-reinstall dist/*.whl
           expected_version="$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
-          python -c "from importlib.metadata import version; assert version('dendro') == '${expected_version}'"
+          python - "$expected_version" <<'PY'
+          import sys
+          from importlib.metadata import version
+
+          expected = sys.argv[1]
+          installed = version("dendro")
+          if installed != expected:
+              raise SystemExit(f"installed version {installed!r} != expected {expected!r}")
+          PY
           smoke_directory="$(mktemp -d)"
           trap 'rm -rf "$smoke_directory"' EXIT
           actual_version="$(cd "$smoke_directory" && dendro --version)"
@@ -192,6 +210,12 @@ jobs:
           name: python-dist
           path: release-assets/
 
+      - name: Verify downloaded release checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum --check Dendro-x86_64.AppImage.sha256 SHA256SUMS.txt
+
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
@@ -210,6 +234,7 @@ jobs:
     needs: [publish-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {}
     steps:
       - name: Call configured COPR webhook
         env:
@@ -219,5 +244,8 @@ jobs:
             echo 'COPR_WEBHOOK_URL is not configured; skipping COPR trigger.'
             exit 0
           fi
-          curl --fail-with-body --show-error --silent --request POST "${COPR_WEBHOOK_URL}"
+          curl --fail-with-body --show-error --silent \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 20 --max-time 60 \
+            --request POST "${COPR_WEBHOOK_URL}"
           echo 'COPR build trigger accepted.'

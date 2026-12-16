@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -53,21 +54,31 @@ jobs:
           from pathlib import Path
           from urllib.parse import unquote, urlparse
 
-          root = Path("docs")
+          root = Path("docs").resolve()
           index = root / "index.html"
           html = index.read_text(encoding="utf-8")
 
           # Every reference on the page is relative, so it resolves the same way
           # on the project site, on a preview, and from a local file.
+          candidates = [m.group(1) for m in re.finditer(r'(?:src|href)="([^"]+)"', html)]
+          for match in re.finditer(r'srcset="([^"]+)"', html):
+              for entry in match.group(1).split(","):
+                  parts = entry.strip().split()
+                  if parts:
+                      candidates.append(parts[0])
+
           missing = []
-          for match in re.finditer(r'(?:src|href)="([^"]+)"', html):
-              target = match.group(1)
+          for target in candidates:
               if target.startswith(("http:", "https:", "mailto:", "#", "data:")):
                   continue
-              path = urlparse(target).path
+              path = unquote(urlparse(target).path)
               if not path:
                   continue
-              if not (root / unquote(path)).resolve().exists():
+              if path.startswith("/"):
+                  missing.append(target)
+                  continue
+              resolved = (root / path).resolve()
+              if not resolved.is_relative_to(root) or not resolved.exists():
                   missing.append(target)
 
           if missing:
