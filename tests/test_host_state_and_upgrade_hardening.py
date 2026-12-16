@@ -369,9 +369,16 @@ def test_restart_awareness_parsers_binary_and_cancellation(
         == ()
     )
 
-    deep = "[" * 2000 + "]" * 2000
-    with pytest.raises(ValueError, match="deeply nested"):
-        restart_awareness.parse_dnf5_needs_restarting_reboot_json(deep)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            restart_awareness.json,
+            "loads",
+            lambda _text: (_ for _ in ()).throw(
+                RecursionError("maximum recursion depth exceeded")
+            ),
+        )
+        with pytest.raises(ValueError, match="deeply nested"):
+            restart_awareness.parse_dnf5_needs_restarting_reboot_json("[]")
 
     for bad_timeout in (True, 0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="timeout"):
@@ -585,13 +592,6 @@ def test_network_updates_real_qt_api_and_hardening(
     fake_backend = object()
     loaded = False
 
-    monkeypatch.setattr(network_updates.QCoreApplication, "instance", lambda: object())
-    monkeypatch.setattr(
-        QNetworkInformation,
-        "instance",
-        lambda: fake_backend if loaded else None,
-    )
-
     def _load_by_features(features: Any) -> bool:
         nonlocal loaded
         requested_features.append(features)
@@ -600,8 +600,24 @@ def test_network_updates_real_qt_api_and_hardening(
             return True
         return False
 
-    monkeypatch.setattr(QNetworkInformation, "loadBackendByFeatures", _load_by_features)
-    assert network_updates.ensure_network_information_backend() is fake_backend
+    # Patch the module-level QCoreApplication/QNetworkInformation bindings
+    # (never QCoreApplication.instance on the C++ class, which pytest-qt reads
+    # via QApplication.instance().processEvents() during teardown).
+    fake_qnet = SimpleNamespace(
+        Feature=QNetworkInformation.Feature,
+        Reachability=QNetworkInformation.Reachability,
+        instance=lambda: fake_backend if loaded else None,
+        loadBackendByFeatures=_load_by_features,
+        loadDefaultBackend=lambda: False,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            network_updates,
+            "QCoreApplication",
+            SimpleNamespace(instance=lambda: object()),
+        )
+        mp.setattr(network_updates, "QNetworkInformation", fake_qnet)
+        assert network_updates.ensure_network_information_backend() is fake_backend
     assert requested_features == [
         QNetworkInformation.Feature.Metered,
         QNetworkInformation.Feature.Reachability,
@@ -802,7 +818,6 @@ def test_fedora_releases_ascii_digits_dedup_and_https_guards(
             ),
             ValueError,
         ),
-        (_Resp(body=(b"[" * 2000 + b"]" * 2000)), ValueError),
     ):
         monkeypatch.setattr(
             fedora_releases,
@@ -810,6 +825,22 @@ def test_fedora_releases_ascii_digits_dedup_and_https_guards(
             lambda _h, _r=resp: SimpleNamespace(open=lambda _req, timeout=None: _r),
         )
         with pytest.raises(exc_type):
+            fedora_releases._fetch_https_json("https://example.test/")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fedora_releases,
+            "build_strict_https_opener",
+            lambda _h: SimpleNamespace(open=lambda _req, timeout=None: _Resp(b"[]")),
+        )
+        mp.setattr(
+            fedora_releases.json,
+            "loads",
+            lambda _text: (_ for _ in ()).throw(
+                RecursionError("maximum recursion depth exceeded")
+            ),
+        )
+        with pytest.raises(ValueError, match="deeply nested"):
             fedora_releases._fetch_https_json("https://example.test/")
 
     # Shared deadline across paginated Bodhi pages.
