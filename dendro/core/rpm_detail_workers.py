@@ -8,7 +8,8 @@ import stat
 import subprocess
 import threading
 from datetime import UTC, datetime
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -56,6 +57,54 @@ from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 LOGGER = logging.getLogger(__name__)
 
+_NATIVE_SCRIPTLET_TAGS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("pretrans", "RPMTAG_PRETRANS", "RPMTAG_PRETRANSPROG"),
+    ("prein", "RPMTAG_PREIN", "RPMTAG_PREINPROG"),
+    ("postin", "RPMTAG_POSTIN", "RPMTAG_POSTINPROG"),
+    ("preun", "RPMTAG_PREUN", "RPMTAG_PREUNPROG"),
+    ("postun", "RPMTAG_POSTUN", "RPMTAG_POSTUNPROG"),
+    ("posttrans", "RPMTAG_POSTTRANS", "RPMTAG_POSTTRANSPROG"),
+    ("preuntrans", "RPMTAG_PREUNTRANS", "RPMTAG_PREUNTRANSPROG"),
+    ("postuntrans", "RPMTAG_POSTUNTRANS", "RPMTAG_POSTUNTRANSPROG"),
+    ("verify", "RPMTAG_VERIFYSCRIPT", "RPMTAG_VERIFYSCRIPTPROG"),
+)
+_SCRIPTLET_HEADINGS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "pretrans scriptlet": "pretrans",
+        "preinstall scriptlet": "prein",
+        "postinstall scriptlet": "postin",
+        "preuninstall scriptlet": "preun",
+        "postuninstall scriptlet": "postun",
+        "posttrans scriptlet": "posttrans",
+        "preuntrans scriptlet": "preuntrans",
+        "postuntrans scriptlet": "postuntrans",
+        "verify scriptlet": "verify",
+    }
+)
+_PROGRAM_HEADINGS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "pretrans program:": "pretrans",
+        "preinstall program:": "prein",
+        "postinstall program:": "postin",
+        "preuninstall program:": "preun",
+        "postuninstall program:": "postun",
+        "posttrans program:": "posttrans",
+        "preuntrans program:": "preuntrans",
+        "postuntrans program:": "postuntrans",
+        "verify program:": "verify",
+    }
+)
+
+
+def _format_changelog_utc_date(timestamp: int) -> str:
+    """Format a Unix timestamp as UTC ``YYYY-MM-DD``, returning ``""`` if invalid."""
+    if not timestamp:
+        return ""
+    try:
+        return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d")
+    except (OSError, ValueError, OverflowError):
+        return ""
+
 
 class PackageFilesWorker(ShutdownSafeRunnable):
     def __init__(self, package_name: str, package_info: PackageInfo | None = None):
@@ -70,6 +119,8 @@ class PackageFilesWorker(ShutdownSafeRunnable):
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.error_occurred.emit(
@@ -179,12 +230,16 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                     "--",
                     _rpm_query_target(self.package_name, self.package_info),
                 ]
+                if self._is_cancelled.is_set():
+                    return
+                file_env = get_clean_env()
+                file_env["LC_ALL"] = "C"
                 res = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
                     errors="replace",
-                    env=get_clean_env(),
+                    env=file_env,
                     check=False,
                     timeout=10,
                 )
@@ -199,6 +254,8 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                     )
                 if not self._is_cancelled.is_set():
                     for line in res.stdout.splitlines():
+                        if self._is_cancelled.is_set():
+                            return
                         if not line:
                             continue
                         parts = line.split(field_separator)
@@ -261,12 +318,13 @@ class PackageFilesWorker(ShutdownSafeRunnable):
                 self.signals.package_files_loaded.emit(self.package_name, files)
 
         except Exception as ex:
-            self.signals.error_occurred.emit(
-                self.package_name,
-                tr("Could not read the package file list: {detail}").format(
-                    detail=describe_subprocess_failure(ex)
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.package_name,
+                    tr("Could not read the package file list: {detail}").format(
+                        detail=describe_subprocess_failure(ex)
+                    ),
+                )
 
 
 class PackageChangelogWorker(ShutdownSafeRunnable):
@@ -301,12 +359,13 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
         rpm_mod = _backend_hook("rpm", rpm)
         entries: list[PackageChangelogEntry] = []
         failures: list[str] = []
+        package_found = False
         ts = create_ts()
         if ts is not None:
             raw_changelog_triples: list[tuple[Any, int, Any]] = []
-            matches = None
-            try:
-                with RPM_GLOBAL_LOCK:
+            with RPM_GLOBAL_LOCK:
+                matches = None
+                try:
                     matches = ts.dbMatch("name", self.package_name)
                     for hdr in matches:
                         if not _header_matches_package(hdr, self.package_info):
@@ -315,40 +374,50 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
                         times = hdr[rpm_mod.RPMTAG_CHANGELOGTIME] or []
                         texts = hdr[rpm_mod.RPMTAG_CHANGELOGTEXT] or []
                         for index, raw_author in enumerate(names):
-                            timestamp = int(times[index]) if index < len(times) else 0
+                            if index < len(times):
+                                raw_time = times[index]
+                                if isinstance(raw_time, bool):
+                                    raise TypeError("boolean RPM changelog timestamp")
+                                timestamp = int(raw_time)
+                            else:
+                                timestamp = 0
                             raw_text = texts[index] if index < len(texts) else ""
                             raw_changelog_triples.append(
                                 (raw_author, timestamp, raw_text)
                             )
+                        package_found = True
                         break
-            except Exception as exc:
-                raw_changelog_triples.clear()
-                failures.append(
-                    f"native RPM changelog query failed: {describe_subprocess_failure(exc)}"
-                )
-            finally:
-                if matches is not None:
-                    del matches
-                del ts
+                except Exception as exc:
+                    package_found = False
+                    raw_changelog_triples.clear()
+                    failures.append(
+                        f"native RPM changelog query failed: {describe_subprocess_failure(exc)}"
+                    )
+                finally:
+                    if matches is not None:
+                        del matches
+                    del ts
 
             for raw_author, timestamp, raw_text in raw_changelog_triples:
+                if self._is_cancelled.is_set():
+                    return
                 text = _decode_rpm_str(raw_text)
                 entries.append(
                     PackageChangelogEntry(
                         author=_decode_rpm_str(raw_author),
                         timestamp=timestamp,
-                        date_str=datetime.fromtimestamp(timestamp, tz=UTC).strftime(
-                            "%Y-%m-%d"
-                        )
-                        if timestamp
-                        else "",
+                        date_str=_format_changelog_utc_date(timestamp),
                         text=text,
                         cves=sorted(set(self._cve_pattern.findall(text))),
                     )
                 )
 
-        if not entries:
+        if not entries and not package_found:
+            if self._is_cancelled.is_set():
+                return
             try:
+                changelog_env = get_clean_env()
+                changelog_env["LC_ALL"] = "C"
                 res = subprocess.run(
                     [
                         "rpm",
@@ -360,7 +429,7 @@ class PackageChangelogWorker(ShutdownSafeRunnable):
                     capture_output=True,
                     text=True,
                     errors="replace",
-                    env=get_clean_env(),
+                    env=changelog_env,
                     check=False,
                     timeout=8,
                 )
@@ -458,39 +527,21 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
         rpm_mod = _backend_hook("rpm", rpm)
         scripts = PackageScriptlets()
         failures: list[str] = []
+        package_found = False
         ts = create_ts()
         if ts is not None:
-            matches = None
-            try:
-                with RPM_GLOBAL_LOCK:
+            with RPM_GLOBAL_LOCK:
+                matches = None
+                try:
                     matches = ts.dbMatch("name", self.package_name)
                     for hdr in matches:
                         if not _header_matches_package(hdr, self.package_info):
                             continue
-                        native_tags = (
-                            ("pretrans", "RPMTAG_PRETRANS", "RPMTAG_PRETRANSPROG"),
-                            ("prein", "RPMTAG_PREIN", "RPMTAG_PREINPROG"),
-                            ("postin", "RPMTAG_POSTIN", "RPMTAG_POSTINPROG"),
-                            ("preun", "RPMTAG_PREUN", "RPMTAG_PREUNPROG"),
-                            ("postun", "RPMTAG_POSTUN", "RPMTAG_POSTUNPROG"),
-                            ("posttrans", "RPMTAG_POSTTRANS", "RPMTAG_POSTTRANSPROG"),
-                            (
-                                "preuntrans",
-                                "RPMTAG_PREUNTRANS",
-                                "RPMTAG_PREUNTRANSPROG",
-                            ),
-                            (
-                                "postuntrans",
-                                "RPMTAG_POSTUNTRANS",
-                                "RPMTAG_POSTUNTRANSPROG",
-                            ),
-                            (
-                                "verify",
-                                "RPMTAG_VERIFYSCRIPT",
-                                "RPMTAG_VERIFYSCRIPTPROG",
-                            ),
-                        )
-                        for attr, body_tag_name, prog_tag_name in native_tags:
+                        for (
+                            attr,
+                            body_tag_name,
+                            prog_tag_name,
+                        ) in _NATIVE_SCRIPTLET_TAGS:
                             body_tag = getattr(rpm_mod, body_tag_name, None)
                             if body_tag is None:
                                 continue
@@ -512,18 +563,22 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
                                     body = f"# program: {prog}"
                             if body:
                                 setattr(scripts, attr, body)
+                        package_found = True
                         break
-            except Exception as exc:
-                scripts = PackageScriptlets()
-                failures.append(
-                    f"native RPM scriptlet query failed: {describe_subprocess_failure(exc)}"
-                )
-            finally:
-                if matches is not None:
-                    del matches
-                del ts
+                except Exception as exc:
+                    package_found = False
+                    scripts = PackageScriptlets()
+                    failures.append(
+                        f"native RPM scriptlet query failed: {describe_subprocess_failure(exc)}"
+                    )
+                finally:
+                    if matches is not None:
+                        del matches
+                    del ts
 
-        if not scripts.has_any:
+        if not scripts.has_any and not package_found:
+            if self._is_cancelled.is_set():
+                return
             try:
                 script_env = get_clean_env()
                 script_env["LC_ALL"] = "C"
@@ -560,34 +615,12 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
                     current_tag: str | None = None
                     recognized_heading = False
                     buffer: list[str] = []
-                    scriptlet_headings = {
-                        "pretrans scriptlet": "pretrans",
-                        "preinstall scriptlet": "prein",
-                        "postinstall scriptlet": "postin",
-                        "preuninstall scriptlet": "preun",
-                        "postuninstall scriptlet": "postun",
-                        "posttrans scriptlet": "posttrans",
-                        "preuntrans scriptlet": "preuntrans",
-                        "postuntrans scriptlet": "postuntrans",
-                        "verify scriptlet": "verify",
-                    }
-                    program_headings = {
-                        "pretrans program:": "pretrans",
-                        "preinstall program:": "prein",
-                        "postinstall program:": "postin",
-                        "preuninstall program:": "preun",
-                        "postuninstall program:": "postun",
-                        "posttrans program:": "posttrans",
-                        "preuntrans program:": "preuntrans",
-                        "postuntrans program:": "postuntrans",
-                        "verify program:": "verify",
-                    }
                     for line in res.stdout.splitlines():
                         stripped_lower = line.strip().lower()
                         next_tag = next(
                             (
                                 tag
-                                for heading, tag in scriptlet_headings.items()
+                                for heading, tag in _SCRIPTLET_HEADINGS.items()
                                 if stripped_lower.startswith(heading)
                                 and stripped_lower.endswith(":")
                             ),
@@ -602,7 +635,7 @@ class PackageScriptletsWorker(ShutdownSafeRunnable):
                         prog_match = next(
                             (
                                 (heading, tag)
-                                for heading, tag in program_headings.items()
+                                for heading, tag in _PROGRAM_HEADINGS.items()
                                 if stripped_lower.startswith(heading)
                             ),
                             None,
@@ -812,7 +845,9 @@ class PackageCapabilitiesWorker(ShutdownSafeRunnable):
                             caps = extract_header_capabilities(hdr, rpm_mod)
                             break
                     finally:
-                        del matches
+                        if matches is not None:
+                            del matches
+                        del ts
                 if not package_found or caps is None:
                     raise LookupError(
                         f"Package '{self.package_name}' is not installed."
@@ -826,11 +861,12 @@ class PackageCapabilitiesWorker(ShutdownSafeRunnable):
                         ),
                     )
                 return
-            finally:
-                del ts
 
             if not self._is_cancelled.is_set():
                 self.signals.package_capabilities_loaded.emit(self.package_name, caps)
+            return
+
+        if self._is_cancelled.is_set():
             return
 
         field_sep = "\x1f"
@@ -858,12 +894,14 @@ class PackageCapabilitiesWorker(ShutdownSafeRunnable):
             _rpm_query_target(self.package_name, self.package_info),
         ]
         try:
+            cap_env = get_clean_env()
+            cap_env["LC_ALL"] = "C"
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=cap_env,
                 check=False,
                 timeout=8,
             )
@@ -933,7 +971,8 @@ class PackageCapabilitiesWorker(ShutdownSafeRunnable):
         )
 
         pkg = self.package_info
-        assert pkg is not None
+        if pkg is None:
+            return
         factory = (
             self._client_factory
             if self._client_factory is not None

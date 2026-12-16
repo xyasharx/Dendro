@@ -11,14 +11,17 @@ semantics, and produces read-only unified diffs via :mod:`difflib`.
 from __future__ import annotations
 
 import difflib
+import errno
 import os
 import stat
 import subprocess
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
 
+from dendro.core.backend_parsers import RPM_DATABASE_PSEUDO_PACKAGE_NAMES
 from dendro.core.i18n import tr
 from dendro.core.package_types import _decode_rpm_str, _normalise_rpm_epoch
 from dendro.core.process_utils import get_clean_env
@@ -27,6 +30,21 @@ from dendro.core.rpm_inspection import (
     create_rpm_transaction_set,
     rpm,
 )
+
+__all__ = [
+    "MAX_DIFF_FILE_BYTES",
+    "RPMFILE_CONFIG",
+    "RPMFILE_GHOST",
+    "RPMFILE_NOREPLACE",
+    "ConfigDriftDiff",
+    "ConfigDriftItem",
+    "ConfigDriftKind",
+    "ConfigDriftScanReport",
+    "InstalledConfigPath",
+    "collect_installed_config_paths",
+    "compute_config_drift_diff",
+    "scan_config_drift",
+]
 
 RPMFILE_CONFIG: Final[int] = 1 << 0
 RPMFILE_NOREPLACE: Final[int] = 1 << 4
@@ -114,13 +132,29 @@ class ConfigDriftScanReport:
     unreadable_count: int
 
 
+def _read_header_value(hdr: Any, tag: Any) -> Any:
+    if tag is None:
+        return None
+    try:
+        return hdr[tag]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
 def _extract_header_nevra(hdr: Any, rpm_mod: Any) -> tuple[str, str]:
-    name = _decode_rpm_str(hdr[rpm_mod.RPMTAG_NAME]).strip()
-    version = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION]).strip()
-    release = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE]).strip()
-    arch = _decode_rpm_str(hdr[rpm_mod.RPMTAG_ARCH]).strip()
-    epoch_tag = getattr(rpm_mod, "RPMTAG_EPOCH", None)
-    raw_epoch = hdr[epoch_tag] if epoch_tag is not None else None
+    name = _decode_rpm_str(
+        _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_NAME", None))
+    ).strip()
+    version = _decode_rpm_str(
+        _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_VERSION", None))
+    ).strip()
+    release = _decode_rpm_str(
+        _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_RELEASE", None))
+    ).strip()
+    arch = _decode_rpm_str(
+        _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_ARCH", None))
+    ).strip()
+    raw_epoch = _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_EPOCH", None))
     epoch = _normalise_rpm_epoch(raw_epoch)
     if not all((name, version, release, arch)):
         return name, name
@@ -129,17 +163,28 @@ def _extract_header_nevra(hdr: Any, rpm_mod: Any) -> tuple[str, str]:
 
 
 def _extract_header_paths(hdr: Any, rpm_mod: Any) -> list[str]:
-    try:
-        raw_filenames = hdr[rpm_mod.RPMTAG_FILENAMES]
-    except (KeyError, IndexError, TypeError):
-        raw_filenames = None
+    raw_filenames = _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_FILENAMES", None))
     if raw_filenames:
         return [_decode_rpm_str(p) for p in raw_filenames]
 
-    dirnames = [_decode_rpm_str(d) for d in (hdr[rpm_mod.RPMTAG_DIRNAMES] or [])]
-    basenames = [_decode_rpm_str(b) for b in (hdr[rpm_mod.RPMTAG_BASENAMES] or [])]
-    dirindexes = [int(i) for i in (hdr[rpm_mod.RPMTAG_DIRINDEXES] or [])]
-    if not (dirnames and basenames and len(dirindexes) == len(basenames)):
+    raw_dirnames = _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_DIRNAMES", None))
+    raw_basenames = _read_header_value(hdr, getattr(rpm_mod, "RPMTAG_BASENAMES", None))
+    raw_dirindexes = _read_header_value(
+        hdr, getattr(rpm_mod, "RPMTAG_DIRINDEXES", None)
+    )
+    if not (raw_dirnames and raw_basenames and raw_dirindexes):
+        return []
+    try:
+        dirnames = [_decode_rpm_str(d) for d in raw_dirnames]
+        basenames = [_decode_rpm_str(b) for b in raw_basenames]
+        dirindexes: list[int] = []
+        for idx in raw_dirindexes:
+            if isinstance(idx, bool):
+                return []
+            dirindexes.append(int(idx))
+    except (TypeError, ValueError):
+        return []
+    if len(dirindexes) != len(basenames):
         return []
     paths: list[str] = []
     for basename, dir_idx in zip(basenames, dirindexes, strict=True):
@@ -157,6 +202,11 @@ def collect_installed_config_paths(
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[InstalledConfigPath], int]:
     """Enumerate ``%config`` paths from the local RPM database via ``RPMTAG_FILEFLAGS``."""
+    if "\x00" in package_name:
+        raise RuntimeError("Could not inspect RPM %config paths: invalid package name.")
+    if cancel_check is not None and cancel_check():
+        return [], 0
+
     config_bit = (
         getattr(rpm, "RPMFILE_CONFIG", RPMFILE_CONFIG) if rpm else RPMFILE_CONFIG
     )
@@ -181,25 +231,31 @@ def collect_installed_config_paths(
                     if cancel_check is not None and cancel_check():
                         break
                     scanned_packages += 1
-                    if fileflags_tag is None:
-                        continue
-                    try:
-                        raw_flags = hdr[fileflags_tag] or []
-                    except (KeyError, IndexError, TypeError):
-                        continue
+                    raw_flags = _read_header_value(hdr, fileflags_tag)
                     if not raw_flags:
                         continue
-                    flags_ints = [int(flag) for flag in raw_flags]
+                    try:
+                        flags_ints: list[int] = []
+                        for flag in raw_flags:
+                            if isinstance(flag, bool):
+                                raise TypeError("boolean RPM file flag")
+                            flags_ints.append(int(flag))
+                    except (TypeError, ValueError):
+                        continue
                     if not any(flag & config_bit for flag in flags_ints):
                         continue
                     paths = _extract_header_paths(hdr, rpm)
                     if len(paths) != len(flags_ints):
                         continue
                     pkg_name, pkg_nevra = _extract_header_nevra(hdr, rpm)
-                    if not pkg_name or pkg_name == "gpg-pubkey":
+                    if not pkg_name or pkg_name in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
                         continue
                     for path, flag in zip(paths, flags_ints, strict=True):
-                        if not (flag & config_bit) or not path.startswith("/"):
+                        if (
+                            not (flag & config_bit)
+                            or not path.startswith("/")
+                            or "\x00" in path
+                        ):
                             continue
                         collected.append(
                             InstalledConfigPath(
@@ -214,11 +270,15 @@ def collect_installed_config_paths(
                     del matches
                 del ts
         return collected, scanned_packages
+    if ts is not None:
+        with RPM_GLOBAL_LOCK:
+            del ts
 
     return _collect_config_paths_via_rpm_cli(
         package_name=package_name,
         config_bit=config_bit,
         noreplace_bit=noreplace_bit,
+        cancel_check=cancel_check,
     )
 
 
@@ -227,7 +287,10 @@ def _collect_config_paths_via_rpm_cli(
     package_name: str,
     config_bit: int,
     noreplace_bit: int,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[list[InstalledConfigPath], int]:
+    if cancel_check is not None and cancel_check():
+        return [], 0
     sep = "\x1f"
     qf = f"[%{{NAME}}{sep}%{{EPOCHNUM}}:%{{VERSION}}-%{{RELEASE}}.%{{ARCH}}{sep}%{{FILENAMES}}{sep}%{{FILEFLAGS}}\n]"
     cmd = ["rpm", "-q" if package_name else "-qa", "--queryformat", qf]
@@ -244,31 +307,37 @@ def _collect_config_paths_via_rpm_cli(
         check=False,
         timeout=20,
     )
-    if proc.returncode != 0 and not proc.stdout:
+    if proc.returncode != 0:
         detail = (
-            proc.stderr.strip() or f"rpm query exited with status {proc.returncode}"
+            proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"rpm query exited with status {proc.returncode}"
         )
         raise RuntimeError(f"Could not inspect RPM %config paths: {detail}")
 
     collected: list[InstalledConfigPath] = []
     seen_packages: set[str] = set()
     for line in proc.stdout.splitlines():
+        if cancel_check is not None and cancel_check():
+            break
         if not line:
             continue
         parts = line.split(sep)
         if len(parts) != 4:
             continue
-        pkg_name, raw_nevra, path, raw_flag = parts
-        if not pkg_name or pkg_name == "gpg-pubkey":
+        pkg_name, raw_evra, path, raw_flag = parts
+        pkg_name = pkg_name.strip()
+        if not pkg_name or pkg_name in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
             continue
         seen_packages.add(pkg_name)
         try:
             flag = int(raw_flag)
         except ValueError:
             continue
-        if not (flag & config_bit) or not path.startswith("/"):
+        if not (flag & config_bit) or not path.startswith("/") or "\x00" in path:
             continue
-        nevra = raw_nevra.removeprefix("0:")
+        evra = raw_evra.strip().removeprefix("0:")
+        nevra = f"{pkg_name}-{evra}" if evra else pkg_name
         collected.append(
             InstalledConfigPath(
                 package_name=pkg_name,
@@ -280,34 +349,55 @@ def _collect_config_paths_via_rpm_cli(
     return collected, len(seen_packages)
 
 
-def _probe_file_readability(path: str) -> tuple[bool, str, int | None, float | None]:
-    """Return ``(is_readable, reason, size_bytes, mtime)`` without following symlinks."""
+def _safe_readonly_open_flags() -> int:
     flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, flag_name, 0)
+    return flags
+
+
+def _probe_file_readability(
+    path: str,
+) -> tuple[bool, bool, str, int | None, float | None]:
+    """Return ``(exists, is_readable, reason, size_bytes, mtime)`` safely."""
+    if not path or "\x00" in path:
+        return False, False, "Invalid path", None, None
     try:
         st = os.lstat(path)
+    except FileNotFoundError:
+        return False, False, "", None, None
     except PermissionError as exc:
-        return False, exc.strerror or "Permission denied", None, None
+        return True, False, exc.strerror or "Permission denied", None, None
     except OSError:
-        return False, "", None, None
+        return False, False, "", None, None
 
     size_bytes = st.st_size if stat.S_ISREG(st.st_mode) else None
     mtime = st.st_mtime
     if stat.S_ISLNK(st.st_mode):
-        return False, "Symbolic link (not opened)", size_bytes, mtime
+        return True, False, "Symbolic link (not opened)", size_bytes, mtime
     if not stat.S_ISREG(st.st_mode):
-        return False, "Not a regular file", size_bytes, mtime
+        return True, False, "Not a regular file", size_bytes, mtime
 
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, _safe_readonly_open_flags())
+    except FileNotFoundError:
+        return False, False, "", None, None
     except PermissionError as exc:
-        return False, exc.strerror or "Permission denied", size_bytes, mtime
+        return True, False, exc.strerror or "Permission denied", size_bytes, mtime
     except OSError as exc:
-        return False, exc.strerror or str(exc), size_bytes, mtime
-    else:
-        os.close(fd)
-        return True, "", size_bytes, mtime
+        if exc.errno == errno.ELOOP:
+            return True, False, "Symbolic link (not opened)", None, mtime
+        return True, False, exc.strerror or str(exc), size_bytes, mtime
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode):
+            return True, False, "Not a regular file", None, fd_stat.st_mtime
+        return True, True, "", fd_stat.st_size, fd_stat.st_mtime
+    except OSError as exc:
+        return True, False, exc.strerror or str(exc), size_bytes, mtime
+    finally:
+        with suppress(OSError):
+            os.close(fd)
 
 
 def scan_config_drift(
@@ -335,13 +425,16 @@ def scan_config_drift(
     for entry in resolved_paths:
         if cancel_check is not None and cancel_check():
             break
-        if entry.config_path in seen_config_paths:
+        if (
+            not entry.config_path
+            or "\x00" in entry.config_path
+            or not entry.config_path.startswith("/")
+            or entry.config_path in seen_config_paths
+        ):
             continue
         seen_config_paths.add(entry.config_path)
 
-        cfg_readable, cfg_reason, cfg_size, _ = _probe_file_readability(
-            entry.config_path
-        )
+        cfg_probe: tuple[bool, bool, str, int | None, float | None] | None = None
         unreadable_parent_recorded = False
 
         for suffix, kind in (
@@ -356,6 +449,8 @@ def scan_config_drift(
             except PermissionError as exc:
                 if not unreadable_parent_recorded:
                     unreadable_parent_recorded = True
+                    if cfg_probe is None:
+                        cfg_probe = _probe_file_readability(entry.config_path)
                     unreadable_count += 1
                     items.append(
                         ConfigDriftItem(
@@ -367,7 +462,7 @@ def scan_config_drift(
                             is_noreplace=entry.is_noreplace,
                             is_unreadable=True,
                             unreadable_reason=exc.strerror or "Permission denied",
-                            config_size_bytes=cfg_size,
+                            config_size_bytes=cfg_probe[3],
                         )
                     )
                 continue
@@ -377,23 +472,14 @@ def scan_config_drift(
             if not (stat.S_ISREG(sib_stat.st_mode) or stat.S_ISLNK(sib_stat.st_mode)):
                 continue
 
-            sib_readable, sib_reason, sib_size, sib_mtime = _probe_file_readability(
+            if cfg_probe is None:
+                cfg_probe = _probe_file_readability(entry.config_path)
+            cfg_exists, cfg_readable, cfg_reason, cfg_size, _ = cfg_probe
+            _, sib_readable, sib_reason, sib_size, sib_mtime = _probe_file_readability(
                 sibling_path
             )
             # Determine if either side is permission-restricted. A missing active
             # config file (e.g. only .rpmsave exists) is allowed and diffed cleanly.
-            cfg_exists = True
-            try:
-                os.lstat(entry.config_path)
-            except FileNotFoundError:
-                cfg_exists = False
-            except PermissionError as exc:
-                cfg_exists = True
-                cfg_readable = False
-                cfg_reason = exc.strerror or "Permission denied"
-            except OSError:
-                cfg_exists = False
-
             item_unreadable = (not sib_readable) or (cfg_exists and not cfg_readable)
             reason = ""
             if not sib_readable:
@@ -447,16 +533,17 @@ def _read_text_for_diff(
     """Return ``(lines, missing, unreadable, binary, detail_or_truncated)``."""
     if not path:
         return [], True, False, False, ""
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    if "\x00" in path:
+        return [], False, True, False, "Invalid path"
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, _safe_readonly_open_flags())
     except FileNotFoundError:
         return [], True, False, False, ""
     except PermissionError as exc:
         return [], False, True, False, exc.strerror or "Permission denied"
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return [], False, True, False, "Symbolic link (not opened)"
         return [], False, True, False, exc.strerror or str(exc)
 
     try:
@@ -467,7 +554,8 @@ def _read_text_for_diff(
         total = 0
         truncated = False
         while total <= MAX_DIFF_FILE_BYTES:
-            chunk = os.read(fd, 65536)
+            to_read = min(65536, MAX_DIFF_FILE_BYTES + 1 - total)
+            chunk = os.read(fd, to_read)
             if not chunk:
                 break
             chunks.append(chunk)
@@ -476,8 +564,11 @@ def _read_text_for_diff(
         if len(raw) > MAX_DIFF_FILE_BYTES:
             raw = raw[:MAX_DIFF_FILE_BYTES]
             truncated = True
+    except OSError as exc:
+        return [], False, True, False, exc.strerror or str(exc)
     finally:
-        os.close(fd)
+        with suppress(OSError):
+            os.close(fd)
 
     if b"\x00" in raw:
         return [], False, False, True, ""

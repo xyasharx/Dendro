@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -66,11 +67,15 @@ def _read_header_tag(hdr: Any, tag: Any) -> Any:
         return None
 
 
-def _build_rpm_capability_index(ts: object, rpm_mod: Any) -> _RpmCapabilityIndex | None:
+def _build_rpm_capability_index(
+    ts: object,
+    rpm_mod: Any,
+    cancel_event: threading.Event | None = None,
+) -> _RpmCapabilityIndex | None:
     """Index installed package names, versions, and provides in one rpmdb scan."""
-    matches = None
-    try:
-        with RPM_GLOBAL_LOCK:
+    with RPM_GLOBAL_LOCK:
+        matches = None
+        try:
             try:
                 matches = ts.dbMatch()  # type: ignore[attr-defined]
             except TypeError:
@@ -84,6 +89,8 @@ def _build_rpm_capability_index(ts: object, rpm_mod: Any) -> _RpmCapabilityIndex
             provide_tag = getattr(rpm_mod, "RPMTAG_PROVIDENAME", None)
 
             for hdr in matches:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 name = _decode_rpm_str(_read_header_tag(hdr, name_tag)).strip()
                 if not name:
                     continue
@@ -111,9 +118,9 @@ def _build_rpm_capability_index(ts: object, rpm_mod: Any) -> _RpmCapabilityIndex
                 installed_versions=installed_versions,
                 provides_to_provider=provides_to_provider,
             )
-    finally:
-        if matches is not None:
-            del matches
+        finally:
+            if matches is not None:
+                del matches
 
 
 def _backend_hook(name: str, default: Any) -> Any:
@@ -193,6 +200,8 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.error_occurred.emit(
@@ -235,14 +244,16 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 )
 
         except Exception as ex:
-            self.signals.error_occurred.emit(
-                self.root_package,
-                tr("Dependency error: {detail}").format(detail=str(ex)),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.root_package,
+                    tr("Dependency error: {detail}").format(detail=str(ex)),
+                )
         finally:
             self._db_index = None
             if ts is not None:
-                del ts
+                with RPM_GLOBAL_LOCK:
+                    del ts
 
     def _run_available_package_dependencies(self) -> None:
         """Resolve one dependency hop for a remote/available package."""
@@ -268,7 +279,8 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 finally:
                     close_fn = getattr(client, "close", None)
                     if callable(close_fn):
-                        close_fn()
+                        with suppress(Exception):
+                            close_fn()
 
             parsed_reqs: list[tuple[str, str, str]] = []
             for req in raw_reqs:
@@ -283,7 +295,9 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 if cap_name:
                     parsed_reqs.append((clean_req, cap_name, constraint))
 
-            if not parsed_reqs or self._is_cancelled.is_set():
+            if self._is_cancelled.is_set():
+                return
+            if not parsed_reqs:
                 self.signals.dependencies_resolved.emit(
                     self.root_package, [], self.target_index
                 )
@@ -302,13 +316,16 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
             finally:
                 self._db_index = None
                 if ts is not None:
-                    del ts
+                    with RPM_GLOBAL_LOCK:
+                        del ts
 
             resolved: list[DependencyNode] = []
             seen_names: set[str] = {self.root_package}
             for raw_req, cap_name, constraint in parsed_reqs:
                 if self._is_cancelled.is_set():
                     return
+                if len(resolved) >= self.max_nodes:
+                    break
                 cached = self.cache.get(cap_name)
                 is_sat, provider = cached or (False, cap_name)
                 if provider in seen_names:
@@ -329,10 +346,11 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                     self.root_package, resolved, self.target_index
                 )
         except Exception as ex:
-            self.signals.error_occurred.emit(
-                self.root_package,
-                tr("Dependency error: {detail}").format(detail=str(ex)),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.root_package,
+                    tr("Dependency error: {detail}").format(detail=str(ex)),
+                )
 
     def _resolve_installed_hop(
         self,
@@ -387,7 +405,9 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                     self._db_index is None
                     and len(missing_providers) >= _RPMDB_BATCH_THRESHOLD
                 ):
-                    self._db_index = _build_rpm_capability_index(ts, rpm_mod)
+                    self._db_index = _build_rpm_capability_index(
+                        ts, rpm_mod, self._is_cancelled
+                    )
                 if self._db_index is not None:
                     for p_name in missing_providers:
                         if p_name in self._db_index.installed_versions:
@@ -397,12 +417,24 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                 else:
                     with RPM_GLOBAL_LOCK:
                         for p_name in missing_providers:
+                            if self._is_cancelled.is_set():
+                                return []
                             match = None
                             try:
                                 match = ts.dbMatch("name", p_name)  # type: ignore[attr-defined]
                                 for hdr in match:
-                                    v = _decode_rpm_str(hdr[rpm_mod.RPMTAG_VERSION])
-                                    r = _decode_rpm_str(hdr[rpm_mod.RPMTAG_RELEASE])
+                                    v = _decode_rpm_str(
+                                        _read_header_tag(
+                                            hdr,
+                                            getattr(rpm_mod, "RPMTAG_VERSION", None),
+                                        )
+                                    )
+                                    r = _decode_rpm_str(
+                                        _read_header_tag(
+                                            hdr,
+                                            getattr(rpm_mod, "RPMTAG_RELEASE", None),
+                                        )
+                                    )
                                     provider_versions[p_name] = f"{v}-{r}" if r else v
                                     break
                             finally:
@@ -503,7 +535,13 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                                 continue
 
                             constraint = ""
-                            if i < len(flags) and i < len(versions) and versions[i]:
+                            if (
+                                i < len(flags)
+                                and flags[i] is not None
+                                and not isinstance(flags[i], bool)
+                                and i < len(versions)
+                                and versions[i]
+                            ):
                                 flag = flags[i]
                                 op = ""
                                 if (flag & rpm_mod.RPMSENSE_LESS) and (
@@ -573,7 +611,11 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
 
         if ts is not None:
             if self._db_index is None and len(unique_caps) >= _RPMDB_BATCH_THRESHOLD:
-                self._db_index = _build_rpm_capability_index(ts, rpm_mod)
+                self._db_index = _build_rpm_capability_index(
+                    ts, rpm_mod, self._is_cancelled
+                )
+            if self._is_cancelled.is_set():
+                return
 
             if self._db_index is not None:
                 for cap in unique_caps:
@@ -589,6 +631,8 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
             else:
                 with RPM_GLOBAL_LOCK:
                     for cap in unique_caps:
+                        if self._is_cancelled.is_set():
+                            return
                         match_name = None
                         try:
                             match_name = ts.dbMatch("name", cap)  # type: ignore[attr-defined]
@@ -615,6 +659,7 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                             batch_results.append((cap, False, clean_name))
         else:
             clean_env = get_clean_env()
+            clean_env["LC_ALL"] = "C"
             for cap in unique_caps:
                 if self._is_cancelled.is_set():
                     return
@@ -657,7 +702,8 @@ class DependencyTreeWorker(ShutdownSafeRunnable):
                         f"Could not resolve provider for '{cap}': {detail}"
                     )
 
-        self.cache.set_batch(batch_results)
+        if not self._is_cancelled.is_set() and batch_results:
+            self.cache.set_batch(batch_results)
 
 
 class ReverseDependencyWorker(ShutdownSafeRunnable):
@@ -673,6 +719,8 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.error_occurred.emit(
@@ -805,8 +853,11 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
                                 if self._is_cancelled.is_set():
                                     return
                 finally:
-                    del ts
+                    with RPM_GLOBAL_LOCK:
+                        del ts
             else:
+                clean_env = get_clean_env()
+                clean_env["LC_ALL"] = "C"
                 caps_cmd = [
                     "rpm",
                     "-q",
@@ -819,7 +870,7 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
                     capture_output=True,
                     text=True,
                     errors="replace",
-                    env=get_clean_env(),
+                    env=clean_env,
                     check=False,
                     timeout=8,
                 )
@@ -834,11 +885,13 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
 
                 caps_to_check = [self.target_package]
                 for line in caps_proc.stdout.splitlines():
-                    c_clean = line.split("=")[0].strip()
+                    c_clean = _DEP_CONSTRAINT_SPLIT_RE.split(line, maxsplit=1)[
+                        0
+                    ].strip()
                     if c_clean and not c_clean.startswith(("rpmlib(", "config(")):
                         caps_to_check.append(c_clean)
 
-                for cap in set(caps_to_check):
+                for cap in sorted(set(caps_to_check)):
                     if self._is_cancelled.is_set():
                         return
                     cmd = [
@@ -855,7 +908,7 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
                         capture_output=True,
                         text=True,
                         errors="replace",
-                        env=get_clean_env(),
+                        env=clean_env,
                         check=False,
                         timeout=6,
                     )
@@ -907,10 +960,11 @@ class ReverseDependencyWorker(ShutdownSafeRunnable):
                 )
 
         except Exception as ex:
-            self.signals.error_occurred.emit(
-                self.target_package,
-                tr("Reverse dependency error: {detail}").format(detail=str(ex)),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    self.target_package,
+                    tr("Reverse dependency error: {detail}").format(detail=str(ex)),
+                )
 
 
 __all__ = (
