@@ -8,7 +8,6 @@ report whether a browser later loads the remote page successfully.
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 from typing import Any, Final
@@ -236,8 +235,7 @@ def open_local_folder(
     folder_path: str | Path,
 ) -> bool:
     """Ask the desktop file manager to open an existing local directory."""
-    raw = os.fspath(folder_path)
-    raw_text = os.fsdecode(raw)
+    raw_text = str(folder_path)
     if not raw_text.strip() or "\x00" in raw_text:
         QMessageBox.warning(
             parent,
@@ -249,8 +247,10 @@ def open_local_folder(
     try:
         expanded = Path(raw_text).expanduser()
         is_directory = expanded.is_dir()
+        resolved = expanded.absolute() if is_directory else expanded
     except (OSError, RuntimeError, ValueError):
         expanded = Path(raw_text)
+        resolved = expanded
         is_directory = False
 
     if not is_directory:
@@ -261,7 +261,6 @@ def open_local_folder(
         )
         return False
 
-    resolved = Path(os.path.abspath(expanded))
     url: QUrl = QUrl.fromLocalFile(str(resolved))
     if _open_uri(url):
         return True

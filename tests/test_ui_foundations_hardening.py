@@ -448,7 +448,9 @@ def test_fonts_and_qss_declaration_hardening(
 
     from dendro.ui import fonts
 
-    monkeypatch.setattr(fonts.QApplication, "instance", staticmethod(lambda: object()))
+    monkeypatch.setattr(
+        fonts, "QApplication", SimpleNamespace(instance=lambda: object())
+    )
     assert isinstance(fonts.application_font_base(), QFont)
 
     base = QFont()
@@ -474,9 +476,9 @@ def test_i18n_cancel_pending_sweep_blocks_stale_callback(
     called: list[str] = []
     monkeypatch.setattr(manager, "retranslate_all", lambda: called.append("ran"))
     monkeypatch.setattr(
-        ui_i18n.QApplication,
-        "instance",
-        staticmethod(lambda: SimpleNamespace(closingDown=lambda: False)),
+        ui_i18n,
+        "QApplication",
+        SimpleNamespace(instance=lambda: SimpleNamespace(closingDown=lambda: False)),
     )
     manager._sweep_queued = True
     manager.cancel_pending_sweep()
@@ -666,7 +668,9 @@ def test_window_placement_and_table_rows_edge_cases(
 
     # Initial sizing clamps degenerate screen / non-positive requests to >= 1.
     monkeypatch.setattr(
-        window_placement.QApplication, "primaryScreen", staticmethod(lambda: None)
+        window_placement,
+        "QApplication",
+        SimpleNamespace(primaryScreen=lambda: None),
     )
     window_placement.fit_size_to_available_geometry(degenerate, 0, -20)  # type: ignore[arg-type]
     assert degenerate.resizes == [(1, 1)]
