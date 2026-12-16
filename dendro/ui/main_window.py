@@ -29,6 +29,7 @@ from PyQt6.QtGui import (
     QCloseEvent,
     QDragEnterEvent,
     QDropEvent,
+    QGuiApplication,
     QKeySequence,
     QResizeEvent,
     QShortcut,
@@ -110,6 +111,7 @@ from dendro.core.models import (
     STATUS_LABELS,
     DependencyTreeModel,
     PackageFilterProxyModel,
+    _read_bool_setting,
 )
 from dendro.core.network_updates import MeteredNetworkMonitor
 from dendro.core.operation_gate import HostOperationGate
@@ -147,6 +149,11 @@ from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.main_window_actions import MainWindowActionsMixin
 from dendro.ui.main_window_inspector import MainWindowInspectorMixin
+from dendro.ui.main_window_maintenance_dialogs import (
+    _cancel_tracked_worker,
+    _delete_dialog_later,
+    _live_tracked_dialog,
+)
 from dendro.ui.main_window_queries import MainWindowQueriesMixin
 from dendro.ui.main_window_transactions import MainWindowTransactionsMixin
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
@@ -174,6 +181,40 @@ from dendro.ui.window_presentation import (
 LOGGER = logging.getLogger(__name__)
 
 
+def _has_active_mutating_operation(window: Any) -> bool:
+    """Return True while any daemon transaction or privileged runner is still active."""
+    controller = getattr(window, "transaction_controller", None)
+    if controller is not None and (
+        getattr(controller, "is_busy", False)
+        or getattr(controller, "has_ready_plan", False)
+    ):
+        return True
+    return any(
+        bool(getattr(getattr(window, attr, None), "is_running", False))
+        for attr in (
+            "repository_addition_runner",
+            "repository_deletion_runner",
+            "versionlock_runner",
+            "mark_runner",
+        )
+    )
+
+
+def _restore_wait_cursor_if_owned(window: Any) -> None:
+    """Release an application-wide wait cursor owned by ``window`` before closing."""
+    busy_ops = getattr(window, "_busy_operations", None)
+    if isinstance(busy_ops, set):
+        busy_ops.clear()
+    if not getattr(window, "_owns_wait_cursor", False):
+        return
+    if (
+        isinstance(QGuiApplication.instance(), QGuiApplication)
+        and QGuiApplication.overrideCursor() is not None
+    ):
+        QGuiApplication.restoreOverrideCursor()
+    window._owns_wait_cursor = False
+
+
 class MainWindow(
     MainWindowQueriesMixin,
     MainWindowActionsMixin,
@@ -198,15 +239,17 @@ class MainWindow(
         from dendro.core.settings import get_app_settings
 
         self.settings = get_app_settings()
-        self._close_to_tray_enabled: bool = self.settings.value(
-            CLOSE_TO_TRAY_PREFERENCE, False, type=bool
+        self._close_to_tray_enabled: bool = _read_bool_setting(
+            self.settings, CLOSE_TO_TRAY_PREFERENCE, False
         )
         self.init_theme_state(self.settings)
 
         saved_geom = self.settings.value("geometry")
-        if isinstance(saved_geom, QByteArray) and not saved_geom.isEmpty():
-            self.restoreGeometry(saved_geom)
-        else:
+        if not (
+            isinstance(saved_geom, QByteArray)
+            and not saved_geom.isEmpty()
+            and self.restoreGeometry(saved_geom)
+        ):
             fit_size_to_available_geometry(self, 1280, 800)
 
         self.thread_pool = QThreadPool()
@@ -253,6 +296,10 @@ class MainWindow(
         self._prompt_reboot_after_offline_refresh = False
         self.current_repository_worker: RepositoryListWorker | None = None
         self._repository_refresh_after_current_worker = False
+        self.current_history_worker: DnfHistoryWorker | None = None
+        self.current_history_info_worker: DnfHistoryInfoWorker | None = None
+        self.current_recent_changes_worker: RecentChangesWorker | None = None
+        self.current_advisories_worker: SecurityAdvisoryWorker | None = None
         self.current_kernels_worker: InstalledKernelsQueryWorker | None = None
         self._active_kernel_dialog: KernelCleanupDialog | None = None
         self.current_versionlock_worker: VersionlockQueryWorker | None = None
@@ -263,6 +310,7 @@ class MainWindow(
         self._active_config_drift_dialog: ConfigDriftDialog | None = None
         self._busy_operations: set[str] = set()
         self._owns_wait_cursor = False
+        self._tray_menu: QMenu | None = None
         self._tray_action_open: QAction | None = None
         self._tray_action_upgrade: QAction | None = None
         self._tray_action_system_upgrade: QAction | None = None
@@ -394,16 +442,9 @@ class MainWindow(
         self.inspector_panel.set_host_environment(self.host_environment)
         self.inspector_panel.set_dock_compact_floor(True)
         self.inspector_panel.setAccessibleName(tr("Package details dock"))
-        raw_metadata_expanded = self.settings.value("inspector/metadata_expanded", True)
-        if isinstance(raw_metadata_expanded, bool):
-            metadata_expanded = raw_metadata_expanded
-        else:
-            metadata_expanded = str(raw_metadata_expanded).strip().lower() not in (
-                "false",
-                "0",
-                "no",
-                "",
-            )
+        metadata_expanded = _read_bool_setting(
+            self.settings, "inspector/metadata_expanded", True
+        )
         self.inspector_panel.set_metadata_expanded(metadata_expanded)
         self.main_splitter.addWidget(self.inspector_panel)
         self.main_splitter.setCollapsible(1, False)
@@ -420,8 +461,8 @@ class MainWindow(
         if (
             isinstance(saved_main_splitter, QByteArray)
             and not saved_main_splitter.isEmpty()
+            and self.main_splitter.restoreState(saved_main_splitter)
         ):
-            self.main_splitter.restoreState(saved_main_splitter)
             sizes = self.main_splitter.sizes()
             if len(sizes) == 3 and sizes[1] < 240 and sum(sizes) >= 600:
                 self.main_splitter.setSizes(balanced_sizes())
@@ -432,8 +473,8 @@ class MainWindow(
         if (
             isinstance(saved_workspace_splitter, QByteArray)
             and not saved_workspace_splitter.isEmpty()
+            and self.workspace_splitter.restoreState(saved_workspace_splitter)
         ):
-            self.workspace_splitter.restoreState(saved_workspace_splitter)
             ws_sizes = self.workspace_splitter.sizes()
             if len(ws_sizes) == 2 and ws_sizes[0] < 160:
                 self.workspace_splitter.setSizes([680, 0])
@@ -644,15 +685,7 @@ class MainWindow(
         ):
             header.restoreState(saved_header_state)
 
-        minimum_status_width = self._status_column_minimum_width()
-        if (
-            header.isSectionHidden(DependencyTreeModel.COL_STATUS) is False
-            and self.tree_view.columnWidth(DependencyTreeModel.COL_STATUS)
-            < minimum_status_width
-        ):
-            self.tree_view.setColumnWidth(
-                DependencyTreeModel.COL_STATUS, minimum_status_width
-            )
+        self._ensure_status_column_min_width()
 
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         header.customContextMenuRequested.connect(self._on_header_context_menu)
@@ -676,8 +709,21 @@ class MainWindow(
             + 26
         )
 
-    def _on_header_context_menu(self, pos: QPoint) -> None:
+    def _ensure_status_column_min_width(self) -> None:
+        """Keep the visible status column wide enough for its widest localized badge."""
+        if not hasattr(self, "tree_view") or not hasattr(self, "tree_delegate"):
+            return
+        header = self.tree_view.header()
+        if header is None or header.isSectionHidden(DependencyTreeModel.COL_STATUS):
+            return
+        minimum_width = self._status_column_minimum_width()
+        if self.tree_view.columnWidth(DependencyTreeModel.COL_STATUS) < minimum_width:
+            self.tree_view.setColumnWidth(DependencyTreeModel.COL_STATUS, minimum_width)
+
+    def _on_header_context_menu(self, pos: QPoint | None) -> None:
         """Header context menu to selectively toggle column visibility on demand."""
+        if pos is None:
+            return
         header = self.tree_view.header()
         if header is None:
             return
@@ -701,7 +747,7 @@ class MainWindow(
         try:
             menu.exec(header.mapToGlobal(pos))
         finally:
-            menu.deleteLater()
+            _delete_dialog_later(menu)
 
     def _bind_shortcut(self, key: str, callback: Callable[..., Any]) -> QShortcut:
         shortcut = QShortcut(QKeySequence(key), self)
@@ -884,6 +930,9 @@ class MainWindow(
         """Initialize the system tray icon and its on-demand menu actions."""
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
+        existing_tray = getattr(self, "tray_icon", None)
+        if existing_tray is not None and is_qobject_alive(existing_tray):
+            return
 
         self.tray_icon = QSystemTrayIcon(self)
 
@@ -894,7 +943,10 @@ class MainWindow(
         self.tray_icon.setIcon(app_icon)
         self.tray_icon.setToolTip(tr("Dendro Package Manager"))
 
-        tray_menu = QMenu()
+        # QSystemTrayIcon.setContextMenu() does not take ownership of the menu
+        # (Qt 6 docs), so parent it to MainWindow and retain a reference.
+        tray_menu = QMenu(self)
+        self._tray_menu = tray_menu
         self._tray_action_open = tray_menu.addAction(tr("Open Dendro"))
         if self._tray_action_open is not None:
             self._tray_action_open.triggered.connect(self._restore_from_tray)
@@ -953,7 +1005,12 @@ class MainWindow(
         self.tray_icon.show()
 
     def _restore_from_tray(self) -> None:
-        self.showNormal()
+        if self.isMaximized() and not self.isMinimized():
+            self.showMaximized()
+        elif self.isFullScreen() and not self.isMinimized():
+            self.showFullScreen()
+        else:
+            self.showNormal()
         self.activateWindow()
         self.raise_()
 
@@ -999,8 +1056,15 @@ class MainWindow(
             if not url.isLocalFile():
                 continue
             local_path = url.toLocalFile()
-            if local_path.lower().endswith(".rpm") and os.path.isfile(local_path):
-                paths.append(local_path)
+            if not local_path or "\x00" in local_path:
+                continue
+            if not local_path.lower().endswith(".rpm"):
+                continue
+            try:
+                if os.path.isfile(local_path):
+                    paths.append(local_path)
+            except OSError:
+                continue
         return paths
 
     def dragEnterEvent(self, a0: QDragEnterEvent | None) -> None:
@@ -1034,12 +1098,8 @@ class MainWindow(
     def _continue_close_if_requested(self) -> None:
         if (
             self._close_after_transaction
-            and not self.transaction_controller.is_busy
-            and not self.transaction_controller.has_ready_plan
-            and not self.repository_addition_runner.is_running
-            and not self.repository_deletion_runner.is_running
-            and not self.versionlock_runner.is_running
-            and not self.mark_runner.is_running
+            and not getattr(self, "_is_closing", False)
+            and not _has_active_mutating_operation(self)
         ):
             self._close_after_transaction = False
             timer = getattr(self, "_close_defer_timer", None)
@@ -1083,9 +1143,11 @@ class MainWindow(
                 self.inspector_panel.setVisible(False)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        if a0 is None:
+            return
         super().resizeEvent(a0)
         self._update_responsive_panes()
-        if a0 is not None and os.environ.get("DENDRO_DEBUG"):
+        if os.environ.get("DENDRO_DEBUG"):
             state = self.windowState()
             state_label = getattr(state, "name", None) or str(state)
             _debug_log(
@@ -1103,42 +1165,28 @@ class MainWindow(
             self.inspector_panel.setAccessibleName(tr("Package details dock"))
         if hasattr(self, "tree_model"):
             self.tree_model.retranslate()
-        if hasattr(self, "tree_view") and hasattr(self, "tree_delegate"):
-            min_status = self._status_column_minimum_width()
-            hdr = self.tree_view.header()
-            if (
-                hdr is not None
-                and not hdr.isSectionHidden(DependencyTreeModel.COL_STATUS)
-                and self.tree_view.columnWidth(DependencyTreeModel.COL_STATUS)
-                < min_status
-            ):
-                self.tree_view.setColumnWidth(
-                    DependencyTreeModel.COL_STATUS, min_status
-                )
-        if hasattr(self, "tray_icon"):
-            self.tray_icon.setToolTip(tr("Dendro Package Manager"))
-        if self._tray_action_open is not None:
-            self._tray_action_open.setText(tr("Open Dendro"))
-        if self._tray_action_upgrade is not None:
-            self._tray_action_upgrade.setText(tr("Check for Updates"))
-        if self._tray_action_system_upgrade is not None:
-            self._tray_action_system_upgrade.setText(tr("System Release Upgrade…"))
-        if self._tray_action_flatpak is not None:
-            self._tray_action_flatpak.setText(tr("Manage Flatpaks"))
-        if self._tray_action_appimage is not None:
-            self._tray_action_appimage.setText(tr("Manage AppImages"))
-        if self._tray_action_manifest is not None:
-            self._tray_action_manifest.setText(tr("System Manifest…"))
-        if self._tray_action_offline_diagnostics is not None:
-            self._tray_action_offline_diagnostics.setText(
-                tr("Offline Update Diagnostics…")
-            )
-        if self._tray_action_quit is not None:
-            self._tray_action_quit.setText(tr("Quit"))
-        if (active_vl := getattr(self, "_active_versionlock_dialog", None)) is not None:
+        self._ensure_status_column_min_width()
+        tray_icon = getattr(self, "tray_icon", None)
+        if tray_icon is not None and is_qobject_alive(tray_icon):
+            tray_icon.setToolTip(tr("Dendro Package Manager"))
+        for action, label in (
+            (self._tray_action_open, tr("Open Dendro")),
+            (self._tray_action_upgrade, tr("Check for Updates")),
+            (self._tray_action_system_upgrade, tr("System Release Upgrade…")),
+            (self._tray_action_flatpak, tr("Manage Flatpaks")),
+            (self._tray_action_appimage, tr("Manage AppImages")),
+            (self._tray_action_manifest, tr("System Manifest…")),
+            (self._tray_action_offline_diagnostics, tr("Offline Update Diagnostics…")),
+            (self._tray_action_quit, tr("Quit")),
+        ):
+            if action is not None and is_qobject_alive(action):
+                action.setText(label)
+        if (
+            active_vl := _live_tracked_dialog(self, "_active_versionlock_dialog")
+        ) is not None:
             active_vl.retranslate()
         if (
-            active_cd := getattr(self, "_active_config_drift_dialog", None)
+            active_cd := _live_tracked_dialog(self, "_active_config_drift_dialog")
         ) is not None:
             active_cd.retranslate()
         _refresh_window_empty_state(self)
@@ -1146,23 +1194,12 @@ class MainWindow(
         self._sync_batch_selection_bar()
 
     def changeEvent(self, a0: QEvent | None) -> None:
-        super().changeEvent(a0)
         if a0 is None:
             return
+        super().changeEvent(a0)
         if a0.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
-            if hasattr(self, "tree_view") and hasattr(self, "tree_delegate"):
-                min_status = self._status_column_minimum_width()
-                hdr = self.tree_view.header()
-                if (
-                    hdr is not None
-                    and not hdr.isSectionHidden(DependencyTreeModel.COL_STATUS)
-                    and self.tree_view.columnWidth(DependencyTreeModel.COL_STATUS)
-                    < min_status
-                ):
-                    self.tree_view.setColumnWidth(
-                        DependencyTreeModel.COL_STATUS, min_status
-                    )
+            self._ensure_status_column_min_width()
             self._update_responsive_panes()
             return
         if a0.type() == QEvent.Type.WindowStateChange and os.environ.get(
@@ -1180,6 +1217,8 @@ class MainWindow(
 
     def showEvent(self, a0: QShowEvent | None) -> None:
         """Fit the window to this screen before the first paint."""
+        if a0 is None:
+            return
         super().showEvent(a0)
         self._update_responsive_panes()
         if getattr(self, "_geometry_fitted", False):
@@ -1204,6 +1243,9 @@ class MainWindow(
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         if a0 is None:
             return
+        if getattr(self, "_is_closing", False):
+            a0.accept()
+            return
 
         # Intercept only window-close requests. The tray menu's Quit action
         # calls QApplication.quit() directly, so it still exits the app.
@@ -1222,17 +1264,8 @@ class MainWindow(
                     self.hide()
                     return
 
-        if (
-            self.transaction_controller.is_busy
-            or self.transaction_controller.has_ready_plan
-            or self.repository_addition_runner.is_running
-            or self.repository_deletion_runner.is_running
-            or bool(
-                getattr(getattr(self, "versionlock_runner", None), "is_running", False)
-            )
-            or bool(getattr(getattr(self, "mark_runner", None), "is_running", False))
-        ):
-            if not self._close_after_transaction:
+        if _has_active_mutating_operation(self):
+            if not getattr(self, "_close_after_transaction", False):
                 reply = QMessageBox.question(
                     self,
                     tr("Operation Still Active"),
@@ -1242,16 +1275,24 @@ class MainWindow(
                     ),
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 )
+                if not is_qobject_alive(self) or getattr(self, "_is_closing", False):
+                    a0.accept()
+                    return
                 if reply != QMessageBox.StandardButton.Yes:
                     a0.ignore()
                     return
-                self._close_after_transaction = True
-                self._on_drawer_cancel()
-            a0.ignore()
-            return
+                if _has_active_mutating_operation(self):
+                    self._close_after_transaction = True
+                    self._on_drawer_cancel()
+                    a0.ignore()
+                    return
+            else:
+                a0.ignore()
+                return
 
         self._is_closing = True
         self._inspector_generation += 1
+        _restore_wait_cursor_if_owned(self)
         for timer_attr in (
             "_background_update_timer",
             "_fit_screen_timer",
@@ -1261,6 +1302,13 @@ class MainWindow(
             timer = getattr(self, timer_attr, None)
             if isinstance(timer, QTimer) and is_qobject_alive(timer):
                 timer.stop()
+
+        network_monitor = getattr(self, "_network_monitor", None)
+        if network_monitor is not None:
+            shutdown_monitor = getattr(network_monitor, "shutdown", None)
+            if callable(shutdown_monitor):
+                shutdown_monitor()
+            self._network_monitor = None
 
         shutdown_theme = getattr(self, "_shutdown_theme_coordinator", None)
         if callable(shutdown_theme):
@@ -1289,6 +1337,9 @@ class MainWindow(
                 "inspector/metadata_expanded",
                 inspector.is_metadata_expanded(),
             )
+        sync_settings = getattr(self.settings, "sync", None)
+        if callable(sync_settings):
+            sync_settings()
 
         for runner_attr in (
             "transaction_controller",
@@ -1321,15 +1372,16 @@ class MainWindow(
             "current_groups_worker",
             "current_group_metadata_worker",
             "current_restart_impact_worker",
+            "current_repository_worker",
+            "current_history_worker",
+            "current_history_info_worker",
+            "current_recent_changes_worker",
+            "current_advisories_worker",
+            "current_kernels_worker",
             "current_versionlock_worker",
             "current_config_drift_worker",
         ):
-            worker = getattr(self, worker_attr, None)
-            if worker is not None:
-                cancel_fn = getattr(worker, "cancel", None)
-                if callable(cancel_fn):
-                    cancel_fn()
-                setattr(self, worker_attr, None)
+            _cancel_tracked_worker(self, worker_attr)
 
         cancel_gsettings_fallback = getattr(
             self, "_cancel_async_gsettings_fallback", None

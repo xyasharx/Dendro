@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from PyQt6.QtCore import QThreadPool
@@ -35,7 +36,12 @@ from dendro.core.versionlock_runner import (
     VersionlockRunner,
     is_versionlock_helper_installed,
 )
-from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
+from dendro.core.worker_lifecycle import (
+    cancel_worker,
+    connect_scoped_signal,
+    is_qobject_alive,
+    start_scoped_worker,
+)
 from dendro.ui.config_drift_dialog import ConfigDriftDialog
 from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
@@ -47,6 +53,17 @@ from dendro.ui.window_presentation import (
 if TYPE_CHECKING:
     from dendro.core.dnf5daemon import Dnf5DaemonClient
     from dendro.core.mark_runner import MarkRunner
+
+
+_ACTIVE_INSTALLED_STATES = frozenset(
+    {
+        PackageState.INSTALLED,
+        PackageState.QUEUED_UPGRADE,
+        PackageState.QUEUED_REINSTALL,
+        PackageState.QUEUED_DOWNGRADE,
+        PackageState.QUEUED_DISTRO_SYNC,
+    }
+)
 
 
 def _mw_hook(name: str, default: Any) -> Any:
@@ -63,6 +80,62 @@ def _mw_hook(name: str, default: Any) -> Any:
             if candidate is not default:
                 return candidate
     return default
+
+
+def _cancel_tracked_worker(owner: Any, attr: str) -> None:
+    """Cooperatively cancel and clear a worker attribute stored on ``owner``."""
+    worker = getattr(owner, attr, None)
+    if worker is not None:
+        cancel_worker(worker)
+        setattr(owner, attr, None)
+
+
+def _delete_dialog_later(dialog: object | None) -> None:
+    """Schedule ``dialog.deleteLater()`` only while its C++ QObject is still alive."""
+    if not is_qobject_alive(dialog):
+        return
+    delete_fn = getattr(dialog, "deleteLater", None)
+    if callable(delete_fn):
+        delete_fn()
+
+
+def _live_tracked_dialog(owner: Any, attr: str) -> Any:
+    """Return a tracked dialog if alive, clearing stale references to deleted ones."""
+    dialog = getattr(owner, attr, None)
+    if dialog is None:
+        return None
+    if not is_qobject_alive(dialog):
+        setattr(owner, attr, None)
+        return None
+    return dialog
+
+
+def _non_negative_int(value: object) -> int:
+    """Coerce optional daemon integer metadata safely to a non-negative int."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(cast(Any, value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _run_versionlock_action(
+    owner: Any, busy_message: str, action_fn: Callable[[], None]
+) -> None:
+    """Invoke a versionlock mutation runner while updating any live dialog cleanly."""
+    dialog = _live_tracked_dialog(owner, "_active_versionlock_dialog")
+    try:
+        if dialog is not None:
+            dialog.set_busy(True, busy_message)
+        action_fn()
+    except Exception as exc:
+        live_dialog = _live_tracked_dialog(owner, "_active_versionlock_dialog")
+        if live_dialog is not None:
+            live_dialog.set_busy(False)
+            live_dialog.set_operation_status(str(exc), tone="error")
+        else:
+            owner._show_transaction_error(tr("Versionlock Error"), str(exc))
 
 
 class MainWindowMaintenanceDialogsMixin:
@@ -166,15 +239,10 @@ class MainWindowMaintenanceDialogsMixin:
         try:
             dialog.exec()
         finally:
-            if self.current_groups_worker is not None:
-                self.current_groups_worker.cancel()
-                self.current_groups_worker = None
-            if self.current_group_metadata_worker is not None:
-                self.current_group_metadata_worker.cancel()
-                self.current_group_metadata_worker = None
-            delete_fn = getattr(dialog, "deleteLater", None)
-            if callable(delete_fn):
-                delete_fn()
+            if is_qobject_alive(self):
+                _cancel_tracked_worker(self, "current_groups_worker")
+                _cancel_tracked_worker(self, "current_group_metadata_worker")
+            _delete_dialog_later(dialog)
 
     def _on_comps_stage_install_requested(
         self, dialog: object, group: object, pkgs: tuple[str, ...]
@@ -187,14 +255,11 @@ class MainWindowMaintenanceDialogsMixin:
         self._stage_comps_group_remove(group, pkgs, dialog)
 
     def _load_comps_groups(self, dialog: object) -> None:
+        if not is_qobject_alive(dialog):
+            return
         self._groups_request_serial = getattr(self, "_groups_request_serial", 0) + 1
         request_serial = self._groups_request_serial
-        if (
-            getattr(self, "current_groups_worker", None) is not None
-            and self.current_groups_worker is not None
-        ):
-            self.current_groups_worker.cancel()
-            self.current_groups_worker = None
+        _cancel_tracked_worker(self, "current_groups_worker")
 
         set_loading = getattr(dialog, "set_loading", None)
         if callable(set_loading):
@@ -203,30 +268,41 @@ class MainWindowMaintenanceDialogsMixin:
         locale_code = active_locale()
         query_lang = "" if locale_code == "en" else locale_code
         worker_cls = _mw_hook("CompsGroupsQueryWorker", CompsGroupsQueryWorker)
-        worker = worker_cls(scope="all", with_hidden=True, lang=query_lang)
-        self.current_groups_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.groups_loaded,
-            self._on_comps_groups_loaded,
-            worker,
-            request_serial,
-            dialog,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            self._on_comps_groups_failed,
-            worker,
-            request_serial,
-            dialog,
-            worker=worker,
-        )
+        worker: Any = None
         self.status_bar.showMessage(tr("Loading Fedora Comps groups…"))
         try:
+            worker = worker_cls(scope="all", with_hidden=True, lang=query_lang)
+            self.current_groups_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.groups_loaded,
+                self._on_comps_groups_loaded,
+                worker,
+                request_serial,
+                dialog,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                self._on_comps_groups_failed,
+                worker,
+                request_serial,
+                dialog,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
+            if worker is None:
+                if request_serial == getattr(self, "_groups_request_serial", 0):
+                    self.current_groups_worker = None
+                    set_error = getattr(dialog, "set_error", None)
+                    title = tr("Could not start Comps groups query")
+                    detail = f"{type(error).__name__}: {error}"
+                    if is_qobject_alive(dialog) and callable(set_error):
+                        set_error(title, detail)
+                    self.status_bar.showMessage(f"{title}: {detail}", 8000)
+                return
             self._on_comps_groups_failed(
                 worker,
                 request_serial,
@@ -248,6 +324,8 @@ class MainWindowMaintenanceDialogsMixin:
         ) or serial != getattr(self, "_groups_request_serial", 0):
             return
         self.current_groups_worker = None
+        if not is_qobject_alive(dialog):
+            return
         set_groups = getattr(dialog, "set_groups", None)
         if callable(set_groups):
             set_groups(groups, notice)
@@ -273,6 +351,8 @@ class MainWindowMaintenanceDialogsMixin:
         ) or serial != getattr(self, "_groups_request_serial", 0):
             return
         self.current_groups_worker = None
+        if not is_qobject_alive(dialog):
+            return
         set_error = getattr(dialog, "set_error", None)
         if callable(set_error):
             set_error(title, detail)
@@ -304,31 +384,29 @@ class MainWindowMaintenanceDialogsMixin:
             getattr(self, "_group_metadata_request_serial", 0) + 1
         )
         request_serial = self._group_metadata_request_serial
-        if (
-            getattr(self, "current_group_metadata_worker", None) is not None
-            and self.current_group_metadata_worker is not None
-        ):
-            self.current_group_metadata_worker.cancel()
-            self.current_group_metadata_worker = None
+        _cancel_tracked_worker(self, "current_group_metadata_worker")
 
         worker_cls = _mw_hook(
             "CompsGroupPackageMetadataWorker", CompsGroupPackageMetadataWorker
         )
-        worker = worker_cls(group.groupid, missing_names)
-        self.current_group_metadata_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_comps_group_metadata_loaded,
-            worker,
-            request_serial,
-            dialog,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(group.groupid, missing_names)
+            self.current_group_metadata_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_comps_group_metadata_loaded,
+                worker,
+                request_serial,
+                dialog,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception:
-            if worker is getattr(self, "current_group_metadata_worker", None):
+            if worker is not None and worker is getattr(
+                self, "current_group_metadata_worker", None
+            ):
                 self.current_group_metadata_worker = None
 
     def _on_comps_group_metadata_loaded(
@@ -344,6 +422,8 @@ class MainWindowMaintenanceDialogsMixin:
         ) or serial != getattr(self, "_group_metadata_request_serial", 0):
             return
         self.current_group_metadata_worker = None
+        if not is_qobject_alive(dialog):
+            return
         setter = getattr(dialog, "set_enriched_package_metadata", None)
         if callable(setter):
             setter(groupid, metadata)
@@ -399,15 +479,7 @@ class MainWindowMaintenanceDialogsMixin:
                 already_count += 1
                 continue
             if any(
-                it.payload.state
-                in {
-                    PackageState.INSTALLED,
-                    PackageState.QUEUED_UPGRADE,
-                    PackageState.QUEUED_REINSTALL,
-                    PackageState.QUEUED_DOWNGRADE,
-                    PackageState.QUEUED_DISTRO_SYNC,
-                }
-                for it in existing_items
+                it.payload.state in _ACTIVE_INSTALLED_STATES for it in existing_items
             ):
                 already_count += 1
                 continue
@@ -422,7 +494,7 @@ class MainWindowMaintenanceDialogsMixin:
             )
             if available_item is not None:
                 idx = self.tree_model.index(available_item.row(), 0)
-                if self.tree_model.set_package_queue_state(
+                if idx.isValid() and self.tree_model.set_package_queue_state(
                     idx, PackageState.QUEUED_INSTALL
                 ):
                     queued_count += 1
@@ -438,11 +510,14 @@ class MainWindowMaintenanceDialogsMixin:
             )
             if removed_item is not None:
                 idx = self.tree_model.index(removed_item.row(), 0)
-                if self.tree_model.set_package_queue_state(idx, PackageState.INSTALLED):
+                if idx.isValid() and self.tree_model.set_package_queue_state(
+                    idx, PackageState.INSTALLED
+                ):
                     queued_count += 1
                 continue
 
-            meta = enriched.get(pkg_name, {})
+            raw_meta = enriched.get(pkg_name) if isinstance(enriched, dict) else None
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
             summary = str(meta.get("summary", "") or "").strip() or default_summary
             repo_id = str(meta.get("repo_id", "") or "").strip() or default_repo
             decision = ProductionTaxonomyEngine.classify(
@@ -459,7 +534,7 @@ class MainWindowMaintenanceDialogsMixin:
                     version=str(meta.get("version", "") or ""),
                     release=str(meta.get("release", "") or ""),
                     arch=str(meta.get("arch", "") or ""),
-                    size_bytes=int(meta.get("install_size", 0) or 0),
+                    size_bytes=_non_negative_int(meta.get("install_size")),
                     summary=summary,
                     repository=repo_id,
                     state=PackageState.QUEUED_INSTALL,
@@ -485,7 +560,9 @@ class MainWindowMaintenanceDialogsMixin:
         self._sync_queue_states()
         self.proxy_model.refresh_filter()
         set_pkg_index = (
-            getattr(dialog, "set_package_index", None) if dialog is not None else None
+            getattr(dialog, "set_package_index", None)
+            if is_qobject_alive(dialog)
+            else None
         )
         if callable(set_pkg_index):
             set_pkg_index(self._comps_package_index())
@@ -536,15 +613,9 @@ class MainWindowMaintenanceDialogsMixin:
             if payload.state == PackageState.QUEUED_REMOVE:
                 already_count += 1
                 continue
-            if payload.state in {
-                PackageState.INSTALLED,
-                PackageState.QUEUED_UPGRADE,
-                PackageState.QUEUED_REINSTALL,
-                PackageState.QUEUED_DOWNGRADE,
-                PackageState.QUEUED_DISTRO_SYNC,
-            }:
+            if payload.state in _ACTIVE_INSTALLED_STATES:
                 idx = self.tree_model.index(item.row(), 0)
-                if self.tree_model.set_package_queue_state(
+                if idx.isValid() and self.tree_model.set_package_queue_state(
                     idx, PackageState.QUEUED_REMOVE
                 ):
                     queued_count += 1
@@ -552,7 +623,9 @@ class MainWindowMaintenanceDialogsMixin:
         self._sync_queue_states()
         self.proxy_model.refresh_filter()
         set_pkg_index = (
-            getattr(dialog, "set_package_index", None) if dialog is not None else None
+            getattr(dialog, "set_package_index", None)
+            if is_qobject_alive(dialog)
+            else None
         )
         if callable(set_pkg_index):
             set_pkg_index(self._comps_package_index())
@@ -598,8 +671,9 @@ class MainWindowMaintenanceDialogsMixin:
             try:
                 dialog.exec()
             finally:
-                self._clear_active_kernel_dialog(dialog)
-                dialog.deleteLater()
+                if is_qobject_alive(self):
+                    self._clear_active_kernel_dialog(dialog)
+                _delete_dialog_later(dialog)
             return
 
         if not environment.supports_dnf5_daemon_mutations:
@@ -620,17 +694,19 @@ class MainWindowMaintenanceDialogsMixin:
         try:
             dialog.exec()
         finally:
-            self._clear_active_kernel_dialog(dialog)
-            dialog.deleteLater()
+            if is_qobject_alive(self):
+                self._clear_active_kernel_dialog(dialog)
+            _delete_dialog_later(dialog)
 
     def _clear_active_kernel_dialog(
         self, dialog: KernelCleanupDialog, _result: int = 0
     ) -> None:
         if getattr(self, "_active_kernel_dialog", None) is dialog:
             self._active_kernel_dialog = None
+            _cancel_tracked_worker(self, "current_kernels_worker")
 
     def _load_installed_kernels(self) -> None:
-        dialog = getattr(self, "_active_kernel_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_kernel_dialog")
         if dialog is None:
             return
         if getattr(self, "current_kernels_worker", None) is not None:
@@ -645,31 +721,34 @@ class MainWindowMaintenanceDialogsMixin:
         worker_cls = _mw_hook(
             "InstalledKernelsQueryWorker", InstalledKernelsQueryWorker
         )
-        worker = worker_cls(client=self.dnf_client)
-        self.current_kernels_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_installed_kernels_loaded,
-            worker,
-            dialog,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            self._on_installed_kernels_failed,
-            worker,
-            dialog,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(client=self.dnf_client)
+            self.current_kernels_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_installed_kernels_loaded,
+                worker,
+                dialog,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                self._on_installed_kernels_failed,
+                worker,
+                dialog,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            if worker is getattr(self, "current_kernels_worker", None):
+            if worker is None or worker is getattr(
+                self, "current_kernels_worker", None
+            ):
                 self.current_kernels_worker = None
-                active = getattr(self, "_active_kernel_dialog", None)
-                if active is not None and active is dialog:
+                active = _live_tracked_dialog(self, "_active_kernel_dialog")
+                if active is dialog:
                     active.set_load_error(
                         tr("Could Not Inspect Installed Kernels"),
                         tr(
@@ -686,7 +765,7 @@ class MainWindowMaintenanceDialogsMixin:
         if worker is not getattr(self, "current_kernels_worker", None):
             return
         self.current_kernels_worker = None
-        if getattr(self, "_active_kernel_dialog", None) is dialog and isinstance(
+        if _live_tracked_dialog(self, "_active_kernel_dialog") is dialog and isinstance(
             inventory, InstalledKernelsInventory
         ):
             dialog.set_inventory(inventory)
@@ -701,23 +780,27 @@ class MainWindowMaintenanceDialogsMixin:
         if worker is not getattr(self, "current_kernels_worker", None):
             return
         self.current_kernels_worker = None
-        if getattr(self, "_active_kernel_dialog", None) is dialog:
+        if _live_tracked_dialog(self, "_active_kernel_dialog") is dialog:
             dialog.set_load_error(title, detail)
 
     def _on_remove_kernels_requested(self, nevras: Any) -> None:
+        if not isinstance(nevras, (list, tuple, set, frozenset)):
+            return
         specs = tuple(str(spec).strip() for spec in nevras if str(spec).strip())
         if not specs:
             return
-        self._begin_transaction_resolution(
-            TransactionRequest.from_values(removals=specs),
-            "kernel_cleanup",
-        )
+        try:
+            request = TransactionRequest.from_values(removals=specs)
+        except Dnf5DaemonError as error:
+            self._show_transaction_error(error.title, error.detail)
+            return
+        self._begin_transaction_resolution(request, "kernel_cleanup")
 
     # -------------------------------------------------------------------------
     # DNF5 Versionlock Management & Read-Only Configuration Drift Scanner
     # -------------------------------------------------------------------------
     def _open_versionlock_dialog(self, prefill_pkg: object = None) -> None:
-        existing = getattr(self, "_active_versionlock_dialog", None)
+        existing = _live_tracked_dialog(self, "_active_versionlock_dialog")
         if existing is not None:
             if isinstance(prefill_pkg, PackageInfo):
                 evr = format_package_evr(prefill_pkg.epoch, prefill_pkg.version)
@@ -764,10 +847,10 @@ class MainWindowMaintenanceDialogsMixin:
     ) -> None:
         if getattr(self, "_active_versionlock_dialog", None) is dialog:
             self._active_versionlock_dialog = None
-        dialog.deleteLater()
+        _delete_dialog_later(dialog)
 
     def _on_versionlock_refresh_requested(self) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_versionlock_dialog")
         if dialog is not None:
             dialog.set_busy(True, tr("Loading /etc/dnf/versionlock.toml…"))
         self._start_versionlock_query()
@@ -775,77 +858,40 @@ class MainWindowMaintenanceDialogsMixin:
     def _on_versionlock_add_rule(
         self, name: str, evr: str, arch: str, comment: str
     ) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
-        try:
-            if dialog is not None:
-                dialog.set_busy(
-                    True,
-                    tr("Adding versionlock for {name} (waiting for Polkit)…").format(
-                        name=name
-                    ),
-                )
-            self.versionlock_runner.add_lock(name, evr, arch=arch, comment=comment)
-        except Exception as exc:
-            if dialog is not None:
-                dialog.set_busy(False)
-                dialog.set_operation_status(str(exc), tone="error")
-            else:
-                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+        _run_versionlock_action(
+            self,
+            tr("Adding versionlock for {name} (waiting for Polkit)…").format(name=name),
+            lambda: self.versionlock_runner.add_lock(
+                name, evr, arch=arch, comment=comment
+            ),
+        )
 
     def _on_versionlock_exclude_rule(
         self, name: str, evr: str, arch: str, comment: str
     ) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
-        try:
-            if dialog is not None:
-                dialog.set_busy(
-                    True,
-                    tr("Excluding version for {name} (waiting for Polkit)…").format(
-                        name=name
-                    ),
-                )
-            self.versionlock_runner.exclude_version(
+        _run_versionlock_action(
+            self,
+            tr("Excluding version for {name} (waiting for Polkit)…").format(name=name),
+            lambda: self.versionlock_runner.exclude_version(
                 name, evr, arch=arch, comment=comment
-            )
-        except Exception as exc:
-            if dialog is not None:
-                dialog.set_busy(False)
-                dialog.set_operation_status(str(exc), tone="error")
-            else:
-                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+            ),
+        )
 
     def _on_versionlock_delete_rule(self, name: str, index: int) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
-        try:
-            if dialog is not None:
-                dialog.set_busy(
-                    True,
-                    tr("Removing versionlock for {name} (waiting for Polkit)…").format(
-                        name=name
-                    ),
-                )
-            self.versionlock_runner.delete_rule(name, index=index)
-        except Exception as exc:
-            if dialog is not None:
-                dialog.set_busy(False)
-                dialog.set_operation_status(str(exc), tone="error")
-            else:
-                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+        _run_versionlock_action(
+            self,
+            tr("Removing versionlock for {name} (waiting for Polkit)…").format(
+                name=name
+            ),
+            lambda: self.versionlock_runner.delete_rule(name, index=index),
+        )
 
     def _on_versionlock_clear_all(self) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
-        try:
-            if dialog is not None:
-                dialog.set_busy(
-                    True, tr("Clearing all versionlocks (waiting for Polkit)…")
-                )
-            self.versionlock_runner.clear_all()
-        except Exception as exc:
-            if dialog is not None:
-                dialog.set_busy(False)
-                dialog.set_operation_status(str(exc), tone="error")
-            else:
-                self._show_transaction_error(tr("Versionlock Error"), str(exc))
+        _run_versionlock_action(
+            self,
+            tr("Clearing all versionlocks (waiting for Polkit)…"),
+            self.versionlock_runner.clear_all,
+        )
 
     def _on_versionlock_add_package(self, package: object) -> None:
         if isinstance(package, PackageInfo):
@@ -862,17 +908,21 @@ class MainWindowMaintenanceDialogsMixin:
             self._on_versionlock_delete_rule(package.name, -1)
 
     def _on_versionlock_runner_finished(self, success: bool, summary: str) -> None:
-        dialog = getattr(self, "_active_versionlock_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_versionlock_dialog")
         if dialog is not None:
             dialog.set_busy(False)
             dialog.set_operation_status(summary, tone="success" if success else "error")
         if success:
             self.status_bar.showMessage(summary, 5000)
-            self._start_versionlock_query()
+            if not getattr(self, "_close_after_transaction", False):
+                self._start_versionlock_query()
         else:
             self.status_bar.showMessage(summary, 7000)
             if dialog is None:
                 self._show_transaction_error(tr("Versionlock Update Failed"), summary)
+        continue_close = getattr(self, "_continue_close_if_requested", None)
+        if callable(continue_close):
+            continue_close()
 
     def _on_mark_package_reason_requested(self, package: object, reason: str) -> None:
         if isinstance(package, PackageInfo):
@@ -881,11 +931,16 @@ class MainWindowMaintenanceDialogsMixin:
     def _on_mark_packages_reason_requested(
         self, specs: tuple[str, ...] | list[str], reason: str
     ) -> None:
+        if isinstance(specs, (str, bytes)):
+            return
+        cleaned = [str(spec).strip() for spec in specs if str(spec).strip()]
+        if not cleaned:
+            return
         try:
             self.status_bar.showMessage(
                 tr("Updating package install reason (waiting for Polkit)…"), 5000
             )
-            self.mark_runner.mark_packages(reason, list(specs))
+            self.mark_runner.mark_packages(reason, cleaned)
         except Exception as exc:
             self._show_transaction_error(tr("Install Reason Error"), str(exc))
 
@@ -893,22 +948,27 @@ class MainWindowMaintenanceDialogsMixin:
         if success:
             self.status_bar.showMessage(summary, 6000)
             start_aux = getattr(self, "_start_auxiliary_queries", None)
-            if callable(start_aux):
+            if callable(start_aux) and not getattr(
+                self, "_close_after_transaction", False
+            ):
                 start_aux()
         else:
             self.status_bar.showMessage(summary, 7000)
             self._show_transaction_error(tr("Install Reason Update Failed"), summary)
+        continue_close = getattr(self, "_continue_close_if_requested", None)
+        if callable(continue_close):
+            continue_close()
 
     def _on_versionlock_filter_locked(self) -> None:
         header = getattr(self, "header", None)
         if header is not None and hasattr(header, "search_input"):
             header.search_input.setText("status:locked")
-        dialog = getattr(self, "_active_versionlock_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_versionlock_dialog")
         if dialog is not None:
             dialog.close()
 
     def _open_config_drift_dialog(self, package_name: str = "") -> None:
-        existing = getattr(self, "_active_config_drift_dialog", None)
+        existing = _live_tracked_dialog(self, "_active_config_drift_dialog")
         if existing is not None:
             if package_name:
                 existing.set_package_filter(package_name)
@@ -937,48 +997,45 @@ class MainWindowMaintenanceDialogsMixin:
     ) -> None:
         if getattr(self, "_active_config_drift_dialog", None) is dialog:
             self._active_config_drift_dialog = None
-        worker = getattr(self, "current_config_drift_worker", None)
-        if worker is not None:
-            worker.cancel()
-            self.current_config_drift_worker = None
-        dialog.deleteLater()
+            _cancel_tracked_worker(self, "current_config_drift_worker")
+        _delete_dialog_later(dialog)
 
     def _load_config_drift(self) -> None:
-        dialog = getattr(self, "_active_config_drift_dialog", None)
+        dialog = _live_tracked_dialog(self, "_active_config_drift_dialog")
         if dialog is None:
             return
-        prev = getattr(self, "current_config_drift_worker", None)
-        if prev is not None:
-            prev.cancel()
-            self.current_config_drift_worker = None
+        _cancel_tracked_worker(self, "current_config_drift_worker")
 
         dialog.set_scanning(True)
         worker_cls = _mw_hook("ConfigDriftScanWorker", ConfigDriftScanWorker)
-        worker = worker_cls()
-        self.current_config_drift_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_config_drift_loaded,
-            worker,
-            dialog,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_config_drift_failed,
-            worker,
-            dialog,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls()
+            self.current_config_drift_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_config_drift_loaded,
+                worker,
+                dialog,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_config_drift_failed,
+                worker,
+                dialog,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            if worker is getattr(self, "current_config_drift_worker", None):
+            if worker is None or worker is getattr(
+                self, "current_config_drift_worker", None
+            ):
                 self.current_config_drift_worker = None
-                active = getattr(self, "_active_config_drift_dialog", None)
-                if active is dialog and active is not None:
+                active = _live_tracked_dialog(self, "_active_config_drift_dialog")
+                if active is dialog:
                     active.set_error(
                         tr(
                             "Could not start configuration drift scan: {error_type}: {error}"
@@ -994,9 +1051,9 @@ class MainWindowMaintenanceDialogsMixin:
         if worker is not getattr(self, "current_config_drift_worker", None):
             return
         self.current_config_drift_worker = None
-        if getattr(self, "_active_config_drift_dialog", None) is dialog and isinstance(
-            report, ConfigDriftScanReport
-        ):
+        if _live_tracked_dialog(
+            self, "_active_config_drift_dialog"
+        ) is dialog and isinstance(report, ConfigDriftScanReport):
             dialog.set_report(report)
 
     def _on_config_drift_failed(
@@ -1008,8 +1065,14 @@ class MainWindowMaintenanceDialogsMixin:
         if worker is not getattr(self, "current_config_drift_worker", None):
             return
         self.current_config_drift_worker = None
-        if getattr(self, "_active_config_drift_dialog", None) is dialog:
+        if _live_tracked_dialog(self, "_active_config_drift_dialog") is dialog:
             dialog.set_error(message)
 
 
-__all__ = ("MainWindowMaintenanceDialogsMixin", "_mw_hook")
+__all__ = (
+    "MainWindowMaintenanceDialogsMixin",
+    "_cancel_tracked_worker",
+    "_delete_dialog_later",
+    "_live_tracked_dialog",
+    "_mw_hook",
+)

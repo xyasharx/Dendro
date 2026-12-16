@@ -55,6 +55,7 @@ from dendro.core.release_upgrade_readiness import (
 )
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
 from dendro.core.worker_lifecycle import (
+    cancel_worker,
     connect_scoped_signal,
     is_qobject_alive,
     start_scoped_worker,
@@ -72,6 +73,9 @@ from dendro.ui.host_dialogs import LocalRpmInstallDialog
 from dendro.ui.key_import_dialog import RepositoryKeyImportDialog
 from dendro.ui.main_window_maintenance_dialogs import (
     MainWindowMaintenanceDialogsMixin,
+    _cancel_tracked_worker,
+    _delete_dialog_later,
+    _live_tracked_dialog,
     _mw_hook,
 )
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
@@ -90,6 +94,14 @@ if TYPE_CHECKING:
     from dendro.ui.transaction_drawer import TransactionDrawer
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _bound_dialog_slot(owner: Any, method_name: str, fallback: Any) -> Any:
+    """Return ``owner.<method_name>`` or bind ``fallback`` for bare test doubles."""
+    candidate = getattr(owner, method_name, None)
+    if callable(candidate):
+        return candidate
+    return fallback.__get__(owner, type(owner))
 
 
 class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
@@ -119,6 +131,10 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         _release_upgrade_readiness_serial: int
         current_repository_worker: RepositoryListWorker | None
         _repository_refresh_after_current_worker: bool
+        current_history_worker: DnfHistoryWorker | None
+        current_history_info_worker: DnfHistoryInfoWorker | None
+        current_recent_changes_worker: RecentChangesWorker | None
+        current_advisories_worker: SecurityAdvisoryWorker | None
         _active_repo_dialog: RepoManagerDialog | None
         _repo_dialog_op_kind: str
         _offline_status: OfflineTransactionStatus | None
@@ -187,7 +203,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dlg.exec()
         finally:
-            dlg.deleteLater()
+            _delete_dialog_later(dlg)
 
     def _open_manifest_export_dialog(self) -> None:
         """Open the system manifest export/import-compare dialog."""
@@ -203,22 +219,25 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dialog.exec()
         finally:
-            dialog.deleteLater()
+            _delete_dialog_later(dialog)
 
     def _ask_about_repository_key(self, prompt: RepositoryKeyPrompt) -> bool:
         """Ask whether this repository's signing key may be trusted."""
+        dialog: Any = None
         try:
             key_dialog_cls = _mw_hook(
                 "RepositoryKeyImportDialog", RepositoryKeyImportDialog
             )
             dialog = key_dialog_cls(prompt, self)
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
-            if accepted:
+            if accepted and is_qobject_alive(dialog):
                 dialog.apply_remembered_choice()
             return accepted
         except Exception:
             LOGGER.exception("Could not ask about a repository signing key.")
             return False
+        finally:
+            _delete_dialog_later(dialog)
 
     def _open_local_rpm_dialog(self) -> None:
         """Let the user choose a local ``.rpm`` package file for inspection/install."""
@@ -239,11 +258,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             "",
             tr("RPM Packages (*.rpm)"),
         )
-        if path:
+        if path and is_qobject_alive(self) and not getattr(self, "_is_closing", False):
             self.open_local_rpm(path)
 
     def open_local_rpm(self, file_path: str) -> None:
         """Inspect a standalone RPM in a worker before opening its install prompt."""
+        clean_path = file_path.strip() if isinstance(file_path, str) else ""
+        if not clean_path or "\x00" in clean_path:
+            return
         flatpak_fn = _mw_hook("is_running_in_flatpak", is_running_in_flatpak)
         if flatpak_fn():
             QMessageBox.information(
@@ -258,48 +280,53 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
 
         self._local_rpm_inspection_request_serial += 1
         request_serial = self._local_rpm_inspection_request_serial
-        if self.current_local_rpm_inspection_worker is not None:
-            self.current_local_rpm_inspection_worker.cancel()
-            self.current_local_rpm_inspection_worker = None
+        _cancel_tracked_worker(self, "current_local_rpm_inspection_worker")
 
         worker_cls = _mw_hook("LocalRpmInspectionWorker", LocalRpmInspectionWorker)
-        worker = worker_cls(file_path)
-        self.current_local_rpm_inspection_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.inspected,
-            getattr(self, "_on_local_rpm_inspected", None)
-            or MainWindowDialogsMixin._on_local_rpm_inspected.__get__(self, type(self)),
-            worker,
-            request_serial,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            getattr(self, "_on_local_rpm_inspection_failed", None)
-            or MainWindowDialogsMixin._on_local_rpm_inspection_failed.__get__(
-                self, type(self)
-            ),
-            worker,
-            request_serial,
-            worker=worker,
-        )
+        worker: Any = None
         self.status_bar.showMessage(
             tr("Inspecting local package: {name}...").format(
-                name=os.path.basename(file_path)
+                name=os.path.basename(clean_path)
             )
         )
         try:
+            worker = worker_cls(clean_path)
+            self.current_local_rpm_inspection_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.inspected,
+                _bound_dialog_slot(
+                    self,
+                    "_on_local_rpm_inspected",
+                    MainWindowDialogsMixin._on_local_rpm_inspected,
+                ),
+                worker,
+                request_serial,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                _bound_dialog_slot(
+                    self,
+                    "_on_local_rpm_inspection_failed",
+                    MainWindowDialogsMixin._on_local_rpm_inspection_failed,
+                ),
+                worker,
+                request_serial,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            if worker is self.current_local_rpm_inspection_worker:
+            if request_serial == self._local_rpm_inspection_request_serial and (
+                worker is None or worker is self.current_local_rpm_inspection_worker
+            ):
                 self.current_local_rpm_inspection_worker = None
                 QMessageBox.warning(
                     cast(QWidget, self),
                     tr("Could Not Inspect RPM File"),
                     tr("Dendro could not start inspection of:")
-                    + f"\n{file_path}\n\n{type(error).__name__}: {error}",
+                    + f"\n{clean_path}\n\n{type(error).__name__}: {error}",
                 )
 
     def _on_local_rpm_inspected(
@@ -315,6 +342,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         ):
             return
         self.current_local_rpm_inspection_worker = None
+        if getattr(self, "_is_closing", False):
+            return
         if info is None:
             self.status_bar.showMessage(
                 tr("Could not parse the RPM package header for '{path}'.").format(
@@ -339,9 +368,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dlg.exec()
         finally:
-            delete_fn = getattr(dlg, "deleteLater", None)
-            if callable(delete_fn):
-                delete_fn()
+            _delete_dialog_later(dlg)
 
     def _on_local_rpm_inspection_failed(
         self,
@@ -407,14 +434,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                 6000,
             )
             return
+        if not source_index.isValid():
+            return
         item: TreeItem | None = source_index.internalPointer()
         if item is None or not isinstance(item.payload, PackageInfo):
             return
         package = item.payload
 
-        prior_worker = getattr(self, "current_package_versions_worker", None)
-        if prior_worker is not None:
-            prior_worker.cancel()
+        _cancel_tracked_worker(self, "current_package_versions_worker")
         self._package_versions_request_serial += 1
         request_serial = self._package_versions_request_serial
 
@@ -430,60 +457,66 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             if callable(resolve_hook)
             else _mw_hook("PackageVersionsQueryWorker", PackageVersionsQueryWorker)
         )
-        worker = worker_cls(
-            package.name,
-            arch=package.arch,
-            installed_evr=package.evr_tuple,
-        )
-        self.current_package_versions_worker = worker
-
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            MainWindowDialogsMixin._on_downgrade_versions_loaded.__get__(
-                self, type(self)
-            ),
-            dialog,
-            request_serial,
-            package.name,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            MainWindowDialogsMixin._on_downgrade_versions_failed.__get__(
-                self, type(self)
-            ),
-            dialog,
-            request_serial,
-            package.name,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(
+                package.name,
+                arch=package.arch,
+                installed_evr=package.evr_tuple,
+            )
+            self.current_package_versions_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                MainWindowDialogsMixin._on_downgrade_versions_loaded.__get__(
+                    self, type(self)
+                ),
+                dialog,
+                request_serial,
+                package.name,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                MainWindowDialogsMixin._on_downgrade_versions_failed.__get__(
+                    self, type(self)
+                ),
+                dialog,
+                request_serial,
+                package.name,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if request_serial == self._package_versions_request_serial:
                 self._package_versions_request_serial += 1
-            if self.current_package_versions_worker is worker:
+            if worker is not None and self.current_package_versions_worker is worker:
                 self.current_package_versions_worker = None
             dialog.set_error(f"{type(error).__name__}: {error}")
 
         chosen = None
         try:
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
-            if accepted:
+            if accepted and is_qobject_alive(dialog):
                 chosen = dialog.selected_record()
         finally:
-            if request_serial == self._package_versions_request_serial:
-                self._package_versions_request_serial += 1
-            worker.cancel()
-            if self.current_package_versions_worker is worker:
-                self.current_package_versions_worker = None
-            delete_fn = getattr(dialog, "deleteLater", None)
-            if callable(delete_fn):
-                delete_fn()
+            if is_qobject_alive(self):
+                if request_serial == self._package_versions_request_serial:
+                    self._package_versions_request_serial += 1
+                if worker is not None:
+                    cancel_worker(worker)
+                    if self.current_package_versions_worker is worker:
+                        self.current_package_versions_worker = None
+            elif worker is not None:
+                cancel_worker(worker)
+            _delete_dialog_later(dialog)
 
-        if chosen is None:
+        if (
+            chosen is None
+            or not is_qobject_alive(self)
+            or getattr(self, "_is_closing", False)
+        ):
             return
         fresh_item = self.tree_model.item_for_package(package)
         if fresh_item is None:
@@ -565,6 +598,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             request_serial != self._package_versions_request_serial
             or pkg_name != expected_name
             or not isinstance(versions, PackageRepoVersions)
+            or not is_qobject_alive(dialog)
         ):
             return
         dialog.set_versions(versions)
@@ -580,6 +614,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         if (
             request_serial != self._package_versions_request_serial
             or pkg_name != expected_name
+            or not is_qobject_alive(dialog)
         ):
             return
         dialog.set_error(detail)
@@ -598,14 +633,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                 6000,
             )
             return
+        if not source_index.isValid():
+            return
         item: TreeItem | None = source_index.internalPointer()
         if item is None or not isinstance(item.payload, PackageInfo):
             return
         package = item.payload
 
-        prior_worker = getattr(self, "current_package_versions_worker", None)
-        if prior_worker is not None:
-            prior_worker.cancel()
+        _cancel_tracked_worker(self, "current_package_versions_worker")
         self._package_versions_request_serial += 1
         request_serial = self._package_versions_request_serial
 
@@ -615,40 +650,44 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             if callable(resolve_hook)
             else _mw_hook("PackageVersionsQueryWorker", PackageVersionsQueryWorker)
         )
-        worker = worker_cls(
-            package.name,
-            arch=package.arch,
-            installed_evr=package.evr_tuple,
-        )
-        self.current_package_versions_worker = worker
+        worker: Any = None
         self.status_bar.showMessage(
             tr("Checking repository versions for {name}…").format(name=package.name)
         )
-
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            MainWindowDialogsMixin._on_sync_versions_loaded.__get__(self, type(self)),
-            worker,
-            request_serial,
-            package,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            MainWindowDialogsMixin._on_sync_versions_failed.__get__(self, type(self)),
-            worker,
-            request_serial,
-            package.name,
-            worker=worker,
-        )
         try:
+            worker = worker_cls(
+                package.name,
+                arch=package.arch,
+                installed_evr=package.evr_tuple,
+            )
+            self.current_package_versions_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                MainWindowDialogsMixin._on_sync_versions_loaded.__get__(
+                    self, type(self)
+                ),
+                worker,
+                request_serial,
+                package,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                MainWindowDialogsMixin._on_sync_versions_failed.__get__(
+                    self, type(self)
+                ),
+                worker,
+                request_serial,
+                package.name,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             if request_serial == self._package_versions_request_serial:
                 self._package_versions_request_serial += 1
-            if self.current_package_versions_worker is worker:
+            if worker is not None and self.current_package_versions_worker is worker:
                 self.current_package_versions_worker = None
             self.status_bar.showMessage(f"{type(error).__name__}: {error}", 6000)
 
@@ -778,28 +817,27 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
 
         selected_request: TransactionRequest | None = None
         try:
-            if dialog.exec() == QDialog.DialogCode.Accepted:
+            if dialog.exec() == QDialog.DialogCode.Accepted and is_qobject_alive(
+                dialog
+            ):
                 selected_request = dialog.selected_request()
         finally:
-            self._fedora_releases_request_serial = (
-                getattr(self, "_fedora_releases_request_serial", 0) + 1
-            )
-            active_worker = getattr(self, "current_fedora_releases_worker", None)
-            if active_worker is not None:
-                active_worker.cancel()
-                self.current_fedora_releases_worker = None
-            self._release_upgrade_readiness_serial = (
-                getattr(self, "_release_upgrade_readiness_serial", 0) + 1
-            )
-            readiness_worker = getattr(
-                self, "current_release_upgrade_readiness_worker", None
-            )
-            if readiness_worker is not None:
-                readiness_worker.cancel()
-                self.current_release_upgrade_readiness_worker = None
-            dialog.deleteLater()
+            if is_qobject_alive(self):
+                self._fedora_releases_request_serial = (
+                    getattr(self, "_fedora_releases_request_serial", 0) + 1
+                )
+                _cancel_tracked_worker(self, "current_fedora_releases_worker")
+                self._release_upgrade_readiness_serial = (
+                    getattr(self, "_release_upgrade_readiness_serial", 0) + 1
+                )
+                _cancel_tracked_worker(self, "current_release_upgrade_readiness_worker")
+            _delete_dialog_later(dialog)
 
-        if selected_request is not None:
+        if (
+            selected_request is not None
+            and is_qobject_alive(self)
+            and not getattr(self, "_is_closing", False)
+        ):
             self._begin_transaction_resolution(
                 selected_request, "fedora_release_upgrade"
             )
@@ -810,39 +848,44 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         worker_cls: Any,
         current_release: Any,
     ) -> None:
-        prior_worker = getattr(self, "current_fedora_releases_worker", None)
-        if prior_worker is not None:
-            prior_worker.cancel()
+        if not is_qobject_alive(dialog):
+            return
+        _cancel_tracked_worker(self, "current_fedora_releases_worker")
         serial = getattr(self, "_fedora_releases_request_serial", 0) + 1
         self._fedora_releases_request_serial = serial
         dialog.set_discovery_loading()
-        worker = worker_cls(current_release)
-        self.current_fedora_releases_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_fedora_releases_loaded,
-            dialog,
-            worker,
-            serial,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(current_release)
+            self.current_fedora_releases_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_fedora_releases_loaded,
+                dialog,
+                worker,
+                serial,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception:
             if serial == getattr(self, "_fedora_releases_request_serial", 0):
                 self._fedora_releases_request_serial = serial + 1
-            if getattr(self, "current_fedora_releases_worker", None) is worker:
+            if (
+                worker is not None
+                and getattr(self, "current_fedora_releases_worker", None) is worker
+            ):
                 self.current_fedora_releases_worker = None
-            dialog.set_discovery_result(
-                FedoraReleaseDiscoveryResult(
-                    targets=build_local_fallback_targets(current_release),
-                    source="local",
-                    notice=tr(
-                        "Could not start online release lookup; showing local release suggestions."
-                    ),
+            if is_qobject_alive(dialog):
+                dialog.set_discovery_result(
+                    FedoraReleaseDiscoveryResult(
+                        targets=build_local_fallback_targets(current_release),
+                        source="local",
+                        notice=tr(
+                            "Could not start online release lookup; showing local release suggestions."
+                        ),
+                    )
                 )
-            )
 
     def _on_fedora_releases_loaded(
         self,
@@ -857,7 +900,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             return
         if getattr(self, "current_fedora_releases_worker", None) is worker:
             self.current_fedora_releases_worker = None
-        dialog.set_discovery_result(result)
+        if is_qobject_alive(dialog):
+            dialog.set_discovery_result(result)
 
     def _start_release_upgrade_readiness_check(
         self,
@@ -866,56 +910,59 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         current_release: Any,
         target_releasever: str = "",
     ) -> None:
-        prior_worker = getattr(self, "current_release_upgrade_readiness_worker", None)
-        if prior_worker is not None:
-            prior_worker.cancel()
+        if not is_qobject_alive(dialog):
+            return
+        _cancel_tracked_worker(self, "current_release_upgrade_readiness_worker")
         serial = getattr(self, "_release_upgrade_readiness_serial", 0) + 1
         self._release_upgrade_readiness_serial = serial
         dialog.set_readiness_loading(target_releasever)
 
         host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
         environment = host_env_fn(self)
-        worker = worker_cls(
-            current_release=current_release,
-            target_releasever=target_releasever,
-            environment=environment,
-            dnf_client=getattr(self, "dnf_client", None),
-            in_flatpak=is_running_in_flatpak(),
-            probe_network=True,
-        )
-        self.current_release_upgrade_readiness_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_release_upgrade_readiness_loaded,
-            dialog,
-            worker,
-            serial,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            self._on_release_upgrade_readiness_failed,
-            dialog,
-            worker,
-            serial,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(
+                current_release=current_release,
+                target_releasever=target_releasever,
+                environment=environment,
+                dnf_client=getattr(self, "dnf_client", None),
+                in_flatpak=is_running_in_flatpak(),
+                probe_network=True,
+            )
+            self.current_release_upgrade_readiness_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_release_upgrade_readiness_loaded,
+                dialog,
+                worker,
+                serial,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                self._on_release_upgrade_readiness_failed,
+                dialog,
+                worker,
+                serial,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as exc:
             if serial == getattr(self, "_release_upgrade_readiness_serial", 0):
                 self._release_upgrade_readiness_serial = serial + 1
             if (
-                getattr(self, "current_release_upgrade_readiness_worker", None)
+                worker is not None
+                and getattr(self, "current_release_upgrade_readiness_worker", None)
                 is worker
             ):
                 self.current_release_upgrade_readiness_worker = None
-            dialog.set_readiness_error(
-                tr("Unable to check release-upgrade readiness"),
-                str(exc),
-            )
+            if is_qobject_alive(dialog):
+                dialog.set_readiness_error(
+                    tr("Unable to check release-upgrade readiness"),
+                    str(exc),
+                )
 
     def _on_release_upgrade_readiness_loaded(
         self,
@@ -931,7 +978,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         if getattr(self, "current_release_upgrade_readiness_worker", None) is worker:
             self.current_release_upgrade_readiness_worker = None
         self._last_release_upgrade_readiness_report = report
-        dialog.set_readiness_report(report)
+        if is_qobject_alive(dialog):
+            dialog.set_readiness_report(report)
 
     def _on_release_upgrade_readiness_failed(
         self,
@@ -945,7 +993,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             return
         if getattr(self, "current_release_upgrade_readiness_worker", None) is worker:
             self.current_release_upgrade_readiness_worker = None
-        dialog.set_readiness_error(str(title), str(detail))
+        if is_qobject_alive(dialog):
+            dialog.set_readiness_error(str(title), str(detail))
 
     # -------------------------------------------------------------------------
     # Repositories, History, Advisories, Flatpak & Comps Groups Dialogs
@@ -971,8 +1020,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             try:
                 dialog.exec()
             finally:
-                self._clear_active_repo_dialog(dialog)
-                dialog.deleteLater()
+                if is_qobject_alive(self):
+                    self._clear_active_repo_dialog(dialog)
+                _delete_dialog_later(dialog)
             return
         if self.repository_addition_runner.is_running:
             self._repo_dialog_op_kind = "add"
@@ -1010,8 +1060,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dialog.exec()
         finally:
-            self._clear_active_repo_dialog(dialog)
-            dialog.deleteLater()
+            if is_qobject_alive(self):
+                self._clear_active_repo_dialog(dialog)
+            _delete_dialog_later(dialog)
 
     def _on_repo_dialog_finished(
         self, dialog: RepoManagerDialog, _result: int = 0
@@ -1022,6 +1073,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         if self._active_repo_dialog is not dialog:
             return
         self._active_repo_dialog = None
+        if hasattr(self, "_repository_refresh_after_current_worker"):
+            self._repository_refresh_after_current_worker = False
+        _cancel_tracked_worker(self, "current_repository_worker")
         op_kind = getattr(self, "_repo_dialog_op_kind", "")
         still_running = (
             self.repository_addition_runner.is_running
@@ -1042,7 +1096,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             self.repository_deletion_runner.cancel()
 
     def _load_repositories_from_daemon(self) -> None:
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         if dialog is None:
             return
         if self.current_repository_worker is not None:
@@ -1055,31 +1109,32 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             return
         dialog.set_loading(True)
         worker_cls = _mw_hook("RepositoryListWorker", RepositoryListWorker)
-        worker = worker_cls(self.dnf_client)
-        self.current_repository_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.loaded,
-            self._on_daemon_repositories_loaded,
-            worker,
-            dialog,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.failed,
-            self._on_daemon_repositories_failed,
-            worker,
-            dialog,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(self.dnf_client)
+            self.current_repository_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.loaded,
+                self._on_daemon_repositories_loaded,
+                worker,
+                dialog,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.failed,
+                self._on_daemon_repositories_failed,
+                worker,
+                dialog,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            if worker is self.current_repository_worker:
+            if worker is None or worker is self.current_repository_worker:
                 self.current_repository_worker = None
                 self._repository_refresh_after_current_worker = False
-                if self._active_repo_dialog is dialog:
+                if _live_tracked_dialog(self, "_active_repo_dialog") is dialog:
                     dialog.set_load_error(
                         tr("Could Not Load Repositories"),
                         tr(
@@ -1098,7 +1153,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         self.current_repository_worker = None
         refresh_after_current_worker = self._repository_refresh_after_current_worker
         self._repository_refresh_after_current_worker = False
-        if self._active_repo_dialog is dialog:
+        if _live_tracked_dialog(self, "_active_repo_dialog") is dialog:
             dialog.set_repositories(repositories)
         if refresh_after_current_worker:
             self._load_repositories_from_daemon()
@@ -1115,13 +1170,13 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         self.current_repository_worker = None
         refresh_after_current_worker = self._repository_refresh_after_current_worker
         self._repository_refresh_after_current_worker = False
-        if self._active_repo_dialog is dialog:
+        if _live_tracked_dialog(self, "_active_repo_dialog") is dialog:
             dialog.set_load_error(title, detail)
         if refresh_after_current_worker:
             self._load_repositories_from_daemon()
 
     def _on_repo_add_requested(self, repository_url: str) -> None:
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         self._repo_dialog_op_kind = "add"
         self.transaction_drawer.start_execution_mode()
         if dialog is not None:
@@ -1136,13 +1191,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         except Dnf5DaemonError as error:
             self._repo_dialog_op_kind = ""
             self.transaction_drawer.finish_execution_mode(False)
-            if dialog is not None:
-                dialog.finish_operation(False, error.title, detail=error.detail)
+            live_dialog = _live_tracked_dialog(self, "_active_repo_dialog")
+            if live_dialog is not None:
+                live_dialog.finish_operation(False, error.title, detail=error.detail)
             else:
                 self._show_transaction_error(error.title, error.detail)
 
     def _on_repo_remove_requested(self, repo_id: str, repo_file: str) -> None:
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         self._repo_dialog_op_kind = "remove"
         self.transaction_drawer.start_execution_mode()
         if dialog is not None:
@@ -1157,8 +1213,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         except Dnf5DaemonError as error:
             self._repo_dialog_op_kind = ""
             self.transaction_drawer.finish_execution_mode(False)
-            if dialog is not None:
-                dialog.finish_operation(False, error.title, detail=error.detail)
+            live_dialog = _live_tracked_dialog(self, "_active_repo_dialog")
+            if live_dialog is not None:
+                live_dialog.finish_operation(False, error.title, detail=error.detail)
             else:
                 self._show_transaction_error(error.title, error.detail)
 
@@ -1174,7 +1231,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         status_text = status_messages.get(
             normalized, tr("Cleaning DNF package cache through DNF5…")
         )
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         self._repo_dialog_op_kind = "clean_cache"
         self.transaction_drawer.start_execution_mode()
         if dialog is not None:
@@ -1195,13 +1252,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         except Dnf5DaemonError as error:
             self._repo_dialog_op_kind = ""
             self.transaction_drawer.finish_execution_mode(False)
-            if dialog is not None:
-                dialog.finish_operation(False, error.title, detail=error.detail)
+            live_dialog = _live_tracked_dialog(self, "_active_repo_dialog")
+            if live_dialog is not None:
+                live_dialog.finish_operation(False, error.title, detail=error.detail)
             else:
                 self._show_transaction_error(error.title, error.detail)
 
     def _on_repo_toggle_requested(self, repo_id: str, enable: bool) -> None:
-        dialog = self._active_repo_dialog
+        dialog = _live_tracked_dialog(self, "_active_repo_dialog")
         self._repo_dialog_op_kind = "toggle"
         self.transaction_drawer.start_execution_mode()
         description = (
@@ -1224,8 +1282,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         except Dnf5DaemonError as error:
             self._repo_dialog_op_kind = ""
             self.transaction_drawer.finish_execution_mode(False)
-            if dialog is not None:
-                dialog.finish_operation(False, error.title, detail=error.detail)
+            live_dialog = _live_tracked_dialog(self, "_active_repo_dialog")
+            if live_dialog is not None:
+                live_dialog.finish_operation(False, error.title, detail=error.detail)
                 self._load_repositories_from_daemon()
             else:
                 self._show_transaction_error(error.title, error.detail)
@@ -1298,13 +1357,17 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dialog.exec()
         finally:
-            delete_fn = getattr(dialog, "deleteLater", None)
-            if callable(delete_fn):
-                delete_fn()
+            if is_qobject_alive(self):
+                _cancel_tracked_worker(self, "current_history_worker")
+                _cancel_tracked_worker(self, "current_history_info_worker")
+                _cancel_tracked_worker(self, "current_recent_changes_worker")
+            _delete_dialog_later(dialog)
 
     def _on_history_refresh_requested(
         self, dialog: DnfHistoryDialog, fallback_package: str
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         pkg_scope = (
             dialog.package_scope()
             if callable(getattr(dialog, "package_scope", None))
@@ -1318,6 +1381,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         since: int | None,
         include_advisory: bool,
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         self._load_recent_changes(
             dialog, since=since, include_advisory=include_advisory
         )
@@ -1325,6 +1390,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
     def _load_dnf_history(
         self, dialog: DnfHistoryDialog, package_name: str = ""
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         cleaned_package = package_name.strip() if isinstance(package_name, str) else ""
         if cleaned_package:
             self.status_bar.showMessage(
@@ -1334,32 +1401,40 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             )
         else:
             self.status_bar.showMessage(tr("Loading DNF transaction history..."))
+        _cancel_tracked_worker(self, "current_history_worker")
         request_serial = dialog.set_history_loading()
         worker_cls = _mw_hook("DnfHistoryWorker", DnfHistoryWorker)
-        worker = (
-            worker_cls(package_name=cleaned_package)
-            if cleaned_package
-            else worker_cls()
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.history_loaded,
-            self._on_dnf_history_loaded,
-            dialog,
-            request_serial,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_dnf_history_failed,
-            dialog,
-            request_serial,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = (
+                worker_cls(package_name=cleaned_package)
+                if cleaned_package
+                else worker_cls()
+            )
+            self.current_history_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.history_loaded,
+                self._on_dnf_history_loaded,
+                dialog,
+                request_serial,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_dnf_history_failed,
+                dialog,
+                request_serial,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
+            if (
+                worker is not None
+                and getattr(self, "current_history_worker", None) is worker
+            ):
+                self.current_history_worker = None
             self._on_dnf_history_failed(
                 dialog,
                 request_serial,
@@ -1372,6 +1447,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
     def _on_dnf_history_loaded(
         self, dialog: DnfHistoryDialog, request_serial: int, entries: list[HistoryEntry]
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         if dialog.set_history_entries_if_current(request_serial, entries):
             self.status_bar.showMessage(tr("DNF transaction history loaded."), 3000)
 
@@ -1382,10 +1459,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         package_name: str,
         detail: str,
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         if dialog.set_history_error_if_current(request_serial, package_name, detail):
             self._on_query_error(package_name, detail)
 
     def _load_history_entry_info(self, dialog: DnfHistoryDialog, tx_id: int) -> None:
+        if not is_qobject_alive(dialog):
+            return
         host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
         environment = host_env_fn(self)
         if (
@@ -1401,31 +1482,44 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                     ),
                 )
             return
+        _cancel_tracked_worker(self, "current_history_info_worker")
         worker_cls = _mw_hook("DnfHistoryInfoWorker", DnfHistoryInfoWorker)
-        worker = worker_cls(tx_id)
-        connect_scoped_signal(
-            self,
-            worker.signals.history_info_loaded,
-            self._on_history_info_loaded,
-            dialog,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_history_info_failed,
-            dialog,
-            tx_id,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(tx_id)
+            self.current_history_info_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.history_info_loaded,
+                self._on_history_info_loaded,
+                dialog,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_history_info_failed,
+                dialog,
+                tx_id,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
-            dialog.set_transaction_info_error(tx_id, f"{type(error).__name__}: {error}")
+            if (
+                worker is not None
+                and getattr(self, "current_history_info_worker", None) is worker
+            ):
+                self.current_history_info_worker = None
+            if is_qobject_alive(dialog):
+                dialog.set_transaction_info_error(
+                    tx_id, f"{type(error).__name__}: {error}"
+                )
 
     def _on_history_info_loaded(
         self, dialog: DnfHistoryDialog, loaded_tx_id: int, packages: object
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         seq = (
             tuple(pkg for pkg in packages if isinstance(pkg, HistoryPackageChange))
             if isinstance(packages, (list, tuple))
@@ -1440,6 +1534,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         _tx_str: str,
         detail: str,
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         dialog.set_transaction_info_error(target_id, detail)
 
     def _load_recent_changes(
@@ -1449,31 +1545,41 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         since: int | None,
         include_advisory: bool,
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         self.status_bar.showMessage(
             tr("Loading recently changed packages and applied advisories...")
         )
+        _cancel_tracked_worker(self, "current_recent_changes_worker")
         request_serial = dialog.set_recent_changes_loading()
         worker_cls = _mw_hook("RecentChangesWorker", RecentChangesWorker)
-        worker = worker_cls(since=since, include_advisory=include_advisory)
-        connect_scoped_signal(
-            self,
-            worker.signals.recent_changes_loaded,
-            self._on_recent_changes_loaded,
-            dialog,
-            request_serial,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_recent_changes_failed,
-            dialog,
-            request_serial,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls(since=since, include_advisory=include_advisory)
+            self.current_recent_changes_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.recent_changes_loaded,
+                self._on_recent_changes_loaded,
+                dialog,
+                request_serial,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_recent_changes_failed,
+                dialog,
+                request_serial,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
+            if (
+                worker is not None
+                and getattr(self, "current_recent_changes_worker", None) is worker
+            ):
+                self.current_recent_changes_worker = None
             self._on_recent_changes_failed(
                 dialog,
                 request_serial,
@@ -1489,7 +1595,9 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         request_serial: int,
         summary: object,
     ) -> None:
-        if not isinstance(summary, RecentChangesSummary):
+        if not isinstance(summary, RecentChangesSummary) or not is_qobject_alive(
+            dialog
+        ):
             return
         if dialog.set_recent_changes_if_current(request_serial, summary):
             self.status_bar.showMessage(tr("Recent package changes loaded."), 3000)
@@ -1501,6 +1609,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         package_name: str,
         detail: str,
     ) -> None:
+        if not is_qobject_alive(dialog):
+            return
         if dialog.set_recent_changes_error_if_current(
             request_serial, package_name, detail
         ):
@@ -1521,11 +1631,13 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                 name=pkg_target
             )
             self.status_bar.showMessage(message, 4000)
-            status_lbl = getattr(dialog, "status_label", None)
-            if status_lbl is not None:
-                status_lbl.setText(message)
+            if is_qobject_alive(dialog):
+                status_lbl = getattr(dialog, "status_label", None)
+                if status_lbl is not None and is_qobject_alive(status_lbl):
+                    status_lbl.setText(message)
             return
-        dialog.accept()
+        if is_qobject_alive(dialog):
+            dialog.accept()
         if item.payload is not None:
             self._navigate_to_package(item.payload)
 
@@ -1587,9 +1699,14 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        if (
+            reply != QMessageBox.StandardButton.Yes
+            or not is_qobject_alive(self)
+            or getattr(self, "_is_closing", False)
+        ):
             return
-        dialog.accept()
+        if is_qobject_alive(dialog):
+            dialog.accept()
         self._begin_transaction_resolution(preview.request, "history_reverse")
 
     def _open_advisories_dialog(self) -> None:
@@ -1602,28 +1719,66 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             )
             self._show_transaction_error(tr("Security advisories unavailable"), detail)
             return
+        _cancel_tracked_worker(self, "current_advisories_worker")
         self.status_bar.showMessage(tr("Reading security advisories..."))
         worker_cls = _mw_hook("SecurityAdvisoryWorker", SecurityAdvisoryWorker)
-        worker = worker_cls()
-        connect_scoped_signal(
-            self,
-            worker.signals.security_advisories_loaded,
-            self._on_advisories_loaded,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_advisories_failed,
-            worker=worker,
-        )
+        worker: Any = None
         try:
+            worker = worker_cls()
+            self.current_advisories_worker = worker
+            connect_scoped_signal(
+                self,
+                worker.signals.security_advisories_loaded,
+                _bound_dialog_slot(
+                    self,
+                    "_on_scoped_advisories_loaded",
+                    MainWindowDialogsMixin._on_scoped_advisories_loaded,
+                ),
+                worker,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                _bound_dialog_slot(
+                    self,
+                    "_on_scoped_advisories_failed",
+                    MainWindowDialogsMixin._on_scoped_advisories_failed,
+                ),
+                worker,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
+            if (
+                worker is not None
+                and getattr(self, "current_advisories_worker", None) is worker
+            ):
+                self.current_advisories_worker = None
             self._on_advisories_failed(
                 tr("Could not start the advisory query"),
                 f"{type(error).__name__}: {error}",
             )
+
+    def _on_scoped_advisories_loaded(
+        self, worker: SecurityAdvisoryWorker, advisories: object
+    ) -> None:
+        if worker is not getattr(self, "current_advisories_worker", None):
+            return
+        self.current_advisories_worker = None
+        if getattr(self, "_is_closing", False):
+            return
+        self._on_advisories_loaded(advisories)
+
+    def _on_scoped_advisories_failed(
+        self, worker: SecurityAdvisoryWorker, title: str, detail: str
+    ) -> None:
+        if worker is not getattr(self, "current_advisories_worker", None):
+            return
+        self.current_advisories_worker = None
+        if getattr(self, "_is_closing", False):
+            return
+        self._on_advisories_failed(title, detail)
 
     def _on_advisories_failed(self, title: str, detail: str) -> None:
         """Report a failed advisory query where the user asked for it."""
@@ -1684,9 +1839,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dialog.exec()
         finally:
-            delete_fn = getattr(dialog, "deleteLater", None)
-            if callable(delete_fn):
-                delete_fn()
+            _delete_dialog_later(dialog)
 
     def _on_advisory_queue_one_requested(self, dialog: object, adv: object) -> None:
         if isinstance(adv, SecurityAdvisory):
@@ -1707,7 +1860,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))
             dialog.exec()
         finally:
-            dialog.deleteLater()
+            _delete_dialog_later(dialog)
 
     def _open_appimage_dialog(self) -> None:
         host_env_fn = _mw_hook("_window_host_environment", _window_host_environment)
@@ -1725,7 +1878,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             refresh_fn(dialog, getattr(dialog, "_thread_pool", self.thread_pool))
             dialog.exec()
         finally:
-            dialog.deleteLater()
+            _delete_dialog_later(dialog)
 
     def _open_offline_diagnostics_dialog(self) -> None:
         # Show offline transaction status, recovery guidance, and prior logs.
@@ -1747,36 +1900,33 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         self._offline_diagnostics_dialog = dialog
 
         def _load_boots() -> None:
-            previous = getattr(self, "current_offline_boot_list_worker", None)
-            if previous is not None:
-                cancel_fn = getattr(previous, "cancel", None)
-                if callable(cancel_fn):
-                    cancel_fn()
-                self.current_offline_boot_list_worker = None
+            if not is_qobject_alive(self) or not is_qobject_alive(dialog):
+                return
+            _cancel_tracked_worker(self, "current_offline_boot_list_worker")
             dialog.set_boots_loading(True)
-            worker = OfflineBootListWorker(is_flatpak=environment.is_flatpak)
-            self.current_offline_boot_list_worker = worker
-
-            def _on_loaded(result: object) -> None:
-                if worker is not self.current_offline_boot_list_worker:
-                    return
-                self.current_offline_boot_list_worker = None
-                if not is_qobject_alive(dialog):
-                    return
-                if isinstance(result, OfflineBootListResult):
-                    dialog.set_boots_result(result)
-                else:
-                    dialog.set_boots_result(
-                        OfflineBootListResult(
-                            error=tr("Offline attempt history is unavailable.")
-                        )
-                    )
-
-            worker.signals.loaded.connect(_on_loaded)
+            worker: Any = None
             try:
+                worker = OfflineBootListWorker(is_flatpak=environment.is_flatpak)
+                self.current_offline_boot_list_worker = worker
+                connect_scoped_signal(
+                    self,
+                    worker.signals.loaded,
+                    _bound_dialog_slot(
+                        self,
+                        "_on_offline_boots_loaded",
+                        MainWindowDialogsMixin._on_offline_boots_loaded,
+                    ),
+                    dialog,
+                    worker,
+                    worker=worker,
+                )
                 start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
             except Exception as error:
-                self.current_offline_boot_list_worker = None
+                if (
+                    worker is None
+                    or getattr(self, "current_offline_boot_list_worker", None) is worker
+                ):
+                    self.current_offline_boot_list_worker = None
                 if is_qobject_alive(dialog):
                     dialog.set_boots_loading(False)
                     dialog.set_boots_result(
@@ -1784,39 +1934,36 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                     )
 
         def _load_log(boot_id: str) -> None:
-            previous = getattr(self, "current_offline_boot_log_worker", None)
-            if previous is not None:
-                cancel_fn = getattr(previous, "cancel", None)
-                if callable(cancel_fn):
-                    cancel_fn()
-                self.current_offline_boot_log_worker = None
+            if not is_qobject_alive(self) or not is_qobject_alive(dialog):
+                return
+            _cancel_tracked_worker(self, "current_offline_boot_log_worker")
             dialog.set_log_loading(boot_id)
-            worker = OfflineBootLogWorker(boot_id, is_flatpak=environment.is_flatpak)
-            self.current_offline_boot_log_worker = worker
-
-            def _on_loaded(result: object) -> None:
-                if worker is not self.current_offline_boot_log_worker:
-                    return
-                self.current_offline_boot_log_worker = None
-                if not is_qobject_alive(dialog):
-                    return
-                if isinstance(result, OfflineLogResult):
-                    dialog.set_log_result(result)
-                else:
-                    dialog.set_log_result(
-                        OfflineLogResult(
-                            boot_id=boot_id,
-                            text="",
-                            command=(),
-                            error=tr("Offline attempt log is unavailable."),
-                        )
-                    )
-
-            worker.signals.loaded.connect(_on_loaded)
+            worker: Any = None
             try:
+                worker = OfflineBootLogWorker(
+                    boot_id, is_flatpak=environment.is_flatpak
+                )
+                self.current_offline_boot_log_worker = worker
+                connect_scoped_signal(
+                    self,
+                    worker.signals.loaded,
+                    _bound_dialog_slot(
+                        self,
+                        "_on_offline_boot_log_loaded",
+                        MainWindowDialogsMixin._on_offline_boot_log_loaded,
+                    ),
+                    dialog,
+                    worker,
+                    boot_id,
+                    worker=worker,
+                )
                 start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
             except Exception as error:
-                self.current_offline_boot_log_worker = None
+                if (
+                    worker is None
+                    or getattr(self, "current_offline_boot_log_worker", None) is worker
+                ):
+                    self.current_offline_boot_log_worker = None
                 if is_qobject_alive(dialog):
                     dialog.set_log_result(
                         OfflineLogResult(
@@ -1828,6 +1975,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                     )
 
         def _refresh() -> None:
+            if not is_qobject_alive(self) or not is_qobject_alive(dialog):
+                return
             dialog.set_status(getattr(self, "_offline_status", None))
             refresh_status = getattr(self, "_start_offline_status_check", None)
             if callable(refresh_status):
@@ -1845,19 +1994,57 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         try:
             dialog.exec()
         finally:
-            for attr in (
-                "current_offline_boot_list_worker",
-                "current_offline_boot_log_worker",
-            ):
-                worker = getattr(self, attr, None)
-                if worker is not None:
-                    cancel_fn = getattr(worker, "cancel", None)
-                    if callable(cancel_fn):
-                        cancel_fn()
-                    setattr(self, attr, None)
-            if getattr(self, "_offline_diagnostics_dialog", None) is dialog:
-                self._offline_diagnostics_dialog = None
-            dialog.deleteLater()
+            if is_qobject_alive(self):
+                _cancel_tracked_worker(self, "current_offline_boot_list_worker")
+                _cancel_tracked_worker(self, "current_offline_boot_log_worker")
+                if getattr(self, "_offline_diagnostics_dialog", None) is dialog:
+                    self._offline_diagnostics_dialog = None
+            _delete_dialog_later(dialog)
+
+    def _on_offline_boots_loaded(
+        self, dialog: OfflineDiagnosticsDialog, worker: object, result: object
+    ) -> None:
+        from dendro.core.offline_diagnostics import OfflineBootListResult
+
+        if worker is not getattr(self, "current_offline_boot_list_worker", None):
+            return
+        self.current_offline_boot_list_worker = None
+        if not is_qobject_alive(dialog):
+            return
+        if isinstance(result, OfflineBootListResult):
+            dialog.set_boots_result(result)
+        else:
+            dialog.set_boots_result(
+                OfflineBootListResult(
+                    error=tr("Offline attempt history is unavailable.")
+                )
+            )
+
+    def _on_offline_boot_log_loaded(
+        self,
+        dialog: OfflineDiagnosticsDialog,
+        worker: object,
+        boot_id: str,
+        result: object,
+    ) -> None:
+        from dendro.core.offline_diagnostics import OfflineLogResult
+
+        if worker is not getattr(self, "current_offline_boot_log_worker", None):
+            return
+        self.current_offline_boot_log_worker = None
+        if not is_qobject_alive(dialog):
+            return
+        if isinstance(result, OfflineLogResult):
+            dialog.set_log_result(result)
+        else:
+            dialog.set_log_result(
+                OfflineLogResult(
+                    boot_id=boot_id,
+                    text="",
+                    command=(),
+                    error=tr("Offline attempt log is unavailable."),
+                )
+            )
 
 
 __all__ = ("MainWindowDialogsMixin", "_mw_hook")
