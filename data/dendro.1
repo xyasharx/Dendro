@@ -1,18 +1,32 @@
-.TH DENDRO 1 "2026-11-26" "Dendro" "User Commands"
+.TH DENDRO 1 "2026-12-15" "Dendro" "User Commands"
 .SH NAME
 dendro \- Fedora DNF5 daemon package manager and dependency inspector
 .SH SYNOPSIS
+.nf
 .B dendro
 [\fIOPTIONS\fR] [\fIFILE\fR]
+.B dendro
+.I COMMAND
+[\fICOMMAND\-OPTIONS\fR] [\fIARGS\fR...]
+.fi
 .SH DESCRIPTION
 .B dendro
 is an unprivileged PyQt6 graphical package manager and dependency hierarchy
-explorer for Fedora Linux.
+explorer for Fedora Linux, accompanied by a noninteractive read-only CLI.
 It inspects installed RPM metadata through librpm/rpm, inspects rpm-ostree
 deployments read-only on Fedora Atomic hosts, resolves and executes RPM package
 transactions through Fedora's DNF5 system daemon
-(\fBorg.rpm.dnf.v0\fR / \fBdnf5daemon-server\fR) using Polkit authorization,
-and provides a separate window for Flatpak applications and runtimes.
+(\fBorg.rpm.dnf.v0\fR / \fBdnf5daemon\-server\fR) using Polkit authorization,
+and provides separate management dialogs for Flatpak applications/runtimes and
+user-space AppImage binaries.
+.PP
+When invoked with no subcommand,
+.B dendro
+launches the graphical interface.
+When invoked with one of the subcommands listed under
+.BR COMMANDS ,
+it runs read-only inspection or diagnostic operations without starting the GUI.
+Package mutations are intentionally not exposed through the CLI.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
@@ -24,10 +38,85 @@ Print the release version and embedded source provenance, then exit.
 .BR \-d ", " \-\-debug
 Enable verbose diagnostic logs on standard error, including Qt platform and
 Wayland client-side decoration logging.
+.SH COMMANDS
+All subcommands are strictly read-only and accept
+.B \-\-json
+(machine-readable JSON output) and
+.B \-\-pretty
+(pretty-printed JSON; implies
+.BR \-\-json ).
+.TP
+.B diagnostics
+Show local Dendro version and provenance, detected host environment, feature
+capabilities, and privileged helper availability.
+.TP
+.B manifest export
+[\fB\-o\fR \fIPATH\fR]
+[\fB\-\-no\-flatpaks\fR]
+[\fB\-\-no\-rpm\-ostree\fR]
+[\fB\-\-no\-third\-party\-repos\fR]
+[\fB\-\-no\-user\-rpms\fR]
+.br
+Collect a read-only system manifest and write it as JSON to standard output or,
+with
+.BR \-o / \-\-output ,
+atomically to
+.I PATH
+(pass
+.B \-
+for standard output).
+.TP
+.BR repos " [" \-\-enabled\-only ]
+List configured DNF5 repositories queried from
+.BR dnf5daemon\-server (8).
+.TP
+.BI search " QUERY"
+[\fB\-\-installed\fR]
+[\fB\-\-limit\fR \fIN\fR]
+.br
+Search available (or, with
+.BR \-\-installed ,
+installed) packages matching
+.IR QUERY .
+If
+.I QUERY
+contains no glob metacharacters, it is wrapped as
+.BR * \fIQUERY\fR * .
+.B \-\-limit
+defaults to 50; pass
+.B 0
+for no limit.
+.TP
+.BR updates " [" \-\-refresh "] [" \-\-security ]
+List available DNF5 package updates, optionally refreshing repository metadata
+and including matching security advisories.
+.TP
+.B list
+[\fIPATTERN\fR...]
+[\fB\-\-limit\fR \fIN\fR]
+.br
+List installed RPM packages matching optional DNF glob patterns.
+.B \-\-limit
+defaults to 0 (no limit).
 .SH ARGUMENTS
 .TP
 .I FILE
-Optional path to a local \fI.rpm\fR package file to inspect and install.
+Optional path (or local \fIfile://\fR URI) to a local \fI.rpm\fR package file to
+inspect and install in the graphical interface.
+.SH EXIT STATUS
+.TP
+.B 0
+Command completed successfully.
+.TP
+.B 1
+Runtime, daemon, dependency, or I/O failure (including broken pipe).
+.TP
+.B 2
+Invalid command-line arguments, missing subcommand, or invalid \fI.rpm\fR path.
+.TP
+.B 130
+CLI command interrupted by
+.BR SIGINT .
 .SH ENVIRONMENT
 .TP
 .B DENDRO_LOCALE_DIR
@@ -36,20 +125,38 @@ Override the directory containing Dendro JSON translation catalogs.
 .B DENDRO_DEBUG
 When set to a truthy value, enable diagnostic logging identically to
 .BR \-\-debug .
+.TP
+.B DENDRO_DISABLE_ANIMATIONS
+When set to a truthy value, disable UI motion animations.
+.TP
+.B QT_DEBUG_PLUGINS
+When set to a truthy value, ensures Qt plugin diagnostic rules are enabled even
+when the system \fIqtlogging.ini\fR suppresses debug output.
+.TP
+.B QT_WAYLAND_DECORATION
+Select the Qt Wayland client-side decoration plugin (logged under
+.BR \-\-debug ).
 .SH FILES
 .TP
 .I /usr/share/dendro/locales/
 Optional system-wide override directory for Dendro JSON translation catalogs
 (bundled catalogs ship inside the \fBdendro\fR Python package).
 .TP
-.I /usr/share/polkit-1/actions/org.dendro.policy
-Polkit action policy for the constrained HTTPS repository configuration helper.
+.I /usr/share/polkit\-1/actions/org.dendro.policy
+Polkit action policy governing Dendro's constrained privileged helpers.
 .TP
-.I /usr/libexec/dendro-repo-helper
+.I /usr/libexec/dendro\-repo\-helper
 Constrained Polkit helper that adds or removes validated \fI.repo\fR files
 under \fI/etc/yum.repos.d/\fR.
+.TP
+.I /usr/libexec/dendro\-versionlock\-helper
+Constrained Polkit helper that manages validated entries in
+\fI/etc/dnf/versionlock.toml\fR.
+.TP
+.I /usr/libexec/dendro\-mark\-helper
+Constrained Polkit helper that updates DNF5 package install reasons.
 .SH SEE ALSO
 .BR dnf5 (8),
-.BR dnf5daemon-server (8),
+.BR dnf5daemon\-server (8),
 .BR rpm (8),
 .BR flatpak (1)

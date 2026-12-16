@@ -8,20 +8,25 @@ Zero emoji glyphs and zero color emoji font chains to prevent Fontconfig crashes
 
 from __future__ import annotations
 
+import argparse
 import faulthandler
 import io
+import logging
 import os
 import signal
 import sys
+import threading
 import tomllib
 import traceback
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
+from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Final
 from urllib.parse import unquote, urlsplit
 
 if __package__ in (None, ""):
@@ -30,6 +35,19 @@ if __package__ in (None, ""):
         sys.path.insert(0, _PACKAGE_PARENT)
 
 from dendro.core.i18n import tr
+
+_LOGGER = logging.getLogger(__name__)
+_IN_EXCEPTHOOK = False
+# Kept in sync with dendro.cli.READ_ONLY_COMMANDS without importing dendro.cli
+# on non-CLI invocations (so --version works in minimal bundles).
+_CLI_COMMANDS: Final[tuple[str, ...]] = (
+    "diagnostics",
+    "manifest",
+    "repos",
+    "search",
+    "updates",
+    "list",
+)
 
 
 def _application_version() -> str:
@@ -44,7 +62,13 @@ def _application_version() -> str:
                 version = tomllib.load(stream)["project"]["version"]
             if isinstance(version, str) and version:
                 return version
-        except (FileNotFoundError, KeyError, OSError, tomllib.TOMLDecodeError):
+        except (
+            FileNotFoundError,
+            KeyError,
+            OSError,
+            TypeError,
+            tomllib.TOMLDecodeError,
+        ):
             continue
 
     try:
@@ -60,12 +84,17 @@ APPLICATION_VERSION = _application_version()
 
 def _application_identity() -> str:
     """Return the release version plus its exact source identity when known."""
-    from importlib.util import find_spec
-
     # A deliberately minimal copied launcher may not include the Dendro package.
     # Distinguish "package not present" from a broken in-project import, which
     # must fail loudly instead of silently reporting an unknown revision.
-    if find_spec("dendro.core.build_provenance") is None:
+    try:
+        spec = find_spec("dendro.core.build_provenance")
+    except ModuleNotFoundError as exc:
+        if exc.name in ("dendro", "dendro.core"):
+            spec = None
+        else:
+            raise
+    if spec is None:
         return f"{APPLICATION_VERSION} (source revision unavailable)"
 
     from dendro.core.build_provenance import (
@@ -84,18 +113,28 @@ with suppress(AttributeError, io.UnsupportedOperation, OSError):
     faulthandler.enable()
 
 
-def handle_uncaught_exception(exc_type, exc_value, exc_traceback):
+def handle_uncaught_exception(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_traceback: TracebackType | None,
+) -> None:
+    global _IN_EXCEPTHOOK
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc_value, exc_traceback)
         return
 
     error_msg = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
-    print(f"[FATAL UNCAUGHT EXCEPTION]\n{error_msg}", file=sys.stderr)
+    with suppress(OSError):
+        print(f"[FATAL UNCAUGHT EXCEPTION]\n{error_msg}", file=sys.stderr)
+
+    if _IN_EXCEPTHOOK or threading.current_thread() is not threading.main_thread():
+        return
 
     # ``--version`` and argument validation intentionally work without the GUI
     # dependency installed. A failure while importing Qt must therefore retain
     # the textual diagnostic rather than replacing it with a second exception.
     try:
+        from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QApplication, QMessageBox
     except ModuleNotFoundError as exc:
         # Only treat a missing top-level PyQt6 package as unavailable.
@@ -104,13 +143,19 @@ def handle_uncaught_exception(exc_type, exc_value, exc_traceback):
             raise
         return
 
-    if QApplication.instance():
+    if isinstance(QApplication.instance(), QApplication):
+        _IN_EXCEPTHOOK = True
         msg_box = QMessageBox()
-        msg_box.setIcon(QMessageBox.Icon.Critical)
-        msg_box.setWindowTitle(tr("Dendro - System Error"))
-        msg_box.setText(tr("An unexpected internal error occurred."))
-        msg_box.setDetailedText(error_msg)
-        msg_box.exec()
+        try:
+            msg_box.setIcon(QMessageBox.Icon.Critical)
+            msg_box.setTextFormat(Qt.TextFormat.PlainText)
+            msg_box.setWindowTitle(tr("Dendro - System Error"))
+            msg_box.setText(tr("An unexpected internal error occurred."))
+            msg_box.setDetailedText(error_msg)
+            msg_box.exec()
+        finally:
+            msg_box.deleteLater()
+            _IN_EXCEPTHOOK = False
 
 
 def _application_dependency_error_message(exc: ImportError) -> str:
@@ -147,7 +192,10 @@ def _normalize_rpm_cli_path(raw_path: str | None) -> str | None:
     clean = raw_path.strip()
     if clean.lower().startswith("file://"):
         parsed = urlsplit(clean)
-        if parsed.scheme.lower() == "file" and parsed.netloc in ("", "localhost"):
+        if parsed.scheme.lower() == "file" and parsed.netloc.lower() in (
+            "",
+            "localhost",
+        ):
             return unquote(parsed.path)
     return clean
 
@@ -155,21 +203,24 @@ def _normalize_rpm_cli_path(raw_path: str | None) -> str | None:
 def _activate_saved_language() -> None:
     """Install the language chosen in Preferences for this process.
 
-    Reading the stored preference is deliberately silent about failure: if the
-    settings backend is unavailable the application still starts, in English.
+    Reading the stored preference is deliberately resilient to runtime store or
+    catalog errors (falling back to English), while keeping in-project imports
+    outside the handler so broken import paths fail loudly.
     """
+    from dendro.core.i18n import SYSTEM_LOCALE, resolve_locale
+    from dendro.core.settings import get_app_settings
+    from dendro.ui.i18n import install
 
     try:
-        from dendro.core.i18n import SYSTEM_LOCALE, resolve_locale
-        from dendro.core.settings import get_app_settings
-        from dendro.ui.i18n import install
-
         saved = get_app_settings().value("language", SYSTEM_LOCALE, type=str)
         resolved = resolve_locale(saved or SYSTEM_LOCALE, os.environ.get("LANG", ""))
         install(resolved.locale)
-    except Exception:  # startup must never fail on a translation problem
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         # A broken catalog or settings store must not prevent Dendro starting;
         # English remains the active locale.
+        _LOGGER.debug(
+            "Failed to activate saved UI language; keeping English", exc_info=True
+        )
         return
 
 
@@ -214,7 +265,10 @@ def _configure_qt_logging_environment(
     existing = (env.get("QT_LOGGING_RULES") or "").strip()
     existing_parts = [part.strip() for part in existing.split(";") if part.strip()]
     for prefix, rule in needed_rules:
-        if not any(part.startswith(prefix) for part in existing_parts):
+        if not any(
+            part == prefix or part.startswith((f"{prefix}.", f"{prefix}="))
+            for part in existing_parts
+        ):
             existing_parts.append(rule)
 
     merged = ";".join(existing_parts)
@@ -260,18 +314,33 @@ def _log_startup_diagnostics(app: object, window: Any) -> None:
         )
 
 
-def main() -> int:
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def _looks_like_cli_argv(argv: Sequence[str]) -> bool:
+    """Return True when the first non-option token (before ``--``) is a CLI command."""
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg.startswith("-"):
+            continue
+        return arg in _CLI_COMMANDS
+    return False
 
-    # Standard POSIX / Linux CLI argument handling
-    import argparse
 
-    raw_argv = sys.argv[1:]
-    _cli_commands = ("diagnostics", "manifest", "repos", "search", "updates", "list")
-    _looks_like_cli = bool(raw_argv) and (
-        raw_argv[0] in _cli_commands or any(arg in _cli_commands for arg in raw_argv)
-    )
-    if _looks_like_cli:
+def _is_broken_submodule_import(name: str) -> bool:
+    if "." not in name:
+        return False
+    root = name.split(".", 1)[0]
+    try:
+        return find_spec(root) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Dispatch read-only CLI commands before overriding SIGINT so Ctrl+C raises
+    # KeyboardInterrupt and allows DNF5 daemon clients to close cleanly.
+    if _looks_like_cli_argv(raw_argv):
         try:
             from dendro.cli import run_cli
         except ModuleNotFoundError as exc:
@@ -290,6 +359,11 @@ def main() -> int:
         )
 
     parser_opts: dict[str, Any] = _argument_parser_options()
+    parser_opts["allow_abbrev"] = False
+    parser_opts["epilog"] = (
+        "Read-only CLI subcommands: diagnostics, manifest export, repos, search, "
+        "updates, list. Run 'dendro <command> --help' for details."
+    )
     parser = argparse.ArgumentParser(**parser_opts)
     parser.add_argument(
         "-v",
@@ -308,21 +382,32 @@ def main() -> int:
         nargs="?",
         help="Path to a local .rpm package file to inspect and install.",
     )
-    args, unknown = parser.parse_known_args()
+    args, unknown = parser.parse_known_args(raw_argv)
 
     # ``argparse`` wraps long ``action='version'`` output. Print explicitly so
     # the full commit and tree IDs remain one machine-copyable line.
     if args.version:
-        print(f"{parser.prog} {APPLICATION_IDENTITY}")
+        try:
+            print(f"{parser.prog} {APPLICATION_IDENTITY}")
+        except BrokenPipeError:
+            return 1
         return 0
 
     if unknown:
         parser.error(f"unrecognized arguments: {' '.join(unknown)}")
 
-    # Reject non-RPM or nonexistent files from CLI instead of launching GUI
+    # Reject non-RPM, blank, NUL-containing, or nonexistent files before launching GUI.
     rpm_file = _normalize_rpm_cli_path(args.file)
-    if rpm_file and (not rpm_file.endswith(".rpm") or not os.path.isfile(rpm_file)):
+    if args.file is not None and (
+        not rpm_file
+        or "\x00" in rpm_file
+        or not rpm_file.lower().endswith(".rpm")
+        or not os.path.isfile(rpm_file)
+    ):
         parser.error(f"'{args.file}' is not a valid or existing .rpm package file.")
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     _configure_qt_logging_environment(os.environ, debug_flag=args.debug)
     if args.debug:
@@ -367,13 +452,15 @@ def main() -> int:
         if missing == "dendro" or missing.startswith("dendro."):
             # In-project package missing or broken import path: fail loudly.
             raise
-        if missing.startswith("PyQt6."):
-            # Broken/partial PyQt6 install: fail loudly with the real traceback.
+        if missing.startswith("PyQt6.") or _is_broken_submodule_import(missing):
+            # Broken/partial package install: fail loudly with the real traceback.
             raise
         print(_application_dependency_error_message(exc), file=sys.stderr)
         return 1
 
-    if hasattr(Qt.HighDpiScaleFactorRoundingPolicy, "PassThrough"):
+    if "QT_SCALE_FACTOR_ROUNDING_POLICY" not in os.environ and hasattr(
+        Qt.HighDpiScaleFactorRoundingPolicy, "PassThrough"
+    ):
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
@@ -387,7 +474,8 @@ def main() -> int:
     QApplication.setApplicationName(SETTINGS_APPLICATION)
     QApplication.setOrganizationName(SETTINGS_ORGANIZATION)
 
-    app = QApplication(sys.argv)
+    qt_argv = sys.argv if argv is None else [sys.argv[0], *raw_argv]
+    app = QApplication(qt_argv)
     app.setApplicationVersion(APPLICATION_VERSION)
 
     # Activate the saved language before any widget reads a translated string.
@@ -441,7 +529,7 @@ def main() -> int:
         _log_startup_diagnostics(app, window)
 
     # Post local RPM opener to the event queue immediately after initial window map (0ms)
-    if rpm_file and rpm_file.endswith(".rpm") and os.path.isfile(rpm_file):
+    if rpm_file:
         rpm_timer = QTimer(window)
         rpm_timer.setSingleShot(True)
         rpm_timer.setInterval(0)
@@ -456,3 +544,11 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+__all__ = (
+    "APPLICATION_IDENTITY",
+    "APPLICATION_VERSION",
+    "handle_uncaught_exception",
+    "main",
+)

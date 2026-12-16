@@ -10,20 +10,32 @@ confirmation before applying changes.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import logging
+import os
+import re
 import sys
+import tempfile
 from collections.abc import Sequence
+from contextlib import nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from dendro.core.build_provenance import (
     discover_build_provenance,
 )
 from dendro.core.dnf5daemon_types import Dnf5DaemonError
-from dendro.core.host_environment import detect_host_environment
+from dendro.core.host_environment import detect_host_environment, sanitize_display_text
 
-READ_ONLY_COMMANDS: tuple[str, ...] = (
+_LOGGER = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])"
+)
+
+READ_ONLY_COMMANDS: Final[tuple[str, ...]] = (
     "diagnostics",
     "manifest",
     "repos",
@@ -54,6 +66,49 @@ def _emit(ctx: CliContext, text: str = "") -> None:
 
 def _emit_err(ctx: CliContext, text: str) -> None:
     print(text, file=ctx.err())
+
+
+def _safe_cli_text(value: str, *, max_length: int = 4096) -> str:
+    """Strip ANSI escape sequences and control/bidi/surrogate chars for text output."""
+    if not value:
+        return ""
+    return sanitize_display_text(_ANSI_ESCAPE_RE.sub("", value), max_length=max_length)
+
+
+def _format_daemon_error(exc: Dnf5DaemonError) -> str:
+    title = str(getattr(exc, "title", "") or "").strip()
+    detail = str(getattr(exc, "detail", "") or "").strip()
+    if title and detail and detail != title:
+        return f"{title}: {detail}"
+    return detail or title or str(exc)
+
+
+def _write_text_atomically(path: Path, content: str) -> None:
+    """Write UTF-8 text via a sibling temporary file (0600) and atomic replace."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(parent) or ".",
+    )
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    try:
+        with handle:
+            handle.write(content)
+            handle.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _json_dump(data: Any, *, pretty: bool = False) -> str:
@@ -94,11 +149,29 @@ def _safe_close(client: Any) -> None:
         close()
     except (Dnf5DaemonError, OSError, RuntimeError):
         # Best-effort cleanup: command result/diagnostic was already produced.
+        _LOGGER.debug(
+            "Ignoring client close failure during CLI teardown", exc_info=True
+        )
         return
 
 
 def _is_internal_dendro_module(name: str | None) -> bool:
     return bool(name == "dendro" or (name or "").startswith("dendro."))
+
+
+def _is_broken_submodule_import(name: str | None) -> bool:
+    """Return True when ``name`` names a submodule of an installed top-level package."""
+    if not name or "." not in name:
+        return False
+    root = name.split(".", 1)[0]
+    try:
+        return find_spec(root) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _should_propagate_missing_module(name: str | None) -> bool:
+    return _is_internal_dendro_module(name) or _is_broken_submodule_import(name)
 
 
 def _format_missing_dependency(exc: ModuleNotFoundError) -> str:
@@ -120,19 +193,14 @@ def _require_daemon_queries(ctx: CliContext, action: str) -> Any | None:
         return _dnf_client_factory()()
     except ModuleNotFoundError as exc:
         # A missing external runtime dependency (e.g. jeepney) is an
-        # environment/installation issue. A missing/broken Dendro module is a
-        # packaging/code bug and must propagate.
-        if _is_internal_dendro_module(exc.name):
+        # environment/installation issue. A missing/broken Dendro module or a
+        # missing submodule of an installed package is a packaging/code bug.
+        if _should_propagate_missing_module(exc.name):
             raise
         _emit_err(ctx, f"DNF5 daemon is unavailable: {_format_missing_dependency(exc)}")
         return None
     except Dnf5DaemonError as exc:
-        title = str(getattr(exc, "title", "") or "")
-        detail = str(getattr(exc, "detail", "") or "")
-        if title and detail and detail != title:
-            _emit_err(ctx, f"{title}: {detail}")
-        else:
-            _emit_err(ctx, detail or title or str(exc))
+        _emit_err(ctx, _format_daemon_error(exc))
         return None
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"DNF5 daemon is unavailable: {exc}")
@@ -171,7 +239,13 @@ def _helper_paths() -> dict[str, dict[str, Any]]:
     payload: dict[str, dict[str, Any]] = {}
     for name, path in paths.items():
         p = Path(path)
-        payload[name] = {"path": path, "exists": p.exists()}
+        try:
+            exists = p.exists()
+            executable = p.is_file() and os.access(p, os.X_OK)
+        except OSError:
+            exists = False
+            executable = False
+        payload[name] = {"path": path, "exists": exists, "executable": executable}
     return payload
 
 
@@ -211,7 +285,9 @@ def cmd_diagnostics(ctx: CliContext, args: argparse.Namespace) -> int:
     _emit(ctx, "")
     host = payload["host"]
     _emit(ctx, "Host:")
-    _emit(ctx, f"  OS: {host['os_pretty_name'] or 'unknown'}")
+    _emit(
+        ctx, f"  OS: {_safe_cli_text(str(host['os_pretty_name'] or '')) or 'unknown'}"
+    )
     _emit(ctx, f"  Kind: {host['kind']}")
     _emit(ctx, f"  Immutable: {'yes' if host['is_immutable_host'] else 'no'}")
     _emit(ctx, f"  Container: {'yes' if host['in_container'] else 'no'}")
@@ -245,7 +321,7 @@ def cmd_manifest_export(ctx: CliContext, args: argparse.Namespace) -> int:
     try:
         api = _load_manifest_api()
     except ModuleNotFoundError as exc:
-        if _is_internal_dendro_module(exc.name):
+        if _should_propagate_missing_module(exc.name):
             raise
         _emit_err(
             ctx, f"Manifest export is unavailable: {_format_missing_dependency(exc)}"
@@ -266,14 +342,16 @@ def cmd_manifest_export(ctx: CliContext, args: argparse.Namespace) -> int:
     try:
         manifest = collect_system_manifest()
     except ModuleNotFoundError as exc:
-        if _is_internal_dendro_module(exc.name):
+        if _should_propagate_missing_module(exc.name):
             raise
         _emit_err(
             ctx, f"Failed to collect system manifest: {_format_missing_dependency(exc)}"
         )
         return 1
     except Dnf5DaemonError as exc:
-        _emit_err(ctx, f"Failed to collect system manifest: {exc}")
+        _emit_err(
+            ctx, f"Failed to collect system manifest: {_format_daemon_error(exc)}"
+        )
         return 1
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"Failed to collect system manifest: {exc}")
@@ -283,11 +361,13 @@ def cmd_manifest_export(ctx: CliContext, args: argparse.Namespace) -> int:
 
     output = getattr(args, "output", None)
     text = _json_dump(payload, pretty=args.pretty)
-    if output:
+    if output and output != "-":
+        if "\x00" in str(output):
+            _emit_err(ctx, "Output path must not contain NUL bytes.")
+            return 2
         out_path = Path(output)
         try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(text + "\n", encoding="utf-8")
+            _write_text_atomically(out_path, text + "\n")
         except OSError as exc:
             _emit_err(ctx, f"Failed to write manifest to {out_path}: {exc}")
             return 1
@@ -298,16 +378,43 @@ def cmd_manifest_export(ctx: CliContext, args: argparse.Namespace) -> int:
     return 0
 
 
+def _repo_baseurls(repo: Any) -> list[str]:
+    """Return repository base URLs without splitting scalar strings into characters."""
+    raw_baseurls = getattr(repo, "baseurls", None)
+    if (
+        isinstance(raw_baseurls, Sequence)
+        and not isinstance(raw_baseurls, (str, bytes, bytearray))
+        and raw_baseurls
+    ):
+        return [str(url) for url in raw_baseurls if url]
+    raw_baseurl = getattr(repo, "baseurl", None)
+    if isinstance(raw_baseurl, str):
+        return [raw_baseurl] if raw_baseurl else []
+    if isinstance(raw_baseurl, Sequence) and not isinstance(
+        raw_baseurl, (bytes, bytearray)
+    ):
+        return [str(url) for url in raw_baseurl if url]
+    return []
+
+
 def _repo_to_dict(repo: Any) -> dict[str, Any]:
+    # DnfRepository exposes ``identifier``, ``baseurls``/``baseurl`` (str), and
+    # ``repo_file``; accept legacy ``id``/``repofile`` attributes for test doubles.
+    repo_id = getattr(repo, "identifier", None)
+    if not repo_id:
+        repo_id = getattr(repo, "id", "")
+    repo_file = getattr(repo, "repo_file", None)
+    if not repo_file:
+        repo_file = getattr(repo, "repofile", "")
     return {
-        "id": getattr(repo, "id", ""),
-        "name": getattr(repo, "name", ""),
+        "id": str(repo_id or ""),
+        "name": str(getattr(repo, "name", "") or ""),
         "enabled": bool(getattr(repo, "enabled", False)),
-        "type": getattr(repo, "type", ""),
-        "baseurl": list(getattr(repo, "baseurl", ()) or ()),
-        "metalink": getattr(repo, "metalink", "") or "",
-        "mirrorlist": getattr(repo, "mirrorlist", "") or "",
-        "repofile": getattr(repo, "repofile", "") or "",
+        "type": str(getattr(repo, "type", "") or ""),
+        "baseurl": _repo_baseurls(repo),
+        "metalink": str(getattr(repo, "metalink", "") or ""),
+        "mirrorlist": str(getattr(repo, "mirrorlist", "") or ""),
+        "repofile": str(repo_file or ""),
         "gpgcheck": bool(getattr(repo, "gpgcheck", False)),
     }
 
@@ -319,7 +426,7 @@ def cmd_repos(ctx: CliContext, args: argparse.Namespace) -> int:
     try:
         repos = client.list_repositories()
     except Dnf5DaemonError as exc:
-        _emit_err(ctx, f"Failed to list repositories: {exc}")
+        _emit_err(ctx, f"Failed to list repositories: {_format_daemon_error(exc)}")
         return 1
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"Failed to list repositories: {exc}")
@@ -339,25 +446,54 @@ def cmd_repos(ctx: CliContext, args: argparse.Namespace) -> int:
         _emit(ctx, "No repositories found.")
         return 0
 
-    id_width = max(len("ID"), max(len(r["id"]) for r in items))
+    display_rows = [
+        (
+            _safe_cli_text(repo["id"]),
+            "enabled" if repo["enabled"] else "disabled",
+            _safe_cli_text(repo["name"] or repo["id"]),
+        )
+        for repo in items
+    ]
+    id_width = max(len("ID"), max(len(rid) for rid, _, _ in display_rows))
     state_width = len("disabled")
-    for repo in items:
-        state = "enabled" if repo["enabled"] else "disabled"
-        name = repo["name"] or repo["id"]
-        _emit(ctx, f"{repo['id']:<{id_width}}  {state:<{state_width}}  {name}")
+    for rid, state, name in display_rows:
+        _emit(ctx, f"{rid:<{id_width}}  {state:<{state_width}}  {name}")
     return 0
 
 
 def _update_to_dict(record: Any) -> dict[str, Any]:
     return {
-        "name": getattr(record, "name", ""),
-        "arch": getattr(record, "arch", ""),
-        "evr": getattr(record, "evr", ""),
-        "version": getattr(record, "version", ""),
-        "release": getattr(record, "release", ""),
-        "epoch": getattr(record, "epoch", "0"),
-        "repository": getattr(record, "repository", ""),
-        "summary": getattr(record, "summary", ""),
+        "name": str(getattr(record, "name", "") or ""),
+        "arch": str(getattr(record, "arch", "") or ""),
+        "evr": str(getattr(record, "evr", "") or ""),
+        "version": str(getattr(record, "version", "") or ""),
+        "release": str(getattr(record, "release", "") or ""),
+        "epoch": str(
+            getattr(record, "epoch", "0")
+            if getattr(record, "epoch", None) is not None
+            else "0"
+        ),
+        "repository": str(getattr(record, "repository", "") or ""),
+        "summary": str(getattr(record, "summary", "") or ""),
+    }
+
+
+def _advisory_to_dict(advisory: Any) -> dict[str, Any]:
+    # SecurityAdvisory exposes ``advisory_id`` and ``advisory_type``; accept
+    # legacy ``advisoryid``/``type``/``name`` attributes for test doubles.
+    advisory_id = getattr(advisory, "advisory_id", None)
+    if not advisory_id:
+        advisory_id = getattr(advisory, "advisoryid", "")
+    advisory_type = getattr(advisory, "advisory_type", None)
+    if not advisory_type:
+        advisory_type = getattr(advisory, "type", "")
+    name = getattr(advisory, "name", None) or advisory_id
+    return {
+        "advisoryid": str(advisory_id or ""),
+        "name": str(name or ""),
+        "title": str(getattr(advisory, "title", "") or ""),
+        "type": str(advisory_type or ""),
+        "severity": str(getattr(advisory, "severity", "") or ""),
     }
 
 
@@ -376,7 +512,7 @@ def cmd_updates(ctx: CliContext, args: argparse.Namespace) -> int:
             updates = client.list_available_updates(refresh=args.refresh)
             advisories = ()
     except Dnf5DaemonError as exc:
-        _emit_err(ctx, f"Failed to check for updates: {exc}")
+        _emit_err(ctx, f"Failed to check for updates: {_format_daemon_error(exc)}")
         return 1
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"Failed to check for updates: {exc}")
@@ -385,16 +521,7 @@ def cmd_updates(ctx: CliContext, args: argparse.Namespace) -> int:
         _safe_close(client)
 
     items = [_update_to_dict(u) for u in updates]
-    advisory_items = [
-        {
-            "advisoryid": getattr(a, "advisoryid", ""),
-            "name": getattr(a, "name", ""),
-            "title": getattr(a, "title", ""),
-            "type": getattr(a, "type", ""),
-            "severity": getattr(a, "severity", ""),
-        }
-        for a in advisories
-    ]
+    advisory_items = [_advisory_to_dict(a) for a in advisories]
 
     if args.json:
         payload = {"updates": items, "advisories": advisory_items}
@@ -407,15 +534,21 @@ def cmd_updates(ctx: CliContext, args: argparse.Namespace) -> int:
 
     _emit(ctx, f"Available updates: {len(items)}")
     for item in items:
-        repo = f" [{item['repository']}]" if item["repository"] else ""
-        _emit(ctx, f"  {item['name']}.{item['arch']}  {item['evr']}{repo}")
+        repo_text = _safe_cli_text(item["repository"])
+        repo = f" [{repo_text}]" if repo_text else ""
+        name = _safe_cli_text(item["name"])
+        arch = _safe_cli_text(item["arch"])
+        evr = _safe_cli_text(item["evr"])
+        _emit(ctx, f"  {name}.{arch}  {evr}{repo}")
     if advisory_items:
         _emit(ctx, "")
         _emit(ctx, f"Security advisories: {len(advisory_items)}")
         for adv in advisory_items:
-            label = adv["advisoryid"] or adv["name"]
-            sev = f" ({adv['severity']})" if adv["severity"] else ""
-            _emit(ctx, f"  {label}{sev} {adv['title']}".rstrip())
+            label = _safe_cli_text(adv["advisoryid"] or adv["name"])
+            sev_text = _safe_cli_text(adv["severity"])
+            sev = f" ({sev_text})" if sev_text else ""
+            title = _safe_cli_text(adv["title"])
+            _emit(ctx, f"  {label}{sev} {title}".rstrip())
     return 0
 
 
@@ -428,7 +561,9 @@ def _search_pattern(query: str) -> str:
     return f"*{text}*"
 
 
-def _package_record_to_dict(record: Any) -> dict[str, Any]:
+def _package_record_to_dict(
+    record: Any, *, default_installed: bool = False
+) -> dict[str, Any]:
     # list_packages_fd() returns raw dict records.
     if isinstance(record, dict):
         name = str(record.get("name") or "")
@@ -442,32 +577,80 @@ def _package_record_to_dict(record: Any) -> dict[str, Any]:
         nevra = str(record.get("nevra") or "")
         if not nevra and name and evr and arch:
             nevra = f"{name}-{evr}.{arch}"
+        raw_installed = record.get("is_installed", default_installed)
         return {
             "name": name,
             "arch": arch,
             "evr": evr,
             "nevra": nevra,
-            "repo": str(record.get("repo_id") or record.get("repo") or ""),
+            "repo": str(
+                record.get("repo_id")
+                or record.get("repo")
+                or record.get("repository")
+                or ""
+            ),
             "summary": str(record.get("summary") or ""),
-            "installed": bool(record.get("is_installed", False)),
+            "installed": bool(
+                default_installed if raw_installed is None else raw_installed
+            ),
         }
 
     # Defensive fallback for unexpected record types.
+    raw_installed = getattr(record, "is_installed", default_installed)
     return {
-        "name": str(getattr(record, "name", "")),
-        "arch": str(getattr(record, "arch", "")),
-        "evr": str(getattr(record, "evr", "")),
-        "nevra": str(getattr(record, "full_nevra", "")),
-        "repo": str(getattr(record, "repository", "")),
-        "summary": str(getattr(record, "summary", "")),
-        "installed": bool(getattr(record, "is_installed", False)),
+        "name": str(getattr(record, "name", "") or ""),
+        "arch": str(getattr(record, "arch", "") or ""),
+        "evr": str(getattr(record, "evr", "") or ""),
+        "nevra": str(getattr(record, "full_nevra", "") or ""),
+        "repo": str(getattr(record, "repository", "") or ""),
+        "summary": str(getattr(record, "summary", "") or ""),
+        "installed": bool(
+            default_installed if raw_installed is None else raw_installed
+        ),
     }
 
 
+def _dedupe_and_sort_packages(
+    items: list[dict[str, Any]], *, limit: int
+) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str, str, str]] = set()
+    deduped: list[dict[str, Any]] = []
+    for item in items:
+        key = (item["name"], item["arch"], item["evr"], item["repo"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    deduped.sort(
+        key=lambda it: (it["name"].casefold(), it["arch"], it["evr"], it["repo"])
+    )
+    if limit > 0:
+        return deduped[:limit]
+    return deduped
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return parsed
+
+
 def cmd_search(ctx: CliContext, args: argparse.Namespace) -> int:
-    query = (args.query or "").strip()
+    raw_query = args.query or ""
+    if "\x00" in raw_query:
+        _emit_err(ctx, "Search query must not contain NUL bytes.")
+        return 2
+    query = raw_query.strip()
     if not query:
         _emit_err(ctx, "Search query must not be empty.")
+        return 2
+    limit = int(getattr(args, "limit", 0) or 0)
+    if limit < 0:
+        _emit_err(ctx, "--limit must be 0 or greater.")
         return 2
 
     pattern = _search_pattern(query)
@@ -503,7 +686,7 @@ def cmd_search(ctx: CliContext, args: argparse.Namespace) -> int:
             load_available_repos=(scope != "installed"),
         )
     except Dnf5DaemonError as exc:
-        _emit_err(ctx, f"Search failed: {exc}")
+        _emit_err(ctx, f"Search failed: {_format_daemon_error(exc)}")
         return 1
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"Search failed: {exc}")
@@ -511,21 +694,13 @@ def cmd_search(ctx: CliContext, args: argparse.Namespace) -> int:
     finally:
         _safe_close(client)
 
-    items = [_package_record_to_dict(r) for r in raw_records]
-    # Deduplicate by nevra/name-arch-evr-repo for stable output.
-    seen: set[tuple[str, str, str, str]] = set()
-    deduped: list[dict[str, Any]] = []
-    for item in items:
-        key = (item["name"], item["arch"], item["evr"], item["repo"])
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(item)
-    deduped.sort(
-        key=lambda it: (it["name"].casefold(), it["arch"], it["evr"], it["repo"])
+    deduped = _dedupe_and_sort_packages(
+        [
+            _package_record_to_dict(r, default_installed=(scope == "installed"))
+            for r in raw_records
+        ],
+        limit=limit,
     )
-    if args.limit and args.limit > 0:
-        deduped = deduped[: args.limit]
 
     if args.json:
         _emit(
@@ -537,20 +712,39 @@ def cmd_search(ctx: CliContext, args: argparse.Namespace) -> int:
         return 0
 
     if not deduped:
-        _emit(ctx, f"No {scope} packages matched '{query}'.")
+        _emit(ctx, f"No {scope} packages matched '{_safe_cli_text(query)}'.")
         return 0
 
     for item in deduped:
-        nevra = item["nevra"] or f"{item['name']}-{item['evr']}.{item['arch']}".strip(
-            "-."
-        )
-        repo = f" [{item['repo']}]" if item["repo"] else ""
-        summary = f"  {item['summary']}" if item["summary"] else ""
+        raw_nevra = item[
+            "nevra"
+        ] or f"{item['name']}-{item['evr']}.{item['arch']}".strip("-.")
+        nevra = _safe_cli_text(raw_nevra)
+        repo_text = _safe_cli_text(item["repo"])
+        summary_text = _safe_cli_text(item["summary"])
+        repo = f" [{repo_text}]" if repo_text else ""
+        summary = f"  {summary_text}" if summary_text else ""
         _emit(ctx, f"{nevra}{repo}{summary}")
     return 0
 
 
 def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
+    limit = int(getattr(args, "limit", 0) or 0)
+    if limit < 0:
+        _emit_err(ctx, "--limit must be 0 or greater.")
+        return 2
+    raw_patterns = list(args.patterns) if args.patterns else []
+    cleaned_patterns: list[str] = []
+    for raw_pat in raw_patterns:
+        if "\x00" in raw_pat:
+            _emit_err(ctx, "Package pattern must not contain NUL bytes.")
+            return 2
+        stripped = raw_pat.strip()
+        if not stripped:
+            _emit_err(ctx, "Package pattern must not be empty.")
+            return 2
+        cleaned_patterns.append(stripped)
+
     client = _require_daemon_queries(ctx, "list installed packages")
     if client is None:
         return 1
@@ -558,7 +752,7 @@ def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
     try:
         raw_records = client.list_packages_fd(
             scope="installed",
-            patterns=tuple(args.patterns) if args.patterns else (),
+            patterns=tuple(cleaned_patterns),
             package_attrs=(
                 "name",
                 "epoch",
@@ -568,6 +762,7 @@ def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
                 "repo_id",
                 "nevra",
                 "summary",
+                "is_installed",
             ),
             latest_limit=1,
             with_src=False,
@@ -580,7 +775,7 @@ def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
             load_available_repos=False,
         )
     except Dnf5DaemonError as exc:
-        _emit_err(ctx, f"Failed to list packages: {exc}")
+        _emit_err(ctx, f"Failed to list packages: {_format_daemon_error(exc)}")
         return 1
     except (OSError, RuntimeError, ValueError) as exc:
         _emit_err(ctx, f"Failed to list packages: {exc}")
@@ -588,10 +783,10 @@ def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
     finally:
         _safe_close(client)
 
-    items = [_package_record_to_dict(r) for r in raw_records]
-    items.sort(key=lambda it: (it["name"].casefold(), it["arch"], it["evr"]))
-    if args.limit and args.limit > 0:
-        items = items[: args.limit]
+    items = _dedupe_and_sort_packages(
+        [_package_record_to_dict(r, default_installed=True) for r in raw_records],
+        limit=limit,
+    )
 
     if args.json:
         _emit(
@@ -605,16 +800,26 @@ def cmd_list(ctx: CliContext, args: argparse.Namespace) -> int:
         return 0
 
     for item in items:
-        nevra = item["nevra"] or f"{item['name']}-{item['evr']}.{item['arch']}".strip(
-            "-."
-        )
-        summary = f"  {item['summary']}" if item["summary"] else ""
+        raw_nevra = item[
+            "nevra"
+        ] or f"{item['name']}-{item['evr']}.{item['arch']}".strip("-.")
+        nevra = _safe_cli_text(raw_nevra)
+        summary_text = _safe_cli_text(item["summary"])
+        summary = f"  {summary_text}" if summary_text else ""
         _emit(ctx, f"{nevra}{summary}")
     return 0
 
 
+def _parser_common_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"allow_abbrev": False}
+    if sys.version_info >= (3, 14):
+        kwargs["color"] = False
+    return kwargs
+
+
 def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    parser_kwargs = _parser_common_kwargs()
+    common = argparse.ArgumentParser(add_help=False, **parser_kwargs)
     common.add_argument(
         "--json",
         action="store_true",
@@ -631,16 +836,33 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         description=(
             "Dendro read-only CLI. Use without a subcommand to launch the GUI."
         ),
+        **parser_kwargs,
     )
     parser.add_argument(
+        "-v",
         "--version",
         action="store_true",
         help="Print the release version and exact source provenance.",
     )
     parser.add_argument(
+        "-d",
         "--debug",
         action="store_true",
         help="Enable verbose diagnostic logs (GUI mode).",
+    )
+    # Accept --json/--pretty before the subcommand (e.g. `dendro --json repos`)
+    # without letting subparser defaults overwrite them.
+    parser.add_argument(
+        "--json",
+        dest="_global_json",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--pretty",
+        dest="_global_pretty",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
 
     sub = parser.add_subparsers(dest="command")
@@ -650,6 +872,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         parents=[common],
         help="Show read-only host/capability diagnostics.",
         description="Show local Dendro version, host environment, and capability diagnostics.",
+        **parser_kwargs,
     )
     diag.set_defaults(_handler=cmd_diagnostics)
 
@@ -657,6 +880,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         "manifest",
         help="System manifest operations (read-only export).",
         description="Export or inspect Dendro system manifests.",
+        **parser_kwargs,
     )
     manifest_sub = manifest.add_subparsers(dest="manifest_command")
     manifest_export = manifest_sub.add_parser(
@@ -664,11 +888,12 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         parents=[common],
         help="Export the current system manifest as JSON.",
         description="Collect a read-only system manifest and export it as JSON.",
+        **parser_kwargs,
     )
     manifest_export.add_argument(
         "-o",
         "--output",
-        help="Write JSON to this file instead of stdout.",
+        help="Write JSON to this file instead of stdout (use '-' for stdout).",
     )
     manifest_export.add_argument(
         "--no-flatpaks",
@@ -691,12 +916,14 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         help="Omit user-installed RPM package list from the export.",
     )
     manifest_export.set_defaults(_handler=cmd_manifest_export)
+    manifest.set_defaults(_help_parser=manifest)
 
     repos = sub.add_parser(
         "repos",
         parents=[common],
         help="List configured DNF repositories (read-only).",
         description="List configured DNF5 repositories from the host.",
+        **parser_kwargs,
     )
     repos.add_argument(
         "--enabled-only",
@@ -710,6 +937,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         parents=[common],
         help="Search packages (read-only).",
         description="Search installed or available packages via the DNF5 daemon.",
+        **parser_kwargs,
     )
     search.add_argument("query", help="Package name/pattern to search for.")
     search.add_argument(
@@ -719,7 +947,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
     )
     search.add_argument(
         "--limit",
-        type=int,
+        type=_non_negative_int,
         default=50,
         help="Maximum number of results to show (default: 50, 0 = no limit).",
     )
@@ -730,6 +958,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         parents=[common],
         help="Check available package updates (read-only).",
         description="List available DNF5 package updates.",
+        **parser_kwargs,
     )
     updates.add_argument(
         "--refresh",
@@ -748,6 +977,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
         parents=[common],
         help="List installed packages (read-only inventory).",
         description="List installed RPM packages via the DNF5 daemon.",
+        **parser_kwargs,
     )
     list_cmd.add_argument(
         "patterns",
@@ -756,7 +986,7 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
     )
     list_cmd.add_argument(
         "--limit",
-        type=int,
+        type=_non_negative_int,
         default=0,
         help="Maximum number of results to show (0 = no limit).",
     )
@@ -766,32 +996,98 @@ def build_cli_parser(*, prog: str = "dendro") -> argparse.ArgumentParser:
 
 
 def _looks_like_cli_invocation(argv: Sequence[str]) -> bool:
-    if not argv:
-        return False
-    first = argv[0]
-    if first in READ_ONLY_COMMANDS:
-        return True
-    # `dendro --json diagnostics` style: treat as CLI if a known command exists.
-    return any(arg in READ_ONLY_COMMANDS for arg in argv)
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg.startswith("-"):
+            continue
+        return arg in READ_ONLY_COMMANDS
+    return False
+
+
+def _silence_broken_stdout() -> None:
+    """Redirect stdout fd to /dev/null per Python signal docs to avoid exit EPIPE noise."""
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, stdout_fd)
+    except OSError:
+        return
+    finally:
+        with suppress(OSError):
+            os.close(devnull)
 
 
 def run_cli(
-    argv: Sequence[str], *, prog: str = "dendro", version: str = "", identity: str = ""
+    argv: Sequence[str],
+    *,
+    prog: str = "dendro",
+    version: str = "",
+    identity: str = "",
+    stdout: Any = None,
+    stderr: Any = None,
 ) -> int:
     parser = build_cli_parser(prog=prog)
-    args = parser.parse_args(list(argv))
+    out_cm = redirect_stdout(stdout) if stdout is not None else nullcontext()
+    err_cm = redirect_stderr(stderr) if stderr is not None else nullcontext()
+    with out_cm, err_cm:
+        args = parser.parse_args(list(argv))
+
+    ctx = CliContext(
+        prog=prog,
+        version=version,
+        identity=identity or version,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
     if args.version:
-        print(f"{prog} {identity or version}")
+        _emit(ctx, f"{prog} {identity or version}")
         return 0
 
     handler = getattr(args, "_handler", None)
     if handler is None:
         # e.g. `dendro manifest` without `export`
-        parser.print_help()
+        help_parser = getattr(args, "_help_parser", parser)
+        help_parser.print_help(ctx.err())
         return 2
 
-    ctx = CliContext(prog=prog, version=version, identity=identity or version)
-    if args.pretty:
+    if getattr(args, "_global_json", False):
         args.json = True
-    return int(handler(ctx, args))
+    if getattr(args, "_global_pretty", False):
+        args.pretty = True
+    if getattr(args, "pretty", False):
+        args.json = True
+
+    try:
+        rc = int(handler(ctx, args))
+        flush = getattr(ctx.out(), "flush", None)
+        if callable(flush):
+            flush()
+        return rc
+    except BrokenPipeError:
+        if stdout is None:
+            _silence_broken_stdout()
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+__all__ = (
+    "READ_ONLY_COMMANDS",
+    "CliContext",
+    "build_cli_parser",
+    "cmd_diagnostics",
+    "cmd_list",
+    "cmd_manifest_export",
+    "cmd_repos",
+    "cmd_search",
+    "cmd_updates",
+    "run_cli",
+)
