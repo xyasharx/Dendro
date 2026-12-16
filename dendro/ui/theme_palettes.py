@@ -190,46 +190,54 @@ THEME_DISPLAY_OPTIONS: Final[list[tuple[str, str]]] = [
 ]
 
 
+_DELEGATE_COLOR_KEYS: Final[tuple[str, ...]] = (
+    "bg_base",
+    "bg_surface",
+    "bg_card",
+    "bg_input",
+    "bg_hover",
+    "bg_selected",
+    "text_secondary",
+    "text_dim",
+    "accent",
+    "accent_text",
+    "border",
+    "border_subtle",
+    "border_strong",
+    "badge_bg_installed",
+    "badge_fg_installed",
+    "badge_border_installed",
+    "badge_bg_update",
+    "badge_fg_update",
+    "badge_border_update",
+    "badge_bg_missing",
+    "badge_fg_missing",
+    "badge_border_missing",
+    "badge_bg_queued_in",
+    "badge_fg_queued_in",
+    "badge_border_queued_in",
+    "badge_bg_queued_rm",
+    "badge_fg_queued_rm",
+    "badge_border_queued_rm",
+    "badge_bg_tag",
+    "badge_fg_tag",
+    "badge_border_tag",
+)
+_DELEGATE_COLOR_ALIASES: Final[tuple[tuple[str, str], ...]] = (
+    ("text_main", "text_primary"),
+    ("text_selected", "text_primary"),
+)
+
+
 def build_delegate_palette(resolved_key: str) -> dict[str, QColor]:
     """Build ``QColor`` palette entries for ``dark``, ``light``, ``dark_hc``, or ``light_hc``."""
     from PyQt6.QtGui import QColor
 
     c = THEMES_CONFIG[resolved_key]
-    return {
-        "bg_base": QColor(c["bg_base"]),
-        "bg_surface": QColor(c["bg_surface"]),
-        "bg_card": QColor(c["bg_card"]),
-        "bg_input": QColor(c["bg_input"]),
-        "bg_hover": QColor(c["bg_hover"]),
-        "bg_selected": QColor(c["bg_selected"]),
-        "text_main": QColor(c["text_primary"]),
-        "text_selected": QColor(c["text_primary"]),
-        "text_secondary": QColor(c["text_secondary"]),
-        "text_dim": QColor(c["text_dim"]),
-        "accent": QColor(c["accent"]),
-        "accent_text": QColor(c["accent_text"]),
-        "border": QColor(c["border"]),
-        "border_subtle": QColor(c["border_subtle"]),
-        "border_strong": QColor(c["border_strong"]),
-        "badge_bg_installed": QColor(c["badge_bg_installed"]),
-        "badge_fg_installed": QColor(c["badge_fg_installed"]),
-        "badge_border_installed": QColor(c["badge_border_installed"]),
-        "badge_bg_update": QColor(c["badge_bg_update"]),
-        "badge_fg_update": QColor(c["badge_fg_update"]),
-        "badge_border_update": QColor(c["badge_border_update"]),
-        "badge_bg_missing": QColor(c["badge_bg_missing"]),
-        "badge_fg_missing": QColor(c["badge_fg_missing"]),
-        "badge_border_missing": QColor(c["badge_border_missing"]),
-        "badge_bg_queued_in": QColor(c["badge_bg_queued_in"]),
-        "badge_fg_queued_in": QColor(c["badge_fg_queued_in"]),
-        "badge_border_queued_in": QColor(c["badge_border_queued_in"]),
-        "badge_bg_queued_rm": QColor(c["badge_bg_queued_rm"]),
-        "badge_fg_queued_rm": QColor(c["badge_fg_queued_rm"]),
-        "badge_border_queued_rm": QColor(c["badge_border_queued_rm"]),
-        "badge_bg_tag": QColor(c["badge_bg_tag"]),
-        "badge_fg_tag": QColor(c["badge_fg_tag"]),
-        "badge_border_tag": QColor(c["badge_border_tag"]),
-    }
+    palette = {key: QColor(c[key]) for key in _DELEGATE_COLOR_KEYS}
+    for alias, source_key in _DELEGATE_COLOR_ALIASES:
+        palette[alias] = QColor(c[source_key])
+    return palette
 
 
 __all__ = (

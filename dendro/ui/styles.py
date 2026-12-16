@@ -13,18 +13,20 @@ from __future__ import annotations
 
 import configparser
 import logging
+import math
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QGuiApplication
+from PyQt6.QtGui import QGuiApplication
 
 from dendro.core.process_utils import is_running_in_flatpak
 from dendro.ui.stylesheet_builder import _control_assets, build_stylesheet
@@ -34,14 +36,24 @@ from dendro.ui.theme_palettes import (
     build_delegate_palette,
 )
 
-try:
-    from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+if TYPE_CHECKING:
+    from PyQt6.QtGui import QColor
 
+QDBusConnection: Any
+QDBusMessage: Any
+try:
+    from PyQt6.QtDBus import QDBusConnection as _QDBusConnection
+    from PyQt6.QtDBus import QDBusMessage as _QDBusMessage
+
+    QDBusConnection = _QDBusConnection
+    QDBusMessage = _QDBusMessage
     HAS_QTDBUS = True
 except ModuleNotFoundError as exc:
     # QtDBus is optional. Treat only a missing PyQt6 package or missing
     # QtDBus submodule as unavailable; a broken PyQt6 install must fail loudly.
     if exc.name in ("PyQt6", "PyQt6.QtDBus"):
+        QDBusConnection = None
+        QDBusMessage = None
         HAS_QTDBUS = False
     else:
         raise
@@ -60,10 +72,20 @@ def _debug_log(msg: str) -> None:
 # blocking D-Bus timeout is about 25 seconds, so a portal that accepts but never
 # answers would freeze the window. Each bounded call keeps the worst case short;
 # the caller falls through to the deterministic non-D-Bus fallbacks.
-PORTAL_SETTINGS_TIMEOUT_MS = 1000
-PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
-PORTAL_PATH = "/org/freedesktop/portal/desktop"
-PORTAL_SETTINGS_INTERFACE = "org.freedesktop.portal.Settings"
+PORTAL_SETTINGS_TIMEOUT_MS: Final[int] = 1000
+PORTAL_SERVICE: Final[str] = "org.freedesktop.portal.Desktop"
+PORTAL_PATH: Final[str] = "/org/freedesktop/portal/desktop"
+PORTAL_SETTINGS_INTERFACE: Final[str] = "org.freedesktop.portal.Settings"
+PORTAL_APPEARANCE_NAMESPACE: Final[str] = "org.freedesktop.appearance"
+PORTAL_UNKNOWN_METHOD_ERROR: Final[str] = "org.freedesktop.DBus.Error.UnknownMethod"
+
+_HIGH_CONTRAST_KEYS: Final[frozenset[str]] = frozenset({"dark_hc", "light_hc"})
+_DARK_THEME_ALIASES: Final[frozenset[str]] = frozenset(
+    {"dark", "mocha", "tokyo_night", "nord", "gruvbox"}
+)
+_LIGHT_THEME_ALIASES: Final[frozenset[str]] = frozenset(
+    {"light", "latte", "solarized_light"}
+)
 
 _GNOME_GTK_DESKTOPS = frozenset(
     {
@@ -83,6 +105,7 @@ _NON_GSETTINGS_DESKTOPS = frozenset(
     {"kde", "plasma", "lxqt", "sway", "hyprland", "river", "wlroots"}
 )
 _PORTAL_CACHE_TTL_S = 30.0
+_CACHE_LOCK = threading.Lock()
 _portal_color_scheme_cache: tuple[str, str, float, bool] | None = None
 _portal_contrast_cache: tuple[str, str, float, bool] | None = None
 _portal_reduced_motion_cache: tuple[str, str, float, bool] | None = None
@@ -91,14 +114,19 @@ _gsettings_dark_mode_cache: tuple[str, str, str, float, bool] | None = None
 
 def _current_session_bus_identity() -> tuple[str, str] | None:
     """Return ``(bus_name, bus_addr)`` when a named session bus is connected."""
-    if not HAS_QTDBUS:
+    if not HAS_QTDBUS or QDBusConnection is None:
         return None
     try:
         bus: Any = QDBusConnection.sessionBus()
         if not bus.isConnected():
             return None
-        name_fn = getattr(bus, "name", None)
-        bus_name = name_fn() if callable(name_fn) else ""
+        # Prefer the unique D-Bus connection name (changes across bus restarts),
+        # falling back to Qt's connection name when unavailable (e.g. fakes).
+        base_fn = getattr(bus, "baseService", None)
+        bus_name = base_fn() if callable(base_fn) else ""
+        if not (isinstance(bus_name, str) and bus_name):
+            name_fn = getattr(bus, "name", None)
+            bus_name = name_fn() if callable(name_fn) else ""
     except (RuntimeError, TypeError):
         bus_name = ""
     if isinstance(bus_name, str) and bus_name:
@@ -141,19 +169,25 @@ def _build_portal_cache(
 def _set_portal_color_scheme_cache(value: bool | None) -> None:
     """Update or clear the process-local FreeDesktop portal dark-mode cache."""
     global _portal_color_scheme_cache
-    _portal_color_scheme_cache = _build_portal_cache(value)
+    entry = _build_portal_cache(value)
+    with _CACHE_LOCK:
+        _portal_color_scheme_cache = entry
 
 
 def _set_portal_contrast_cache(value: bool | None) -> None:
     """Update or clear the process-local FreeDesktop portal contrast cache."""
     global _portal_contrast_cache
-    _portal_contrast_cache = _build_portal_cache(value)
+    entry = _build_portal_cache(value)
+    with _CACHE_LOCK:
+        _portal_contrast_cache = entry
 
 
 def _set_portal_reduced_motion_cache(value: bool | None) -> None:
     """Update or clear the process-local FreeDesktop portal reduced-motion cache."""
     global _portal_reduced_motion_cache
-    _portal_reduced_motion_cache = _build_portal_cache(value)
+    entry = _build_portal_cache(value)
+    with _CACHE_LOCK:
+        _portal_reduced_motion_cache = entry
 
 
 def _gsettings_cache_identity() -> tuple[str, str, str]:
@@ -169,30 +203,34 @@ def _set_gsettings_dark_mode_cache(value: bool | None) -> None:
     """Update or clear the process-local async ``gsettings`` dark-mode cache."""
     global _gsettings_dark_mode_cache
     if value is None:
-        _gsettings_dark_mode_cache = None
-        return
-    bus_addr, current_desktop, desktop_session = _gsettings_cache_identity()
-    _gsettings_dark_mode_cache = (
-        bus_addr,
-        current_desktop,
-        desktop_session,
-        time.monotonic() + _PORTAL_CACHE_TTL_S,
-        bool(value),
-    )
+        entry: tuple[str, str, str, float, bool] | None = None
+    else:
+        bus_addr, current_desktop, desktop_session = _gsettings_cache_identity()
+        entry = (
+            bus_addr,
+            current_desktop,
+            desktop_session,
+            time.monotonic() + _PORTAL_CACHE_TTL_S,
+            bool(value),
+        )
+    with _CACHE_LOCK:
+        _gsettings_dark_mode_cache = entry
 
 
 def _read_gsettings_dark_mode_cache() -> bool | None:
     """Return cached async ``gsettings`` dark mode if valid for the active session."""
-    if _gsettings_dark_mode_cache is None:
+    with _CACHE_LOCK:
+        cached = _gsettings_dark_mode_cache
+    if cached is None:
         return None
     bus_addr, current_desktop, desktop_session = _gsettings_cache_identity()
     if (
-        _gsettings_dark_mode_cache[0] == bus_addr
-        and _gsettings_dark_mode_cache[1] == current_desktop
-        and _gsettings_dark_mode_cache[2] == desktop_session
-        and time.monotonic() < _gsettings_dark_mode_cache[3]
+        cached[0] == bus_addr
+        and cached[1] == current_desktop
+        and cached[2] == desktop_session
+        and time.monotonic() < cached[3]
     ):
-        return _gsettings_dark_mode_cache[4]
+        return cached[4]
     return None
 
 
@@ -209,6 +247,24 @@ def _unwrap_dbus_variant(value: object) -> object:
     return value
 
 
+def _portal_uint_to_bool(value: object) -> bool | None:
+    """Translate a portal ``uint32`` toggle (``0``/``1``) or ``bool`` defensively."""
+    unwrapped: Any = _unwrap_dbus_variant(value)
+    if isinstance(unwrapped, bool):
+        return unwrapped
+    if isinstance(unwrapped, float):
+        return None
+    try:
+        preference = int(unwrapped)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if preference == 1:
+        return True
+    if preference == 0:
+        return False
+    return None
+
+
 def portal_color_scheme_to_theme_key(value: object) -> str | None:
     """Translate a portal Settings color-scheme value to ``dark`` or ``light``.
 
@@ -217,10 +273,11 @@ def portal_color_scheme_to_theme_key(value: object) -> str | None:
     and the live ``SettingChanged`` signal.
     """
     unwrapped: Any = _unwrap_dbus_variant(value)
-
+    if isinstance(unwrapped, (bool, float)):
+        return None
     try:
         preference = int(unwrapped)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
 
     if preference == 1:
@@ -237,20 +294,7 @@ def portal_contrast_to_bool(value: object) -> bool | None:
     ``0`` = normal preference, ``1`` = high contrast. Unwraps nested D-Bus
     variants defensively for both ``Read``/``ReadOne`` and ``SettingChanged``.
     """
-    unwrapped: Any = _unwrap_dbus_variant(value)
-
-    if isinstance(unwrapped, bool):
-        return unwrapped
-    try:
-        preference = int(unwrapped)
-    except (TypeError, ValueError):
-        return None
-
-    if preference == 1:
-        return True
-    if preference == 0:
-        return False
-    return None
+    return _portal_uint_to_bool(value)
 
 
 def portal_reduced_motion_to_bool(value: object) -> bool | None:
@@ -259,91 +303,80 @@ def portal_reduced_motion_to_bool(value: object) -> bool | None:
     The FreeDesktop appearance portal defines ``reduced-motion`` as a
     ``uint32``: ``0`` = no preference, ``1`` = reduced motion.
     """
-    unwrapped: Any = _unwrap_dbus_variant(value)
-
-    if isinstance(unwrapped, bool):
-        return unwrapped
-    try:
-        preference = int(unwrapped)
-    except (TypeError, ValueError):
-        return None
-
-    if preference == 1:
-        return True
-    if preference == 0:
-        return False
-    return None
+    return _portal_uint_to_bool(value)
 
 
 def _config_home_dir() -> str:
-    """Return the active XDG config directory, honoring XDG_CONFIG_HOME."""
-    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    """Return the active XDG config directory, ignoring relative paths per spec."""
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg and os.path.isabs(xdg):
+        return xdg
+    return os.path.expanduser("~/.config")
+
+
+def _load_ini_file(ini_path: str, *, kind: str) -> configparser.ConfigParser | None:
+    """Read an INI file when present, logging parse/I/O errors without raising."""
+    if not os.path.isfile(ini_path):
+        return None
+    try:
+        cp = configparser.ConfigParser(interpolation=None)
+        with open(ini_path, encoding="utf-8") as handle:
+            cp.read_file(handle)
+        return cp
+    except (OSError, configparser.Error, UnicodeError):
+        LOGGER.debug(
+            "Could not parse %s from %s.",
+            kind,
+            ini_path,
+            exc_info=True,
+        )
+        return None
 
 
 def _read_gtk3_dark_mode() -> bool | None:
     """Read GTK 3/4 theme preferences in-process from standard INI files."""
+    config_home = _config_home_dir()
     gtk_ini_paths = (
-        os.path.join(_config_home_dir(), "gtk-3.0", "settings.ini"),
-        os.path.join(_config_home_dir(), "gtk-4.0", "settings.ini"),
+        os.path.join(config_home, "gtk-3.0", "settings.ini"),
+        os.path.join(config_home, "gtk-4.0", "settings.ini"),
         "/etc/gtk-3.0/settings.ini",
     )
     for ini_path in gtk_ini_paths:
-        if not os.path.isfile(ini_path):
+        cp = _load_ini_file(ini_path, kind="GTK theme settings")
+        if cp is None or not cp.has_section("Settings"):
             continue
-        try:
-            cp = configparser.ConfigParser(interpolation=None)
-            cp.read(ini_path, encoding="utf-8")
-            if cp.has_section("Settings"):
-                prefer_dark = cp.get(
-                    "Settings", "gtk-application-prefer-dark-theme", fallback=""
-                ).lower()
-                if prefer_dark in ("1", "true", "yes"):
-                    return True
-                gtk_theme = cp.get("Settings", "gtk-theme-name", fallback="").lower()
-                if (
-                    "-dark" in gtk_theme
-                    or gtk_theme.endswith("dark")
-                    or "dark" in gtk_theme
-                ):
-                    return True
-        except (OSError, configparser.Error, UnicodeError):
-            LOGGER.debug(
-                "Could not parse GTK theme settings from %s.",
-                ini_path,
-                exc_info=True,
-            )
+        prefer_dark = (
+            cp.get("Settings", "gtk-application-prefer-dark-theme", fallback="")
+            .strip()
+            .lower()
+        )
+        if prefer_dark in ("1", "true", "yes"):
+            return True
+        gtk_theme = cp.get("Settings", "gtk-theme-name", fallback="").strip().lower()
+        if "dark" in gtk_theme:
+            return True
     return None
 
 
 def _read_gtk_reduced_motion() -> bool | None:
     """Read ``gtk-enable-animations`` from GTK 3/4 INI files without blocking."""
+    config_home = _config_home_dir()
     gtk_ini_paths = (
-        os.path.join(_config_home_dir(), "gtk-4.0", "settings.ini"),
-        os.path.join(_config_home_dir(), "gtk-3.0", "settings.ini"),
+        os.path.join(config_home, "gtk-4.0", "settings.ini"),
+        os.path.join(config_home, "gtk-3.0", "settings.ini"),
         "/etc/gtk-3.0/settings.ini",
     )
     for ini_path in gtk_ini_paths:
-        if not os.path.isfile(ini_path):
+        cp = _load_ini_file(ini_path, kind="GTK animation settings")
+        if cp is None or not cp.has_section("Settings"):
             continue
-        try:
-            cp = configparser.ConfigParser(interpolation=None)
-            cp.read(ini_path, encoding="utf-8")
-            if cp.has_section("Settings"):
-                enable_anim = (
-                    cp.get("Settings", "gtk-enable-animations", fallback="")
-                    .strip()
-                    .lower()
-                )
-                if enable_anim in ("0", "false", "no"):
-                    return True
-                if enable_anim in ("1", "true", "yes"):
-                    return False
-        except (OSError, configparser.Error, UnicodeError):
-            LOGGER.debug(
-                "Could not parse GTK animation settings from %s.",
-                ini_path,
-                exc_info=True,
-            )
+        enable_anim = (
+            cp.get("Settings", "gtk-enable-animations", fallback="").strip().lower()
+        )
+        if enable_anim in ("0", "false", "no"):
+            return True
+        if enable_anim in ("1", "true", "yes"):
+            return False
     return None
 
 
@@ -378,7 +411,7 @@ def _read_xfce_dark_mode() -> bool | None:
                         return True
             if found_theme_name:
                 break
-        except (OSError, ET.ParseError, DefusedXmlException, UnicodeError):
+        except (OSError, ET.ParseError, DefusedXmlException, UnicodeError, ValueError):
             LOGGER.debug(
                 "Could not parse XFCE theme settings from %s.",
                 xml_path,
@@ -390,45 +423,28 @@ def _read_xfce_dark_mode() -> bool | None:
 def _read_kde_dark_mode() -> bool | None:
     """Read KDE Plasma color scheme preferences in-process from ``kdeglobals``."""
     kde_globals = os.path.join(_config_home_dir(), "kdeglobals")
-    if not os.path.isfile(kde_globals):
-        return None
-    try:
-        cp = configparser.ConfigParser(interpolation=None)
-        cp.read(kde_globals, encoding="utf-8")
-        if cp.has_section("General"):
-            color_scheme = cp.get("General", "ColorScheme", fallback="").strip().lower()
-            if color_scheme:
-                return "dark" in color_scheme
-    except (OSError, configparser.Error, UnicodeError):
-        LOGGER.debug(
-            "Could not parse KDE theme settings from %s.",
-            kde_globals,
-            exc_info=True,
-        )
+    cp = _load_ini_file(kde_globals, kind="KDE theme settings")
+    if cp is not None and cp.has_section("General"):
+        color_scheme = cp.get("General", "ColorScheme", fallback="").strip().lower()
+        if color_scheme:
+            return "dark" in color_scheme
     return None
 
 
 def _read_kde_reduced_motion() -> bool | None:
     """Read KDE Plasma ``AnimationDurationFactor`` from ``kdeglobals``."""
     kde_globals = os.path.join(_config_home_dir(), "kdeglobals")
-    if not os.path.isfile(kde_globals):
-        return None
-    try:
-        cp = configparser.ConfigParser(interpolation=None)
-        cp.read(kde_globals, encoding="utf-8")
-        if cp.has_section("KDE"):
-            raw = cp.get("KDE", "AnimationDurationFactor", fallback="").strip()
-            if raw:
-                try:
-                    return float(raw) <= 0.0
-                except ValueError:
-                    return None
-    except (OSError, configparser.Error, UnicodeError):
-        LOGGER.debug(
-            "Could not parse KDE animation settings from %s.",
-            kde_globals,
-            exc_info=True,
-        )
+    cp = _load_ini_file(kde_globals, kind="KDE animation settings")
+    if cp is not None and cp.has_section("KDE"):
+        raw = cp.get("KDE", "AnimationDurationFactor", fallback="").strip()
+        if raw:
+            try:
+                factor = float(raw)
+            except ValueError:
+                return None
+            if not math.isfinite(factor):
+                return None
+            return factor <= 0.0
     return None
 
 
@@ -454,7 +470,7 @@ def _should_query_gsettings() -> bool:
     desktop_tokens = {
         part.strip().lower()
         for var in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION")
-        for part in os.environ.get(var, "").split(":")
+        for part in os.environ.get(var, "").replace(":", ";").split(";")
         if part.strip()
     }
     if desktop_tokens & _NON_GSETTINGS_DESKTOPS:
@@ -473,9 +489,10 @@ def _should_query_gsettings() -> bool:
 
 def _query_gsettings_dark_mode() -> bool | None:
     """Last-resort synchronous GNOME ``gsettings`` color-scheme query."""
+    gsettings_bin = shutil.which("gsettings") or "gsettings"
     try:
         res = subprocess.run(
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            [gsettings_bin, "get", "org.gnome.desktop.interface", "color-scheme"],
             capture_output=True,
             text=True,
             check=False,
@@ -489,7 +506,7 @@ def _query_gsettings_dark_mode() -> bool | None:
                 return False
             if val == "default":
                 res_theme = subprocess.run(
-                    ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                    [gsettings_bin, "get", "org.gnome.desktop.interface", "gtk-theme"],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -511,7 +528,7 @@ def _query_gsettings_dark_mode() -> bool | None:
 
 def _query_portal_appearance_setting(key: str) -> object | None:
     """Read one ``org.freedesktop.appearance`` key via bounded D-Bus ``ReadOne``/``Read``."""
-    if not HAS_QTDBUS:
+    if not HAS_QTDBUS or QDBusConnection is None or QDBusMessage is None:
         return None
     try:
         bus: Any = QDBusConnection.sessionBus()
@@ -524,7 +541,7 @@ def _query_portal_appearance_setting(key: str) -> object | None:
                 PORTAL_SETTINGS_INTERFACE,
                 method,
             )
-            message.setArguments(["org.freedesktop.appearance", key])
+            message.setArguments([PORTAL_APPEARANCE_NAMESPACE, key])
             reply = bus.call(message, timeout=PORTAL_SETTINGS_TIMEOUT_MS)
             if not reply:
                 break
@@ -539,7 +556,7 @@ def _query_portal_appearance_setting(key: str) -> object | None:
             if (
                 method == "ReadOne"
                 and reply_type == QDBusMessage.MessageType.ErrorMessage
-                and reply.errorName() == "org.freedesktop.DBus.Error.UnknownMethod"
+                and reply.errorName() == PORTAL_UNKNOWN_METHOD_ERROR
             ):
                 continue
             # A timeout or other portal error cannot be helped by another
@@ -550,9 +567,47 @@ def _query_portal_appearance_setting(key: str) -> object | None:
     return None
 
 
+def _query_and_cache_portal_color_scheme() -> bool | None:
+    """Read portal ``color-scheme`` synchronously and cache definitive results."""
+    raw_value = _query_portal_appearance_setting("color-scheme")
+    if raw_value is None:
+        return None
+    theme_key = portal_color_scheme_to_theme_key(raw_value)
+    if theme_key == "dark":
+        _set_portal_color_scheme_cache(True)
+        return True
+    if theme_key == "light":
+        _set_portal_color_scheme_cache(False)
+        return False
+    return None
+
+
+def _qt_color_scheme() -> object | None:
+    """Return ``QGuiApplication.styleHints().colorScheme()`` when available."""
+    app: Any = QGuiApplication.instance()
+    style_hints = app.styleHints() if app and hasattr(app, "styleHints") else None
+    color_scheme_fn = getattr(style_hints, "colorScheme", None)
+    return color_scheme_fn() if callable(color_scheme_fn) else None
+
+
+def _qt_accessibility_matches(
+    getter_name: str, enum_name: str, member_name: str
+) -> bool:
+    """Return True when Qt's accessibility hint matches the given enum member."""
+    target = getattr(getattr(Qt, enum_name, None), member_name, None)
+    if target is None:
+        return False
+    app: Any = QGuiApplication.instance()
+    style_hints = app.styleHints() if app and hasattr(app, "styleHints") else None
+    accessibility_fn = getattr(style_hints, "accessibility", None)
+    accessibility = accessibility_fn() if callable(accessibility_fn) else None
+    getter = getattr(accessibility, getter_name, None)
+    return bool(callable(getter) and getter() == target)
+
+
 def _env_gtk_theme_dark_mode() -> bool | None:
     """Return explicit dark/light preference from ``GTK_THEME``, or ``None``."""
-    env_gtk_theme = os.environ.get("GTK_THEME", "").lower()
+    env_gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
     if env_gtk_theme:
         if (
             ":dark" in env_gtk_theme
@@ -570,22 +625,17 @@ def has_non_gsettings_color_scheme() -> bool:
     if _env_gtk_theme_dark_mode() is not None:
         return True
 
-    cached_portal = _read_portal_cache(_portal_color_scheme_cache)
+    with _CACHE_LOCK:
+        cached_entry = _portal_color_scheme_cache
+    cached_portal = _read_portal_cache(cached_entry)
     if _is_gnome_session():
         # GNOME's Qt platform hint can disagree with the explicit preference.
         # Let the async GNOME fallback run unless a stronger explicit override
         # (GTK_THEME or the appearance portal) is already available.
         return cached_portal is not None
 
-    app: Any = QGuiApplication.instance()
-    if app and hasattr(app, "styleHints"):
-        style_hints = app.styleHints()
-        color_scheme_fn = getattr(style_hints, "colorScheme", None)
-        if callable(color_scheme_fn) and color_scheme_fn() in (
-            Qt.ColorScheme.Dark,
-            Qt.ColorScheme.Light,
-        ):
-            return True
+    if _qt_color_scheme() in (Qt.ColorScheme.Dark, Qt.ColorScheme.Light):
+        return True
     if cached_portal is not None:
         return True
     if _read_gtk3_dark_mode() is not None:
@@ -609,17 +659,13 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
         return env_result
 
     gnome_session = _is_gnome_session()
-    app: Any = QGuiApplication.instance()
-    scheme: object | None = None
-    if app and hasattr(app, "styleHints"):
-        style_hints = app.styleHints()
-        color_scheme_fn = getattr(style_hints, "colorScheme", None)
-        if callable(color_scheme_fn):
-            scheme = color_scheme_fn()
+    scheme = _qt_color_scheme()
 
     if gnome_session:
         # The standardized portal preference is authoritative when present.
-        cached_portal = _read_portal_cache(_portal_color_scheme_cache)
+        with _CACHE_LOCK:
+            cached_entry = _portal_color_scheme_cache
+        cached_portal = _read_portal_cache(cached_entry)
         if cached_portal is not None:
             return cached_portal
 
@@ -634,15 +680,9 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
         # bounded synchronous fallback is only needed when Qt cannot decide.
         scheme_known = scheme in (Qt.ColorScheme.Dark, Qt.ColorScheme.Light)
         if allow_blocking and not scheme_known and HAS_QTDBUS:
-            raw_value = _query_portal_appearance_setting("color-scheme")
-            if raw_value is not None:
-                theme_key = portal_color_scheme_to_theme_key(raw_value)
-                if theme_key == "dark":
-                    _set_portal_color_scheme_cache(True)
-                    return True
-                if theme_key == "light":
-                    _set_portal_color_scheme_cache(False)
-                    return False
+            portal_dark = _query_and_cache_portal_color_scheme()
+            if portal_dark is not None:
+                return portal_dark
 
         if allow_blocking and not scheme_known and should_query_gsettings:
             gsettings_result = _query_gsettings_dark_mode()
@@ -675,20 +715,16 @@ def is_system_dark_mode(*, allow_blocking: bool = True) -> bool:
     if scheme == Qt.ColorScheme.Light:
         return False
 
-    cached_dark = _read_portal_cache(_portal_color_scheme_cache)
+    with _CACHE_LOCK:
+        cached_entry = _portal_color_scheme_cache
+    cached_dark = _read_portal_cache(cached_entry)
     if cached_dark is not None:
         return cached_dark
 
     if allow_blocking and HAS_QTDBUS:
-        raw_value = _query_portal_appearance_setting("color-scheme")
-        if raw_value is not None:
-            theme_key = portal_color_scheme_to_theme_key(raw_value)
-            if theme_key == "dark":
-                _set_portal_color_scheme_cache(True)
-                return True
-            if theme_key == "light":
-                _set_portal_color_scheme_cache(False)
-                return False
+        portal_dark = _query_and_cache_portal_color_scheme()
+        if portal_dark is not None:
+            return portal_dark
 
     gtk3_result = _read_gtk3_dark_mode()
     if gtk3_result is not None:
@@ -733,26 +769,14 @@ def is_system_high_contrast(*, allow_blocking: bool = True) -> bool:
     ):
         return True
 
-    app: Any = QGuiApplication.instance()
-    if app and hasattr(app, "styleHints"):
-        style_hints = app.styleHints()
-        accessibility_fn = getattr(style_hints, "accessibility", None)
-        if callable(accessibility_fn):
-            accessibility = accessibility_fn()
-            contrast_fn = getattr(accessibility, "contrastPreference", None)
-            high_contrast_enum = getattr(
-                getattr(Qt, "ContrastPreference", None),
-                "HighContrast",
-                None,
-            )
-            if (
-                callable(contrast_fn)
-                and high_contrast_enum is not None
-                and contrast_fn() == high_contrast_enum
-            ):
-                return True
+    if _qt_accessibility_matches(
+        "contrastPreference", "ContrastPreference", "HighContrast"
+    ):
+        return True
 
-    cached_hc = _read_portal_cache(_portal_contrast_cache)
+    with _CACHE_LOCK:
+        cached_entry = _portal_contrast_cache
+    cached_hc = _read_portal_cache(cached_entry)
     if cached_hc is not None:
         return cached_hc
 
@@ -761,8 +785,7 @@ def is_system_high_contrast(*, allow_blocking: bool = True) -> bool:
         resolved_hc = (
             portal_contrast_to_bool(raw_value) if raw_value is not None else None
         )
-        if _current_session_bus_identity() is not None:
-            _set_portal_contrast_cache(False if resolved_hc is None else resolved_hc)
+        _set_portal_contrast_cache(False if resolved_hc is None else resolved_hc)
         if resolved_hc is not None:
             return resolved_hc
 
@@ -778,26 +801,14 @@ def is_system_reduced_motion(*, allow_blocking: bool = True) -> bool:
        ``reduced-motion`` setting (when ``allow_blocking`` is true).
     3. In-process GTK 3/4 ``gtk-enable-animations`` and KDE ``AnimationDurationFactor``.
     """
-    app: Any = QGuiApplication.instance()
-    if app and hasattr(app, "styleHints"):
-        style_hints = app.styleHints()
-        accessibility_fn = getattr(style_hints, "accessibility", None)
-        if callable(accessibility_fn):
-            accessibility = accessibility_fn()
-            motion_fn = getattr(accessibility, "motionPreference", None)
-            reduced_motion_enum = getattr(
-                getattr(Qt, "MotionPreference", None),
-                "ReducedMotion",
-                None,
-            )
-            if (
-                callable(motion_fn)
-                and reduced_motion_enum is not None
-                and motion_fn() == reduced_motion_enum
-            ):
-                return True
+    if _qt_accessibility_matches(
+        "motionPreference", "MotionPreference", "ReducedMotion"
+    ):
+        return True
 
-    cached_rm = _read_portal_cache(_portal_reduced_motion_cache)
+    with _CACHE_LOCK:
+        cached_entry = _portal_reduced_motion_cache
+    cached_rm = _read_portal_cache(cached_entry)
     if cached_rm is not None:
         return cached_rm
 
@@ -806,10 +817,7 @@ def is_system_reduced_motion(*, allow_blocking: bool = True) -> bool:
         resolved_rm = (
             portal_reduced_motion_to_bool(raw_value) if raw_value is not None else None
         )
-        if _current_session_bus_identity() is not None:
-            _set_portal_reduced_motion_cache(
-                False if resolved_rm is None else resolved_rm
-            )
+        _set_portal_reduced_motion_cache(False if resolved_rm is None else resolved_rm)
         if resolved_rm is not None:
             return resolved_rm
 
@@ -824,6 +832,12 @@ def is_system_reduced_motion(*, allow_blocking: bool = True) -> bool:
     return False
 
 
+def _normalise_theme_choice(theme_choice: str) -> str:
+    if isinstance(theme_choice, str):
+        return theme_choice.strip().lower() or "auto"
+    return "auto"
+
+
 def resolve_theme_key(
     theme_choice: str,
     *,
@@ -831,18 +845,16 @@ def resolve_theme_key(
     high_contrast: bool = False,
 ) -> str:
     """Resolve a theme choice + desktop flags into a concrete palette key."""
-    choice = (theme_choice or "auto").lower()
-    if choice in ("dark_hc", "light_hc"):
+    choice = _normalise_theme_choice(theme_choice)
+    if choice in _HIGH_CONTRAST_KEYS:
         return choice
-    if choice in ("dark", "mocha", "tokyo_night", "nord", "gruvbox"):
+    if choice in _DARK_THEME_ALIASES:
         base = "dark"
-    elif choice in ("light", "latte", "solarized_light"):
+    elif choice in _LIGHT_THEME_ALIASES:
         base = "light"
     else:
         base = "dark" if system_dark else "light"
-    if high_contrast:
-        return f"{base}_hc"
-    return base
+    return f"{base}_hc" if high_contrast else base
 
 
 def get_resolved_theme_key(
@@ -852,17 +864,17 @@ def get_resolved_theme_key(
     allow_blocking: bool = False,
 ) -> str:
     """Resolve theme choice to ``dark``, ``light``, ``dark_hc``, or ``light_hc``."""
-    choice = (theme_choice or "auto").lower()
-    if choice in ("dark_hc", "light_hc"):
+    choice = _normalise_theme_choice(theme_choice)
+    if choice in _HIGH_CONTRAST_KEYS:
         return choice
     hc = (
         is_system_high_contrast(allow_blocking=allow_blocking)
         if high_contrast is None
         else high_contrast
     )
-    if choice in ("dark", "mocha", "tokyo_night", "nord", "gruvbox"):
+    if choice in _DARK_THEME_ALIASES:
         return resolve_theme_key("dark", system_dark=True, high_contrast=hc)
-    if choice in ("light", "latte", "solarized_light"):
+    if choice in _LIGHT_THEME_ALIASES:
         return resolve_theme_key("light", system_dark=False, high_contrast=hc)
     return resolve_theme_key(
         "auto",
@@ -888,10 +900,12 @@ def get_delegate_palette(
 
 __all__ = (
     "HAS_QTDBUS",
+    "PORTAL_APPEARANCE_NAMESPACE",
     "PORTAL_PATH",
     "PORTAL_SERVICE",
     "PORTAL_SETTINGS_INTERFACE",
     "PORTAL_SETTINGS_TIMEOUT_MS",
+    "PORTAL_UNKNOWN_METHOD_ERROR",
     "THEMES_CONFIG",
     "THEME_DISPLAY_OPTIONS",
     "_control_assets",
@@ -900,6 +914,7 @@ __all__ = (
     "get_delegate_palette",
     "get_resolved_theme_key",
     "get_theme_stylesheet",
+    "has_non_gsettings_color_scheme",
     "is_system_dark_mode",
     "is_system_high_contrast",
     "is_system_reduced_motion",

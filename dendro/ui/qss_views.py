@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from dendro.ui.design_tokens import (
     CONTROL_FOCUS_V_PADDING,
     CONTROL_MIN_CONTENT_HEIGHT,
@@ -18,7 +20,7 @@ from dendro.ui.design_tokens import (
 from dendro.ui.qss_controls import QssThemeTokens
 
 
-def build_banners_and_views_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+def build_banners_and_views_qss(c: Mapping[str, str], t: QssThemeTokens) -> str:
     """Emit banner, sidebar, tree view, inspector panel, and tabbed card QSS."""
     chip_update_border = (
         t["pill_border_muted"]
@@ -1130,7 +1132,7 @@ QLabel#LocalRpmStatusNotice[statusKind="available"] {{
 """
 
 
-def build_tables_and_overlays_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+def build_tables_and_overlays_qss(c: Mapping[str, str], t: QssThemeTokens) -> str:
     """Emit table views, scrollbars, popup menus, batch bars, and status bar QSS."""
     return f"""
 /* --------------------------------------------------------------------------
@@ -1517,3 +1519,9 @@ QSplitter::handle:hover {{
     background-color: {c["accent"]};
 }}
 """
+
+
+__all__ = (
+    "build_banners_and_views_qss",
+    "build_tables_and_overlays_qss",
+)
