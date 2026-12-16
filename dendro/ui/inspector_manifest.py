@@ -162,12 +162,14 @@ class PackageFilesTableModel(QAbstractTableModel):
         theme_key: str | None = None,
     ) -> None:
         self.beginResetModel()
-        self._files = list(files)
-        self._verify_lookup = dict(verify_lookup) if verify_lookup else {}
-        if theme_key is not None and theme_key != self._theme_key:
-            self._theme_key = theme_key
-            self._palette = get_delegate_palette(theme_key)
-        self.endResetModel()
+        try:
+            self._files = list(files)
+            self._verify_lookup = dict(verify_lookup) if verify_lookup else {}
+            if theme_key is not None and theme_key != self._theme_key:
+                self._theme_key = theme_key
+                self._palette = get_delegate_palette(theme_key)
+        finally:
+            self.endResetModel()
 
     def clear(self) -> None:
         if not self._files and not self._verify_lookup:
@@ -193,6 +195,8 @@ class PackageFilesTableModel(QAbstractTableModel):
         key = (QIcon.themeName(), icon_name)
         icon = self._icon_cache.get(key)
         if icon is None:
+            if len(self._icon_cache) >= 64:
+                self._icon_cache.clear()
             icon = QIcon.fromTheme(icon_name)
             self._icon_cache[key] = icon
         return icon
@@ -328,7 +332,7 @@ class PackageFilesTableModel(QAbstractTableModel):
                 if diff is not None:
                     return QBrush(
                         self._palette["badge_fg_queued_in"]
-                        if diff.is_unreadable
+                        if diff.is_unreadable and not diff.is_missing
                         else self._palette["badge_fg_missing"]
                     )
                 return None
@@ -385,7 +389,7 @@ class ManifestTableView(QTableView):
 
     def setRowCount(self, count: int) -> None:
         model = self.model()
-        if count == 0 and isinstance(model, PackageFilesTableModel):
+        if count <= 0 and isinstance(model, PackageFilesTableModel):
             model.clear()
 
     def setHorizontalHeaderLabels(self, labels: list[str] | tuple[str, ...]) -> None:
@@ -440,12 +444,16 @@ class ManifestHeaderView(QHeaderView):
     def paintSection(
         self, painter: QPainter | None, rect: QRect, logical_index: int
     ) -> None:
-        if painter is None or not rect.isValid():
+        if painter is None or not rect.isValid() or rect.isEmpty() or logical_index < 0:
             return
 
         strip = self.visibleSectionRect(logical_index)
         if strip.isEmpty():
             # Scrolled completely past: there is nothing on screen to label.
+            return
+
+        style = self.style()
+        if style is None:
             return
 
         option = QStyleOptionHeaderV2()
@@ -458,12 +466,12 @@ class ManifestHeaderView(QHeaderView):
 
         title = option.text
         option.text = ""
-        style = self.style()
         painter.save()
-        painter.setClipRect(rect)
-        if style is not None:
+        try:
+            painter.setClipRect(rect)
             style.drawControl(QStyle.ControlElement.CE_Header, option, painter, self)
-        painter.restore()
+        finally:
+            painter.restore()
 
         if not title:
             return
@@ -471,12 +479,13 @@ class ManifestHeaderView(QHeaderView):
         option.text = title
         option.rect = strip
         painter.save()
-        painter.setClipRect(strip)
-        if style is not None:
+        try:
+            painter.setClipRect(strip)
             style.drawControl(
                 QStyle.ControlElement.CE_HeaderLabel, option, painter, self
             )
-        painter.restore()
+        finally:
+            painter.restore()
 
 
 class PackageManifestMixin:
@@ -492,6 +501,8 @@ class PackageManifestMixin:
         tab_files: QWidget
         _current_package: PackageInfo | None
         _current_theme: str
+        _files_error: str | None
+        _verification_error: str | None
         reinstall_requested: Any
         config_drift_requested: Any
 
@@ -677,7 +688,9 @@ class PackageManifestMixin:
             cast(Any, self._files_viewport).installEventFilter(self)
         self._files_hbar.setVisible(False)
         self._files_hbar.rangeChanged.connect(self._sync_files_hbar_visibility)
-        if (hbar := self.files_table.horizontalScrollBar()) is not None:
+        if (
+            hbar := self.files_table.horizontalScrollBar()
+        ) is not None and hbar is not self._files_hbar:
             hbar.rangeChanged.connect(self._sync_files_hbar_visibility)
         self._files_vbar.setVisible(False)
         self._files_vbar.rangeChanged.connect(self._sync_files_vbar_visibility)
@@ -700,21 +713,25 @@ class PackageManifestMixin:
 
     @pyqtSlot(QModelIndex)
     def _on_files_size_row_clicked(self, index: QModelIndex) -> None:
-        self.files_table.selectRow(index.row())
+        if index.isValid():
+            self.files_table.selectRow(index.row())
 
     @pyqtSlot(str, list)
     def set_package_files(self, pkg_name: str, files: list[PackageFileInfo]):
         if not self._current_package or self._current_package.name != pkg_name:
             return
 
+        file_list = list(files)
         self._files_requested = True
-        self._all_files = files
+        self._files_error = None
+        self._all_files = file_list
         self._files_loaded = True
-        self._populate_files_table(files)
-        if files:
+        self.file_search_input.setEnabled(True)
+        self._filter_files_view(self.file_search_input.text())
+        if file_list:
             self.files_status_label.setText(
                 tr("Loaded {count} installed files.").format(
-                    count=format_number(len(files))
+                    count=format_number(len(file_list))
                 )
             )
         else:
@@ -731,12 +748,13 @@ class PackageManifestMixin:
             return
         pal = get_delegate_palette(self._current_theme)
         self._files_requested = True
+        self._files_error = detail or ""
         self._all_files = []
         self._files_loaded = False
         self.files_model.clear()
         self._sync_empty_states()
         self.file_search_input.setEnabled(False)
-        reason = " ".join(str(detail).split())
+        reason = " ".join(str(self._files_error).split())
         prefix = tr("Could not load the installed file manifest.")
         self.files_status_label.setText(prefix + (f" {reason}" if reason else ""))
         style_text(
@@ -833,12 +851,15 @@ class PackageManifestMixin:
         # threshold or compresses the manifest below one whole uncut row.
         bar_floor = max(0, bar.sizeHint().height())
         if bar_floor <= 0:
-            bar_floor = card.style().pixelMetric(
-                QStyle.PixelMetric.PM_ScrollBarExtent, None, bar
-            )
-        header = table.horizontalHeader().height()
-        if header <= 0:
-            header = table.horizontalHeader().sizeHint().height()
+            card_style = card.style()
+            if card_style is not None:
+                bar_floor = card_style.pixelMetric(
+                    QStyle.PixelMetric.PM_ScrollBarExtent, None, bar
+                )
+        hdr = table.horizontalHeader()
+        header = hdr.height() if hdr is not None else 0
+        if header <= 0 and hdr is not None:
+            header = hdr.sizeHint().height()
         min_card = header + row_height + bar_floor
         if card.minimumHeight() != min_card:
             card.setMinimumHeight(min_card)
@@ -857,7 +878,7 @@ class PackageManifestMixin:
         if bar is None:
             return
         wanted = bar.maximum() > 0
-        if bar.isVisible() != wanted:
+        if (not bar.isHidden()) != wanted:
             bar.setVisible(wanted)
             self._snap_manifest_rows()
 
@@ -867,7 +888,7 @@ class PackageManifestMixin:
         if bar is None:
             return
         wanted = bar.maximum() > 0
-        if bar.isVisible() != wanted:
+        if (not bar.isHidden()) != wanted:
             bar.setVisible(wanted)
             self._snap_manifest_rows()
 
@@ -884,19 +905,20 @@ class PackageManifestMixin:
             view.setFont(table.font())
         path_rows = table.verticalHeader()
         size_rows = view.verticalHeader()
-        height = path_rows.defaultSectionSize()
-        if size_rows.defaultSectionSize() != height:
-            size_rows.setDefaultSectionSize(height)
+        if path_rows is not None and size_rows is not None:
+            height = path_rows.defaultSectionSize()
+            if size_rows.defaultSectionSize() != height:
+                size_rows.setDefaultSectionSize(height)
         if self.files_model.rowCount() > 0:
             self._fit_files_columns()
 
     def _filter_files_view(self, query: str):
-        query = query.strip().lower()
-        if not query:
+        term = (query or "").strip().casefold()
+        if not term:
             self._populate_files_table(self._all_files)
             return
 
-        filtered = [f for f in self._all_files if query in f.path.lower()]
+        filtered = [f for f in self._all_files if term in f.path.casefold()]
         self._populate_files_table(filtered)
 
     @pyqtSlot(str, list)
@@ -911,6 +933,7 @@ class PackageManifestMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
 
+        self._verification_error = None
         self._last_verification = (list(results), ignored_mtime)
         self._render_verification_status(results, ignored_mtime=ignored_mtime)
         if self._all_files:
@@ -959,7 +982,9 @@ class PackageManifestMixin:
             host_env.supports_dnf5_daemon_mutations if host_env is not None else True
         )
         is_queued = pkg.state == PackageState.QUEUED_REINSTALL
-        btn.setProperty("queued", "true" if is_queued else "false")
+        queued_prop = "true" if is_queued else "false"
+        queued_changed = btn.property("queued") != queued_prop
+        btn.setProperty("queued", queued_prop)
         if not allows_mutations and host_env is not None:
             _title, reason = host_env.dnf5_daemon_unavailable(tr("reinstall packages"))
             btn.setText(tr("Queue Reinstall"))
@@ -975,15 +1000,21 @@ class PackageManifestMixin:
                 tr("Queue a package reinstall to restore modified or missing files.")
             )
             btn.setEnabled(True)
-        style = btn.style()
-        if style is not None:
-            style.unpolish(btn)
-            style.polish(btn)
+        if queued_changed:
+            style = btn.style()
+            if style is not None:
+                style.unpolish(btn)
+                style.polish(btn)
         btn.show()
 
     def _on_verify_reinstall_clicked(self) -> None:
         pkg = getattr(self, "_current_package", None)
-        if pkg is not None and hasattr(self, "reinstall_requested"):
+        btn = getattr(self, "btn_verify_reinstall", None)
+        if (
+            pkg is not None
+            and (btn is None or btn.isEnabled())
+            and hasattr(self, "reinstall_requested")
+        ):
             self.reinstall_requested.emit(pkg)
 
     @pyqtSlot(str, str)
@@ -991,7 +1022,9 @@ class PackageManifestMixin:
         """Show that rpm -V failed rather than implying a clean audit."""
         if not self._current_package or self._current_package.name != pkg_name:
             return
+        had_verification = self._last_verification is not None
         self._last_verification = None
+        self._verification_error = detail or ""
         pal = get_delegate_palette(self._current_theme)
         self.lbl_verify_status.setText(tr("Audit: Could not complete"))
         style_text(
@@ -1000,7 +1033,9 @@ class PackageManifestMixin:
             bold=True,
             color=pal["badge_fg_missing"].name(),
         )
-        self.lbl_verify_status.setToolTip(detail)
+        self.lbl_verify_status.setToolTip(self._verification_error)
+        if had_verification and self._all_files:
+            self._filter_files_view(self.file_search_input.text())
         self._sync_verify_reinstall_button()
 
 

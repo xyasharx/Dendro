@@ -15,6 +15,7 @@ from typing import Any, cast
 from PyQt6.QtCore import (
     QEvent,
     QPoint,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -144,6 +145,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._current_scriptlets: Any = None
         self._last_verification: tuple[list[FileVerificationResult], bool] | None = None
         self._current_reverse_deps: list[DependencyNode] | None = None
+        self._files_error: str | None = None
+        self._capabilities_error: str | None = None
+        self._reverse_deps_error: str | None = None
+        self._changelog_error: str | None = None
+        self._scriptlets_error: str | None = None
+        self._verification_error: str | None = None
         self._host_environment: HostEnvironment = HostEnvironment.traditional()
         self._versionlock_snapshot: VersionlockSnapshot | None = None
         self._versionlock_helper_installed: bool = True
@@ -236,12 +243,15 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
 
     def changeEvent(self, a0: QEvent | None) -> None:
         """Re-measure the name gutter and tab floor when font or style changes."""
+        if a0 is None:
+            return
         super().changeEvent(a0)
-        if a0 is not None and a0.type() in (
+        if a0.type() in (
             QEvent.Type.FontChange,
             QEvent.Type.StyleChange,
         ):
             if a0.type() == QEvent.Type.FontChange:
+                apply_labelled_fonts(self)
                 self._sync_close_button_size()
                 if hasattr(self, "scriptlets_browser"):
                     self.scriptlets_browser.setFont(scaled_fixed_font())
@@ -289,7 +299,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             )
             widths.append(QFontMetrics(label_font).horizontalAdvance(text))
             widths.append(label.fontMetrics().horizontalAdvance(text))
-        return max(widths) + self._STAT_NAME_GUTTER_PADDING
+        return max(widths, default=0) + self._STAT_NAME_GUTTER_PADDING
 
     def _init_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
@@ -535,14 +545,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._tab_titles.append("Scripts")
         self.tabs.addTab(self.tab_scriptlets, tr("Scripts"))
 
-        self._sync_tab_bar_minimum_width()
         main_layout.addWidget(self.tabs, stretch=1)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self._panel_scroll.setWidget(self._panel_body)
         self._panel_body.setAutoFillBackground(False)
         outer_layout.addWidget(self._panel_scroll, stretch=1)
-        self._apply_tab_font()
         self._sync_tab_bar_minimum_width()
 
         self._sync_empty_states()
@@ -566,9 +574,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._metadata_expanded = expanded
         btn = getattr(self, "metadata_toggle_btn", None)
         if btn is not None and btn.isChecked() != expanded:
-            was_blocked = btn.blockSignals(True)
-            btn.setChecked(expanded)
-            btn.blockSignals(was_blocked)
+            with QSignalBlocker(btn):
+                btn.setChecked(expanded)
         content = getattr(self, "_metadata_content", None)
         if content is not None:
             content.setVisible(expanded)
@@ -740,6 +747,8 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.tabs.sync_tab_bar_geometry(relayout=True)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        if a0 is None:
+            return
         super().resizeEvent(a0)
         if hasattr(self, "desc_text"):
             self._sync_description_height()
@@ -779,7 +788,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 if message:
                     label.setText(tr(message))
 
-        for label in (*self._stat_names.values(),):
+        for label in self._stat_names.values():
             message = label.property("fieldName")
             if message:
                 label.setText(tr(message))
@@ -845,7 +854,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             if not installed_for_inspection:
                 self._apply_unavailable_inspection_state()
             else:
-                if self._all_files:
+                if self._files_error is not None:
+                    self.set_package_files_error(
+                        self._current_package.name, self._files_error
+                    )
+                elif self._all_files:
                     self.files_status_label.setText(
                         tr("Loaded {count} installed files.").format(
                             count=format_number(len(self._all_files))
@@ -861,10 +874,18 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                     self._render_verification_status(
                         results, ignored_mtime=ignored_mtime
                     )
+                elif self._verification_error is not None:
+                    self.set_package_verification_error(
+                        self._current_package.name, self._verification_error
+                    )
                 else:
                     self.lbl_verify_status.setText(tr("Audit: Not run"))
                 if self._current_reverse_deps is not None:
                     self._render_reverse_dependencies_status(self._current_reverse_deps)
+                elif self._reverse_deps_error is not None:
+                    self.set_reverse_dependencies_error(
+                        self._current_package.name, self._reverse_deps_error
+                    )
                 elif self._reverse_deps_requested:
                     self.rev_status_label.setText(
                         tr("Querying reverse dependencies...")
@@ -873,11 +894,23 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                     self.rev_status_label.setText(
                         tr("Click 'Re-Scan' to query dependents.")
                     )
-                if self._current_changelog_entries:
+                if self._changelog_error is not None:
+                    self.set_package_changelog_error(
+                        self._current_package.name, self._changelog_error
+                    )
+                elif self._current_changelog_entries:
                     self._render_changelog()
-                if self._current_scriptlets is not None:
+                if self._scriptlets_error is not None:
+                    self.set_package_scriptlets_error(
+                        self._current_package.name, self._scriptlets_error
+                    )
+                elif self._current_scriptlets is not None:
                     self._render_scriptlets(self._current_scriptlets)
-            if self._current_capabilities is not None:
+            if self._capabilities_error is not None:
+                self.set_package_capabilities_error(
+                    self._current_package.name, self._capabilities_error
+                )
+            elif self._current_capabilities is not None:
                 self._populate_capabilities_tree(self._current_capabilities)
             elif self._capabilities_requested:
                 self.capabilities_status_label.setText(
@@ -909,9 +942,16 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._current_scriptlets = None
         self._last_verification = None
         self._current_reverse_deps = None
+        self._files_error = None
+        self._capabilities_error = None
+        self._reverse_deps_error = None
+        self._changelog_error = None
+        self._scriptlets_error = None
+        self._verification_error = None
 
         self.capabilities_tree.clear()
-        self.capabilities_search_input.clear()
+        with QSignalBlocker(self.capabilities_search_input):
+            self.capabilities_search_input.clear()
         self.capabilities_search_input.setEnabled(False)
         self.capabilities_status_label.setText(
             tr("Provides, requires & weak dependencies")
@@ -948,6 +988,25 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.btn_mark_dependency.setEnabled(False)
         self.btn_mark_weak.setEnabled(False)
 
+        self.versionlock_status_badge.setText(tr("Unlocked"))
+        self.versionlock_rules_label.setText(
+            tr("No active versionlock rules match this package.")
+        )
+        style_text(
+            self.versionlock_status_badge,
+            delta=DETAIL_PT_DELTA,
+            bold=True,
+            color=get_delegate_palette(self._current_theme)["text_dim"].name(),
+            padding="2px 0px",
+        )
+        self.btn_lock_version.setEnabled(False)
+        self.btn_lock_version.setToolTip("")
+        self.btn_exclude_version.setEnabled(False)
+        self.btn_exclude_version.setToolTip("")
+        self.btn_unlock_version.setEnabled(False)
+        self.btn_unlock_version.setToolTip("")
+        self.btn_unlock_version.setVisible(False)
+
         self._set_stat("lbl_size", "Size", "")
         self._set_stat("lbl_arch", "Arch", "")
         self._set_stat("lbl_license", "License", "")
@@ -958,6 +1017,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.packager_label.setText(tr("Packager: -"))
 
         self.queue_btn.setText(tr("Queue Action"))
+        self.queue_btn.setToolTip("")
         self.queue_btn.setEnabled(False)
         self.versions_btn.setEnabled(False)
         self.versions_btn.hide()
@@ -971,7 +1031,9 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             tr("Select an installed package to inspect its files.")
         )
         self.files_status_label.setStyleSheet("")
-        self.file_search_input.clear()
+        self.files_status_label.setToolTip("")
+        with QSignalBlocker(self.file_search_input):
+            self.file_search_input.clear()
         self.file_search_input.setEnabled(False)
         self.btn_verify.setEnabled(False)
         self.reverse_list.clear()
@@ -982,10 +1044,13 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.rev_status_label.setText(
             tr("Select an installed package to inspect dependents.")
         )
+        self.rev_status_label.setStyleSheet("")
+        self.rev_status_label.setToolTip("")
         self.btn_refresh_rev.setEnabled(False)
         self._show_text_empty_states()
         self.lbl_verify_status.setText(tr("Audit: Not run"))
         self.lbl_verify_status.setStyleSheet("")
+        self.lbl_verify_status.setToolTip("")
         self._sync_verify_reinstall_button()
         self._reset_outer_scroll()
         self._sync_metadata_toggle_ui()
@@ -1009,18 +1074,20 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             label.setText(f"{prefix}: {display}" if display else f"{prefix}: -")
         cell = getattr(self, "_stat_values", {}).get(attribute)
         if cell is not None:
-            placeholder = "-" if not display or display == "-" else display
+            is_muted = not display or display == "-"
+            placeholder = "-" if is_muted else display
             cell.setText(placeholder)
-            cell.setProperty("muted", not display or display == "-")
-            style = cell.style()
-            if style is not None:
-                style.unpolish(cell)
-                style.polish(cell)
+            if cell.property("muted") != is_muted:
+                cell.setProperty("muted", is_muted)
+                style = cell.style()
+                if style is not None:
+                    style.unpolish(cell)
+                    style.polish(cell)
 
     def _set_status_tone(self, tone: str) -> None:
         """Tag the update cell with a status tone so it can be styled as a pill."""
         target = getattr(self, "_stat_chips", {}).get("lbl_upgrade_status")
-        if target is None:
+        if target is None or target.property("tone") == tone:
             return
         target.setProperty("tone", tone)
         style = target.style()
@@ -1036,20 +1103,42 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self.capabilities_tree.set_chevron_color(pal["accent"])
         if hasattr(self, "files_model"):
             self.files_model.set_theme(theme_choice)
-        if self._current_package is not None:
-            self.refresh_package_status(self._current_package)
+        pkg = self._current_package
+        if pkg is not None:
+            self.refresh_package_status(pkg)
+            if pkg.state not in _INSTALLED_INSPECTION_STATES:
+                self._apply_unavailable_inspection_state()
+            else:
+                if self._files_error is not None:
+                    self.set_package_files_error(pkg.name, self._files_error)
+                if self._last_verification is not None:
+                    results, ignored_mtime = self._last_verification
+                    self._render_verification_status(
+                        results, ignored_mtime=ignored_mtime
+                    )
+                elif self._verification_error is not None:
+                    self.set_package_verification_error(
+                        pkg.name, self._verification_error
+                    )
+                if self._reverse_deps_error is not None:
+                    self.set_reverse_dependencies_error(
+                        pkg.name, self._reverse_deps_error
+                    )
+                if self._changelog_error is not None:
+                    self.set_package_changelog_error(pkg.name, self._changelog_error)
+                elif self._current_changelog_entries:
+                    self._render_changelog()
+                if self._scriptlets_error is not None:
+                    self.set_package_scriptlets_error(pkg.name, self._scriptlets_error)
+                elif self._current_scriptlets is not None:
+                    self._render_scriptlets(self._current_scriptlets)
+            if self._capabilities_error is not None:
+                self.set_package_capabilities_error(pkg.name, self._capabilities_error)
+            elif self._current_capabilities is not None:
+                self._populate_capabilities_tree(self._current_capabilities)
         else:
             self._sync_metadata_toggle_ui()
             self._show_text_empty_states()
-        if self._last_verification is not None and self._current_package is not None:
-            results, ignored_mtime = self._last_verification
-            self._render_verification_status(results, ignored_mtime=ignored_mtime)
-        if self._current_changelog_entries:
-            self._render_changelog()
-        if self._current_scriptlets is not None:
-            self._render_scriptlets(self._current_scriptlets)
-        if self._current_capabilities is not None:
-            self._populate_capabilities_tree(self._current_capabilities)
 
     def refresh_package_status(self, pkg: PackageInfo) -> None:
         """Refresh dynamic status, safety, provenance, and queue controls in place."""
@@ -1178,6 +1267,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self._set_stat("lbl_upgrade_status", "Update", tr("Up to Date"))
             self._set_status_tone("current")
 
+        prev_queue_state = self.queue_btn.property("queueState")
         if not self._host_environment.supports_dnf5_daemon_mutations:
             _title, reason = self._host_environment.dnf5_daemon_unavailable(
                 tr("modify packages")
@@ -1188,7 +1278,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self.queue_btn.setEnabled(False)
         else:
             self.queue_btn.setToolTip("")
-            if pkg.has_update and pkg.state == PackageState.INSTALLED:
+            if (
+                pkg.has_update
+                and pkg.available_update_version
+                and pkg.state == PackageState.INSTALLED
+            ):
                 self.queue_btn.setText(
                     tr("Queue Upgrade (→ {version})").format(
                         version=pkg.available_update_version
@@ -1221,10 +1315,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 self.queue_btn.setProperty("queueState", "queued_install")
             self.queue_btn.setEnabled(True)
 
-        queue_style = self.queue_btn.style()
-        if queue_style is not None:
-            queue_style.unpolish(self.queue_btn)
-            queue_style.polish(self.queue_btn)
+        if self.queue_btn.property("queueState") != prev_queue_state:
+            queue_style = self.queue_btn.style()
+            if queue_style is not None:
+                queue_style.unpolish(self.queue_btn)
+                queue_style.polish(self.queue_btn)
         show_versions_btn = (
             pkg.state in (PackageState.AVAILABLE, PackageState.QUEUED_INSTALL)
             and self._host_environment.supports_dnf5_daemon_mutations
@@ -1370,7 +1465,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self._host_environment.supports_versionlock_helper
             and self._versionlock_helper_installed
         )
-        has_version = bool(pkg.version.strip())
+        has_version = bool((pkg.version or "").strip())
         self.btn_lock_version.setEnabled(can_mutate and has_version)
         self.btn_exclude_version.setEnabled(can_mutate and has_version)
         self.btn_unlock_version.setEnabled(can_mutate and is_locked)
@@ -1451,8 +1546,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             )
 
         raw_desc = (
-            pkg.description or pkg.summary or tr("No detailed description available.")
-        ).strip()
+            (pkg.description or pkg.summary or tr("No detailed description available."))
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .strip()
+        )
         reflowed_paragraphs = []
         for paragraph in raw_desc.split("\n\n"):
             lines = [line.strip() for line in paragraph.splitlines() if line.strip()]
@@ -1540,10 +1638,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._changelog_requested = False
         self._scriptlets_requested = False
         self.files_model.clear()
-        self.file_search_input.clear()
+        with QSignalBlocker(self.file_search_input):
+            self.file_search_input.clear()
         self.files_status_label.setToolTip("")
         self.capabilities_tree.clear()
-        self.capabilities_search_input.clear()
+        with QSignalBlocker(self.capabilities_search_input):
+            self.capabilities_search_input.clear()
         self.capabilities_search_input.setEnabled(False)
         self.capabilities_status_label.setStyleSheet("")
         self.capabilities_status_label.setToolTip("")
@@ -1556,6 +1656,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._current_changelog_entries = []
         self._current_scriptlets = None
         self._current_reverse_deps = None
+        self._files_error = None
+        self._capabilities_error = None
+        self._reverse_deps_error = None
+        self._changelog_error = None
+        self._scriptlets_error = None
+        self._verification_error = None
 
         cached_caps = PackageCapabilities(
             provides=tuple(pkg.provides),
@@ -1663,11 +1769,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
             self.scriptlets_requested.emit(pkg.name)
 
     def _on_queue_btn_clicked(self) -> None:
-        if self._current_package:
+        if self._current_package and self.queue_btn.isEnabled():
             self.package_action_requested.emit(self._current_package)
 
     def _on_versions_btn_clicked(self) -> None:
-        if self._current_package:
+        if self._current_package and self.versions_btn.isEnabled():
             self.install_version_requested.emit(self._current_package)
 
     def _reset_copy_button(self) -> None:
@@ -1685,10 +1791,11 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     def _copy_package_name(self) -> None:
         if not self._current_package:
             return
-        pkg_name = self._current_package.name
         clipboard = QGuiApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(pkg_name)
+        if clipboard is None:
+            return
+        pkg_name = self._current_package.name
+        clipboard.setText(pkg_name)
         self.copy_btn.setText(tr("Copied"))
         ok_icon = theme_icon("emblem-ok-symbolic", "dialog-ok-apply")
         if not ok_icon.isNull():
@@ -1723,6 +1830,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
 
     def _on_verify_clicked(self) -> None:
         if self._current_package and self.btn_verify.isEnabled():
+            self._verification_error = None
             self.lbl_verify_status.setText(tr("Auditing checksums & permissions..."))
             self.lbl_verify_status.setStyleSheet("")
             self.lbl_verify_status.setToolTip("")

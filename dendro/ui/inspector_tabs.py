@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Protocol, cast
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSlot
@@ -60,6 +61,10 @@ class _InspectorTabsHost(Protocol):
     _current_changelog_entries: list[PackageChangelogEntry]
     _current_scriptlets: Any
     _current_reverse_deps: list[DependencyNode] | None
+    _capabilities_error: str | None
+    _reverse_deps_error: str | None
+    _changelog_error: str | None
+    _scriptlets_error: str | None
     versionlock_add_requested: Any
     versionlock_exclude_requested: Any
     versionlock_delete_requested: Any
@@ -139,12 +144,12 @@ class _InspectorTabsHost(Protocol):
     def _populate_capabilities_tree(self, caps: PackageCapabilities) -> None: ...
     def _filter_capabilities_tree(self, query: str) -> None: ...
     def _on_capability_item_activated(
-        self, item: QTreeWidgetItem, _col: int
+        self, item: QTreeWidgetItem | None, _col: int
     ) -> None: ...
     def _on_capabilities_context_menu(self, position: Any) -> None: ...
     def _copy_capability_text(self, text: str) -> None: ...
     def _request_reverse_deps(self) -> None: ...
-    def _on_reverse_item_activated(self, item: QListWidgetItem) -> None: ...
+    def _on_reverse_item_activated(self, item: QListWidgetItem | None) -> None: ...
     def _render_reverse_dependencies_status(
         self, reverse_deps: list[DependencyNode]
     ) -> None: ...
@@ -157,6 +162,10 @@ class _InspectorTabsMixin:
 
     _current_capabilities: PackageCapabilities | None
     _current_reverse_deps: list[DependencyNode] | None
+    _capabilities_error: str | None
+    _reverse_deps_error: str | None
+    _changelog_error: str | None
+    _scriptlets_error: str | None
 
     def _init_overview_tab(self: _InspectorTabsHost) -> None:
         layout = QVBoxLayout(self.tab_overview)
@@ -385,36 +394,37 @@ class _InspectorTabsMixin:
         layout.addStretch(1)
 
     def _on_lock_version_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_lock_version.isEnabled():
             self.versionlock_add_requested.emit(self._current_package)
 
     def _on_exclude_version_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_exclude_version.isEnabled():
             self.versionlock_exclude_requested.emit(self._current_package)
 
     def _on_unlock_version_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_unlock_version.isEnabled():
             self.versionlock_delete_requested.emit(self._current_package)
 
     def _on_mark_user_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_mark_user.isEnabled():
             self.install_reason_change_requested.emit(self._current_package, "user")
 
     def _on_mark_dependency_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_mark_dependency.isEnabled():
             self.install_reason_change_requested.emit(
                 self._current_package, "dependency"
             )
 
     def _on_mark_weak_clicked(self: _InspectorTabsHost) -> None:
-        if self._current_package is not None:
+        if self._current_package is not None and self.btn_mark_weak.isEnabled():
             self.install_reason_change_requested.emit(self._current_package, "weak")
 
     def _sync_description_height(self: _InspectorTabsHost, *_args: object) -> None:
         document = self.desc_text.document()
         if document is None:
             return
-        text_height = int(document.size().height()) + 6
+        raw_height = document.size().height()
+        text_height = (int(raw_height) if math.isfinite(raw_height) else 0) + 6
         ceiling = self._description_max_height()
         self.desc_text.setFixedHeight(max(30, min(text_height, ceiling)))
 
@@ -549,7 +559,7 @@ class _InspectorTabsMixin:
         self._sync_empty_states()
 
     def _filter_capabilities_tree(self: _InspectorTabsHost, query: str) -> None:
-        term = query.strip().casefold()
+        term = (query or "").strip().casefold()
         for top_idx in range(self.capabilities_tree.topLevelItemCount()):
             group_item = self.capabilities_tree.topLevelItem(top_idx)
             if group_item is None:
@@ -568,8 +578,10 @@ class _InspectorTabsMixin:
                 group_item.setExpanded(True)
 
     def _on_capability_item_activated(
-        self: _InspectorTabsHost, item: QTreeWidgetItem, _col: int
+        self: _InspectorTabsHost, item: QTreeWidgetItem | None, _col: int
     ) -> None:
+        if item is None:
+            return
         payload = item.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(payload, tuple) or len(payload) != 2:
             return
@@ -579,6 +591,8 @@ class _InspectorTabsMixin:
             self.filter_query_requested.emit(f"{filter_key}:{target}")
 
     def _on_capabilities_context_menu(self: _InspectorTabsHost, position: Any) -> None:
+        if position is None:
+            return
         item = self.capabilities_tree.itemAt(position)
         if item is None:
             return
@@ -589,9 +603,11 @@ class _InspectorTabsMixin:
         target = self._capability_filter_target(entry)
         if not target:
             return
+        display_target = target.replace("&", "&&")
         menu = QMenu(cast(QWidget, self))
         act_provides = QAction(
-            tr("Find Packages Providing '{target}'").format(target=target), menu
+            tr("Find Packages Providing '{target}'").format(target=display_target),
+            menu,
         )
         act_provides.triggered.connect(
             WeakBoundSlot(
@@ -605,7 +621,8 @@ class _InspectorTabsMixin:
         menu.addAction(act_provides)
 
         act_requires = QAction(
-            tr("Find Packages Requiring '{target}'").format(target=target), menu
+            tr("Find Packages Requiring '{target}'").format(target=display_target),
+            menu,
         )
         act_requires.triggered.connect(
             WeakBoundSlot(
@@ -639,8 +656,9 @@ class _InspectorTabsMixin:
 
     def _copy_capability_text(self: _InspectorTabsHost, text: str) -> None:
         clipboard = QGuiApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(text)
+        if clipboard is None:
+            return
+        clipboard.setText(text)
         self.text_copied.emit(text)
 
     @pyqtSlot(str, object)
@@ -653,6 +671,7 @@ class _InspectorTabsMixin:
         if not isinstance(capabilities, PackageCapabilities):
             return
         self._capabilities_requested = True
+        self._capabilities_error = None
         self._current_capabilities = capabilities
         self._populate_capabilities_tree(capabilities)
 
@@ -664,6 +683,7 @@ class _InspectorTabsMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
         self._capabilities_requested = True
+        self._capabilities_error = detail or ""
         pal = get_delegate_palette(self._current_theme)
         self.capabilities_status_label.setText(
             tr("Could not inspect package capabilities.")
@@ -674,7 +694,7 @@ class _InspectorTabsMixin:
             bold=True,
             color=pal["badge_fg_missing"].name(),
         )
-        self.capabilities_status_label.setToolTip(detail)
+        self.capabilities_status_label.setToolTip(self._capabilities_error)
         if self.capabilities_tree.topLevelItemCount() == 0:
             self.capabilities_empty_label.setText(
                 tr("Capability information could not be loaded.")
@@ -796,6 +816,8 @@ class _InspectorTabsMixin:
         self.scriptlets_browser = QTextBrowser()
         self.scriptlets_browser.setObjectName("InspectorScriptletsBrowser")
         self.scriptlets_browser.setAccessibleName(tr("RPM maintainer scripts"))
+        self.scriptlets_browser.setOpenLinks(False)
+        self.scriptlets_browser.setOpenExternalLinks(False)
         self.scriptlets_browser.setFont(scaled_fixed_font())
         layout.addWidget(self.scriptlets_browser, stretch=1)
 
@@ -808,6 +830,7 @@ class _InspectorTabsMixin:
             return
 
         self._scriptlets_requested = True
+        self._scriptlets_error = None
         self._current_scriptlets = scripts
         self._render_scriptlets(scripts)
 
@@ -822,14 +845,17 @@ class _InspectorTabsMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
         self._scriptlets_requested = True
+        self._scriptlets_error = detail or ""
         self._current_scriptlets = None
         self.scriptlets_browser.setHtml(
-            scriptlets_error_html(detail, self._current_theme)
+            scriptlets_error_html(self._scriptlets_error, self._current_theme)
         )
 
     def _on_reverse_item_activated(
-        self: _InspectorTabsHost, item: QListWidgetItem
+        self: _InspectorTabsHost, item: QListWidgetItem | None
     ) -> None:
+        if item is None:
+            return
         pkg_name = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(pkg_name, str) and pkg_name.strip():
             self.package_navigate_requested.emit(pkg_name.strip())
@@ -843,7 +869,8 @@ class _InspectorTabsMixin:
             return
 
         self._changelog_requested = True
-        self._current_changelog_entries = entries
+        self._changelog_error = None
+        self._current_changelog_entries = list(entries)
         self._render_changelog()
 
     @pyqtSlot(str, str)
@@ -854,9 +881,10 @@ class _InspectorTabsMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
         self._changelog_requested = True
+        self._changelog_error = detail or ""
         self._current_changelog_entries = []
         self.changelog_browser.setHtml(
-            changelog_error_html(detail, self._current_theme)
+            changelog_error_html(self._changelog_error, self._current_theme)
         )
 
     def _render_changelog(self: _InspectorTabsHost) -> None:
@@ -895,22 +923,29 @@ class _InspectorTabsMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
 
+        valid_deps = [
+            dep
+            for dep in reverse_deps
+            if (getattr(dep, "resolved_package_name", "") or "").strip()
+        ]
         self._reverse_deps_requested = True
-        self._current_reverse_deps = list(reverse_deps)
+        self._reverse_deps_error = None
+        self._current_reverse_deps = valid_deps
         self.reverse_list.clear()
         self.rev_status_label.setStyleSheet("")
         self.rev_status_label.setToolTip("")
-        if reverse_deps:
+        if valid_deps:
             dep_icon = theme_icon("package-x-generic", "system-software-install")
             if dep_icon.isNull():
                 dep_icon = bundled_icon("category-all")
-            for dep in reverse_deps:
-                item = QListWidgetItem(f" {dep.resolved_package_name}")
-                item.setData(Qt.ItemDataRole.UserRole, dep.resolved_package_name)
+            for dep in valid_deps:
+                resolved_name = dep.resolved_package_name.strip()
+                item = QListWidgetItem(f" {resolved_name}")
+                item.setData(Qt.ItemDataRole.UserRole, resolved_name)
                 if not dep_icon.isNull():
                     item.setIcon(dep_icon)
                 self.reverse_list.addItem(item)
-        self._render_reverse_dependencies_status(reverse_deps)
+        self._render_reverse_dependencies_status(valid_deps)
         self._sync_empty_states()
 
     @pyqtSlot(str, str)
@@ -921,6 +956,7 @@ class _InspectorTabsMixin:
         if not self._current_package or self._current_package.name != pkg_name:
             return
         self._reverse_deps_requested = True
+        self._reverse_deps_error = detail or ""
         self._current_reverse_deps = None
         pal = get_delegate_palette(self._current_theme)
         self.reverse_list.clear()
@@ -931,7 +967,7 @@ class _InspectorTabsMixin:
             bold=True,
             color=pal["badge_fg_missing"].name(),
         )
-        self.rev_status_label.setToolTip(detail)
+        self.rev_status_label.setToolTip(self._reverse_deps_error)
         self.reverse_list.addItem(tr("Dependency information could not be loaded."))
         self.reverse_empty_label.setText(tr("No reverse dependencies reported yet."))
         self._sync_empty_states()
@@ -939,6 +975,7 @@ class _InspectorTabsMixin:
     def _request_reverse_deps(self: _InspectorTabsHost) -> None:
         if self._current_package and self.btn_refresh_rev.isEnabled():
             self._reverse_deps_requested = True
+            self._reverse_deps_error = None
             self.rev_status_label.setText(tr("Querying reverse dependencies..."))
             self.rev_status_label.setStyleSheet("")
             self.rev_status_label.setToolTip("")

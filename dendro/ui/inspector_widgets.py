@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
 
 from dendro.core.backend import PackageState
 from dendro.core.i18n import tr
+from dendro.core.worker_lifecycle import is_qobject_alive
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
 
@@ -102,11 +103,11 @@ def _box_layout_min_height_for_width(layout: QVBoxLayout, width: int) -> int:
             total += spacing
         visible += 1
         if layout.stretch(index) > 0:
-            total += item.minimumSize().height()
+            total += max(0, item.minimumSize().height())
         elif item.hasHeightForWidth():
-            total += item.heightForWidth(inner_w)
+            total += max(0, item.heightForWidth(inner_w))
         else:
-            total += item.sizeHint().height()
+            total += max(0, item.sizeHint().height())
     return total
 
 
@@ -195,6 +196,7 @@ class _WrappingButtonRowLayout(QLayout):
     def addWeightedWidget(self, widget: QWidget, weight: int = 1) -> None:
         self.addChildWidget(widget)
         self._items.append((QWidgetItem(widget), max(1, weight)))
+        self.invalidate()
 
     def count(self) -> int:
         return len(self._items)
@@ -228,7 +230,7 @@ class _WrappingButtonRowLayout(QLayout):
         for item, weight in self._items:
             widget = item.widget()
             if widget is not None:
-                if not widget.isHidden():
+                if is_qobject_alive(widget) and not widget.isHidden():
                     visible.append((item, weight))
             elif not item.isEmpty():
                 visible.append((item, weight))
@@ -320,26 +322,29 @@ def _disclosure_chevron_icon(color: QColor, *, expanded: bool, size: int = 14) -
     pixmap.setDevicePixelRatio(scale)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(color)
-    pen.setWidthF(1.7)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
+    if painter.isActive():
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(color)
+            pen.setWidthF(1.7)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
 
-    cx = side / 2.0
-    cy = side / 2.0
-    path = QPainterPath()
-    if expanded:
-        path.moveTo(cx - 3.8, cy + 1.9)
-        path.lineTo(cx, cy - 1.9)
-        path.lineTo(cx + 3.8, cy + 1.9)
-    else:
-        path.moveTo(cx - 3.8, cy - 1.9)
-        path.lineTo(cx, cy + 1.9)
-        path.lineTo(cx + 3.8, cy - 1.9)
-    painter.drawPath(path)
-    painter.end()
+            cx = side / 2.0
+            cy = side / 2.0
+            path = QPainterPath()
+            if expanded:
+                path.moveTo(cx - 3.8, cy + 1.9)
+                path.lineTo(cx, cy - 1.9)
+                path.lineTo(cx + 3.8, cy + 1.9)
+            else:
+                path.moveTo(cx - 3.8, cy - 1.9)
+                path.lineTo(cx, cy + 1.9)
+                path.lineTo(cx + 3.8, cy - 1.9)
+            painter.drawPath(path)
+        finally:
+            painter.end()
     return QIcon(pixmap)
 
 
@@ -352,7 +357,7 @@ class _CollapsibleSectionButton(QPushButton):
         self._preview_color: QColor = QColor("#888ea8")
 
     def set_compact_summary(self, summary: str) -> None:
-        normalized = summary.strip()
+        normalized = (summary or "").strip()
         if normalized != self._compact_summary:
             self._compact_summary = normalized
             self.update()
@@ -363,13 +368,17 @@ class _CollapsibleSectionButton(QPushButton):
             self.update()
 
     def keyPressEvent(self, e: QKeyEvent | None) -> None:
-        if e is not None and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if e is None:
+            return
+        if self.isEnabled() and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.click()
             e.accept()
             return
         super().keyPressEvent(e)
 
     def paintEvent(self, a0: QPaintEvent | None) -> None:
+        if a0 is None:
+            return
         super().paintEvent(a0)
         if self.isChecked() or not self._compact_summary:
             return
@@ -392,10 +401,14 @@ class _CollapsibleSectionButton(QPushButton):
             self._compact_summary, Qt.TextElideMode.ElideRight, avail
         )
         painter = QPainter(self)
-        painter.setPen(self._preview_color)
-        painter.setFont(self.font())
-        painter.drawText(QRect(left, 0, avail, self.height()), align, elided)
-        painter.end()
+        if not painter.isActive():
+            return
+        try:
+            painter.setPen(self._preview_color)
+            painter.setFont(self.font())
+            painter.drawText(QRect(left, 0, avail, self.height()), align, elided)
+        finally:
+            painter.end()
 
 
 class _PanelScrollArea(QScrollArea):
@@ -417,6 +430,7 @@ def build_stats_card(
     stat_name_width: int,
 ) -> QFrame:
     """Build the three-group package metadata card and populate lookup dictionaries."""
+    stat_name_width = max(1, int(stat_name_width))
     stats_frame = QFrame()
     stats_frame.setObjectName("StatGridCard")
     stats_outer = QVBoxLayout(stats_frame)
@@ -570,11 +584,12 @@ class ChevronTreeWidget(QTreeWidget):
                 vp.update()
 
     def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if (
-            not self._explicit_chevron_color
-            and event is not None
-            and event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange)
+        if not self._explicit_chevron_color and event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
         ):
             resolved = QColor(get_delegate_palette("auto")["accent"])
             if resolved != self._chevron_color:
@@ -585,36 +600,43 @@ class ChevronTreeWidget(QTreeWidget):
     def drawBranches(
         self, painter: QPainter | None, rect: QRect, index: QModelIndex
     ) -> None:
-        if painter is None or not rect.isValid() or rect.width() <= 0:
+        if (
+            painter is None
+            or not rect.isValid()
+            or rect.width() <= 0
+            or rect.height() <= 0
+        ):
             return
         model = self.model()
         if model is None or not model.hasChildren(index):
             return
 
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        pen = QPen(self._chevron_color)
-        pen.setWidthF(1.8)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
+            pen = QPen(self._chevron_color)
+            pen.setWidthF(1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
 
-        cx = rect.center().x()
-        cy = rect.center().y()
+            cx = rect.center().x()
+            cy = rect.center().y()
 
-        path = QPainterPath()
-        if self.isExpanded(index):
-            path.moveTo(QPointF(cx - 4.0, cy - 1.8))
-            path.lineTo(QPointF(cx, cy + 2.2))
-            path.lineTo(QPointF(cx + 4.0, cy - 1.8))
-        else:
-            path.moveTo(QPointF(cx - 2.2, cy - 4.0))
-            path.lineTo(QPointF(cx + 1.8, cy))
-            path.lineTo(QPointF(cx - 2.2, cy + 4.0))
+            path = QPainterPath()
+            if self.isExpanded(index):
+                path.moveTo(QPointF(cx - 4.0, cy - 1.8))
+                path.lineTo(QPointF(cx, cy + 2.2))
+                path.lineTo(QPointF(cx + 4.0, cy - 1.8))
+            else:
+                path.moveTo(QPointF(cx - 2.2, cy - 4.0))
+                path.lineTo(QPointF(cx + 1.8, cy))
+                path.lineTo(QPointF(cx - 2.2, cy + 4.0))
 
-        painter.drawPath(path)
-        painter.restore()
+            painter.drawPath(path)
+        finally:
+            painter.restore()
 
 
 __all__ = (
