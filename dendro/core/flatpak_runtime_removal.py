@@ -24,21 +24,24 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Callable, Iterable
+from typing import Final
 
+from dendro.core.flatpak_cancel import CancellableRunner, FlatpakCancelled
 from dendro.core.flatpak_common import (
     FLATPAK_BINARY,
     FlatpakUninstallError,
+    Runner,
     flatpak_binary_present,
     run_flatpak_action_subprocess,
+    sanitize_display_text,
     validate_flatpak_ref,
+    validate_timeout,
 )
 from dendro.core.flatpak_inventory import FlatpakEntry
 from dendro.core.flatpak_system_update import (
-    GATE_OWNER,
     SYSTEM_INSTALLATIONS,
-    SYSTEM_MIN_VERSION,
-    _probe_version,
-    format_version,
+    run_system_flatpak_subprocess,
+    system_flatpak_operation,
 )
 from dendro.core.flatpak_uninstall import USER_INSTALLATION
 from dendro.core.operation_gate import HostOperationGate
@@ -48,9 +51,13 @@ from dendro.core.process_utils import (
     is_running_in_flatpak,
 )
 
-RUNTIME_REMOVAL_TIMEOUT_SECONDS = 600  # includes a possible administrator prompt
+RUNTIME_REMOVAL_TIMEOUT_SECONDS: Final[int] = 600  # includes a possible admin prompt
 
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
+
+def _same_installation(first: str, second: str) -> bool:
+    return first == second or (
+        first in SYSTEM_INSTALLATIONS and second in SYSTEM_INSTALLATIONS
+    )
 
 
 def runtime_key(entry: FlatpakEntry) -> str:
@@ -76,7 +83,7 @@ def runtime_for_app(
         entry
         for entry in entries
         if entry.kind == "runtime"
-        and entry.installation == app.installation
+        and _same_installation(entry.installation, app.installation)
         and runtime_key(entry) == app.runtime
     ]
     return matches[0] if len(matches) == 1 else None
@@ -96,7 +103,9 @@ def runtime_left_unused(
         return None
     key = runtime_key(runtime)
     for other in entries:
-        if other.installation == app.installation and other.ref == app.ref:
+        if _same_installation(other.installation, app.installation) and (
+            other.ref == app.ref
+        ):
             continue  # the app being removed does not count
         if other.runtime == key:
             return None
@@ -118,14 +127,16 @@ def runtime_removal_ref(runtime: FlatpakEntry) -> str:
 
 
 def is_system_runtime(runtime: FlatpakEntry) -> bool:
-    return runtime.installation in SYSTEM_INSTALLATIONS
+    return runtime.kind == "runtime" and runtime.installation in SYSTEM_INSTALLATIONS
 
 
 def build_runtime_removal_command(runtime: FlatpakEntry) -> list[str]:
     """Return the exact argv that removes one unused runtime (no shell, no ``--unused``).
 
-    ``--noninteractive`` is omitted for the system-wide case so Polkit can show its
-    prompt. ``-y`` only answers Flatpak's own CLI questions.
+    ``--noninteractive`` is omitted for the system-wide case so Flatpak 1.19.0+ keeps
+    Polkit prompts enabled. ``-y`` answers Flatpak's own CLI questions because stdin is
+    closed (on Flatpak <= 1.18.x, ``-y`` also enabled ``no_interaction``; see
+    ``flatpak_system_update``).
     """
     ref = runtime_removal_ref(runtime)
     if is_system_runtime(runtime):
@@ -150,8 +161,11 @@ def describe_runtime_removal(runtime: FlatpakEntry) -> str:
         )
     else:
         where = "from your user installation."
+    app_id = sanitize_display_text(runtime.application_id)
+    branch = sanitize_display_text(runtime.branch)
+    arch = sanitize_display_text(runtime.arch)
     return (
-        f"The runtime {runtime.application_id} {runtime.branch} ({runtime.arch}) is "
+        f"The runtime {app_id} {branch} ({arch}) is "
         f"not used by any other installed app. It will be removed {where}"
     )
 
@@ -170,6 +184,9 @@ def run_flatpak_runtime_removal(
     Raises ``FlatpakUninstallError`` with a user-presentable detail on failure.
     Returns the finished message for the status line.
     """
+    limit = validate_timeout(
+        RUNTIME_REMOVAL_TIMEOUT_SECONDS if timeout is None else timeout
+    )
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("Flatpak runtime removal")
@@ -183,46 +200,33 @@ def run_flatpak_runtime_removal(
     except ValueError as error:
         raise FlatpakUninstallError(str(error)) from error
 
-    limit = RUNTIME_REMOVAL_TIMEOUT_SECONDS if timeout is None else timeout
     name = f"{runtime.application_id} {runtime.branch}"
     if not is_system_runtime(runtime):
-        _execute(command, name, runner=runner, limit=limit)
+        run_flatpak_action_subprocess(
+            command,
+            timeout=limit,
+            env=get_clean_env(),
+            action_noun="removing",
+            target_name=name,
+            runner=runner,
+        )
         return f"Removed the unused runtime {name}."
 
-    if gate is None:
-        raise FlatpakUninstallError(
-            "Dendro could not confirm that no other system operation is running. "
-            "Nothing was changed."
-        )
-    conflict = gate.claim(GATE_OWNER, f"System-wide Flatpak runtime removal of {name}")
-    if conflict is not None:
-        raise FlatpakUninstallError(
-            f"Another system operation is running ({conflict.label}). "
-            "Try again when it finishes. Nothing was changed."
-        )
-    try:
-        version = _probe_version(runner)
-        if version < SYSTEM_MIN_VERSION:
-            raise FlatpakUninstallError(
-                f"Flatpak {format_version(version)} is older than "
-                f"{format_version(SYSTEM_MIN_VERSION)}, the minimum for system-wide "
-                "actions. Update Flatpak first. Nothing was changed."
-            )
-        _execute(command, name, runner=runner, limit=limit)
-    finally:
-        gate.release(GATE_OWNER)
-    return f"Removed the unused runtime {name} for everyone."
-
-
-def _execute(command: list[str], name: str, *, runner: Runner, limit: float) -> None:
-    run_flatpak_action_subprocess(
-        command,
-        timeout=limit,
-        env=get_clean_env(),
-        action_noun="removing",
-        target_name=name,
+    with system_flatpak_operation(
+        gate=gate,
+        label=f"System-wide Flatpak runtime removal of {name}",
         runner=runner,
-    )
+    ) as version:
+        run_system_flatpak_subprocess(
+            command,
+            timeout=limit,
+            env=get_clean_env(),
+            action_noun="removing",
+            target_name=name,
+            flatpak_version=version,
+            runner=runner,
+        )
+    return f"Removed the unused runtime {name} for everyone."
 
 
 def uninstall_app_and_runtime(
@@ -236,22 +240,33 @@ def uninstall_app_and_runtime(
 
     If the app removal fails, its ``FlatpakUninstallError`` propagates and the
     runtime is never touched. If the runtime removal fails after the app is gone,
-    the message says the app was removed and the runtime was kept.
+    the message says the app was removed and reports what happened to the runtime
+    without claiming it was kept when removal was cancelled or timed out.
     """
     message = remove_app()
     if runtime is None:
         return message
+    if isinstance(runner, CancellableRunner) and runner.cancel_requested:
+        return (
+            f"{message} The runtime was not removed because the action was cancelled."
+        )
     try:
         extra = run_flatpak_runtime_removal(runtime, gate=gate, runner=runner)
+    except FlatpakCancelled as error:
+        return f"{message} Runtime removal was cancelled: {error.detail}"
     except FlatpakUninstallError as error:
+        if isinstance(error.__cause__, subprocess.TimeoutExpired):
+            return f"{message} Runtime removal did not finish: {error.detail}"
         return f"{message} The runtime was kept: {error.detail}"
     return f"{message} {extra}"
 
 
 __all__ = (
+    "RUNTIME_REMOVAL_TIMEOUT_SECONDS",
     "build_runtime_removal_command",
     "describe_runtime_removal",
     "is_removable_runtime",
+    "is_system_runtime",
     "run_flatpak_runtime_removal",
     "runtime_for_app",
     "runtime_key",

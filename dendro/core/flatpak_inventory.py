@@ -31,14 +31,21 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from dendro.core.flatpak_cancel import CancellableRunner, FlatpakCancelled
 from dendro.core.flatpak_common import (
     FLATPAK_BINARY,
     MAX_STDERR_EXCERPT_CHARS,
+    Runner,
     flatpak_binary_present,
+    format_timeout_seconds,
     sanitize_stderr_excerpt,
+    strip_ansi_escapes,
+    validate_timeout,
 )
 from dendro.core.process_utils import (
     flatpak_read_only_unavailable,
@@ -47,8 +54,10 @@ from dendro.core.process_utils import (
 )
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
-FLATPAK_TIMEOUT_SECONDS = 60
-MAX_FLATPAK_OUTPUT_BYTES = 8 * 1024 * 1024
+FLATPAK_TIMEOUT_SECONDS: Final[int] = 60
+MAX_FLATPAK_OUTPUT_BYTES: Final[int] = 8 * 1024 * 1024
+_MAX_SIZE_DIGITS: Final[int] = 32
+_MAX_SIZE_BYTES: Final[int] = (1 << 64) - 1
 
 # Requested column order. Parsing depends on it, so it lives in one place.
 _COLUMNS: tuple[str, ...] = (
@@ -67,19 +76,25 @@ _KINDS: tuple[str, ...] = ("app", "runtime")
 # Flatpak formats sizes with decimal units (or IEC units in some builds); the
 # separator and decimal mark vary across builds and locales, so match both.
 _SIZE_PATTERN = re.compile(
-    r"^([0-9]+(?:[.,][0-9]+)?)[^0-9A-Za-z]{0,2}(bytes|B|kB|MB|GB|TB|KiB|MiB|GiB|TiB)$"
+    r"^([0-9]+(?:[.,][0-9]+)?)[^0-9A-Za-z]{0,2}"
+    r"(bytes|byte|B|kB|MB|GB|TB|PB|EB|KiB|MiB|GiB|TiB|PiB|EiB)$"
 )
 _UNIT_FACTORS = {
     "bytes": 1,
+    "byte": 1,
     "B": 1,
     "kB": 10**3,
     "MB": 10**6,
     "GB": 10**9,
     "TB": 10**12,
+    "PB": 10**15,
+    "EB": 10**18,
     "KiB": 1024,
     "MiB": 1024**2,
     "GiB": 1024**3,
     "TiB": 1024**4,
+    "PiB": 1024**5,
+    "EiB": 1024**6,
 }
 
 
@@ -124,19 +139,45 @@ def build_flatpak_list_command(kind: str, *, exact_bytes: bool = False) -> list[
 
 
 def _parse_size_bytes(text: str) -> int | None:
+    if not isinstance(text, str):
+        return None
     stripped = text.strip()
-    if stripped.isdigit():
-        return int(stripped)
+    if stripped.isascii() and stripped.isdigit():
+        if len(stripped) > _MAX_SIZE_DIGITS:
+            return None
+        value = int(stripped)
+        return value if value <= _MAX_SIZE_BYTES else None
     match = _SIZE_PATTERN.match(stripped)
     if match is None:
         return None
     number, unit = match.groups()
-    return round(float(number.replace(",", ".")) * _UNIT_FACTORS[unit])
+    if len(number) > _MAX_SIZE_DIGITS:
+        return None
+    try:
+        scaled = Decimal(number.replace(",", ".")) * _UNIT_FACTORS[unit]
+        rounded = int(scaled.to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if rounded < 0 or rounded > _MAX_SIZE_BYTES:
+        return None
+    return rounded
 
 
 def _excerpt_line(line: str) -> str:
     cleaned = "".join(ch if ch.isprintable() else "?" for ch in line)
     return cleaned[:80]
+
+
+def _has_control_or_space(value: str) -> bool:
+    return any(not ch.isprintable() or ch.isspace() for ch in value)
+
+
+def _strip_control_chars(value: str) -> str:
+    return "".join(
+        ch
+        for ch in strip_ansi_escapes(value)
+        if ch.isprintable() or ch in "\u00a0\u202f"
+    )
 
 
 def _parse_line(line: str, kind: str, index: int) -> FlatpakEntry:
@@ -155,7 +196,11 @@ def _parse_line(line: str, kind: str, index: int) -> FlatpakEntry:
 
     partial_ref = row["ref"]
     ref_parts = partial_ref.split("/")
-    if len(ref_parts) != 3 or not all(ref_parts):
+    if (
+        len(ref_parts) != 3
+        or not all(ref_parts)
+        or any(_has_control_or_space(part) for part in ref_parts)
+    ):
         raise FlatpakInventoryError(f"Flatpak output line {index} has a malformed ref.")
     ref_app_id, ref_arch, ref_branch = ref_parts
     if (ref_app_id, ref_arch, ref_branch) != (
@@ -166,23 +211,26 @@ def _parse_line(line: str, kind: str, index: int) -> FlatpakEntry:
         raise FlatpakInventoryError(
             f"Flatpak output line {index} has columns that disagree with its ref."
         )
-    if not row["installation"]:
+    if not row["installation"].strip() or any(
+        not ch.isprintable() for ch in row["installation"]
+    ):
         raise FlatpakInventoryError(f"Flatpak output line {index} has no installation.")
 
-    size_text = row["size"]
+    raw_name = _strip_control_chars(row["name"])
+    size_text = _strip_control_chars(row["size"])
     return FlatpakEntry(
         kind=kind,
-        name=row["name"] or row["application"],
+        name=raw_name if raw_name.strip() else row["application"],
         application_id=row["application"],
-        version=row["version"],
+        version=_strip_control_chars(row["version"]),
         branch=row["branch"],
         arch=row["arch"],
-        origin=row["origin"],
+        origin=_strip_control_chars(row["origin"]),
         installation=row["installation"],
         ref=f"{kind}/{partial_ref}",
         installed_size_text=size_text,
         installed_size_bytes=_parse_size_bytes(size_text),
-        runtime=row["runtime"],
+        runtime=_strip_control_chars(row["runtime"]),
     )
 
 
@@ -194,13 +242,15 @@ def parse_flatpak_list_output(text: str, kind: str) -> tuple[FlatpakEntry, ...]:
     """
     if kind not in _KINDS:
         raise ValueError(f"unknown Flatpak kind: {kind!r}")
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak output was not text.")
     if not text.strip():
         return ()
     lines = [line.rstrip("\r") for line in text.split("\n") if line.strip()]
     entries = tuple(
         _parse_line(line, kind, index) for index, line in enumerate(lines, start=1)
     )
-    seen = set()
+    seen: set[tuple[str, str]] = set()
     for entry in entries:
         key = (entry.installation, entry.ref)
         if key in seen:
@@ -211,25 +261,18 @@ def parse_flatpak_list_output(text: str, kind: str) -> tuple[FlatpakEntry, ...]:
     return entries
 
 
-_sanitize_excerpt = sanitize_stderr_excerpt
-
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
-
-
 _monotonic = time.monotonic
-
-
-_flatpak_binary_present = flatpak_binary_present
 
 
 def load_flatpak_inventory(
     *,
     runner: Runner = subprocess.run,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
-    binary_present: Callable[[], bool] = _flatpak_binary_present,
+    binary_present: Callable[[], bool] = flatpak_binary_present,
     timeout: float = FLATPAK_TIMEOUT_SECONDS,
 ) -> FlatpakInventory:
     """Read Flatpak installations. Blocking; call from a worker thread only."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(flatpak_read_only_unavailable("Flatpak inventory"))
     if not binary_present():
@@ -239,29 +282,34 @@ def load_flatpak_inventory(
         )
 
     # One deadline covers both listings, so the total wait is bounded by `timeout`.
-    deadline = _monotonic() + timeout
+    # ``parse_flatpak_list_output`` rejects duplicates within each kind, and
+    # ``app/`` and ``runtime/`` refs are disjoint, so no second dedup pass is needed.
+    deadline = _monotonic() + total_timeout
     entries: list[FlatpakEntry] = []
     for kind in _KINDS:
         remaining = max(deadline - _monotonic(), 0.0)
-        text = _run_flatpak_list(kind, runner=runner, timeout=remaining)
+        text = _run_flatpak_list(
+            kind, runner=runner, timeout=remaining, total_timeout=total_timeout
+        )
         entries.extend(parse_flatpak_list_output(text, kind))
 
-    seen: set[tuple[str, str]] = set()
-    for entry in entries:
-        key = (entry.installation, entry.ref)
-        if key in seen:
-            raise FlatpakInventoryError(
-                f"Flatpak output lists {entry.ref} twice in one installation."
-            )
-        seen.add(key)
     return FlatpakInventory(entries=tuple(entries))
 
 
-def _run_flatpak_list(kind: str, *, runner: Runner, timeout: float) -> str:
+def _run_flatpak_list(
+    kind: str,
+    *,
+    runner: Runner,
+    timeout: float,
+    total_timeout: float | None = None,
+) -> str:
     command = build_flatpak_list_command(kind)
+    reported_seconds = format_timeout_seconds(
+        total_timeout if total_timeout is not None else max(timeout, 1.0)
+    )
     if timeout <= 0:
         raise FlatpakInventoryError(
-            f"Flatpak did not finish within {int(FLATPAK_TIMEOUT_SECONDS)} seconds."
+            f"Flatpak did not finish within {reported_seconds} seconds."
         )
     try:
         result = runner(
@@ -274,7 +322,7 @@ def _run_flatpak_list(kind: str, *, runner: Runner, timeout: float) -> str:
         )
     except subprocess.TimeoutExpired as error:
         raise FlatpakInventoryError(
-            f"Flatpak did not finish within {int(FLATPAK_TIMEOUT_SECONDS)} seconds."
+            f"Flatpak did not finish within {reported_seconds} seconds."
         ) from error
     except OSError as error:
         raise FlatpakInventoryError(
@@ -282,17 +330,19 @@ def _run_flatpak_list(kind: str, *, runner: Runner, timeout: float) -> str:
         ) from error
 
     if result.returncode != 0:
-        excerpt = _sanitize_excerpt(result.stderr or b"")
+        excerpt = sanitize_stderr_excerpt(result.stderr or b"")
         suffix = f" {excerpt}" if excerpt else ""
         raise FlatpakInventoryError(
             f"Flatpak exited with status {result.returncode}.{suffix}"
         )
 
     stdout = result.stdout or b""
+    if not isinstance(stdout, (bytes, bytearray, memoryview)):
+        raise FlatpakInventoryError("Flatpak output was not valid bytes.")
     if len(stdout) > MAX_FLATPAK_OUTPUT_BYTES:
         raise FlatpakInventoryError("Flatpak output was too large to read safely.")
     try:
-        return stdout.decode("utf-8")
+        return bytes(stdout).decode("utf-8")
     except UnicodeDecodeError as error:
         raise FlatpakInventoryError("Flatpak output was not valid UTF-8.") from error
 
@@ -311,15 +361,28 @@ class FlatpakInventoryWorker(ShutdownSafeRunnable):
         self,
         request_serial: int,
         loader: Callable[[], FlatpakInventory] | None = None,
+        *,
+        cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.signals = FlatpakInventorySignals()
-        self._loader: Callable[[], FlatpakInventory] = loader or load_flatpak_inventory
+        if loader is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader: Callable[[], FlatpakInventory] = loader
+        elif callable(cancellable):
+            self._loader = lambda: load_flatpak_inventory(runner=cancellable)
+        else:
+            self._loader = load_flatpak_inventory
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -327,7 +390,7 @@ class FlatpakInventoryWorker(ShutdownSafeRunnable):
             return
         try:
             inventory = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -344,10 +407,13 @@ class FlatpakInventoryWorker(ShutdownSafeRunnable):
 
 __all__: Sequence[str] = (
     "FLATPAK_BINARY",
+    "FLATPAK_TIMEOUT_SECONDS",
+    "MAX_FLATPAK_OUTPUT_BYTES",
     "MAX_STDERR_EXCERPT_CHARS",
     "FlatpakEntry",
     "FlatpakInventory",
     "FlatpakInventoryError",
+    "FlatpakInventorySignals",
     "FlatpakInventoryWorker",
     "build_flatpak_list_command",
     "load_flatpak_inventory",

@@ -11,8 +11,10 @@ Scope: one app in the system-wide installation per request. Runtimes and named
 installations are not handled here.
 
 Effect on other users: the app is removed for everyone on the computer. Data
-deletion (``--delete-data``) applies only to the calling user's own data.
-Confirm this on a real machine before relying on it.
+deletion (``--delete-data``) calls ``flatpak_user_data_delete`` (verified against
+upstream ``common/flatpak-user-data-utils.c``), removing only the calling user's
+``~/.var/app/<app_id>`` and resetting that app's entries in the calling user's
+permission store.
 """
 
 from __future__ import annotations
@@ -20,23 +22,24 @@ from __future__ import annotations
 import subprocess
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from dendro.core.flatpak_cancel import CancellableRunner
 from dendro.core.flatpak_common import (
     FLATPAK_BINARY,
     FlatpakUninstallError,
+    Runner,
     flatpak_binary_present,
-    run_flatpak_action_subprocess,
+    sanitize_display_text,
+    validate_timeout,
 )
 from dendro.core.flatpak_inventory import FlatpakEntry
 from dendro.core.flatpak_system_update import (
-    GATE_OWNER,
-    SYSTEM_MIN_VERSION,
-    _probe_version,
-    format_version,
+    run_system_flatpak_subprocess,
     system_app_ref,
+    system_flatpak_operation,
 )
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.process_utils import (
@@ -46,10 +49,10 @@ from dendro.core.process_utils import (
 )
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
-SYSTEM_UNINSTALL_TIMEOUT_SECONDS = 600  # includes a possible administrator prompt
-SYSTEM_DATA_DIRECTORY_NOTE = "Only your own data is deleted; other users' data is kept."
-
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
+SYSTEM_UNINSTALL_TIMEOUT_SECONDS: Final[int] = 600  # includes a possible admin prompt
+SYSTEM_DATA_DIRECTORY_NOTE: Final[str] = (
+    "Only your own data is deleted; other users' data is kept."
+)
 
 
 def build_system_uninstall_command(
@@ -57,8 +60,10 @@ def build_system_uninstall_command(
 ) -> list[str]:
     """Return the exact argv that uninstalls one system-wide app.
 
-    ``--noninteractive`` is deliberately absent so that Polkit can prompt through
-    the desktop agent. ``-y`` only answers Flatpak's own CLI questions.
+    ``--noninteractive`` is deliberately absent so Flatpak 1.19.0+ keeps Polkit
+    prompts enabled. ``-y`` answers Flatpak's own CLI questions because stdin is
+    closed (on Flatpak <= 1.18.x, ``-y`` also enabled ``no_interaction``; see
+    ``flatpak_system_update``).
     """
     ref = system_app_ref(entry)
     argv = [FLATPAK_BINARY, "--system", "uninstall", "-y"]
@@ -70,8 +75,10 @@ def build_system_uninstall_command(
 
 def describe_system_uninstall(entry: FlatpakEntry, *, delete_data: bool) -> str:
     """Plain-language description shown in the confirmation for a system-wide app."""
+    display_name = sanitize_display_text(entry.name) or "the app"
+    display_id = sanitize_display_text(entry.application_id)
     lines = [
-        f"{entry.name} ({entry.application_id}) will be removed from the system-wide "
+        f"{display_name} ({display_id}) will be removed from the system-wide "
         "Flatpak installation. It is removed for everyone on this computer.",
         "You may be asked for an administrator password.",
         "Other apps and shared runtimes are not removed.",
@@ -100,6 +107,9 @@ def run_flatpak_system_uninstall(
 
     Returns the finished message for the status line.
     """
+    limit = validate_timeout(
+        SYSTEM_UNINSTALL_TIMEOUT_SECONDS if timeout is None else timeout
+    )
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("System-wide Flatpak uninstall")
@@ -118,35 +128,25 @@ def run_flatpak_system_uninstall(
     except ValueError as error:
         raise FlatpakUninstallError(str(error)) from error
 
-    conflict = gate.claim(GATE_OWNER, f"System-wide Flatpak uninstall of {entry.name}")
-    if conflict is not None:
-        raise FlatpakUninstallError(
-            f"Another system operation is running ({conflict.label}). "
-            "Try again when it finishes. Nothing was changed."
-        )
-    try:
-        version = _probe_version(runner)
-        if version < SYSTEM_MIN_VERSION:
-            raise FlatpakUninstallError(
-                f"Flatpak {format_version(version)} is older than "
-                f"{format_version(SYSTEM_MIN_VERSION)}, the minimum for system-wide "
-                "actions. Update Flatpak first. Nothing was changed."
-            )
-        limit = SYSTEM_UNINSTALL_TIMEOUT_SECONDS if timeout is None else timeout
-        run_flatpak_action_subprocess(
+    display_name = sanitize_display_text(entry.name) or entry.application_id
+    with system_flatpak_operation(
+        gate=gate,
+        label=f"System-wide Flatpak uninstall of {display_name}",
+        runner=runner,
+    ) as version:
+        run_system_flatpak_subprocess(
             command,
             timeout=limit,
             env=get_clean_env(),
             action_noun="the uninstall of",
-            target_name=entry.name,
+            target_name=display_name,
+            flatpak_version=version,
             runner=runner,
         )
-    finally:
-        gate.release(GATE_OWNER)
 
     if delete_data:
-        return f"Uninstalled {entry.name} for everyone, and deleted your data for it."
-    return f"Uninstalled {entry.name} for everyone. Your data was kept."
+        return f"Uninstalled {display_name} for everyone, and deleted your data for it."
+    return f"Uninstalled {display_name} for everyone. Your data was kept."
 
 
 class FlatpakSystemUninstallSignals(QObject):
@@ -170,16 +170,23 @@ class FlatpakSystemUninstallWorker(ShutdownSafeRunnable):
         cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.entry = entry
         self.signals = FlatpakSystemUninstallSignals()
+        if action is None and cancellable is None:
+            cancellable = CancellableRunner()
         self._cancellable = cancellable
         self._is_cancelled = threading.Event()
-        self._action: Callable[[], str] = action or (
-            lambda: run_flatpak_system_uninstall(
-                entry, delete_data=delete_data, gate=gate
+        if action is not None:
+            self._action: Callable[[], str] = action
+        else:
+            default_runner: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
             )
-        )
+            self._action = lambda: run_flatpak_system_uninstall(
+                entry, delete_data=delete_data, gate=gate, runner=default_runner
+            )
 
     def cancel(self) -> None:
         self._is_cancelled.set()
@@ -204,12 +211,16 @@ class FlatpakSystemUninstallWorker(ShutdownSafeRunnable):
                 )
             return
         if not self._is_cancelled.is_set():
+            display_name = sanitize_display_text(self.entry.name) or "the app"
             self.signals.succeeded.emit(
-                self.request_serial, message or f"Uninstalled {self.entry.name}."
+                self.request_serial, message or f"Uninstalled {display_name}."
             )
 
 
 __all__ = (
+    "SYSTEM_DATA_DIRECTORY_NOTE",
+    "SYSTEM_UNINSTALL_TIMEOUT_SECONDS",
+    "FlatpakSystemUninstallSignals",
     "FlatpakSystemUninstallWorker",
     "build_system_uninstall_command",
     "describe_system_uninstall",
