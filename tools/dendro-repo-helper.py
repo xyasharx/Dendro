@@ -21,12 +21,15 @@ from __future__ import annotations
 import argparse
 import configparser
 import contextlib
+import errno
+import fcntl
 import os
 import re
 import secrets
 import signal
 import stat
 import sys
+from collections.abc import Sequence
 from os import ST_RDONLY as _ST_RDONLY
 from os import statvfs as _statvfs
 from pathlib import Path, PurePosixPath
@@ -48,6 +51,7 @@ _KNOWN_REPOSITORY_DIRECTORIES = (
 _ADD_DIRECTORY = "/etc/yum.repos.d"
 _OSTREE_BOOTED_PATH = Path("/run/ostree-booted")
 _OSTREE_DIR_PATH = Path("/ostree")
+_BOOTC_RUNTIME_PATH = Path("/run/bootc")
 _SYSROOT_PATH = Path("/sysroot")
 _SYSROOT_COMPOSEFS_PATH = Path("/sysroot/composefs")
 _PROC_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
@@ -106,6 +110,12 @@ _INTEGER_OPTIONS = frozenset({"cost", "priority"})
 _PACKAGE_FILTER_OPTIONS = frozenset({"includepkgs", "excludepkgs"})
 _ALLOWED_REPOSITORY_TYPES = frozenset({"rpm-md", "rpm", "repomd", "rpmmd", "yum"})
 
+__all__ = (
+    "add_repository_file",
+    "delete_repository_file",
+    "main",
+)
+
 
 def _fail(message: str, exit_code: int = 2) -> int:
     print(f"dendro-repo-helper: {message}", file=sys.stderr)
@@ -141,9 +151,15 @@ def _has_composefs_root_mount() -> bool:
         right_fields = right.split()
         if len(left_fields) < 5 or len(right_fields) < 2:
             continue
-        if left_fields[4] != "/" or right_fields[0] != "overlay":
+        if left_fields[4] != "/":
             continue
-        if right_fields[1].startswith(("composefs:", "transient:composefs=")):
+        fstype, source = right_fields[0], right_fields[1]
+        if fstype == "composefs":
+            return True
+        if fstype == "overlay" and (
+            source == "composefs"
+            or source.startswith(("composefs:", "transient:composefs="))
+        ):
             return True
     return False
 
@@ -169,8 +185,13 @@ def _immutable_host_rejection_reason() -> str | None:
         )
     try:
         composefs_bootc = (
-            _SYSROOT_COMPOSEFS_PATH.is_dir() and _is_distinct_mountpoint(_SYSROOT_PATH)
-        ) or _has_composefs_root_mount()
+            _BOOTC_RUNTIME_PATH.exists()
+            or (
+                _SYSROOT_COMPOSEFS_PATH.is_dir()
+                and _is_distinct_mountpoint(_SYSROOT_PATH)
+            )
+            or _has_composefs_root_mount()
+        )
     except OSError:
         composefs_bootc = False
     if composefs_bootc:
@@ -188,8 +209,14 @@ def _immutable_host_rejection_reason() -> str | None:
 
 
 def _validate_target(value: str) -> tuple[str, str]:
-    if not value or "\x00" in value:
-        raise ValueError("repository file path must be non-empty text")
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+    ):
+        raise ValueError(
+            "repository file path must be non-empty text without control characters"
+        )
     path = PurePosixPath(value)
     if not path.is_absolute() or path.suffix.casefold() != ".repo":
         raise ValueError("target must be an absolute .repo file")
@@ -211,23 +238,36 @@ def _validate_add_filename(value: str) -> str:
     return value
 
 
+def _lock_directory(descriptor: int) -> None:
+    """Serialize concurrent ``add`` operations for duplicate-ID safety."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOSYS, errno.EOPNOTSUPP}:
+            raise
+
+
 def _open_trusted_directory(directory: str) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     descriptor = os.open(directory, flags)
-    directory_status = os.fstat(descriptor)
-    if not stat.S_ISDIR(directory_status.st_mode):
+    try:
+        directory_status = os.fstat(descriptor)
+        if not stat.S_ISDIR(directory_status.st_mode):
+            raise OSError("repository parent is not a directory")
+        if directory_status.st_uid != 0:
+            raise PermissionError("repository parent is not owned by root")
+        if directory_status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError(
+                "repository parent is writable by a non-root group or user"
+            )
+    except BaseException:
         os.close(descriptor)
-        raise OSError("repository parent is not a directory")
-    if directory_status.st_uid != 0:
-        os.close(descriptor)
-        raise PermissionError("repository parent is not owned by root")
-    if directory_status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        os.close(descriptor)
-        raise PermissionError(
-            "repository parent is writable by a non-root group or user"
-        )
+        raise
     return descriptor
 
 
@@ -475,9 +515,7 @@ def _validated_repository_configuration(payload: bytes) -> bytes:
 
 
 def _read_bounded_regular_file(directory_descriptor: int, filename: str) -> bytes:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     descriptor = os.open(filename, flags, dir_fd=directory_descriptor)
     try:
         file_status = os.fstat(descriptor)
@@ -576,6 +614,23 @@ def _write_all(descriptor: int, payload: bytes) -> None:
         offset += written
 
 
+def _read_bounded_stream(stream, max_bytes: int) -> bytes:
+    """Read up to ``max_bytes + 1`` bytes, looping cleanly on short reads."""
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        chunk = stream.read(min(65536, limit - total))
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            raise ValueError("repository configuration stream must yield bytes")
+        data = bytes(chunk)
+        chunks.append(data)
+        total += len(data)
+    return b"".join(chunks)
+
+
 def delete_repository_file(value: str) -> int:
     if os.geteuid() != 0:
         return _fail("must be run as root", 1)
@@ -605,6 +660,10 @@ def delete_repository_file(value: str) -> int:
         # unlink with dir_fd removes the directory entry validated above. It
         # does not follow a final symlink and cannot escape the opened parent.
         os.unlink(filename, dir_fd=descriptor)
+        fsync_fn = getattr(os, "fsync", None)
+        if callable(fsync_fn):
+            with contextlib.suppress(OSError):
+                fsync_fn(descriptor)
     except FileNotFoundError:
         return _fail("target repository file does not exist", 1)
     except (OSError, PermissionError) as exc:
@@ -628,7 +687,7 @@ def add_repository_file(filename: str, stream=None) -> int:
         destination = _validate_add_filename(filename)
         input_stream = stream if stream is not None else sys.stdin.buffer
         payload, repository_ids = _parse_repository_configuration(
-            input_stream.read(_MAX_CONFIGURATION_BYTES + 1)
+            _read_bounded_stream(input_stream, _MAX_CONFIGURATION_BYTES)
         )
     except (AttributeError, OSError, ValueError) as exc:
         return _fail(f"invalid repository configuration: {exc}")
@@ -640,6 +699,7 @@ def add_repository_file(filename: str, stream=None) -> int:
     installed = False
     try:
         directory_descriptor = _open_trusted_directory(_ADD_DIRECTORY)
+        _lock_directory(directory_descriptor)
         duplicate_ids = _find_duplicate_repository_ids(
             repository_ids, directory_descriptor
         )
@@ -649,9 +709,13 @@ def add_repository_file(filename: str, stream=None) -> int:
                 f"repository ID already exists; refusing to shadow it: {joined_ids}", 1
             )
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         temporary_descriptor = os.open(
             temporary_name, flags, 0o600, dir_fd=directory_descriptor
         )
@@ -678,7 +742,8 @@ def add_repository_file(filename: str, stream=None) -> int:
             follow_symlinks=False,
         )
         installed = True
-        os.unlink(temporary_name, dir_fd=directory_descriptor)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary_name, dir_fd=directory_descriptor)
         temporary_exists = False
         os.fsync(directory_descriptor)
     except FileExistsError:
@@ -690,12 +755,14 @@ def add_repository_file(filename: str, stream=None) -> int:
         return _fail(f"could not create repository configuration: {exc}", 1)
     finally:
         if temporary_descriptor is not None:
-            os.close(temporary_descriptor)
+            with contextlib.suppress(OSError):
+                os.close(temporary_descriptor)
         if temporary_exists and directory_descriptor is not None:
-            with contextlib.suppress(FileNotFoundError):
+            with contextlib.suppress(OSError):
                 os.unlink(temporary_name, dir_fd=directory_descriptor)
         if directory_descriptor is not None:
-            os.close(directory_descriptor)
+            with contextlib.suppress(OSError):
+                os.close(directory_descriptor)
 
     if not installed:
         return _fail("repository configuration was not installed", 1)
@@ -703,12 +770,15 @@ def add_repository_file(filename: str, stream=None) -> int:
     return 0
 
 
-def _handle_termination(_signum, _frame) -> None:
-    raise SystemExit(143)
+def _handle_termination(signum, _frame) -> None:
+    raise SystemExit(128 + signum)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _handle_termination)
+    signal.signal(signal.SIGINT, _handle_termination)
+    if isinstance(argv, (str, bytes, bytearray)):
+        return _fail("arguments must be provided as a sequence", 2)
     parser = argparse.ArgumentParser(
         prog="dendro-repo-helper",
         description="Narrow privileged helper for adding or deleting one Dendro repository configuration file.",
