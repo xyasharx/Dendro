@@ -7,12 +7,14 @@ and never touch the RPM database, category tree, or DNF5 daemon transactions.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Final
 
-from PyQt6.QtCore import Qt, QThreadPool, QTimer, pyqtSlot
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, pyqtSlot
 from PyQt6.QtGui import (
     QCloseEvent,
     QDragEnterEvent,
@@ -23,6 +25,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -89,6 +92,7 @@ from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.worker_lifecycle import (
     WorkerScope,
     connect_scoped_signal,
+    is_qobject_alive,
     start_scoped_worker,
 )
 from dendro.ui.design_tokens import (
@@ -107,6 +111,8 @@ from dendro.ui.table_rows import (
     fit_table_columns,
 )
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+_logger = logging.getLogger(__name__)
 
 APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
     "Name",
@@ -148,7 +154,9 @@ class _RemoveAppImageDialog(QDialog):
 
     def __init__(self, entry: AppImageEntry, parent: QWidget | None) -> None:
         super().__init__(parent)
+        self.setObjectName("RemoveAppImageDialog")
         self.setWindowTitle(tr("Remove AppImage"))
+        self.setModal(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
@@ -192,6 +200,13 @@ class _RemoveAppImageDialog(QDialog):
         layout.addLayout(buttons)
         apply_labelled_fonts(self)
 
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+
     def choice(self) -> RemoveAppImageChoice:
         return RemoveAppImageChoice(
             remove_desktop_entry=(
@@ -223,11 +238,16 @@ class _AppImageMetadataDialog(QDialog):
         parent: QWidget | None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("AppImageMetadataDialog")
         self.setWindowTitle(tr("AppImage Details — {name}").format(name=entry.name))
+        self.setModal(True)
         fit_size_to_available_geometry(self, 740, 580)
+        self.setMinimumSize(min(580, self.width()), min(420, self.height()))
         self._entry = entry
         self._thread_pool = thread_pool
-        self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self._closing = False
+        # Parent owns thread_pool; avoid waiting on the shared pool on close.
+        self._worker_scope = WorkerScope(self, thread_pool=None)
         self.metadata_changed = False
 
         layout = QVBoxLayout(self)
@@ -315,6 +335,7 @@ class _AppImageMetadataDialog(QDialog):
         )
         self.custom_url_edit.setText(entry.custom_update_url)
         self.custom_url_edit.setClearButtonEnabled(True)
+        url_lbl.setBuddy(self.custom_url_edit)
         form.addRow(url_lbl, self.custom_url_edit)
 
         channel_lbl = QLabel(tr("Update Channel:"))
@@ -331,39 +352,47 @@ class _AppImageMetadataDialog(QDialog):
             self.channel_combo.setCurrentIndex(1)
         else:
             self.channel_combo.setCurrentIndex(0)
+        channel_lbl.setBuddy(self.channel_combo)
         form.addRow(channel_lbl, self.channel_combo)
 
         edit_btns = QHBoxLayout()
         edit_btns.setSpacing(SPACE_SM)
         self.save_source_btn = QPushButton(tr("Save Update Settings"))
         self.save_source_btn.setObjectName("AppImageSaveSourceButton")
+        self.save_source_btn.setAutoDefault(False)
         self.save_source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_source_btn.clicked.connect(self._on_save_update_settings)
         self.clear_source_btn = QPushButton(tr("Clear Custom URL"))
         self.clear_source_btn.setObjectName("AppImageClearSourceButton")
+        self.clear_source_btn.setAutoDefault(False)
         self.clear_source_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_source_btn.clicked.connect(self._on_clear_custom_url)
         edit_btns.addWidget(self.save_source_btn)
         edit_btns.addWidget(self.clear_source_btn)
         edit_btns.addStretch(1)
-        form.addRow(QLabel(""), edit_btns)
+        form.addRow("", edit_btns)
 
         self.source_feedback_label = QLabel("")
         self.source_feedback_label.setObjectName("AppImageSelectionHint")
         self.source_feedback_label.setTextFormat(Qt.TextFormat.PlainText)
         self.source_feedback_label.setWordWrap(True)
         self.source_feedback_label.setVisible(False)
-        form.addRow(QLabel(""), self.source_feedback_label)
+        form.addRow("", self.source_feedback_label)
 
         scroll.setWidget(content)
+        content.setAutoFillBackground(False)
+        if (viewport := scroll.viewport()) is not None:
+            viewport.setAutoFillBackground(False)
         layout.addWidget(scroll, stretch=1)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(SPACE_SM)
         open_folder_btn = QPushButton(tr("Open Containing Folder"))
+        open_folder_btn.setAutoDefault(False)
         open_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         open_folder_btn.clicked.connect(self._on_open_folder)
         copy_path_btn = QPushButton(tr("Copy Path"))
+        copy_path_btn.setAutoDefault(False)
         copy_path_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         copy_path_btn.clicked.connect(self._on_copy_path)
         close_btn = QPushButton(tr("Close"))
@@ -377,6 +406,19 @@ class _AppImageMetadataDialog(QDialog):
 
         apply_labelled_fonts(self)
         self._start_digest()
+
+    def _reset_displayed_source_labels(self) -> None:
+        if (
+            self._entry.update_spec is not None
+            and self._entry.update_spec.source_origin == "custom"
+        ):
+            self.update_source_label.setText(tr("None detected"))
+            self.update_locator_label.setText(tr("None embedded"))
+        else:
+            self.update_source_label.setText(_describe_update_origin(self._entry))
+            self.update_locator_label.setText(
+                self._entry.raw_update_info or tr("None embedded")
+            )
 
     @pyqtSlot()
     def _on_save_update_settings(self) -> None:
@@ -400,22 +442,27 @@ class _AppImageMetadataDialog(QDialog):
                 self.source_feedback_label.setVisible(True)
                 return
             normalized_url = parsed_spec.raw_info
+        else:
+            normalized_url = ""
+
+        try:
+            save_custom_appimage_override(
+                self._entry.file_path,
+                update_url=normalized_url,
+                prerelease=prerelease_val,
+                update_prerelease=True,
+            )
+        except OSError as error:
+            self.source_feedback_label.setText(str(error))
+            self.source_feedback_label.setVisible(True)
+            return
+
+        if normalized_url:
             self.custom_url_edit.setText(normalized_url)
             self.update_source_label.setText(tr("Custom URL (Dendro)"))
             self.update_locator_label.setText(normalized_url)
         else:
-            normalized_url = ""
-            self.update_source_label.setText(_describe_update_origin(self._entry))
-            self.update_locator_label.setText(
-                self._entry.raw_update_info or tr("None embedded")
-            )
-
-        save_custom_appimage_override(
-            self._entry.file_path,
-            update_url=normalized_url,
-            prerelease=prerelease_val,
-            update_prerelease=True,
-        )
+            self._reset_displayed_source_labels()
         self.metadata_changed = True
         self.source_feedback_label.setText(
             tr("Saved update settings. Refreshing AppImage list…")
@@ -424,23 +471,27 @@ class _AppImageMetadataDialog(QDialog):
 
     @pyqtSlot()
     def _on_clear_custom_url(self) -> None:
+        try:
+            save_custom_appimage_override(
+                self._entry.file_path,
+                update_url="",
+                prerelease=None,
+                update_prerelease=True,
+            )
+        except OSError as error:
+            self.source_feedback_label.setText(str(error))
+            self.source_feedback_label.setVisible(True)
+            return
         self.custom_url_edit.clear()
         self.channel_combo.setCurrentIndex(0)
-        save_custom_appimage_override(
-            self._entry.file_path,
-            update_url="",
-            prerelease=None,
-            update_prerelease=True,
-        )
         self.metadata_changed = True
-        self.update_source_label.setText(_describe_update_origin(self._entry))
-        self.update_locator_label.setText(
-            self._entry.raw_update_info or tr("None embedded")
-        )
+        self._reset_displayed_source_labels()
         self.source_feedback_label.setText(tr("Cleared custom update override."))
         self.source_feedback_label.setVisible(True)
 
     def _start_digest(self) -> None:
+        if self._closing:
+            return
         worker = AppImageDigestWorker(self._entry.file_path)
         connect_scoped_signal(
             self, worker.signals.computed, self._on_digest_computed, worker=worker
@@ -448,33 +499,51 @@ class _AppImageMetadataDialog(QDialog):
         connect_scoped_signal(
             self, worker.signals.failed, self._on_digest_failed, worker=worker
         )
-        start_scoped_worker(self, self._thread_pool, worker)
+        try:
+            start_scoped_worker(self, self._thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            self._digest_label.setText(f"{type(error).__name__}: {error}")
 
     @pyqtSlot(str, str)
     def _on_digest_computed(self, file_path: str, digest: str) -> None:
-        if file_path == self._entry.file_path:
+        if not self._closing and file_path == self._entry.file_path:
             self._digest_label.setText(digest)
 
     @pyqtSlot(str)
     def _on_digest_failed(self, detail: str) -> None:
-        self._digest_label.setText(detail)
+        if not self._closing:
+            self._digest_label.setText(detail)
 
     def _on_open_folder(self) -> None:
         open_local_folder(self, Path(self._entry.file_path).parent)
 
     def _on_copy_path(self) -> None:
-        from PyQt6.QtWidgets import QApplication
-
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self._entry.file_path)
             self.source_feedback_label.setText(tr("Copied file path to clipboard."))
             self.source_feedback_label.setVisible(True)
 
+    def _shutdown_workers(self) -> None:
+        self._closing = True
+        self._worker_scope.shutdown(wait=False, timeout_ms=2000)
+
+    def done(self, r: int) -> None:
+        self._shutdown_workers()
+        super().done(r)
+
     def closeEvent(self, a0: QCloseEvent | None) -> None:
-        self._worker_scope.shutdown(wait=True, timeout_ms=2000)
-        if a0 is not None:
-            a0.accept()
+        self._shutdown_workers()
+        if a0 is None:
+            return
+        a0.accept()
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
 
 
 class AppImageManagerDialog(QDialog):
@@ -482,8 +551,10 @@ class AppImageManagerDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("AppImageManagerDialog")
         self.setWindowTitle(tr("AppImage Applications"))
         fit_size_to_available_geometry(self, 1260, 760)
+        self.setMinimumSize(min(860, self.width()), min(540, self.height()))
         self._request_serial = 0
         self._pending: str | None = None
         self._last_result = ""
@@ -493,7 +564,7 @@ class AppImageManagerDialog(QDialog):
         self._check_results: dict[str, AppImageUpdateCheckResult] = {}
         self._cancel: Callable[[], None] | None = None
         self._cancel_requested = False
-        self._close_after_action = False
+        self._closing = False
         self._rate_limit_info: GitHubRateLimitInfo | None = get_cached_rate_limit()
         self._auth_error_detail = ""
         self._rate_limit_banner_dismissed = False
@@ -519,9 +590,9 @@ class AppImageManagerDialog(QDialog):
 
         header_layout = QHBoxLayout()
         header_layout.setSpacing(SPACE_SM)
-        icon = QLabel(self)
         appimage_icon = app_icon("header-appimage", "application-x-executable")
         if not appimage_icon.isNull():
+            icon = QLabel(self)
             icon.setPixmap(
                 appimage_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
             )
@@ -533,6 +604,7 @@ class AppImageManagerDialog(QDialog):
 
         self.check_updates_btn = QPushButton(tr("Check Updates"))
         self.check_updates_btn.setObjectName("AppImageCheckButton")
+        self.check_updates_btn.setAutoDefault(False)
         check_icon = theme_icon("software-update-available", "view-refresh")
         if not check_icon.isNull():
             self.check_updates_btn.setIcon(check_icon)
@@ -546,6 +618,7 @@ class AppImageManagerDialog(QDialog):
 
         self.update_btn = QPushButton(tr("Update"))
         self.update_btn.setObjectName("AppImageUpdateButton")
+        self.update_btn.setAutoDefault(False)
         if not check_icon.isNull():
             self.update_btn.setIcon(check_icon)
         self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -556,6 +629,7 @@ class AppImageManagerDialog(QDialog):
 
         self.remove_btn = QPushButton(tr("Remove…"))
         self.remove_btn.setObjectName("AppImageRemoveButton")
+        self.remove_btn.setAutoDefault(False)
         remove_icon = theme_icon("edit-delete", "user-trash")
         if not remove_icon.isNull():
             self.remove_btn.setIcon(remove_icon)
@@ -569,11 +643,13 @@ class AppImageManagerDialog(QDialog):
 
         self.cancel_btn = QPushButton(tr("Cancel"))
         self.cancel_btn.setObjectName("AppImageCancelButton")
+        self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.setVisible(False)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
 
         self.refresh_btn = QPushButton(tr("Refresh"))
+        self.refresh_btn.setAutoDefault(False)
         refresh_icon = theme_icon("view-refresh")
         if not refresh_icon.isNull():
             self.refresh_btn.setIcon(refresh_icon)
@@ -669,10 +745,12 @@ class AppImageManagerDialog(QDialog):
         banner_btn_col.setSpacing(SPACE_SM)
         self.rate_limit_config_btn = QPushButton(tr("Configure Token…"))
         self.rate_limit_config_btn.setObjectName("AppImageBannerConfigButton")
+        self.rate_limit_config_btn.setAutoDefault(False)
         self.rate_limit_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rate_limit_config_btn.clicked.connect(self._on_configure_token_clicked)
         self.rate_limit_dismiss_btn = QPushButton(tr("Dismiss"))
         self.rate_limit_dismiss_btn.setObjectName("AppImageBannerDismissButton")
+        self.rate_limit_dismiss_btn.setAutoDefault(False)
         self.rate_limit_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rate_limit_dismiss_btn.clicked.connect(self._on_dismiss_rate_limit_banner)
         banner_btn_col.addWidget(self.rate_limit_config_btn)
@@ -694,6 +772,7 @@ class AppImageManagerDialog(QDialog):
 
         self.add_appimage_btn = QPushButton(tr("Add AppImage…"))
         self.add_appimage_btn.setObjectName("AppImageAddButton")
+        self.add_appimage_btn.setAutoDefault(False)
         self.add_appimage_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_appimage_btn.setToolTip(
             tr(
@@ -704,6 +783,7 @@ class AppImageManagerDialog(QDialog):
 
         self.update_all_btn = QPushButton(tr("Update All"))
         self.update_all_btn.setObjectName("AppImageUpdateAllButton")
+        self.update_all_btn.setAutoDefault(False)
         self.update_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update_all_btn.setToolTip(
             tr("Download and verify all pending AppImage updates")
@@ -712,6 +792,7 @@ class AppImageManagerDialog(QDialog):
 
         self.toggle_exec_btn = QPushButton(tr("Toggle Executable"))
         self.toggle_exec_btn.setObjectName("AppImageExecButton")
+        self.toggle_exec_btn.setAutoDefault(False)
         self.toggle_exec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_exec_btn.setToolTip(
             tr(
@@ -722,6 +803,7 @@ class AppImageManagerDialog(QDialog):
 
         self.desktop_btn = QPushButton(tr("Integrate Desktop"))
         self.desktop_btn.setObjectName("AppImageDesktopButton")
+        self.desktop_btn.setAutoDefault(False)
         self.desktop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.desktop_btn.setToolTip(
             tr("Create or remove a user-space .desktop application menu launcher")
@@ -730,6 +812,7 @@ class AppImageManagerDialog(QDialog):
 
         self.inspect_btn = QPushButton(tr("Inspect Metadata…"))
         self.inspect_btn.setObjectName("AppImageInspectButton")
+        self.inspect_btn.setAutoDefault(False)
         self.inspect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.inspect_btn.setToolTip(
             tr(
@@ -740,6 +823,7 @@ class AppImageManagerDialog(QDialog):
 
         self.open_folder_btn = QPushButton(tr("Open Folder"))
         self.open_folder_btn.setObjectName("AppImageOpenFolderButton")
+        self.open_folder_btn.setAutoDefault(False)
         self.open_folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_folder_btn.setToolTip(
             tr("Open the folder containing the selected AppImage")
@@ -795,9 +879,8 @@ class AppImageManagerDialog(QDialog):
             h_header.setStretchLastSection(False)
             h_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        self.table.itemDoubleClicked.connect(lambda _item: self._on_inspect_clicked())
+        self.table.itemDoubleClicked.connect(self._on_table_item_double_clicked)
         installed_layout.addWidget(self.table, stretch=1)
 
         self.tab_widget.addTab(installed_tab, tr("Installed AppImages"))
@@ -839,12 +922,15 @@ class AppImageManagerDialog(QDialog):
         dir_btns = QHBoxLayout()
         dir_btns.setSpacing(SPACE_SM)
         self.add_dir_btn = QPushButton(tr("Add Folder…"))
+        self.add_dir_btn.setAutoDefault(False)
         self.add_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_dir_btn.clicked.connect(self._on_add_dir_clicked)
         self.remove_dir_btn = QPushButton(tr("Remove Folder"))
+        self.remove_dir_btn.setAutoDefault(False)
         self.remove_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.remove_dir_btn.clicked.connect(self._on_remove_dir_clicked)
         self.reset_dirs_btn = QPushButton(tr("Reset Defaults"))
+        self.reset_dirs_btn.setAutoDefault(False)
         self.reset_dirs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reset_dirs_btn.clicked.connect(self._on_reset_dirs_clicked)
         dir_btns.addWidget(self.add_dir_btn)
@@ -890,6 +976,7 @@ class AppImageManagerDialog(QDialog):
 
         self.github_token_reveal_btn = QPushButton(tr("Show"))
         self.github_token_reveal_btn.setObjectName("AppImageTokenRevealButton")
+        self.github_token_reveal_btn.setAutoDefault(False)
         self.github_token_reveal_btn.setCheckable(True)
         self.github_token_reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.github_token_reveal_btn.setToolTip(
@@ -899,6 +986,7 @@ class AppImageManagerDialog(QDialog):
 
         self.github_token_save_btn = QPushButton(tr("Save Token"))
         self.github_token_save_btn.setObjectName("AppImageTokenSaveButton")
+        self.github_token_save_btn.setAutoDefault(False)
         self.github_token_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.github_token_save_btn.setToolTip(
             tr("Store the GitHub token securely in your desktop keyring")
@@ -907,6 +995,7 @@ class AppImageManagerDialog(QDialog):
 
         self.github_token_test_btn = QPushButton(tr("Test Token"))
         self.github_token_test_btn.setObjectName("AppImageTokenTestButton")
+        self.github_token_test_btn.setAutoDefault(False)
         self.github_token_test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.github_token_test_btn.setToolTip(
             tr(
@@ -917,6 +1006,7 @@ class AppImageManagerDialog(QDialog):
 
         self.github_token_clear_btn = QPushButton(tr("Clear"))
         self.github_token_clear_btn.setObjectName("AppImageTokenClearButton")
+        self.github_token_clear_btn.setAutoDefault(False)
         self.github_token_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.github_token_clear_btn.setToolTip(
             tr("Remove the stored GitHub Personal Access Token")
@@ -959,6 +1049,9 @@ class AppImageManagerDialog(QDialog):
         config_layout.addWidget(self.tools_summary_label)
 
         config_tab.setWidget(config_content)
+        config_content.setAutoFillBackground(False)
+        if (config_viewport := config_tab.viewport()) is not None:
+            config_viewport.setAutoFillBackground(False)
         self.tab_widget.addTab(config_tab, tr("Scan Directories and Tools"))
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tab_widget, stretch=1)
@@ -972,16 +1065,37 @@ class AppImageManagerDialog(QDialog):
         bottom_row.addWidget(self.close_btn)
         layout.addLayout(bottom_row)
 
+    def _selected_scan_directory(self) -> str | None:
+        items = self.dirs_list.selectedItems()
+        if not items:
+            return None
+        data = items[0].data(Qt.ItemDataRole.UserRole)
+        return str(data) if data else None
+
     def _sync_directories_ui(self) -> None:
-        self.dirs_list.clear()
-        for dir_path in self._scan_dirs:
-            item = QListWidgetItem(dir_path)
-            exists_note = (
-                "" if Path(dir_path).is_dir() else tr(" (folder does not exist yet)")
-            )
-            item.setText(f"{dir_path}{exists_note}")
-            item.setData(Qt.ItemDataRole.UserRole, dir_path)
-            self.dirs_list.addItem(item)
+        previous_dir = self._selected_scan_directory()
+        restore_row = -1
+        sel_model = self.dirs_list.selectionModel()
+        with (
+            QSignalBlocker(self.dirs_list),
+            QSignalBlocker(sel_model) if sel_model is not None else nullcontext(),
+        ):
+            self.dirs_list.clearSelection()
+            self.dirs_list.clear()
+            for row, dir_path in enumerate(self._scan_dirs):
+                item = QListWidgetItem(dir_path)
+                exists_note = (
+                    ""
+                    if Path(dir_path).is_dir()
+                    else tr(" (folder does not exist yet)")
+                )
+                item.setText(f"{dir_path}{exists_note}")
+                item.setData(Qt.ItemDataRole.UserRole, dir_path)
+                self.dirs_list.addItem(item)
+                if dir_path == previous_dir:
+                    restore_row = row
+            if restore_row >= 0:
+                self.dirs_list.setCurrentRow(restore_row)
 
         tool_lines = [
             tr(
@@ -1000,9 +1114,8 @@ class AppImageManagerDialog(QDialog):
     def _sync_github_token_ui(self) -> None:
         loaded = load_github_token()
         self._token_backend = loaded.backend
-        self.github_token_edit.blockSignals(True)
-        self.github_token_edit.setText(loaded.token)
-        self.github_token_edit.blockSignals(False)
+        with QSignalBlocker(self.github_token_edit):
+            self.github_token_edit.setText(loaded.token)
         self._refresh_token_status_label()
 
     def _refresh_token_status_label(self) -> None:
@@ -1035,6 +1148,10 @@ class AppImageManagerDialog(QDialog):
                 style.polish(self.github_quota_label)
 
     def _update_rate_limit_views(self) -> None:
+        if self._closing:
+            if self._quota_timer.isActive():
+                self._quota_timer.stop()
+            return
         info = self._rate_limit_info
         needs_timer = False
 
@@ -1199,6 +1316,9 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_quota_tick(self) -> None:
+        if self._closing:
+            self._quota_timer.stop()
+            return
         self._update_rate_limit_views()
 
     def _show_rate_limit_banner(self, info: GitHubRateLimitInfo) -> None:
@@ -1214,12 +1334,16 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_configure_token_clicked(self) -> None:
+        if self._closing:
+            return
         self.tab_widget.setCurrentIndex(1)
         self.github_token_edit.setFocus()
         self.github_token_edit.selectAll()
 
     @pyqtSlot()
     def _on_dismiss_rate_limit_banner(self) -> None:
+        if self._closing:
+            return
         self._rate_limit_banner_dismissed = True
         self._update_rate_limit_views()
 
@@ -1232,7 +1356,7 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_save_token_clicked(self) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
         raw_token = self.github_token_edit.text()
         try:
@@ -1252,17 +1376,17 @@ class AppImageManagerDialog(QDialog):
         self._auth_error_detail = ""
         self._rate_limit_info = None
         self._rate_limit_banner_dismissed = True
-        self.github_token_edit.blockSignals(True)
-        self.github_token_edit.setText(normalized)
-        self.github_token_edit.blockSignals(False)
+        with QSignalBlocker(self.github_token_edit):
+            self.github_token_edit.setText(normalized)
         self._refresh_token_status_label()
         self._update_rate_limit_views()
         self._update_controls()
-        self._on_test_token_clicked()
+        if not self._closing:
+            self._on_test_token_clicked()
 
     @pyqtSlot()
     def _on_test_token_clicked(self) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
         raw_token = self.github_token_edit.text().strip()
         if raw_token:
@@ -1298,18 +1422,23 @@ class AppImageManagerDialog(QDialog):
             serial,
             worker=worker,
         )
-        start_scoped_worker(self, self._thread_pool, worker)
+        try:
+            start_scoped_worker(self, self._thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            self._on_rate_limit_test_failed(serial, f"{type(error).__name__}: {error}")
+            return
         self._update_controls()
 
     @pyqtSlot(int, object)
     def _on_rate_limit_test_completed(self, serial: int, result: object) -> None:
-        if serial != self._request_serial or not isinstance(
-            result, GitHubRateLimitCheckResult
-        ):
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
         self._cancel_requested = False
+        if not isinstance(result, GitHubRateLimitCheckResult):
+            self._update_controls()
+            return
 
         if result.rate_limit is not None:
             self._rate_limit_info = result.rate_limit
@@ -1331,7 +1460,7 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot(int, str)
     def _on_rate_limit_test_failed(self, serial: int, detail: str) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
@@ -1342,23 +1471,29 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_clear_token_clicked(self) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
-        clear_github_token()
+        try:
+            clear_github_token()
+        except OSError as err:
+            self._set_quota_tone("warn")
+            self.github_quota_label.setText(str(err))
+            return
         self._token_backend = "none"
         self._auth_error_detail = ""
         self._rate_limit_info = None
         self._rate_limit_banner_dismissed = True
-        self.github_token_edit.clear()
+        with QSignalBlocker(self.github_token_edit):
+            self.github_token_edit.clear()
         self._refresh_token_status_label()
         self._update_rate_limit_views()
         self._update_controls()
 
     def _selected_entry(self) -> AppImageEntry | None:
-        row = self.table.currentRow()
-        if row < 0:
+        items = self.table.selectedItems()
+        if not items:
             return None
-        item = self.table.item(row, _NAME_COLUMN)
+        item = self.table.item(items[0].row(), _NAME_COLUMN)
         if item is None:
             return None
         path = item.data(Qt.ItemDataRole.UserRole)
@@ -1440,7 +1575,9 @@ class AppImageManagerDialog(QDialog):
 
         self.add_dir_btn.setEnabled(not busy)
         self.remove_dir_btn.setEnabled(
-            not busy and self.dirs_list.currentRow() >= 0 and len(self._scan_dirs) > 1
+            not busy
+            and self._selected_scan_directory() is not None
+            and len(self._scan_dirs) > 1
         )
         self.reset_dirs_btn.setEnabled(not busy)
         self.prerelease_checkbox.setEnabled(not busy)
@@ -1475,79 +1612,101 @@ class AppImageManagerDialog(QDialog):
             self._row_fitter.release_cap()
 
     def _populate_table(self) -> None:
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(self._entries))
-        for row, entry in enumerate(self._entries):
-            check = self._check_results.get(entry.file_path)
+        previous = self._selected_entry()
+        previous_path = previous.file_path if previous is not None else None
+        was_sorting = self.table.isSortingEnabled()
+        sel_model = self.table.selectionModel()
+        with (
+            QSignalBlocker(self.table),
+            QSignalBlocker(sel_model) if sel_model is not None else nullcontext(),
+        ):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.clearContents()
+                self.table.setRowCount(len(self._entries))
+                for row, entry in enumerate(self._entries):
+                    check = self._check_results.get(entry.file_path)
 
-            name_item = QTableWidgetItem(entry.name)
-            name_item.setData(Qt.ItemDataRole.UserRole, entry.file_path)
-            name_item.setToolTip(entry.file_path)
+                    name_item = QTableWidgetItem(entry.name)
+                    name_item.setData(Qt.ItemDataRole.UserRole, entry.file_path)
+                    name_item.setToolTip(entry.file_path)
 
-            ver_text = entry.version
-            if check is not None and check.status == "update_available":
-                ver_text = f"{entry.version} → {check.available_version}"
-            ver_item = QTableWidgetItem(ver_text)
+                    ver_text = entry.version
+                    if check is not None and check.status == "update_available":
+                        ver_text = f"{entry.version} → {check.available_version}"
+                    ver_item = QTableWidgetItem(ver_text)
 
-            arch_item = QTableWidgetItem(entry.arch)
-            fmt_text = f"{entry.appimage_type} · {entry.payload_fs}"
-            if not entry.executable:
-                fmt_text += tr(" (not +x)")
-            fmt_item = QTableWidgetItem(fmt_text)
+                    arch_item = QTableWidgetItem(entry.arch)
+                    fmt_text = f"{entry.appimage_type} · {entry.payload_fs}"
+                    if not entry.executable:
+                        fmt_text += tr(" (not +x)")
+                    fmt_item = QTableWidgetItem(fmt_text)
 
-            src_item = QTableWidgetItem(entry.manager_source)
+                    src_item = QTableWidgetItem(entry.manager_source)
 
-            if check is not None:
-                if check.status == "up_to_date":
-                    upd_text = tr("Up to date")
-                elif check.status == "update_available":
-                    upd_text = tr("Update ready ({ver})").format(
-                        ver=check.available_version
+                    if check is not None:
+                        if check.status == "up_to_date":
+                            upd_text = tr("Up to date")
+                        elif check.status == "update_available":
+                            upd_text = tr("Update ready ({ver})").format(
+                                ver=check.available_version
+                            )
+                        elif check.status == "rate_limited":
+                            upd_text = tr("Rate limited")
+                        elif check.status == "error":
+                            upd_text = tr("Check error")
+                        else:
+                            upd_text = tr("No update info")
+                    elif entry.update_spec is not None:
+                        upd_text = entry.update_spec.summary_label
+                        if entry.prerelease_enabled is True:
+                            upd_text += tr(" [pre-release]")
+                    else:
+                        upd_text = tr("None")
+                    upd_item = QTableWidgetItem(upd_text)
+                    if check is not None and check.detail:
+                        upd_item.setToolTip(check.detail)
+                    elif entry.raw_update_info:
+                        upd_item.setToolTip(entry.raw_update_info)
+
+                    desktop_item = QTableWidgetItem(
+                        tr("Integrated") if entry.desktop_entry_path else tr("—")
                     )
-                elif check.status == "rate_limited":
-                    upd_text = tr("Rate limited")
-                elif check.status == "error":
-                    upd_text = tr("Check error")
-                else:
-                    upd_text = tr("No update info")
-            elif entry.update_spec is not None:
-                upd_text = entry.update_spec.summary_label
-                if entry.prerelease_enabled is True:
-                    upd_text += tr(" [pre-release]")
-            else:
-                upd_text = tr("None")
-            upd_item = QTableWidgetItem(upd_text)
-            if check is not None and check.detail:
-                upd_item.setToolTip(check.detail)
-            elif entry.raw_update_info:
-                upd_item.setToolTip(entry.raw_update_info)
+                    if entry.desktop_entry_path:
+                        desktop_item.setToolTip(entry.desktop_entry_path)
 
-            desktop_item = QTableWidgetItem(
-                tr("Integrated") if entry.desktop_entry_path else tr("—")
-            )
-            if entry.desktop_entry_path:
-                desktop_item.setToolTip(entry.desktop_entry_path)
+                    size_item = _SizeItem(
+                        format_byte_size(entry.size_bytes), entry.size_bytes
+                    )
+                    size_item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
 
-            size_item = _SizeItem(format_byte_size(entry.size_bytes), entry.size_bytes)
-            size_item.setTextAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-
-            for col, item in enumerate(
-                (
-                    name_item,
-                    ver_item,
-                    arch_item,
-                    fmt_item,
-                    src_item,
-                    upd_item,
-                    desktop_item,
-                    size_item,
-                )
-            ):
-                self.table.setItem(row, col, item)
-
-        self.table.setSortingEnabled(True)
+                    for col, item in enumerate(
+                        (
+                            name_item,
+                            ver_item,
+                            arch_item,
+                            fmt_item,
+                            src_item,
+                            upd_item,
+                            desktop_item,
+                            size_item,
+                        )
+                    ):
+                        self.table.setItem(row, col, item)
+            finally:
+                self.table.setSortingEnabled(was_sorting)
+            if previous_path is not None:
+                for row in range(self.table.rowCount()):
+                    col0 = self.table.item(row, _NAME_COLUMN)
+                    if (
+                        col0 is not None
+                        and col0.data(Qt.ItemDataRole.UserRole) == previous_path
+                    ):
+                        self.table.selectRow(row)
+                        break
         self._fit_table_columns()
 
     def retranslate(self) -> None:
@@ -1595,6 +1754,7 @@ class AppImageManagerDialog(QDialog):
         )
         self.tab_widget.setTabText(0, tr("Installed AppImages"))
         self.tab_widget.setTabText(1, tr("Scan Directories and Tools"))
+        self.tab_widget.sync_tab_bar_geometry(relayout=True)
         self.dirs_heading.setText(tr("User-Space Scan Directories"))
         self.dirs_help.setText(
             tr(
@@ -1660,20 +1820,20 @@ class AppImageManagerDialog(QDialog):
 
     def show_loading(self) -> None:
         self._pending = "refresh"
+        self._cancel_requested = False
         self.status_label.setText(tr("Scanning user-space AppImage directories…"))
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
         self._update_controls()
 
     def start_refresh(self) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
         self._request_serial += 1
         serial = self._request_serial
         self.show_loading()
         worker = AppImageInventoryWorker(self._scan_dirs)
         self._cancel = worker.cancel
-        self._cancel_requested = False
         connect_scoped_signal(
             self,
             worker.signals.loaded,
@@ -1688,19 +1848,23 @@ class AppImageManagerDialog(QDialog):
             serial,
             worker=worker,
         )
-        start_scoped_worker(self, self._thread_pool, worker)
+        try:
+            start_scoped_worker(self, self._thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            self._on_inventory_failed(serial, f"{type(error).__name__}: {error}")
 
     @pyqtSlot(int, object)
     def _on_inventory_loaded(self, serial: int, inventory: object) -> None:
-        if serial != self._request_serial or not isinstance(
-            inventory, AppImageInventory
-        ):
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
         self._cancel_requested = False
         self.progress_bar.setVisible(False)
         self.progress_steps_label.setVisible(False)
+        if not isinstance(inventory, AppImageInventory):
+            self._update_controls()
+            return
 
         self._entries = inventory.entries
         self._scan_dirs = inventory.scan_dirs
@@ -1730,29 +1894,28 @@ class AppImageManagerDialog(QDialog):
             self.status_label.setText(count_text)
         self._update_controls()
 
-        if self._close_after_action:
-            self._close_after_action = False
-            self.accept()
-
     @pyqtSlot(int, str)
     def _on_inventory_failed(self, serial: int, detail: str) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
         self._cancel_requested = False
         self.progress_bar.setVisible(False)
+        self.progress_steps_label.setVisible(False)
         self.status_label.setText(detail)
         self._update_controls()
 
     @pyqtSlot()
     def _on_refresh_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         self._last_result = ""
         self.start_refresh()
 
     @pyqtSlot()
     def _on_check_updates_clicked(self) -> None:
-        if self._pending is not None or not self._entries:
+        if self._closing or self._pending is not None or not self._entries:
             return
         self._request_serial += 1
         serial = self._request_serial
@@ -1809,23 +1972,29 @@ class AppImageManagerDialog(QDialog):
             serial,
             worker=worker,
         )
-        start_scoped_worker(self, self._thread_pool, worker)
+        try:
+            start_scoped_worker(self, self._thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            self._on_operation_failed(serial, f"{type(error).__name__}: {error}")
+            return
         self._update_controls()
 
     @pyqtSlot(int, int, int, str)
     def _on_check_progress(self, serial: int, done: int, total: int, name: str) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         if total > 0:
             self.progress_bar.setRange(0, total)
-            self.progress_bar.setValue(done)
+            self.progress_bar.setValue(max(0, min(total, int(done))))
         if name:
             self.progress_steps_label.setText(tr("Checking {name}…").format(name=name))
 
     @pyqtSlot(int, object)
     def _on_single_checked(self, serial: int, result: object) -> None:
-        if serial != self._request_serial or not isinstance(
-            result, AppImageUpdateCheckResult
+        if (
+            self._closing
+            or serial != self._request_serial
+            or not isinstance(result, AppImageUpdateCheckResult)
         ):
             return
         self._check_results[result.file_path] = result
@@ -1838,13 +2007,21 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot(int, object)
     def _on_worker_rate_limited(self, serial: int, info: object) -> None:
-        if serial != self._request_serial or not isinstance(info, GitHubRateLimitInfo):
+        if (
+            self._closing
+            or serial != self._request_serial
+            or not isinstance(info, GitHubRateLimitInfo)
+        ):
             return
         self._show_rate_limit_banner(info)
 
     @pyqtSlot(int, object)
     def _on_worker_quota_updated(self, serial: int, info: object) -> None:
-        if serial != self._request_serial or not isinstance(info, GitHubRateLimitInfo):
+        if (
+            self._closing
+            or serial != self._request_serial
+            or not isinstance(info, GitHubRateLimitInfo)
+        ):
             return
         self._rate_limit_info = info
         if not info.rate_limited and not self._auth_error_detail:
@@ -1853,7 +2030,7 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot(int, object)
     def _on_checks_finished(self, serial: int, _results: object) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
@@ -1899,8 +2076,10 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_update_selected_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         selected = self._selected_entry()
-        if selected is None or self._pending is not None:
+        if selected is None:
             return
         check = self._check_results.get(selected.file_path)
         use_ext = (
@@ -1910,8 +2089,10 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_update_all_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         targets = self._outdated_entries()
-        if not targets or self._pending is not None:
+        if not targets:
             return
         self._start_apply_updates(targets, use_external_manager=False)
 
@@ -1921,6 +2102,8 @@ class AppImageManagerDialog(QDialog):
         *,
         use_external_manager: bool,
     ) -> None:
+        if self._closing or self._pending is not None or not targets:
+            return
         self._request_serial += 1
         serial = self._request_serial
         self._pending = "apply_update"
@@ -1959,34 +2142,43 @@ class AppImageManagerDialog(QDialog):
             serial,
             worker=worker,
         )
-        start_scoped_worker(self, self._thread_pool, worker)
+        try:
+            start_scoped_worker(self, self._thread_pool, worker, raise_on_error=True)
+        except Exception as error:
+            self._on_operation_failed(serial, f"{type(error).__name__}: {error}")
+            return
         self._update_controls()
 
     @pyqtSlot(int, int, int, str)
     def _on_apply_progress(
         self, serial: int, value: int, maximum: int, message: str
     ) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
-        self.progress_bar.setRange(0, maximum)
-        self.progress_bar.setValue(value)
+        if maximum <= 0:
+            self.progress_bar.setRange(0, 0)
+        else:
+            self.progress_bar.setRange(0, maximum)
+            self.progress_bar.setValue(max(0, min(maximum, int(value))))
         if message:
             self.progress_steps_label.setText(message)
 
     @pyqtSlot(int, str)
     def _on_apply_succeeded(self, serial: int, summary: str) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
         self._cancel_requested = False
+        self.progress_steps_label.setVisible(False)
         self._last_result = summary
         self._check_results.clear()
+        self._update_controls()
         self.start_refresh()
 
     @pyqtSlot(int, str)
     def _on_operation_failed(self, serial: int, detail: str) -> None:
-        if serial != self._request_serial:
+        if self._closing or serial != self._request_serial:
             return
         self._pending = None
         self._cancel = None
@@ -1998,14 +2190,18 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_cancel_clicked(self) -> None:
-        if self._cancel is not None and not self._cancel_requested:
+        cancel_fn = self._cancel
+        if cancel_fn is not None and not self._cancel_requested:
             self._cancel_requested = True
             # Invalidate the current request serial so any late-queued worker
             # signal is ignored after the user-initiated cancellation.
             self._request_serial += 1
-            self._cancel()
             self._pending = None
             self._cancel = None
+            try:
+                cancel_fn()
+            except Exception:
+                _logger.debug("AppImage cancel callback raised", exc_info=True)
             self.progress_bar.setVisible(False)
             self.progress_bar.setRange(0, 1)
             self.progress_bar.setValue(0)
@@ -2015,7 +2211,7 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_add_appimage_clicked(self) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -2023,7 +2219,12 @@ class AppImageManagerDialog(QDialog):
             str(Path.home()),
             tr("AppImage Binaries (*.AppImage *.appimage);;All Files (*)"),
         )
-        if not file_path:
+        if (
+            not file_path
+            or not is_qobject_alive(self)
+            or self._closing
+            or self._pending is not None
+        ):
             return
         target_dir = (
             self._scan_dirs[0] if self._scan_dirs else default_scan_directories()[0]
@@ -2033,6 +2234,8 @@ class AppImageManagerDialog(QDialog):
         except AppImageError as error:
             QMessageBox.warning(self, tr("Invalid AppImage"), error.detail)
             return
+        if not is_qobject_alive(self) or self._closing:
+            return
         self._last_result = tr("Added {name} to {folder}.").format(
             name=dest.name, folder=target_dir
         )
@@ -2040,8 +2243,10 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_toggle_exec_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         selected = self._selected_entry()
-        if selected is None or self._pending is not None:
+        if selected is None:
             return
         new_state = not selected.executable
         try:
@@ -2060,8 +2265,10 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_desktop_toggle_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         selected = self._selected_entry()
-        if selected is None or self._pending is not None:
+        if selected is None:
             return
         try:
             if selected.desktop_entry_path:
@@ -2081,13 +2288,25 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_remove_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         selected = self._selected_entry()
-        if selected is None or self._pending is not None:
+        if selected is None:
             return
         confirm = _RemoveAppImageDialog(selected, self)
-        if confirm.exec() != QDialog.DialogCode.Accepted:
+        try:
+            if confirm.exec() != QDialog.DialogCode.Accepted:
+                return
+            choice = confirm.choice()
+        finally:
+            confirm.deleteLater()
+        if (
+            not is_qobject_alive(self)
+            or self._closing
+            or self._pending is not None
+            or selected not in self._entries
+        ):
             return
-        choice = confirm.choice()
         try:
             remove_appimage(
                 selected,
@@ -2096,30 +2315,50 @@ class AppImageManagerDialog(QDialog):
         except AppImageError as error:
             QMessageBox.warning(self, tr("Remove AppImage Failed"), error.detail)
             return
+        if not is_qobject_alive(self) or self._closing:
+            return
         self._last_result = tr("Removed {name}.").format(name=selected.name)
         self.start_refresh()
 
     @pyqtSlot(bool)
     def _on_prerelease_toggled(self, checked: bool) -> None:
+        if self._closing or self._pending is not None:
+            with QSignalBlocker(self.prerelease_checkbox):
+                self.prerelease_checkbox.setChecked(not checked)
+            return
         save_include_prereleases(checked)
         self._check_results.clear()
         if self._entries:
             self._populate_table()
         self._update_controls()
 
+    @pyqtSlot(QTableWidgetItem)
+    def _on_table_item_double_clicked(self, _item: QTableWidgetItem | None) -> None:
+        self._on_inspect_clicked()
+
     @pyqtSlot()
     def _on_inspect_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         selected = self._selected_entry()
         if selected is None:
             return
         detail_dialog = _AppImageMetadataDialog(selected, self._thread_pool, self)
-        detail_dialog.exec()
-        if detail_dialog.metadata_changed:
+        try:
+            detail_dialog.exec()
+            changed = detail_dialog.metadata_changed
+        finally:
+            detail_dialog.deleteLater()
+        if not is_qobject_alive(self) or self._closing:
+            return
+        if changed:
             self._check_results.pop(selected.file_path, None)
             self.start_refresh()
 
     @pyqtSlot()
     def _on_open_selected_folder_clicked(self) -> None:
+        if self._closing:
+            return
         selected = self._selected_entry()
         if selected is None:
             return
@@ -2127,14 +2366,27 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_add_dir_clicked(self) -> None:
+        if self._closing or self._pending is not None:
+            return
         folder = QFileDialog.getExistingDirectory(
             self,
             tr("Select User AppImage Folder"),
             str(Path.home()),
         )
-        if not folder:
+        if (
+            not folder
+            or not is_qobject_alive(self)
+            or self._closing
+            or self._pending is not None
+        ):
             return
-        updated = save_scan_directories([*self._scan_dirs, folder])
+        try:
+            updated = save_scan_directories([*self._scan_dirs, folder])
+        except OSError as error:
+            self.status_label.setText(str(error))
+            return
+        if updated == self._scan_dirs:
+            return
         self._scan_dirs = updated
         self._sync_directories_ui()
         self._last_result = tr("Added scan directory {folder}.").format(folder=folder)
@@ -2142,22 +2394,30 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot()
     def _on_remove_dir_clicked(self) -> None:
-        row = self.dirs_list.currentRow()
-        if row < 0 or len(self._scan_dirs) <= 1:
+        if self._closing or self._pending is not None:
             return
-        item = self.dirs_list.item(row)
-        if item is None:
+        target = self._selected_scan_directory()
+        if target is None or len(self._scan_dirs) <= 1:
             return
-        target = str(item.data(Qt.ItemDataRole.UserRole))
         remaining = [d for d in self._scan_dirs if d != target]
-        self._scan_dirs = save_scan_directories(remaining)
+        try:
+            self._scan_dirs = save_scan_directories(remaining)
+        except OSError as error:
+            self.status_label.setText(str(error))
+            return
         self._sync_directories_ui()
         self._last_result = tr("Removed scan directory {folder}.").format(folder=target)
         self.start_refresh()
 
     @pyqtSlot()
     def _on_reset_dirs_clicked(self) -> None:
-        self._scan_dirs = save_scan_directories(default_scan_directories())
+        if self._closing or self._pending is not None:
+            return
+        try:
+            self._scan_dirs = save_scan_directories(default_scan_directories())
+        except OSError as error:
+            self.status_label.setText(str(error))
+            return
         self._sync_directories_ui()
         self._last_result = tr("Reset scan directories to defaults.")
         self.start_refresh()
@@ -2168,6 +2428,8 @@ class AppImageManagerDialog(QDialog):
 
     @pyqtSlot(int)
     def _on_tab_changed(self, index: int) -> None:
+        if index < 0 or self._closing:
+            return
         self._update_controls()
         if index == 0 and self._entries:
             self._fit_table_columns()
@@ -2179,18 +2441,20 @@ class AppImageManagerDialog(QDialog):
         if mime is None or not mime.hasUrls():
             return []
         paths: list[str] = []
+        seen: set[str] = set()
         for url in mime.urls():
             if not url.isLocalFile():
                 continue
             local = url.toLocalFile()
-            if not local:
+            if not local or local in seen:
                 continue
-            if local.lower().endswith(".appimage"):
+            if local.lower().endswith(".appimage") and not Path(local).is_dir():
+                seen.add(local)
                 paths.append(local)
         return paths
 
     def _install_dropped_appimages(self, paths: list[str]) -> None:
-        if self._pending is not None:
+        if self._closing or self._pending is not None:
             return
         target_dir = (
             self._scan_dirs[0] if self._scan_dirs else default_scan_directories()[0]
@@ -2207,6 +2471,8 @@ class AppImageManagerDialog(QDialog):
 
         if errors:
             QMessageBox.warning(self, tr("Invalid AppImage"), "\n".join(errors))
+            if not is_qobject_alive(self) or self._closing or self._pending is not None:
+                return
         if added:
             if len(added) == 1:
                 self._last_result = tr("Added {name} to {folder}.").format(
@@ -2221,53 +2487,78 @@ class AppImageManagerDialog(QDialog):
             self.status_label.setText(tr("No AppImage files were added."))
 
     def dragEnterEvent(self, a0: QDragEnterEvent | None) -> None:
+        if a0 is None:
+            return
         if (
-            a0 is not None
+            not self._closing
             and self._pending is None
             and self._dropped_appimage_paths(a0)
         ):
             a0.acceptProposedAction()
             return
-        if a0 is not None:
-            a0.ignore()
+        a0.ignore()
 
     def dragMoveEvent(self, a0: QDragMoveEvent | None) -> None:
+        if a0 is None:
+            return
         if (
-            a0 is not None
+            not self._closing
             and self._pending is None
             and self._dropped_appimage_paths(a0)
         ):
             a0.acceptProposedAction()
             return
-        if a0 is not None:
-            a0.ignore()
+        a0.ignore()
 
     def dropEvent(self, a0: QDropEvent | None) -> None:
         if a0 is None:
             return
         paths = self._dropped_appimage_paths(a0)
-        if not paths or self._pending is not None:
+        if not paths or self._closing or self._pending is not None:
             a0.ignore()
             return
         a0.acceptProposedAction()
         self._install_dropped_appimages(paths)
 
     def showEvent(self, a0: QShowEvent | None) -> None:
+        if a0 is None:
+            return
         super().showEvent(a0)
         if self._entries:
             self._fit_table_columns()
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        if a0 is None:
+            return
         super().resizeEvent(a0)
         if hasattr(self, "tab_widget") and self.tab_widget.currentIndex() == 0:
             self._fit_table_columns()
 
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(
+            self, "tab_widget"
+        ):
+            self.tab_widget.sync_tab_bar_geometry(relayout=True)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "table") and self._entries:
+                self._fit_table_columns()
+
     def _shutdown_workers(self) -> None:
+        self._closing = True
+        self._request_serial += 1
         if self._quota_timer.isActive():
             self._quota_timer.stop()
-        if self._cancel is not None:
-            self._cancel()
-            self._cancel = None
+        cancel_fn = self._cancel
+        self._cancel = None
+        if cancel_fn is not None:
+            try:
+                cancel_fn()
+            except Exception:
+                _logger.debug("AppImage shutdown cancel callback raised", exc_info=True)
         self._worker_scope.shutdown(wait=True, timeout_ms=2000)
 
     def done(self, r: int) -> None:
@@ -2276,8 +2567,9 @@ class AppImageManagerDialog(QDialog):
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         self._shutdown_workers()
-        if a0 is not None:
-            a0.accept()
+        if a0 is None:
+            return
+        a0.accept()
 
 
 def start_appimage_refresh(
@@ -2285,11 +2577,14 @@ def start_appimage_refresh(
     _thread_pool: QThreadPool | None = None,
 ) -> None:
     """Trigger an asynchronous AppImage inventory scan for ``dialog``."""
+    if getattr(dialog, "_closing", False):
+        return
     dialog.start_refresh()
 
 
 __all__ = (
     "APPIMAGE_COLUMNS",
     "AppImageManagerDialog",
+    "RemoveAppImageChoice",
     "start_appimage_refresh",
 )
