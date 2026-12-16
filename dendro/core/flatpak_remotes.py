@@ -8,7 +8,11 @@ Scope & Safety Rules:
 - Refuses immediately inside a Flatpak sandbox (``is_running_in_flatpak()``).
 - Adding/toggling/deleting a ``--system`` remote or installing a ``--system``
   app verifies ``Flatpak >= SYSTEM_MIN_VERSION``, acquires the shared
-  ``HostOperationGate``, and omits ``--noninteractive`` so Polkit prompts work.
+  ``HostOperationGate`` with a unique per-run owner via
+  ``system_flatpak_operation``, and omits ``--noninteractive``. Note that on
+  upstream Flatpak ``<= 1.18.x``, ``install -y`` sets ``no_interaction`` and
+  suppresses Polkit prompts unless permitted by a Polkit rule (while
+  ``remote-add`` / ``remote-modify`` / ``remote-delete`` do not pass ``-y``).
 - Adding a remote accepts HTTPS URLs only (``https://...`` with non-empty
   hostname and no embedded credentials, whitespace, or control chars).
 """
@@ -18,38 +22,49 @@ from __future__ import annotations
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 from urllib.parse import urlparse
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from dendro.core.flatpak_cancel import CancellableRunner
+from dendro.core.flatpak_cancel import CancellableRunner, FlatpakCancelled
 from dendro.core.flatpak_common import (
     APP_ID_PATTERN,
     FLATPAK_BINARY,
     FlatpakUninstallError,
+    Runner,
     flatpak_binary_present,
     run_flatpak_action_subprocess,
-    sanitize_stderr_excerpt,
+    sanitize_display_text,
     validate_flatpak_ref,
+    validate_timeout,
 )
 from dendro.core.flatpak_inventory import (
     MAX_FLATPAK_OUTPUT_BYTES,
     FlatpakInventoryError,
     _parse_size_bytes,
+    _strip_control_chars,
 )
-from dendro.core.flatpak_maintenance import VALID_SCOPES, normalize_scope
+from dendro.core.flatpak_maintenance import (
+    VALID_SCOPES,
+    _remaining_timeout,
+    _run_readonly_flatpak,
+    _select_runner,
+    normalize_scope,
+    normalize_scopes,
+)
 from dendro.core.flatpak_progress import (
     FlatpakProgress,
     progress_line_handler,
 )
 from dendro.core.flatpak_system_update import (
-    GATE_OWNER,
-    SYSTEM_MIN_VERSION,
-    _probe_version,
-    format_version,
+    Version,
+    run_system_flatpak_subprocess,
+    system_flatpak_operation,
 )
 from dendro.core.operation_gate import HostOperationGate
 from dendro.core.process_utils import (
@@ -57,7 +72,7 @@ from dendro.core.process_utils import (
     get_clean_env,
     is_running_in_flatpak,
 )
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import ShutdownSafeRunnable, is_deleted_qobject_error
 
 FLATHUB_REMOTE_NAME: Final[str] = "flathub"
 FLATHUB_REPO_URL: Final[str] = "https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -66,9 +81,10 @@ FLATHUB_TITLE: Final[str] = "Flathub"
 REMOTES_TIMEOUT_SECONDS: Final[int] = 45
 REMOTE_LS_TIMEOUT_SECONDS: Final[int] = 120
 INSTALL_TIMEOUT_SECONDS: Final[int] = 900
+_MAX_REMOTE_LS_OUTPUT_BYTES: Final[int] = MAX_FLATPAK_OUTPUT_BYTES * 8
 
 REMOTE_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z][A-Za-z0-9._-]{0,63}$"
+    r"^[A-Za-z][A-Za-z0-9._-]{0,63}$", re.ASCII
 )
 
 _REMOTE_COLUMNS: Final[tuple[str, ...]] = (
@@ -93,8 +109,6 @@ _REMOTE_LS_COLUMNS: Final[tuple[str, ...]] = (
     "installed-size",
     "download-size",
 )
-
-Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
 
 @dataclass(frozen=True)
@@ -138,7 +152,12 @@ class FlatpakRemoteApp:
 
 def validate_remote_name(name: str) -> str:
     """Validate and return a Flatpak remote identifier."""
-    cleaned = str(name or "").strip()
+    if not isinstance(name, str):
+        raise ValueError(
+            "Remote name must start with a letter and use only letters, digits, "
+            "'.', '_', or '-' (max 64 chars)."
+        )
+    cleaned = name.strip()
     if not REMOTE_NAME_PATTERN.fullmatch(cleaned):
         raise ValueError(
             "Remote name must start with a letter and use only letters, digits, "
@@ -149,32 +168,49 @@ def validate_remote_name(name: str) -> str:
 
 def validate_remote_url(url: str) -> str:
     """Validate an HTTPS Flatpak repository or ``.flatpakrepo`` URL."""
-    cleaned = str(url or "").strip()
-    if not cleaned or len(cleaned) > 2048:
+    if not isinstance(url, str):
         raise ValueError("Repository URL must not be empty.")
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("Repository URL must not be empty.")
+    if len(cleaned) > 2048:
+        raise ValueError("Repository URL is too long (max 2048 chars).")
+    if any(
+        ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or not ch.isprintable()
+        for ch in cleaned
+    ):
         raise ValueError(
             "Repository URL must not contain whitespace or control characters."
         )
-    if cleaned.startswith("-"):
-        raise ValueError("Repository URL must not start with '-'.")
-    parsed = urlparse(cleaned)
+    if cleaned.startswith("-") or "\\" in cleaned:
+        raise ValueError("Repository URL must not start with '-' or contain '\\'.")
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError as error:
+        raise ValueError("Repository URL is not valid.") from error
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError("Repository URL must use https:// with a valid hostname.")
-    if parsed.username or parsed.password or parsed.fragment:
+    if (
+        "@" in parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
         raise ValueError("Repository URL must not embed credentials or fragments.")
     return cleaned
 
 
 def _clean_cell(value: str) -> str:
-    stripped = value.strip()
+    stripped = _strip_control_chars(value).strip()
     return "" if stripped == "-" else stripped
 
 
 def _parse_remote_options(raw_options: str) -> tuple[str, ...]:
+    cleaned = _strip_control_chars(raw_options)
     tokens = [
         tok.strip().lower()
-        for tok in raw_options.split(",")
+        for tok in cleaned.split(",")
         if tok.strip() and tok.strip() != "-"
     ]
     return tuple(tokens)
@@ -185,12 +221,15 @@ def parse_flatpak_remotes_output(
     default_installation: str = "system",
 ) -> tuple[FlatpakRemote, ...]:
     """Parse tab-separated ``flatpak remotes --show-disabled --columns=...`` lines."""
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak remotes output must be text.")
     norm_default = normalize_scope(default_installation)
     remotes: list[FlatpakRemote] = []
-    for raw_line in text.splitlines():
-        if not raw_line.strip():
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r")
+        if not line.strip():
             continue
-        fields = raw_line.split("\t")
+        fields = line.split("\t")
         if len(fields) < 3:
             raise FlatpakInventoryError(
                 f"Flatpak remotes output has {len(fields)} fields; expected at least 3."
@@ -234,12 +273,16 @@ def parse_flatpak_remote_ls_output(
     fallback_origin: str = "",
 ) -> tuple[FlatpakRemoteApp, ...]:
     """Parse ``flatpak remote-ls --app --columns=...`` tab-separated lines."""
+    if not isinstance(text, str):
+        raise FlatpakInventoryError("Flatpak remote-ls output must be text.")
+    clean_fallback_origin = _clean_cell(fallback_origin) if fallback_origin else ""
     apps: list[FlatpakRemoteApp] = []
     seen_keys: set[tuple[str, str]] = set()
-    for raw_line in text.splitlines():
-        if not raw_line.strip():
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r")
+        if not line.strip():
             continue
-        fields = raw_line.split("\t")
+        fields = line.split("\t")
         if len(fields) < 8:
             raise FlatpakInventoryError(
                 f"Flatpak remote-ls output has {len(fields)} fields; expected at least 8."
@@ -263,9 +306,9 @@ def parse_flatpak_remote_ls_output(
         branch = _clean_cell(raw_branch)
         arch = _clean_cell(raw_arch)
         ref = _clean_cell(raw_ref)
-        origin = _clean_cell(raw_origin) or fallback_origin
+        origin = _clean_cell(raw_origin) or clean_fallback_origin
 
-        if not APP_ID_PATTERN.fullmatch(app_id):
+        if len(app_id) > 255 or not APP_ID_PATTERN.fullmatch(app_id):
             continue
         if not ref:
             if not (arch and branch):
@@ -335,6 +378,14 @@ def build_remote_ls_command(
     cached: bool = False,
     exact_bytes: bool = False,
 ) -> list[str]:
+    """Build argv for ``flatpak remote-ls --app --columns=...``.
+
+    Note: upstream ``flatpak remote-ls`` does not accept ``--bytes`` (unlike
+    ``flatpak list --bytes``). ``exact_bytes`` is retained as an opt-in flag
+    for forward/caller compatibility and must remain ``False`` for live calls.
+    """
+    if not isinstance(remote_name, str):
+        raise ValueError(f"Invalid Flatpak remote name: {remote_name!r}")
     norm = normalize_scope(scope)
     cmd = [
         FLATPAK_BINARY,
@@ -407,17 +458,20 @@ def build_install_app_command(
     """Build argv for ``flatpak install`` without ``--noninteractive``.
 
     Omitting ``--noninteractive`` lets Flatpak emit live progress lines for
-    ``FlatpakProgress`` and permits Polkit authorization prompts on ``--system``.
+    ``FlatpakProgress`` and permits Polkit authorization prompts on ``--system``
+    in Flatpak 1.19.0+ (on ``<= 1.18.x``, ``-y`` also sets ``no_interaction``).
     """
     norm = normalize_scope(scope)
     valid_remote = validate_remote_name(remote_name)
-    target = str(ref_or_app_id or "").strip()
+    if not isinstance(ref_or_app_id, str):
+        raise ValueError(f"Invalid Flatpak application id or ref: {ref_or_app_id!r}")
+    target = ref_or_app_id.strip()
     if "/" in target:
         parts = target.split("/")
         if len(parts) != 4 or parts[0] != "app":
             raise ValueError(f"Invalid Flatpak application ref: {ref_or_app_id!r}")
         validate_flatpak_ref("app", parts[1], parts[2], parts[3], target)
-    elif not APP_ID_PATTERN.fullmatch(target):
+    elif len(target) > 255 or not APP_ID_PATTERN.fullmatch(target):
         raise ValueError(f"Invalid Flatpak application id or ref: {ref_or_app_id!r}")
     return [
         FLATPAK_BINARY,
@@ -438,6 +492,7 @@ def load_flatpak_remotes(
     timeout: float = REMOTES_TIMEOUT_SECONDS,
 ) -> tuple[FlatpakRemote, ...]:
     """List configured Flatpak remotes (including disabled ones)."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(
             flatpak_read_only_unavailable("Flatpak remotes inspection")
@@ -445,48 +500,32 @@ def load_flatpak_remotes(
     if not binary_present():
         raise FlatpakInventoryError(f"Flatpak is not installed at {FLATPAK_BINARY}.")
 
+    normalized_scopes = normalize_scopes(scopes)
+    if not normalized_scopes:
+        return ()
+
     remotes: list[FlatpakRemote] = []
     warnings: list[str] = []
     seen: set[tuple[str, str]] = set()
     clean_env = get_clean_env()
+    deadline = time.monotonic() + total_timeout
 
-    normalized_scopes = [normalize_scope(s) for s in scopes]
     for scope in normalized_scopes:
+        remaining = _remaining_timeout(deadline, total_timeout, "Flatpak remotes query")
         cmd = build_remotes_list_command(scope)
-        try:
-            proc = runner(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                timeout=timeout,
-                env=clean_env,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise FlatpakInventoryError(
-                f"Flatpak remotes query did not finish within {int(timeout)} seconds."
-            ) from error
-        except OSError as error:
-            raise FlatpakInventoryError(
-                f"Could not start Flatpak: {type(error).__name__}."
-            ) from error
-
-        if proc.returncode != 0:
-            excerpt = sanitize_stderr_excerpt(proc.stderr or b"")
-            warnings.append(excerpt or f"Flatpak exited with status {proc.returncode}.")
+        rc, text, excerpt = _run_readonly_flatpak(
+            cmd,
+            runner=runner,
+            timeout=remaining,
+            total_timeout=total_timeout,
+            env=clean_env,
+            query_label="Flatpak remotes query",
+            size_error="Flatpak remotes output was too large to read safely.",
+            utf8_error="Flatpak remotes output was not valid UTF-8.",
+        )
+        if rc != 0:
+            warnings.append(excerpt or f"Flatpak exited with status {rc}.")
             continue
-
-        raw_stdout = proc.stdout or b""
-        if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES:
-            raise FlatpakInventoryError(
-                "Flatpak remotes output was too large to read safely."
-            )
-        try:
-            text = raw_stdout.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise FlatpakInventoryError(
-                "Flatpak remotes output was not valid UTF-8."
-            ) from error
 
         for remote in parse_flatpak_remotes_output(text, default_installation=scope):
             key = (remote.installation, remote.name)
@@ -510,6 +549,7 @@ def load_flatpak_remote_apps(
     timeout: float = REMOTE_LS_TIMEOUT_SECONDS,
 ) -> tuple[FlatpakRemoteApp, ...]:
     """Query installable applications available in a Flatpak remote."""
+    total_timeout = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakInventoryError(
             flatpak_read_only_unavailable("Flatpak remote app browsing")
@@ -518,47 +558,29 @@ def load_flatpak_remote_apps(
         raise FlatpakInventoryError(f"Flatpak is not installed at {FLATPAK_BINARY}.")
 
     try:
+        if not isinstance(remote_name, str):
+            raise ValueError(f"Invalid Flatpak remote name: {remote_name!r}")
         valid_remote = validate_remote_name(remote_name) if remote_name.strip() else ""
         cmd = build_remote_ls_command(valid_remote, scope=scope, cached=cached)
     except ValueError as error:
         raise FlatpakInventoryError(str(error)) from error
 
-    try:
-        proc = runner(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-            env=get_clean_env(),
-        )
-    except subprocess.TimeoutExpired as error:
-        raise FlatpakInventoryError(
-            f"Flatpak remote app query did not finish within {int(timeout)} seconds."
-        ) from error
-    except OSError as error:
-        raise FlatpakInventoryError(
-            f"Could not start Flatpak: {type(error).__name__}."
-        ) from error
-
-    if proc.returncode != 0:
-        excerpt = sanitize_stderr_excerpt(proc.stderr or b"")
+    rc, text, excerpt = _run_readonly_flatpak(
+        cmd,
+        runner=runner,
+        timeout=total_timeout,
+        total_timeout=total_timeout,
+        env=get_clean_env(),
+        query_label="Flatpak remote app query",
+        size_error="Flatpak remote-ls output exceeded safe size limit.",
+        utf8_error="Flatpak remote-ls output was not valid UTF-8.",
+        max_bytes=_MAX_REMOTE_LS_OUTPUT_BYTES,
+    )
+    if rc != 0:
         msg = f"Flatpak could not list apps from {valid_remote or 'remotes'}."
         if excerpt:
             msg = f"{msg} {excerpt}"
         raise FlatpakInventoryError(msg)
-
-    raw_stdout = proc.stdout or b""
-    if len(raw_stdout) > MAX_FLATPAK_OUTPUT_BYTES * 8:
-        raise FlatpakInventoryError(
-            "Flatpak remote-ls output exceeded safe size limit."
-        )
-    try:
-        text = raw_stdout.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise FlatpakInventoryError(
-            "Flatpak remote-ls output was not valid UTF-8."
-        ) from error
 
     return parse_flatpak_remote_ls_output(text, fallback_origin=valid_remote)
 
@@ -572,10 +594,12 @@ def _run_scoped_remote_mutation(
     gate_label: str,
     gate: HostOperationGate | None,
     runner: Runner = subprocess.run,
+    cancellable: CancellableRunner | None = None,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
     timeout: float = 120,
 ) -> None:
+    limit = validate_timeout(timeout)
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("Flatpak remote management")
@@ -587,38 +611,23 @@ def _run_scoped_remote_mutation(
 
     norm = normalize_scope(scope)
     clean_env = get_clean_env()
-    if norm == "system":
-        if gate is None:
-            raise FlatpakUninstallError(
-                "Dendro could not confirm that no other system operation is running. "
-                "Nothing was changed."
-            )
-        conflict = gate.claim(GATE_OWNER, gate_label)
-        if conflict is not None:
-            raise FlatpakUninstallError(
-                f"Another system operation is running ({conflict.label}). "
-                "Try again when it finishes. Nothing was changed."
-            )
-    try:
-        if norm == "system":
-            version = _probe_version(runner)
-            if version < SYSTEM_MIN_VERSION:
-                raise FlatpakUninstallError(
-                    f"Flatpak {format_version(version)} is older than "
-                    f"{format_version(SYSTEM_MIN_VERSION)}, the minimum for system-wide "
-                    "actions. Update Flatpak first. Nothing was changed."
-                )
+    effective_runner = _select_runner(runner, cancellable)
+    scope_ctx: AbstractContextManager[Version | None] = (
+        system_flatpak_operation(gate=gate, label=gate_label, runner=effective_runner)
+        if norm == "system"
+        else nullcontext(None)
+    )
+    # ``remote-add`` / ``remote-modify`` / ``remote-delete`` do not take ``-y``,
+    # so interactive Polkit prompts stay enabled across Flatpak versions.
+    with scope_ctx:
         run_flatpak_action_subprocess(
             command,
-            timeout=timeout,
+            timeout=limit,
             env=clean_env,
             action_noun=action_noun,
             target_name=target_name,
-            runner=runner,
+            runner=effective_runner,
         )
-    finally:
-        if norm == "system" and gate is not None:
-            gate.release(GATE_OWNER)
 
 
 def run_flatpak_add_remote(
@@ -628,10 +637,17 @@ def run_flatpak_add_remote(
     scope: str = "user",
     gate: HostOperationGate | None,
     runner: Runner = subprocess.run,
+    cancellable: CancellableRunner | None = None,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
+    timeout: float = REMOTE_LS_TIMEOUT_SECONDS,
 ) -> str:
-    """Add a Flatpak remote repository."""
+    """Add a Flatpak remote repository (passes ``--if-not-exists``).
+
+    Note: per upstream ``flatpak remote-add --if-not-exists``, re-adding an
+    existing remote updates or clears its ``xa.filter`` to match the new repo.
+    """
+    limit = validate_timeout(timeout)
     try:
         cmd = build_remote_add_command(name, url, scope=scope)
         valid_name = validate_remote_name(name)
@@ -647,8 +663,10 @@ def run_flatpak_add_remote(
         gate_label=f"Adding system Flatpak remote {valid_name}",
         gate=gate,
         runner=runner,
+        cancellable=cancellable,
         in_sandbox=in_sandbox,
         binary_present=binary_present,
+        timeout=limit,
     )
     return f"Added {norm} Flatpak remote '{valid_name}'."
 
@@ -660,10 +678,13 @@ def run_flatpak_toggle_remote(
     scope: str = "user",
     gate: HostOperationGate | None,
     runner: Runner = subprocess.run,
+    cancellable: CancellableRunner | None = None,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
+    timeout: float = REMOTE_LS_TIMEOUT_SECONDS,
 ) -> str:
     """Enable or disable a configured Flatpak remote."""
+    limit = validate_timeout(timeout)
     try:
         cmd = build_remote_toggle_command(name, enabled=enabled, scope=scope)
         valid_name = validate_remote_name(name)
@@ -680,8 +701,10 @@ def run_flatpak_toggle_remote(
         gate_label=f"{verb.capitalize()} system Flatpak remote {valid_name}",
         gate=gate,
         runner=runner,
+        cancellable=cancellable,
         in_sandbox=in_sandbox,
         binary_present=binary_present,
+        timeout=limit,
     )
     state = "Enabled" if enabled else "Disabled"
     return f"{state} {norm} Flatpak remote '{valid_name}'."
@@ -694,10 +717,13 @@ def run_flatpak_delete_remote(
     force: bool = False,
     gate: HostOperationGate | None,
     runner: Runner = subprocess.run,
+    cancellable: CancellableRunner | None = None,
     in_sandbox: Callable[[], bool] = is_running_in_flatpak,
     binary_present: Callable[[], bool] = flatpak_binary_present,
+    timeout: float = REMOTE_LS_TIMEOUT_SECONDS,
 ) -> str:
     """Delete a configured Flatpak remote."""
+    limit = validate_timeout(timeout)
     try:
         cmd = build_remote_delete_command(name, scope=scope, force=force)
         valid_name = validate_remote_name(name)
@@ -713,8 +739,10 @@ def run_flatpak_delete_remote(
         gate_label=f"Removing system Flatpak remote {valid_name}",
         gate=gate,
         runner=runner,
+        cancellable=cancellable,
         in_sandbox=in_sandbox,
         binary_present=binary_present,
+        timeout=limit,
     )
     return f"Removed {norm} Flatpak remote '{valid_name}'."
 
@@ -734,6 +762,9 @@ def run_flatpak_install_app(
     timeout: float | None = None,
 ) -> str:
     """Install a Flatpak application from ``remote_name`` into ``scope``."""
+    limit = (
+        float(INSTALL_TIMEOUT_SECONDS) if timeout is None else validate_timeout(timeout)
+    )
     if in_sandbox():
         raise FlatpakUninstallError(
             flatpak_read_only_unavailable("Flatpak app installation")
@@ -750,55 +781,58 @@ def run_flatpak_install_app(
     except ValueError as error:
         raise FlatpakUninstallError(str(error)) from error
 
-    label = app_display_name.strip() or ref_or_app_id.strip()
-    limit = INSTALL_TIMEOUT_SECONDS if timeout is None else timeout
+    raw_label = app_display_name if isinstance(app_display_name, str) else ""
+    label = (
+        sanitize_display_text(raw_label)
+        or sanitize_display_text(ref_or_app_id)
+        or "Flatpak app"
+    )
     clean_env = get_clean_env()
-
-    if norm == "system":
-        if gate is None:
-            raise FlatpakUninstallError(
-                "Dendro could not confirm that no other system operation is running. "
-                "Nothing was changed."
-            )
-        conflict = gate.claim(GATE_OWNER, f"Installing {label} (system-wide)")
-        if conflict is not None:
-            raise FlatpakUninstallError(
-                f"Another system operation is running ({conflict.label}). "
-                "Try again when it finishes. Nothing was changed."
-            )
-    try:
-        if norm == "system":
-            version = _probe_version(runner)
-            if version < SYSTEM_MIN_VERSION:
-                raise FlatpakUninstallError(
-                    f"Flatpak {format_version(version)} is older than "
-                    f"{format_version(SYSTEM_MIN_VERSION)}, the minimum for system-wide "
-                    "actions. Update Flatpak first. Nothing was changed."
-                )
-        line_handler = (
-            progress_line_handler(on_progress) if on_progress is not None else None
+    effective_runner = _select_runner(runner, cancellable)
+    scope_ctx: AbstractContextManager[Version | None] = (
+        system_flatpak_operation(
+            gate=gate,
+            label=f"Installing {label} (system-wide)",
+            runner=effective_runner,
         )
-        if cancellable is not None and runner is subprocess.run:
-            cancellable.run_action(
-                cmd,
-                timeout=limit,
-                env=clean_env,
-                action_noun="installing",
-                target_name=label,
-                on_line=line_handler,
+        if norm == "system"
+        else nullcontext(None)
+    )
+
+    with scope_ctx as version:
+        progress_runner = (
+            effective_runner
+            if (
+                on_progress is not None
+                and isinstance(effective_runner, CancellableRunner)
             )
-        else:
-            run_flatpak_action_subprocess(
-                cmd,
-                timeout=limit,
-                env=clean_env,
-                action_noun="installing",
-                target_name=label,
-                runner=runner,
-            )
-    finally:
-        if norm == "system" and gate is not None:
-            gate.release(GATE_OWNER)
+            else None
+        )
+        if progress_runner is not None and on_progress is not None:
+            progress_runner.set_on_line(progress_line_handler(on_progress))
+        try:
+            if norm == "system" and version is not None:
+                run_system_flatpak_subprocess(
+                    cmd,
+                    timeout=limit,
+                    env=clean_env,
+                    action_noun="installing",
+                    target_name=label,
+                    flatpak_version=version,
+                    runner=effective_runner,
+                )
+            else:
+                run_flatpak_action_subprocess(
+                    cmd,
+                    timeout=limit,
+                    env=clean_env,
+                    action_noun="installing",
+                    target_name=label,
+                    runner=effective_runner,
+                )
+        finally:
+            if progress_runner is not None:
+                progress_runner.set_on_line(None)
 
     return f"Installed {label} from {valid_remote} ({norm})."
 
@@ -814,15 +848,28 @@ class FlatpakRemotesWorker(ShutdownSafeRunnable):
         request_serial: int,
         *,
         loader: Callable[[], tuple[FlatpakRemote, ...]] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.signals = FlatpakRemotesSignals()
-        self._loader = loader or load_flatpak_remotes
+        if loader is None and cancellable is None:
+            cancellable = CancellableRunner()
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader = loader
+        else:
+            runner_arg: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
+            )
+            self._loader = lambda: load_flatpak_remotes(runner=runner_arg)
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -830,7 +877,7 @@ class FlatpakRemotesWorker(ShutdownSafeRunnable):
             return
         try:
             remotes = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -859,17 +906,34 @@ class FlatpakRemoteAppsWorker(ShutdownSafeRunnable):
         scope: str = "system",
         cached: bool = False,
         loader: Callable[[], tuple[FlatpakRemoteApp, ...]] | None = None,
+        cancellable: Any | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
         self.signals = FlatpakRemoteAppsSignals()
-        self._loader = loader or (
-            lambda: load_flatpak_remote_apps(remote_name, scope=scope, cached=cached)
-        )
+        if loader is None and cancellable is None:
+            # Allow the full remote-ls cap plus one byte so oversized output is
+            # rejected explicitly instead of being silently truncated at 16 MiB.
+            cancellable = CancellableRunner(
+                max_capture_bytes=_MAX_REMOTE_LS_OUTPUT_BYTES + 1
+            )
+        self._cancellable = cancellable
+        if loader is not None:
+            self._loader = loader
+        else:
+            runner_arg: Runner = (
+                cancellable if callable(cancellable) else subprocess.run
+            )
+            self._loader = lambda: load_flatpak_remote_apps(
+                remote_name, scope=scope, cached=cached, runner=runner_arg
+            )
         self._is_cancelled = threading.Event()
 
     def cancel(self) -> None:
         self._is_cancelled.set()
+        if self._cancellable is not None:
+            self._cancellable.cancel()
 
     @pyqtSlot()
     def run(self) -> None:
@@ -877,7 +941,7 @@ class FlatpakRemoteAppsWorker(ShutdownSafeRunnable):
             return
         try:
             apps = self._loader()
-        except FlatpakInventoryError as error:
+        except (FlatpakCancelled, FlatpakInventoryError) as error:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.request_serial, error.detail)
             return
@@ -908,8 +972,9 @@ class FlatpakRemoteActionWorker(ShutdownSafeRunnable):
         cancellable: CancellableRunner | None = None,
     ):
         super().__init__()
+        self.setAutoDelete(True)
         self.request_serial = request_serial
-        self.action_name = action_name
+        self.action_name = sanitize_display_text(action_name) or "Flatpak action"
         self.signals = FlatpakRemoteActionSignals()
         self._action = action
         self._cancellable = cancellable
@@ -921,8 +986,13 @@ class FlatpakRemoteActionWorker(ShutdownSafeRunnable):
             self._cancellable.cancel()
 
     def report_progress(self, snapshot: FlatpakProgress) -> None:
-        if not self._is_cancelled.is_set():
+        if self._is_cancelled.is_set():
+            return
+        try:
             self.signals.progress.emit(self.request_serial, snapshot)
+        except RuntimeError as error:
+            if not is_deleted_qobject_error(error):
+                raise
 
     @pyqtSlot()
     def run(self) -> None:
