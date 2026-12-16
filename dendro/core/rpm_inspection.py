@@ -6,10 +6,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any, Final
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -372,7 +374,12 @@ def verify_rpm_file_signature(file_path: str) -> RpmSignatureReport:
             state=RpmSignatureState.UNAVAILABLE,
             summary=flatpak_read_only_unavailable("RPM signature verification"),
         )
-    if not file_path or not os.path.isfile(file_path):
+    if (
+        not isinstance(file_path, str)
+        or not file_path
+        or any(ch in file_path for ch in ("\x00", "\n", "\r"))
+        or not os.path.isfile(file_path)
+    ):
         return RpmSignatureReport(
             state=RpmSignatureState.UNAVAILABLE,
             summary=f"RPM file does not exist: {file_path}",
@@ -537,11 +544,21 @@ def get_system_protected_packages() -> set[str]:
         if not os.path.isdir(protected_dir):
             continue
         try:
-            for filename in os.listdir(protected_dir):
-                if not filename.endswith(".conf"):
-                    continue
+            filenames = sorted(os.listdir(protected_dir))
+        except OSError:
+            LOGGER.warning(
+                "Could not read protected-package configuration from %s.",
+                protected_dir,
+                exc_info=True,
+            )
+            continue
+        for filename in filenames:
+            if not filename.endswith(".conf"):
+                continue
+            conf_path = os.path.join(protected_dir, filename)
+            try:
                 with open(
-                    os.path.join(protected_dir, filename),
+                    conf_path,
                     encoding="utf-8",
                     errors="replace",
                 ) as stream:
@@ -549,12 +566,12 @@ def get_system_protected_packages() -> set[str]:
                         package_name = line.split("#", 1)[0].strip()
                         if package_name:
                             protected.add(package_name.lower())
-        except OSError:
-            LOGGER.warning(
-                "Could not read protected-package configuration from %s.",
-                protected_dir,
-                exc_info=True,
-            )
+            except OSError:
+                LOGGER.warning(
+                    "Could not read protected-package configuration from %s.",
+                    conf_path,
+                    exc_info=True,
+                )
     try:
         uname_release = os.uname().release.lower()
         protected.update(
@@ -633,7 +650,12 @@ def inspect_local_rpm_file(
     in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
     if in_flatpak():
         return fail(flatpak_read_only_unavailable("Local RPM inspection"))
-    if not os.path.isfile(file_path):
+    if (
+        not isinstance(file_path, str)
+        or not file_path
+        or "\x00" in file_path
+        or not os.path.isfile(file_path)
+    ):
         return fail("The selected RPM file does not exist or is not a regular file.")
 
     has_native = _backend_hook("HAS_NATIVE_RPM", HAS_NATIVE_RPM)
@@ -660,6 +682,26 @@ def inspect_local_rpm_file(
         installed_ver = ""
         native_caps: PackageCapabilities | None = None
 
+        open_flags = (
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+        raw_fd: int | None = None
+        try:
+            raw_fd = os.open(file_path, open_flags)
+            if not stat.S_ISREG(os.fstat(raw_fd).st_mode):
+                with suppress(OSError):
+                    os.close(raw_fd)
+                return fail(
+                    "The selected RPM file does not exist or is not a regular file."
+                )
+        except OSError as error:
+            if raw_fd is not None:
+                with suppress(OSError):
+                    os.close(raw_fd)
+            return fail(
+                f"Could not open the selected RPM file: {error.strerror or error}"
+            )
+
         # Hold RPM_GLOBAL_LOCK strictly for librpm C API calls; manifest anatomy,
         # catalog lookups, and classification run after releasing the lock.
         with RPM_GLOBAL_LOCK:
@@ -668,7 +710,9 @@ def inspect_local_rpm_file(
             try:
                 ts = _create_read_only_rpm_transaction_set_unlocked()
 
-                with open(file_path, "rb") as fd:
+                fd_stream = os.fdopen(raw_fd, "rb")
+                raw_fd = None
+                with fd_stream as fd:
                     hdr = ts.hdrFromFdno(fd.fileno())
                     if hdr is None:
                         raise RuntimeError("librpm returned no package header")
@@ -857,6 +901,9 @@ def inspect_local_rpm_file(
                     exc_info=True,
                 )
             finally:
+                if raw_fd is not None:
+                    with suppress(OSError):
+                        os.close(raw_fd)
                 if matches is not None:
                     del matches
                 if ts is not None:
@@ -1224,8 +1271,11 @@ class LocalRpmInspectionWorker(ShutdownSafeRunnable):
                             provides=result.provides,
                             requires=result.requires,
                         )
-                    if result.signature_report is None and os.path.isfile(
-                        self.file_path
+                    if (
+                        result.signature_report is None
+                        and isinstance(self.file_path, str)
+                        and "\x00" not in self.file_path
+                        and os.path.isfile(self.file_path)
                     ):
                         try:
                             sig_fn = _backend_hook(
@@ -1238,7 +1288,8 @@ class LocalRpmInspectionWorker(ShutdownSafeRunnable):
                                 self.file_path,
                                 exc_info=True,
                             )
-                self.signals.inspected.emit(self.file_path, result)
+                if not self._is_cancelled.is_set():
+                    self.signals.inspected.emit(self.file_path, result)
 
 
 class FileOwnerLookupError(RuntimeError):
@@ -1262,6 +1313,8 @@ def find_package_owning_file_info(
         if raise_on_failure:
             raise FileOwnerLookupError(detail)
 
+    if not isinstance(file_path, str) or "\x00" in file_path:
+        return None
     clean_path = file_path.strip().removeprefix("file:").strip()
     if not clean_path.startswith("/"):
         return None
@@ -1269,7 +1322,11 @@ def find_package_owning_file_info(
     clean_path = os.path.normpath(clean_path)
     real_path = os.path.realpath(clean_path)
     target_paths = {clean_path, real_path}
-    candidate_basenames = [os.path.basename(real_path), os.path.basename(clean_path)]
+    candidate_basenames = [
+        name
+        for name in (os.path.basename(real_path), os.path.basename(clean_path))
+        if name
+    ]
     rpm_mod = _backend_hook("rpm", rpm)
 
     def package_info_from_header(header: Any) -> PackageInfo:
@@ -1349,6 +1406,8 @@ def find_package_owning_file_info(
         f"{field_separator}%{{RELEASE}}{field_separator}%{{ARCH}}\n"
     )
     try:
+        clean_env = get_clean_env()
+        clean_env["LC_ALL"] = "C"
         for query_target in dict.fromkeys((real_path, clean_path)):
             cmd = ["rpm", "-qf", "--queryformat", query_format, "--", query_target]
             res = subprocess.run(
@@ -1356,7 +1415,7 @@ def find_package_owning_file_info(
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=clean_env,
                 check=False,
                 timeout=4,
             )
@@ -1454,10 +1513,13 @@ __all__ = (
     "_header_matches_package",
     "_rpm_query_target",
     "create_rpm_transaction_set",
+    "extract_header_capabilities",
     "find_package_owning_file_info",
     "get_system_protected_packages",
     "inspect_local_rpm_file",
+    "parse_rpmkeys_output",
     "read_rpm_file_sizes",
     "read_rpm_size_bytes",
     "rpm",
+    "verify_rpm_file_signature",
 )

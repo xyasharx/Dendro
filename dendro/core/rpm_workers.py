@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 from PyQt6.QtCore import pyqtSlot
 
@@ -95,7 +95,7 @@ LOGGER = logging.getLogger(__name__)
 
 def _format_rpm_timestamp(raw_value: Any) -> str:
     """Format an integer Unix timestamp consistently without locale dependence."""
-    if raw_value is None or isinstance(raw_value, bool):
+    if raw_value is None or isinstance(raw_value, (bool, float)):
         return ""
     if isinstance(raw_value, int):
         timestamp = raw_value
@@ -219,6 +219,36 @@ def _classify_raw_record(
     return engine_cls.classify(**kwargs)
 
 
+_ANCHOR_EVIDENCE: Final[frozenset[ClassificationEvidence]] = frozenset(
+    {
+        ClassificationEvidence.MANUAL_OVERRIDE,
+        ClassificationEvidence.APPSTREAM,
+        ClassificationEvidence.DESKTOP_ENTRY,
+        ClassificationEvidence.RPM_MANIFEST,
+    }
+)
+_NON_ANCHOR_RULES: Final[frozenset[str]] = frozenset(
+    {
+        "fallback_role_policy",
+        "bundled_ecosystem",
+        "subpackage_pairing",
+        "srpm_sibling",
+        "comps",
+        "summary_fallback",
+        "unclassified",
+    }
+)
+_STRONG_DECISION_RULES: Final[frozenset[str]] = frozenset(
+    {"core_system", "manual_override", "fallback_role_policy"}
+)
+_WEAK_DECISION_RULES: Final[frozenset[str]] = frozenset(
+    {"bundled_ecosystem", "summary_fallback"}
+)
+_WEAK_DECISION_EVIDENCE: Final[frozenset[ClassificationEvidence]] = frozenset(
+    {ClassificationEvidence.COMPS, ClassificationEvidence.NAME_HEURISTIC}
+)
+
+
 def _extract_srpm_sibling_anchor(
     record: _RawInstalledRpmRecord, decision: Any
 ) -> SrpmSiblingRole | None:
@@ -227,25 +257,12 @@ def _extract_srpm_sibling_anchor(
     if getattr(decision, "primary_category", "unclassified") == "unclassified":
         return None
     evidence = getattr(decision, "evidence", None)
-    if evidence not in {
-        ClassificationEvidence.MANUAL_OVERRIDE,
-        ClassificationEvidence.APPSTREAM,
-        ClassificationEvidence.DESKTOP_ENTRY,
-        ClassificationEvidence.RPM_MANIFEST,
-    }:
+    if evidence not in _ANCHOR_EVIDENCE:
         return None
     role_candidates = getattr(decision, "role_candidates", ())
     winning = role_candidates[0] if role_candidates else None
     winning_rule = getattr(winning, "rule", "")
-    if winning_rule in {
-        "fallback_role_policy",
-        "bundled_ecosystem",
-        "subpackage_pairing",
-        "srpm_sibling",
-        "comps",
-        "summary_fallback",
-        "unclassified",
-    }:
+    if winning_rule in _NON_ANCHOR_RULES:
         return None
     arch_name = str(getattr(winning, "archetype", "")).upper()
     try:
@@ -266,17 +283,14 @@ def _is_weak_or_unclassified_decision(decision: Any) -> bool:
         return True
     role_candidates = getattr(decision, "role_candidates", ())
     winning_rule = getattr(role_candidates[0], "rule", "") if role_candidates else ""
-    if winning_rule in {"core_system", "manual_override", "fallback_role_policy"}:
+    if winning_rule in _STRONG_DECISION_RULES:
         return False
-    if winning_rule in {"bundled_ecosystem", "summary_fallback"}:
+    if winning_rule in _WEAK_DECISION_RULES:
         return True
     evidence = getattr(decision, "evidence", None)
     if winning_rule == "subpackage_pairing":
         return evidence != ClassificationEvidence.APPSTREAM
-    return evidence in {
-        ClassificationEvidence.COMPS,
-        ClassificationEvidence.NAME_HEURISTIC,
-    }
+    return evidence in _WEAK_DECISION_EVIDENCE
 
 
 def _build_classified_package_info(
@@ -373,6 +387,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
 
     @pyqtSlot()
     def run(self) -> None:
+        if self._is_cancelled.is_set():
+            return
         in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
         if in_flatpak():
             self.signals.packages_loaded.emit([])
@@ -381,7 +397,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             )
             return
 
-        t_start = time.time()
+        t_start = time.monotonic()
         try:
             self.signals.status_update.emit(
                 tr("Scanning AppStream catalog, comps groups & RPM database...")
@@ -402,7 +418,8 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             raw_records: list[_RawInstalledRpmRecord] = []
             native_query_failed = False
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            pool = ThreadPoolExecutor(max_workers=3)
+            try:
                 appstream_future = pool.submit(_load_catalog, appstream_cls)
                 comps_future = pool.submit(_load_catalog, comps_cls)
                 desktop_future = (
@@ -414,11 +431,15 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     raw_records, native_query_failed = (
                         self._read_native_librpm_records()
                     )
+                if self._is_cancelled.is_set():
+                    return
 
                 appstream, t_appstream = appstream_future.result()
                 comps, t_comps = comps_future.result()
                 if desktop_future is not None:
                     desktop_future.result()
+            finally:
+                pool.shutdown(wait=not self._is_cancelled.is_set(), cancel_futures=True)
 
             if self._is_cancelled.is_set():
                 return
@@ -437,7 +458,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             if os.environ.get("DENDRO_DEBUG"):
                 ts = datetime.now(UTC).isoformat(sep=" ", timespec="milliseconds")
                 print(
-                    f"[{ts}] [Dendro:debug] Startup timings -> AppStream: {t_appstream:.2f}s | Comps: {t_comps:.2f}s | RPM DB: {t_rpm:.2f}s | Total: {time.time() - t_start:.2f}s ({len(packages)} pkgs)",
+                    f"[{ts}] [Dendro:debug] Startup timings -> AppStream: {t_appstream:.2f}s | Comps: {t_comps:.2f}s | RPM DB: {t_rpm:.2f}s | Total: {time.monotonic() - t_start:.2f}s ({len(packages)} pkgs)",
                     file=sys.stderr,
                 )
 
@@ -451,12 +472,13 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             )
 
         except Exception as ex:
-            self.signals.error_occurred.emit(
-                "",
-                tr("Could not read the installed package database: {detail}").format(
-                    detail=describe_subprocess_failure(ex, "rpm")
-                ),
-            )
+            if not self._is_cancelled.is_set():
+                self.signals.error_occurred.emit(
+                    "",
+                    tr(
+                        "Could not read the installed package database: {detail}"
+                    ).format(detail=describe_subprocess_failure(ex, "rpm")),
+                )
 
     def _query_native_librpm(
         self, appstream: AppStreamCatalog, comps: FedoraCompsCatalog
@@ -593,6 +615,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
                     )
             except Exception:
                 native_query_failed = True
+                raw_records.clear()
                 LOGGER.warning(
                     "Native RPM database scan failed; discarding its partial result and trying `rpm -qa`.",
                     exc_info=True,
@@ -740,13 +763,15 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             f"[%{{ENHANCES}}{list_separator}]{record_separator}"
         )
         cmd = ["rpm", "-qa", "--queryformat", query_format]
+        clean_env = get_clean_env()
+        clean_env["LC_ALL"] = "C"
 
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             errors="replace",
-            env=get_clean_env(),
+            env=clean_env,
             check=False,
             timeout=30,
         )
@@ -794,6 +819,10 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             raw_flags_field = parts[22] if len(parts) == 25 else ""
             raw_supplements_field = parts[23] if len(parts) == 25 else ""
             raw_enhances_field = parts[24] if len(parts) == 25 else ""
+            name = name.strip()
+            ver = ver.strip()
+            rel = rel.strip()
+            arch = arch.strip()
             if name in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
                 continue
             if not all((name, ver, rel, arch)):
@@ -806,6 +835,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             url = _clean_optional_rpm_field(url)
             packager = _clean_optional_rpm_field(packager)
             vendor = _clean_optional_rpm_field(vendor)
+            summary = _clean_optional_rpm_field(summary)
             try:
                 size_bytes = int(size_str)
             except ValueError as exc:
