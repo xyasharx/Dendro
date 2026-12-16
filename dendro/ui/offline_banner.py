@@ -22,6 +22,7 @@ from dendro.core.dnf5daemon_types import (
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import tr
 from dendro.core.system_reboot import RebootCapability
+from dendro.core.worker_lifecycle import is_qobject_alive
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.motion import fade_in_widget, hide_widget_instantly
@@ -77,7 +78,7 @@ class _ActionFlowLayout(QLayout):
         for item in self._items:
             widget = item.widget()
             if widget is not None:
-                if not widget.isHidden():
+                if is_qobject_alive(widget) and not widget.isHidden():
                     visible.append(item)
             elif not item.isEmpty():
                 visible.append(item)
@@ -254,6 +255,8 @@ class OfflineUpdateBanner(QFrame):
         self.setVisible(False)
 
     def _on_poweroff_clicked(self, checked: bool) -> None:
+        if self._busy or not self._environment.supports_dnf5_daemon_mutations:
+            return
         self.finish_action_requested.emit("poweroff" if checked else "reboot")
 
     def _apply_button_metadata(self) -> None:
@@ -362,6 +365,8 @@ class OfflineUpdateBanner(QFrame):
                         "system automatically."
                     )
                 )
+        else:
+            self.reboot_btn.setToolTip("")
 
     def _set_phase_property(self, value: str) -> None:
         if self.property("offlinePhase") != value:
@@ -480,6 +485,7 @@ class OfflineUpdateBanner(QFrame):
             self.icon_label.setPixmap(icon.pixmap(18, 18))
             self.icon_label.setVisible(True)
         else:
+            self.icon_label.clear()
             self.icon_label.setVisible(False)
         self.detail_label.setText(" ".join(detail_parts))
 
@@ -539,11 +545,11 @@ class OfflineUpdateBanner(QFrame):
             and env.supports_host_reboot_control
         )
         self.details_btn.setVisible(True)
-        self.actions_widget.setVisible(mutations or self.details_btn.isVisible())
+        # Do not check details_btn.isVisible() here: while the ancestor banner
+        # is still hidden before fade-in, Qt returns False for child widgets.
+        self.actions_widget.setVisible(True)
         self._sync_interactive_states()
-        was_visible = self.isVisible()
-        self.setVisible(True)
-        if not was_visible:
+        if self.isHidden():
             fade_in_widget(self)
         layout = self.layout()
         if layout is not None:
@@ -551,7 +557,11 @@ class OfflineUpdateBanner(QFrame):
         self.updateGeometry()
 
     def changeEvent(self, event) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "title_label"):
+            apply_labelled_fonts(self)
         if event.type() in (
             QEvent.Type.FontChange,
             QEvent.Type.StyleChange,

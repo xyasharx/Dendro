@@ -50,6 +50,7 @@ from dendro.core.host_environment import HostEnvironment
 from dendro.core.i18n import format_number, tr, tr_plural
 from dendro.core.models import SIZE_CONSTRAINT_PATTERN
 from dendro.core.taxonomy import category_label, sidebar_category_ids
+from dendro.core.worker_lifecycle import is_qobject_alive
 from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
@@ -409,12 +410,14 @@ def search_filter_tooltip() -> str:
 
     rows = []
     for message, shell, has_values in SEARCH_FILTER_ROWS:
-        text = tr(message)
+        # Escape translated prose before substituting trusted ``<code>`` markup
+        # tokens so stray angle brackets in a catalog entry stay literal text.
+        text = html.escape(tr(message), quote=False)
         if has_values:
             try:
                 text = text.format(**SEARCH_FILTER_VALUES)
             except (KeyError, IndexError, ValueError):
-                text = message.format(**SEARCH_FILTER_VALUES)
+                text = html.escape(message, quote=False).format(**SEARCH_FILTER_VALUES)
         rows.append(shell.format(text))
     return "<br>".join(rows)
 
@@ -521,7 +524,7 @@ class _HeaderFlowLayout(QLayout):
         for item in self._items:
             widget = item.widget()
             if widget is not None:
-                if not widget.isHidden():
+                if is_qobject_alive(widget) and not widget.isHidden():
                     visible.append(item)
             elif not item.isEmpty():
                 visible.append(item)
@@ -659,7 +662,7 @@ class _HeaderFlowLayout(QLayout):
 
 def is_file_lookup_query(query: str) -> bool:
     """Return True when ``query`` looks like a local file/path RPM lookup."""
-    clean = query.strip()
+    clean = (query or "").strip()
     if not clean:
         return False
     if clean.startswith("/"):
@@ -672,14 +675,14 @@ def is_file_lookup_query(query: str) -> bool:
 
 def is_structured_filter_query(query: str) -> bool:
     """Return True when ``query`` uses local filter syntax (e.g. status:update)."""
-    clean = query.strip()
+    clean = (query or "").strip()
     if not clean:
         return False
     tokens = clean.split()
     has_known_filter = False
     all_colon_tokens = True
     for token in tokens:
-        if ":" not in token or "::" in token:
+        if ":" not in token or "::" in token or token.startswith("/"):
             all_colon_tokens = False
             continue
         key, _value = token.split(":", 1)
@@ -693,7 +696,7 @@ def is_structured_filter_query(query: str) -> bool:
 
 def should_trigger_remote_search_on_enter(query: str) -> bool:
     """Return True when Enter should dispatch a remote repository search."""
-    clean = query.strip()
+    clean = (query or "").strip()
     if not clean:
         return False
     if is_file_lookup_query(clean):
@@ -850,11 +853,23 @@ class SearchFilterHelpDialog(QDialog):
         self.syntax_heading.setText(tr("Detailed syntax"))
         self.reference_label.setText(search_filter_tooltip())
         for chip in self.example_chips:
-            token = chip.text()
+            prop_token = chip.property("filterToken")
+            token = (
+                prop_token
+                if isinstance(prop_token, str) and prop_token
+                else chip.text()
+            )
             chip.setToolTip(
                 tr("Insert filter '{token}' into search bar").format(token=token)
             )
         self.close_btn.setText(tr("Close"))
+
+    def changeEvent(self, event) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "title_label"):
+            apply_labelled_fonts(self)
 
 
 class HeaderBar(QWidget):
@@ -941,17 +956,22 @@ class HeaderBar(QWidget):
         ):
             self._drag_press_pos = None
             top_window = self.window()
-            handle = top_window.windowHandle() if top_window is not None else None
-            if handle is not None:
+            handle = (
+                top_window.windowHandle()
+                if top_window is not None and top_window.isWindow()
+                else None
+            )
+            if handle is not None and handle.startSystemMove():
                 if os.environ.get("DENDRO_DEBUG"):
                     _debug_log("Header empty-area drag: startSystemMove()")
-                handle.startSystemMove()
                 event.accept()
                 return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:
         self._drag_press_pos = None
+        if event is None:
+            return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:
@@ -962,7 +982,11 @@ class HeaderBar(QWidget):
             and self._is_draggable_background(event.position().toPoint())
         ):
             top_window = self.window()
-            if top_window is not None:
+            if (
+                top_window is not None
+                and top_window.isWindow()
+                and not top_window.isFullScreen()
+            ):
                 if top_window.isMaximized():
                     if os.environ.get("DENDRO_DEBUG"):
                         _debug_log("Header double-click: showNormal()")
@@ -976,6 +1000,8 @@ class HeaderBar(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def changeEvent(self, event) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
         if event.type() in (
             QEvent.Type.FontChange,
@@ -1485,34 +1511,46 @@ class HeaderBar(QWidget):
         self.search_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_remote_search_triggered(self) -> None:
+        if not self._host_environment.supports_dnf_cli_queries:
+            return
         self.remote_search_requested.emit(self.search_input.text())
 
     def _show_search_filter_help(self) -> None:
         """Display the scrollable filter reference dialog with clickable chips."""
-        if self._filter_help_dialog is None:
+        dialog = self._filter_help_dialog
+        if dialog is None or not is_qobject_alive(dialog):
             parent = self.window() if self.window() is not None else self
-            self._filter_help_dialog = SearchFilterHelpDialog(parent)
-            self._filter_help_dialog.filter_selected.connect(
-                self._insert_filter_example
-            )
-        self._filter_help_dialog.retranslate()
-        self._filter_help_dialog.show()
-        self._filter_help_dialog.raise_()
-        self._filter_help_dialog.activateWindow()
+            dialog = SearchFilterHelpDialog(parent)
+            dialog.filter_selected.connect(self._insert_filter_example)
+            self._filter_help_dialog = dialog
+        dialog.retranslate()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _set_filter_state(self, state: str) -> None:
+        if self.search_input.property("filterState") == state:
+            return
+        self.search_input.setProperty("filterState", state)
+        if (style := self.search_input.style()) is not None:
+            style.unpolish(self.search_input)
+            style.polish(self.search_input)
 
     def _validate_search_syntax(self, text: str):
         """Validate every whitespace-delimited filter in a multi-filter search."""
         clean = text.strip()
         tokens = [
-            t for t in clean.split() if ":" in t and not t.lower().startswith("file:")
+            t
+            for t in clean.split()
+            if ":" in t
+            and "::" not in t
+            and not t.startswith("/")
+            and not t.lower().startswith("file:")
         ]
 
         if not tokens:
-            self.search_input.setProperty("filterState", "neutral")
+            self._set_filter_state("neutral")
             self.search_input.setToolTip(self._default_search_tooltip())
-            if (style := self.search_input.style()) is not None:
-                style.unpolish(self.search_input)
-                style.polish(self.search_input)
             return
 
         invalid_reasons = []
@@ -1550,13 +1588,13 @@ class HeaderBar(QWidget):
                 )
 
         if invalid_reasons:
-            self.search_input.setProperty("filterState", "invalid")
+            next_state = "invalid"
             self.search_input.setToolTip(
                 f"<b>{tr('Invalid filter syntax:')}</b><br>- "
                 + "<br>- ".join(invalid_reasons)
             )
         elif incomplete_keys:
-            self.search_input.setProperty("filterState", "neutral")
+            next_state = "neutral"
             prefixes = ", ".join(
                 f"<code>{html.escape(key, quote=True)}:</code>"
                 for key in incomplete_keys
@@ -1590,25 +1628,26 @@ class HeaderBar(QWidget):
                 + "<br>".join(guidance)
             )
         else:
-            self.search_input.setProperty("filterState", "valid")
+            next_state = "valid"
             escaped_tokens = [html.escape(token, quote=True) for token in tokens]
             self.search_input.setToolTip(
                 f"<b>{tr('Valid filters:')}</b><br>- " + "<br>- ".join(escaped_tokens)
             )
 
-        if (style := self.search_input.style()) is not None:
-            style.unpolish(self.search_input)
-            style.polish(self.search_input)
+        self._set_filter_state(next_state)
 
     def _clear_completer_return_guard(self) -> None:
         self._suppress_completer_return = False
+        if self._completer_return_reset_timer.isActive():
+            self._completer_return_reset_timer.stop()
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if event is None:
             return False
-        popup = (
+        raw_popup = (
             self.filter_completer.popup() if hasattr(self, "filter_completer") else None
         )
+        popup = raw_popup if is_qobject_alive(raw_popup) else None
         if watched in (getattr(self, "search_input", None), popup):
             event_type = event.type()
             if event_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
@@ -1629,11 +1668,11 @@ class HeaderBar(QWidget):
                     self._completer_return_reset_timer.start()
             elif event_type == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
                 if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    self._suppress_completer_return = False
+                    self._clear_completer_return_guard()
             elif event_type == QEvent.Type.FocusOut and watched is getattr(
                 self, "search_input", None
             ):
-                self._suppress_completer_return = False
+                self._clear_completer_return_guard()
         return super().eventFilter(cast(Any, watched), event)
 
     def _commit_local_search_now(self) -> None:
@@ -1642,9 +1681,10 @@ class HeaderBar(QWidget):
         self._emit_search()
 
     def _on_search_return_pressed(self) -> None:
-        popup = self.filter_completer.popup()
+        raw_popup = self.filter_completer.popup()
+        popup = raw_popup if is_qobject_alive(raw_popup) else None
         if self._suppress_completer_return or (popup is not None and popup.isVisible()):
-            self._suppress_completer_return = False
+            self._clear_completer_return_guard()
             return
         query = self.search_input.text()
         if not should_trigger_remote_search_on_enter(query):
@@ -1725,7 +1765,6 @@ class HeaderBar(QWidget):
             )
         )
         for button, message in (
-            (self.upgrade_context_btn, None),
             (self.queue_security_updates_btn, "Queue Security Updates Only"),
             (self.refresh_live_btn, "Check Mirrors"),
             (self.packages_btn, "Packages"),
@@ -1733,8 +1772,7 @@ class HeaderBar(QWidget):
             (self.inspector_btn, "Details"),
             (self.discard_btn, "Discard"),
         ):
-            if message is not None:
-                button.setText(tr(message))
+            button.setText(tr(message))
 
         self.packages_menu.setTitle(tr("Packages"))
         self.system_menu.setTitle(tr("System"))
@@ -1856,8 +1894,9 @@ class HeaderBar(QWidget):
             self.updates_btn.setToolTip(
                 tr("Currently viewing updates. Click to return to all packages.")
             )
-        if self._filter_help_dialog is not None:
-            self._filter_help_dialog.retranslate()
+        dialog = self._filter_help_dialog
+        if dialog is not None and is_qobject_alive(dialog):
+            dialog.retranslate()
 
     def configure_host_environment(self, environment: HostEnvironment) -> None:
         """Adapt header actions and tooltips to the classified host runtime."""
@@ -1894,6 +1933,9 @@ class HeaderBar(QWidget):
             self.clean_orphans_btn.setVisible(False)
             self.system_upgrade_action.setVisible(False)
         else:
+            self._apply_button_text()
+            self.apply_btn.setEnabled(self._queued_count > 0)
+            self.discard_btn.setVisible(self._queued_count > 0)
             self.system_upgrade_action.setVisible(True)
             self.apply_btn.setToolTip(
                 tr(
@@ -1963,14 +2005,14 @@ class HeaderBar(QWidget):
             )
 
     def update_queue_badge(self, count: int):
-        self._queued_count = count
+        self._queued_count = max(0, int(count))
         self._apply_button_text()
         if not self._host_environment.supports_dnf5_daemon_mutations:
             self.apply_btn.setEnabled(False)
             self.discard_btn.setVisible(False)
             return
-        self.apply_btn.setEnabled(count > 0)
-        self.discard_btn.setVisible(count > 0)
+        self.apply_btn.setEnabled(self._queued_count > 0)
+        self.discard_btn.setVisible(self._queued_count > 0)
 
     def _apply_button_text(self) -> None:
         """Write the apply button's label for the current counts and locale.
@@ -1994,6 +2036,7 @@ class HeaderBar(QWidget):
         self, count: int, security_count: int | None = None
     ):
         """Shows or updates the subtle header updates indicator pill."""
+        safe_count = max(0, int(count))
         if security_count is not None:
             self._security_updates_count = max(0, int(security_count))
         if not self._host_environment.supports_dnf5_daemon_queries:
@@ -2001,15 +2044,16 @@ class HeaderBar(QWidget):
             self.upgrade_context_btn.setVisible(False)
             self.queue_security_updates_btn.setVisible(False)
             return
-        self._available_count = count
+        self._available_count = safe_count
         self._refresh_update_labels()
-        visible = count > 0
+        visible = safe_count > 0
+        can_mutate = self._host_environment.supports_dnf5_daemon_mutations
         self.updates_btn.setVisible(visible)
-        self.upgrade_context_btn.setVisible(visible)
+        self.upgrade_context_btn.setVisible(visible and can_mutate)
         self.queue_security_updates_btn.setVisible(
             self._updates_view_active
-            and self._host_environment.supports_dnf5_daemon_mutations
-            and count > 0
+            and can_mutate
+            and safe_count > 0
             and self._security_updates_count > 0
         )
 
@@ -2038,6 +2082,7 @@ class HeaderBar(QWidget):
         self, active: bool, count: int = 0, security_count: int | None = None
     ):
         """Displays 'Upgrade All Packages', security-only queue action, and 'Check Mirrors' when viewing updates."""
+        safe_count = max(0, int(count))
         self._updates_view_active = bool(active)
         if security_count is not None:
             self._security_updates_count = max(0, int(security_count))
@@ -2047,14 +2092,17 @@ class HeaderBar(QWidget):
             self.refresh_live_btn.setVisible(False)
             return
         self._refresh_update_labels()
-        self.upgrade_context_btn.setVisible(active and count > 0)
+        can_mutate = self._host_environment.supports_dnf5_daemon_mutations
+        self.upgrade_context_btn.setVisible(
+            bool(active) and can_mutate and safe_count > 0
+        )
         self.queue_security_updates_btn.setVisible(
             bool(active)
-            and self._host_environment.supports_dnf5_daemon_mutations
-            and count > 0
+            and can_mutate
+            and safe_count > 0
             and self._security_updates_count > 0
         )
-        self.refresh_live_btn.setVisible(active)
+        self.refresh_live_btn.setVisible(bool(active))
         if active:
             self.updates_btn.setToolTip(
                 tr("Currently viewing updates. Click to return to all packages.")
@@ -2067,10 +2115,25 @@ class HeaderBar(QWidget):
         if not self._host_environment.supports_dnf5_daemon_mutations:
             self.clean_orphans_btn.setVisible(False)
             return
-        self._orphan_count = count
+        self._orphan_count = max(0, int(count))
         self.clean_orphans_btn.setText(
             tr("Clean Orphans ({count})").format(
                 count=format_number(self._orphan_count)
             )
         )
-        self.clean_orphans_btn.setVisible(visible and count > 0)
+        self.clean_orphans_btn.setVisible(bool(visible) and self._orphan_count > 0)
+
+
+__all__ = (
+    "SEARCH_FILTER_ROWS",
+    "SEARCH_FILTER_VALUES",
+    "VALID_FILTER_KEYS",
+    "VALID_FILTER_VALUES",
+    "FilterCompleter",
+    "HeaderBar",
+    "SearchFilterHelpDialog",
+    "is_file_lookup_query",
+    "is_structured_filter_query",
+    "search_filter_tooltip",
+    "should_trigger_remote_search_on_enter",
+)

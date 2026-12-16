@@ -95,6 +95,10 @@ class DendroTreeView(QTreeView):
         if hdr is not None and (hvp := hdr.viewport()) is not None:
             hvp.update()
 
+    def setModel(self, model) -> None:
+        self._hovered_index = QPersistentModelIndex()
+        super().setModel(model)
+
     def changeEvent(self, event) -> None:
         """Rebuild the row delegate when the application font changes.
 
@@ -103,8 +107,10 @@ class DendroTreeView(QTreeView):
         delegate. Qt delivers ``FontChange`` here without the metrics being
         recomputed, which is what makes this hook necessary.
         """
+        if event is None:
+            return
         super().changeEvent(event)
-        if event is None or event.type() != QEvent.Type.FontChange:
+        if event.type() != QEvent.Type.FontChange:
             return
         delegate = self.itemDelegate()
         refresh = getattr(delegate, "refresh_fonts", None)
@@ -221,6 +227,8 @@ class DendroTreeView(QTreeView):
         return curr.isValid() and curr.siblingAtColumn(0) == index.siblingAtColumn(0)
 
     def focusInEvent(self, event) -> None:
+        if event is None:
+            return
         reason = event.reason()
         if reason == Qt.FocusReason.MouseFocusReason:
             self._set_keyboard_focus(False)
@@ -236,16 +244,22 @@ class DendroTreeView(QTreeView):
         self._invalidate_selected_and_current_branches()
 
     def focusOutEvent(self, event) -> None:
+        if event is None:
+            return
         if event.reason() != Qt.FocusReason.ActiveWindowFocusReason:
             self._set_keyboard_focus(False)
         super().focusOutEvent(event)
         self._invalidate_selected_and_current_branches()
 
     def mousePressEvent(self, event) -> None:
+        if event is None:
+            return
         self._set_keyboard_focus(False)
         super().mousePressEvent(event)
 
     def keyPressEvent(self, event) -> None:
+        if event is None:
+            return
         if event.key() in (
             Qt.Key.Key_Up,
             Qt.Key.Key_Down,
@@ -274,8 +288,8 @@ class DendroTreeView(QTreeView):
 
     def set_empty_state(self, title: str, detail: str = "") -> None:
         """Set the placeholder message painted when the model exposes zero rows."""
-        normalized_title = title.strip()
-        normalized_detail = detail.strip()
+        normalized_title = (title or "").strip()
+        normalized_detail = (detail or "").strip()
         if (
             normalized_title == self._empty_title
             and normalized_detail == self._empty_detail
@@ -294,11 +308,13 @@ class DendroTreeView(QTreeView):
         return self._empty_title, self._empty_detail
 
     def paintEvent(self, event) -> None:
+        if event is None:
+            return
         super().paintEvent(event)
         if not self._empty_title:
             return
         model = self.model()
-        if model is None or model.rowCount() > 0:
+        if model is None or model.rowCount(self.rootIndex()) > 0:
             return
 
         vp = self.viewport()
@@ -309,91 +325,101 @@ class DendroTreeView(QTreeView):
         if max_width < 120 or vp_rect.height() < 96:
             return
 
-        painter = QPainter(self.viewport())
+        painter = QPainter(vp)
+        if not painter.isActive():
+            return
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        title_font = scaled_font(TITLE_PT_DELTA, bold=True)
-        detail_font = scaled_font()
+            title_font = scaled_font(TITLE_PT_DELTA, bold=True)
+            detail_font = scaled_font()
 
-        flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
-        bounds = QRect(0, 0, max_width, vp_rect.height())
+            flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.TextFlag.TextWordWrap)
+            bounds = QRect(0, 0, max_width, vp_rect.height())
 
-        title_rect = QFontMetrics(title_font).boundingRect(
-            bounds, flags, self._empty_title
-        )
-        detail_rect = (
-            QFontMetrics(detail_font).boundingRect(bounds, flags, self._empty_detail)
-            if self._empty_detail
-            else QRect()
-        )
-        spacing = 10 if self._empty_detail else 0
-        icon_size = 46
-        icon_gap = 14
-        total_height = (
-            icon_size + icon_gap + title_rect.height() + spacing + detail_rect.height()
-        )
-
-        left = vp_rect.left() + (vp_rect.width() - max_width) // 2
-        top = max(
-            vp_rect.top() + 20,
-            vp_rect.top() + (vp_rect.height() - total_height) // 2,
-        )
-
-        # Subtle icon: rounded container with a magnifier/list hint.
-        icon_left = vp_rect.left() + (vp_rect.width() - icon_size) // 2
-        icon_rect = QRect(icon_left, top, icon_size, icon_size)
-        icon_color = QColor(self._empty_detail_color)
-        icon_color.setAlpha(180)
-        border_color = QColor(self._empty_detail_color)
-        border_color.setAlpha(70)
-        fill_color = QColor(self._empty_detail_color)
-        fill_color.setAlpha(18)
-        painter.setPen(QPen(border_color, 1.2))
-        painter.setBrush(QBrush(fill_color))
-        painter.drawRoundedRect(icon_rect.adjusted(1, 1, -1, -1), 13, 13)
-
-        painter.setPen(QPen(icon_color, 1.8))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        lens = QRectF(
-            icon_rect.left() + 14,
-            icon_rect.top() + 13,
-            14,
-            14,
-        )
-        painter.drawEllipse(lens)
-        painter.drawLine(
-            int(lens.right() - 1),
-            int(lens.bottom() - 1),
-            icon_rect.left() + 33,
-            icon_rect.top() + 32,
-        )
-
-        text_top = top + icon_size + icon_gap
-        painter.setFont(title_font)
-        painter.setPen(self._empty_title_color)
-        painter.drawText(
-            QRect(left, text_top, max_width, title_rect.height() + 4),
-            flags,
-            self._empty_title,
-        )
-
-        if self._empty_detail:
-            painter.setFont(detail_font)
-            painter.setPen(self._empty_detail_color)
-            painter.drawText(
-                QRect(
-                    left,
-                    text_top + title_rect.height() + spacing,
-                    max_width,
-                    detail_rect.height() + 4,
-                ),
-                flags,
-                self._empty_detail,
+            title_rect = QFontMetrics(title_font).boundingRect(
+                bounds, flags, self._empty_title
+            )
+            detail_rect = (
+                QFontMetrics(detail_font).boundingRect(
+                    bounds, flags, self._empty_detail
+                )
+                if self._empty_detail
+                else QRect()
+            )
+            spacing = 10 if self._empty_detail else 0
+            icon_size = 46
+            icon_gap = 14
+            total_height = (
+                icon_size
+                + icon_gap
+                + title_rect.height()
+                + spacing
+                + detail_rect.height()
             )
 
-        painter.restore()
+            left = vp_rect.left() + (vp_rect.width() - max_width) // 2
+            top = max(
+                vp_rect.top() + 20,
+                vp_rect.top() + (vp_rect.height() - total_height) // 2,
+            )
+
+            # Subtle icon: rounded container with a magnifier/list hint.
+            icon_left = vp_rect.left() + (vp_rect.width() - icon_size) // 2
+            icon_rect = QRect(icon_left, top, icon_size, icon_size)
+            icon_color = QColor(self._empty_detail_color)
+            icon_color.setAlpha(180)
+            border_color = QColor(self._empty_detail_color)
+            border_color.setAlpha(70)
+            fill_color = QColor(self._empty_detail_color)
+            fill_color.setAlpha(18)
+            painter.setPen(QPen(border_color, 1.2))
+            painter.setBrush(QBrush(fill_color))
+            painter.drawRoundedRect(icon_rect.adjusted(1, 1, -1, -1), 13, 13)
+
+            painter.setPen(QPen(icon_color, 1.8))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            lens = QRectF(
+                icon_rect.left() + 14,
+                icon_rect.top() + 13,
+                14,
+                14,
+            )
+            painter.drawEllipse(lens)
+            painter.drawLine(
+                int(lens.right() - 1),
+                int(lens.bottom() - 1),
+                icon_rect.left() + 33,
+                icon_rect.top() + 32,
+            )
+
+            text_top = top + icon_size + icon_gap
+            painter.setFont(title_font)
+            painter.setPen(self._empty_title_color)
+            painter.drawText(
+                QRect(left, text_top, max_width, title_rect.height() + 4),
+                flags,
+                self._empty_title,
+            )
+
+            if self._empty_detail:
+                painter.setFont(detail_font)
+                painter.setPen(self._empty_detail_color)
+                painter.drawText(
+                    QRect(
+                        left,
+                        text_top + title_rect.height() + spacing,
+                        max_width,
+                        detail_rect.height() + 4,
+                    ),
+                    flags,
+                    self._empty_detail,
+                )
+        finally:
+            painter.restore()
+            painter.end()
 
     def drawBranches(self, painter: QPainter | None, rect: QRect, index: QModelIndex):
         if painter is None or not rect.isValid() or rect.width() <= 0:
@@ -422,72 +448,76 @@ class DendroTreeView(QTreeView):
             )
 
             painter.save()
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.fillRect(rect, delegate.color_bg_base)
-            if is_active_selection:
-                delegate._paint_row_segment(
-                    painter,
-                    rect,
-                    seg_pos,
-                    fill=delegate.color_bg_selected,
-                )
-            elif is_selected:
-                delegate._paint_row_segment(
-                    painter,
-                    rect,
-                    seg_pos,
-                    fill=delegate.color_bg_hover,
-                    stroke=(
-                        delegate.color_border_strong
-                        if delegate._is_high_contrast
-                        else None
-                    ),
-                    stroke_width=1.0,
-                )
-            elif is_hover:
-                delegate._paint_row_segment(
-                    painter,
-                    rect,
-                    seg_pos,
-                    fill=delegate.color_bg_hover,
-                )
-            if is_focused:
-                delegate._paint_row_focus_ring(
-                    painter,
-                    rect,
-                    seg_pos,
-                )
-            painter.restore()
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.fillRect(rect, delegate.color_bg_base)
+                if is_active_selection:
+                    delegate._paint_row_segment(
+                        painter,
+                        rect,
+                        seg_pos,
+                        fill=delegate.color_bg_selected,
+                    )
+                elif is_selected:
+                    delegate._paint_row_segment(
+                        painter,
+                        rect,
+                        seg_pos,
+                        fill=delegate.color_bg_hover,
+                        stroke=(
+                            delegate.color_border_strong
+                            if delegate._is_high_contrast
+                            else None
+                        ),
+                        stroke_width=1.0,
+                    )
+                elif is_hover:
+                    delegate._paint_row_segment(
+                        painter,
+                        rect,
+                        seg_pos,
+                        fill=delegate.color_bg_hover,
+                    )
+                if is_focused:
+                    delegate._paint_row_focus_ring(
+                        painter,
+                        rect,
+                        seg_pos,
+                    )
+            finally:
+                painter.restore()
 
         if not model or not model.hasChildren(index):
             return
 
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        pen = QPen(self.chevron_color)
-        pen.setWidthF(1.8)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
+            pen = QPen(self.chevron_color)
+            pen.setWidthF(1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
 
-        cx = rect.center().x()
-        cy = rect.center().y()
+            cx = rect.center().x()
+            cy = rect.center().y()
 
-        path = QPainterPath()
-        if self.isExpanded(index):
-            # Chevron pointing down (⌄)
-            path.moveTo(QPointF(cx - 4.5, cy - 2.0))
-            path.lineTo(QPointF(cx, cy + 2.5))
-            path.lineTo(QPointF(cx + 4.5, cy - 2.0))
-        else:
-            # Chevron pointing right (>)
-            path.moveTo(QPointF(cx - 2.5, cy - 4.5))
-            path.lineTo(QPointF(cx + 2.0, cy))
-            path.lineTo(QPointF(cx - 2.5, cy + 4.5))
+            path = QPainterPath()
+            if self.isExpanded(index):
+                # Chevron pointing down (⌄)
+                path.moveTo(QPointF(cx - 4.5, cy - 2.0))
+                path.lineTo(QPointF(cx, cy + 2.5))
+                path.lineTo(QPointF(cx + 4.5, cy - 2.0))
+            else:
+                # Chevron pointing right (>)
+                path.moveTo(QPointF(cx - 2.5, cy - 4.5))
+                path.lineTo(QPointF(cx + 2.0, cy))
+                path.lineTo(QPointF(cx - 2.5, cy + 4.5))
 
-        painter.drawPath(path)
-        painter.restore()
+            painter.drawPath(path)
+        finally:
+            painter.restore()
 
 
 # =============================================================================
@@ -720,88 +750,172 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
     def paint(
         self, painter: QPainter | None, option: QStyleOptionViewItem, index: QModelIndex
     ):
-        if painter is None:
+        if painter is None or not index.isValid() or option.rect.isEmpty():
             return
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        rect = option.rect
-        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        if isinstance(option.widget, DendroTreeView):
-            is_focused = option.widget._row_has_focus_ring(index)
-        else:
-            is_focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
-        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        is_active = bool(option.state & QStyle.StateFlag.State_Active)
-        widget_has_focus = (
-            option.widget.hasFocus() if option.widget is not None else is_active
-        )
-        is_active_selection = is_selected and is_active and widget_has_focus
-
-        # ---------------------------------------------------------------------
-        # 1. Self-Contained Row Background Painting (Zero Host Theme Bleed)
-        # ---------------------------------------------------------------------
-        seg_pos = option.viewItemPosition
-        if (
-            isinstance(option.widget, DendroTreeView)
-            and option.widget.rootIsDecorated()
-            and index.column() == option.widget.treePosition()
-            and (opt_hdr := option.widget.header()) is not None
-            and opt_hdr.visualIndex(index.column()) == 0
-        ):
-            if seg_pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
-                seg_pos = QStyleOptionViewItem.ViewItemPosition.Middle
-            elif seg_pos == QStyleOptionViewItem.ViewItemPosition.OnlyOne:
-                seg_pos = QStyleOptionViewItem.ViewItemPosition.End
-
-        painter.fillRect(rect, self.color_bg_base)
-        if is_active_selection:
-            self._paint_row_segment(
-                painter,
-                rect,
-                seg_pos,
-                fill=self.color_bg_selected,
+            rect = option.rect
+            is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+            if isinstance(option.widget, DendroTreeView):
+                is_focused = option.widget._row_has_focus_ring(index)
+            else:
+                is_focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+            is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            is_active = bool(option.state & QStyle.StateFlag.State_Active)
+            widget_has_focus = (
+                option.widget.hasFocus() if option.widget is not None else is_active
             )
-        elif is_selected:
-            self._paint_row_segment(
-                painter,
-                rect,
-                seg_pos,
-                fill=self.color_bg_hover,
-                stroke=(self.color_border_strong if self._is_high_contrast else None),
-                stroke_width=1.0,
-            )
-        elif is_hover:
-            self._paint_row_segment(
-                painter,
-                rect,
-                seg_pos,
-                fill=self.color_bg_hover,
-            )
+            is_active_selection = is_selected and is_active and widget_has_focus
 
-        # Clip column contents to the cell rect so long names, versions, or badges
-        # never bleed into neighbouring columns when columns are resized narrow.
-        painter.setClipRect(rect)
-        col = index.column()
+            # -----------------------------------------------------------------
+            # 1. Self-Contained Row Background Painting (Zero Host Theme Bleed)
+            # -----------------------------------------------------------------
+            seg_pos = option.viewItemPosition
+            if (
+                isinstance(option.widget, DendroTreeView)
+                and option.widget.rootIsDecorated()
+                and index.column() == option.widget.treePosition()
+                and (opt_hdr := option.widget.header()) is not None
+                and opt_hdr.visualIndex(index.column()) == 0
+            ):
+                if seg_pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
+                    seg_pos = QStyleOptionViewItem.ViewItemPosition.Middle
+                elif seg_pos == QStyleOptionViewItem.ViewItemPosition.OnlyOne:
+                    seg_pos = QStyleOptionViewItem.ViewItemPosition.End
 
-        if col == DependencyTreeModel.COL_NAME:
-            self._paint_name_column(painter, option, index)
-        elif col == DependencyTreeModel.COL_STATUS:
-            self._paint_status_column(painter, option, index)
-        elif col == DependencyTreeModel.COL_VERSION:
-            self._paint_version_column(painter, option, index)
-        elif col == DependencyTreeModel.COL_SIZE:
-            self._paint_size_column(painter, option, index)
-        else:
-            self._paint_summary_column(painter, option, index)
+            painter.fillRect(rect, self.color_bg_base)
+            if is_active_selection:
+                self._paint_row_segment(
+                    painter,
+                    rect,
+                    seg_pos,
+                    fill=self.color_bg_selected,
+                )
+            elif is_selected:
+                self._paint_row_segment(
+                    painter,
+                    rect,
+                    seg_pos,
+                    fill=self.color_bg_hover,
+                    stroke=(
+                        self.color_border_strong if self._is_high_contrast else None
+                    ),
+                    stroke_width=1.0,
+                )
+            elif is_hover:
+                self._paint_row_segment(
+                    painter,
+                    rect,
+                    seg_pos,
+                    fill=self.color_bg_hover,
+                )
 
-        if is_focused:
-            self._paint_row_focus_ring(painter, rect, seg_pos)
+            # Clip column contents to the cell rect so long names, versions, or
+            # badges never bleed into neighbouring columns when resized narrow.
+            painter.setClipRect(rect)
+            col = index.column()
 
-        painter.restore()
+            if col == DependencyTreeModel.COL_NAME:
+                self._paint_name_column(painter, option, index)
+            elif col == DependencyTreeModel.COL_STATUS:
+                self._paint_status_column(painter, option, index)
+            elif col == DependencyTreeModel.COL_VERSION:
+                self._paint_version_column(painter, option, index)
+            elif col == DependencyTreeModel.COL_SIZE:
+                self._paint_size_column(painter, option, index)
+            else:
+                self._paint_summary_column(painter, option, index)
+
+            if is_focused:
+                self._paint_row_focus_ring(painter, rect, seg_pos)
+        finally:
+            painter.restore()
 
     @staticmethod
+    def _clamped_radius(
+        left: float,
+        right: float,
+        top: float,
+        bottom: float,
+        edge_left: float,
+        edge_right: float,
+        pos: QStyleOptionViewItem.ViewItemPosition,
+        preferred: float = 5.0,
+    ) -> float:
+        """Clamp corner radius so narrow cells never invert quadratic curves."""
+        max_h = max(0.0, (bottom - top) / 2.0)
+        if pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
+            max_w = max(0.0, edge_right - left)
+        elif pos == QStyleOptionViewItem.ViewItemPosition.End:
+            max_w = max(0.0, right - edge_left)
+        elif pos == QStyleOptionViewItem.ViewItemPosition.Middle:
+            return 0.0
+        else:
+            max_w = max(0.0, (right - left) / 2.0)
+        return min(preferred, max_h, max_w)
+
+    @staticmethod
+    def _stroke_row_outline(
+        painter: QPainter,
+        pos: QStyleOptionViewItem.ViewItemPosition,
+        *,
+        left: float,
+        right: float,
+        top: float,
+        bottom: float,
+        edge_left: float,
+        edge_right: float,
+        radius: float,
+        color: QColor,
+        width: float,
+    ) -> None:
+        if bottom <= top:
+            return
+        pen = QPen(color, width)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        if pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
+            if edge_right <= left:
+                return
+            edge = QPainterPath()
+            edge.moveTo(edge_right, top)
+            edge.lineTo(left + radius, top)
+            edge.quadTo(left, top, left, top + radius)
+            edge.lineTo(left, bottom - radius)
+            edge.quadTo(left, bottom, left + radius, bottom)
+            edge.lineTo(edge_right, bottom)
+            painter.drawPath(edge)
+        elif pos == QStyleOptionViewItem.ViewItemPosition.Middle:
+            painter.drawLine(QPointF(edge_left, top), QPointF(edge_right, top))
+            painter.drawLine(QPointF(edge_left, bottom), QPointF(edge_right, bottom))
+        elif pos == QStyleOptionViewItem.ViewItemPosition.End:
+            if right <= edge_left:
+                return
+            edge = QPainterPath()
+            edge.moveTo(edge_left, top)
+            edge.lineTo(right - radius, top)
+            edge.quadTo(right, top, right, top + radius)
+            edge.lineTo(right, bottom - radius)
+            edge.quadTo(right, bottom, right - radius, bottom)
+            edge.lineTo(edge_left, bottom)
+            painter.drawPath(edge)
+        else:
+            if right <= left:
+                return
+            painter.drawRoundedRect(
+                QRectF(left, top, right - left, bottom - top),
+                radius,
+                radius,
+            )
+
+    @classmethod
     def _paint_row_segment(
+        cls,
         painter: QPainter,
         rect: QRect,
         pos: QStyleOptionViewItem.ViewItemPosition,
@@ -813,36 +927,42 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         """Paint a continuous multi-column row pill across tree columns."""
         top = float(rect.top() + 1)
         bottom = float(rect.top() + rect.height() - 1)
+        if bottom <= top or rect.width() <= 0:
+            return
         left = float(rect.left() + 2)
         right = float(rect.left() + rect.width() - 2)
         edge_left = float(rect.left())
         edge_right = float(rect.left() + rect.width())
-        radius = 5.0
+        radius = cls._clamped_radius(
+            left, right, top, bottom, edge_left, edge_right, pos
+        )
 
         fill_path = QPainterPath()
         if pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
-            fill_path.moveTo(edge_right, top)
-            fill_path.lineTo(left + radius, top)
-            fill_path.quadTo(left, top, left, top + radius)
-            fill_path.lineTo(left, bottom - radius)
-            fill_path.quadTo(left, bottom, left + radius, bottom)
-            fill_path.lineTo(edge_right, bottom)
-            fill_path.closeSubpath()
+            if edge_right > left:
+                fill_path.moveTo(edge_right, top)
+                fill_path.lineTo(left + radius, top)
+                fill_path.quadTo(left, top, left, top + radius)
+                fill_path.lineTo(left, bottom - radius)
+                fill_path.quadTo(left, bottom, left + radius, bottom)
+                fill_path.lineTo(edge_right, bottom)
+                fill_path.closeSubpath()
         elif pos == QStyleOptionViewItem.ViewItemPosition.Middle:
             fill_path.addRect(
                 QRectF(edge_left, top, max(0.0, edge_right - edge_left), bottom - top)
             )
         elif pos == QStyleOptionViewItem.ViewItemPosition.End:
-            fill_path.moveTo(edge_left, top)
-            fill_path.lineTo(right - radius, top)
-            fill_path.quadTo(right, top, right, top + radius)
-            fill_path.lineTo(right, bottom - radius)
-            fill_path.quadTo(right, bottom, right - radius, bottom)
-            fill_path.lineTo(edge_left, bottom)
-            fill_path.closeSubpath()
-        else:
+            if right > edge_left:
+                fill_path.moveTo(edge_left, top)
+                fill_path.lineTo(right - radius, top)
+                fill_path.quadTo(right, top, right, top + radius)
+                fill_path.lineTo(right, bottom - radius)
+                fill_path.quadTo(right, bottom, right - radius, bottom)
+                fill_path.lineTo(edge_left, bottom)
+                fill_path.closeSubpath()
+        elif right > left:
             fill_path.addRoundedRect(
-                QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)),
+                QRectF(left, top, right - left, bottom - top),
                 radius,
                 radius,
             )
@@ -858,46 +978,22 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         s_bottom = bottom - inset
         s_left = left + inset
         s_right = right - inset
-        stroke_pen = QPen(stroke, stroke_width)
-        stroke_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        stroke_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(stroke_pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        if pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
-            edge = QPainterPath()
-            edge.moveTo(edge_right, s_top)
-            edge.lineTo(s_left + radius, s_top)
-            edge.quadTo(s_left, s_top, s_left, s_top + radius)
-            edge.lineTo(s_left, s_bottom - radius)
-            edge.quadTo(s_left, s_bottom, s_left + radius, s_bottom)
-            edge.lineTo(edge_right, s_bottom)
-            painter.drawPath(edge)
-        elif pos == QStyleOptionViewItem.ViewItemPosition.Middle:
-            painter.drawLine(QPointF(edge_left, s_top), QPointF(edge_right, s_top))
-            painter.drawLine(
-                QPointF(edge_left, s_bottom), QPointF(edge_right, s_bottom)
-            )
-        elif pos == QStyleOptionViewItem.ViewItemPosition.End:
-            edge = QPainterPath()
-            edge.moveTo(edge_left, s_top)
-            edge.lineTo(s_right - radius, s_top)
-            edge.quadTo(s_right, s_top, s_right, s_top + radius)
-            edge.lineTo(s_right, s_bottom - radius)
-            edge.quadTo(s_right, s_bottom, s_right - radius, s_bottom)
-            edge.lineTo(edge_left, s_bottom)
-            painter.drawPath(edge)
-        else:
-            painter.drawRoundedRect(
-                QRectF(
-                    s_left,
-                    s_top,
-                    max(0.0, s_right - s_left),
-                    max(0.0, s_bottom - s_top),
-                ),
-                radius,
-                radius,
-            )
+        s_radius = cls._clamped_radius(
+            s_left, s_right, s_top, s_bottom, edge_left, edge_right, pos
+        )
+        cls._stroke_row_outline(
+            painter,
+            pos,
+            left=s_left,
+            right=s_right,
+            top=s_top,
+            bottom=s_bottom,
+            edge_left=edge_left,
+            edge_right=edge_right,
+            radius=s_radius,
+            color=stroke,
+            width=stroke_width,
+        )
 
     def _paint_row_focus_ring(
         self,
@@ -906,47 +1002,30 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         pos: QStyleOptionViewItem.ViewItemPosition,
     ) -> None:
         """Draw a crisp 2px keyboard-focus ring spanning visible tree columns."""
+        if rect.width() <= 0 or rect.height() <= 3:
+            return
         top = float(rect.top()) + 1.5
         bottom = float(rect.top() + rect.height()) - 1.5
         left = float(rect.left()) + 1.5
         right = float(rect.left() + rect.width()) - 1.5
         edge_left = float(rect.left())
         edge_right = float(rect.left() + rect.width())
-        radius = 5.0
-
-        focus_pen = QPen(self.color_accent, 2.0)
-        focus_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        focus_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(focus_pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        if pos == QStyleOptionViewItem.ViewItemPosition.Beginning:
-            ring = QPainterPath()
-            ring.moveTo(edge_right, top)
-            ring.lineTo(left + radius, top)
-            ring.quadTo(left, top, left, top + radius)
-            ring.lineTo(left, bottom - radius)
-            ring.quadTo(left, bottom, left + radius, bottom)
-            ring.lineTo(edge_right, bottom)
-            painter.drawPath(ring)
-        elif pos == QStyleOptionViewItem.ViewItemPosition.Middle:
-            painter.drawLine(QPointF(edge_left, top), QPointF(edge_right, top))
-            painter.drawLine(QPointF(edge_left, bottom), QPointF(edge_right, bottom))
-        elif pos == QStyleOptionViewItem.ViewItemPosition.End:
-            ring = QPainterPath()
-            ring.moveTo(edge_left, top)
-            ring.lineTo(right - radius, top)
-            ring.quadTo(right, top, right, top + radius)
-            ring.lineTo(right, bottom - radius)
-            ring.quadTo(right, bottom, right - radius, bottom)
-            ring.lineTo(edge_left, bottom)
-            painter.drawPath(ring)
-        else:
-            painter.drawRoundedRect(
-                QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)),
-                radius,
-                radius,
-            )
+        radius = self._clamped_radius(
+            left, right, top, bottom, edge_left, edge_right, pos
+        )
+        self._stroke_row_outline(
+            painter,
+            pos,
+            left=left,
+            right=right,
+            top=top,
+            bottom=bottom,
+            edge_left=edge_left,
+            edge_right=edge_right,
+            radius=radius,
+            color=self.color_accent,
+            width=2.0,
+        )
 
     def _security_severity_pill(
         self, index: QModelIndex
@@ -1031,8 +1110,9 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
     ):
         is_rev_dep = bool(index.data(CustomUserRoles.IsReverseDepRole))
         has_update = bool(index.data(CustomUserRoles.HasUpdateRole))
-        state: PackageState = (
-            index.data(CustomUserRoles.PackageStateRole) or PackageState.AVAILABLE
+        raw_state = index.data(CustomUserRoles.PackageStateRole)
+        state = (
+            raw_state if isinstance(raw_state, PackageState) else PackageState.AVAILABLE
         )
         if is_rev_dep:
             bg_color, text_color, border_color = self.tag_reverse_colors
@@ -1166,17 +1246,13 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         )
         size_color = self.color_text_selected if highlighted else self.color_text_dim
         if not size_text:
-            placeholder = self.size_placeholder_text(index)
-            if not placeholder:
+            rendered = self.size_placeholder_text(index)
+            if not rendered:
                 return
-            painter.setFont(self.base_font)
-            painter.setPen(size_color)
-            text_y = (
-                rect.top()
-                + (rect.height() + self.fm_base.ascent() - self.fm_base.descent()) // 2
+        else:
+            rendered = self.fm_base.elidedText(
+                size_text, Qt.TextElideMode.ElideRight, avail_w
             )
-            painter.drawText(text_x, text_y, placeholder)
-            return
 
         painter.setFont(self.base_font)
         painter.setPen(size_color)
@@ -1184,10 +1260,7 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             rect.top()
             + (rect.height() + self.fm_base.ascent() - self.fm_base.descent()) // 2
         )
-        elided_size = self.fm_base.elidedText(
-            size_text, Qt.TextElideMode.ElideRight, avail_w
-        )
-        painter.drawText(text_x, text_y, elided_size)
+        painter.drawText(text_x, text_y, rendered)
 
     def _paint_summary_column(
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
@@ -1226,6 +1299,8 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         text: str,
         colors: tuple[QColor, QColor, QColor],
     ) -> int:
+        if start_x >= row_rect.right() or row_rect.height() <= 0:
+            return start_x
         bg_col, txt_col, border_col = colors
         painter.setFont(self.badge_font)
 
@@ -1248,3 +1323,6 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         )
 
         return int(start_x + tag_w + 6)
+
+
+__all__ = ("NO_VALUE_PLACEHOLDER", "DendroTreeView", "PackageTreeItemDelegate")
