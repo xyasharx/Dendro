@@ -760,7 +760,11 @@ def test_run_bounded_command_overflow_and_cancel() -> None:
 # =============================================================================
 
 
+_QT_APP: Any = None
+
+
 def _require_qt() -> Any:
+    global _QT_APP
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     try:
         from PyQt6.QtWidgets import QApplication
@@ -769,6 +773,7 @@ def _require_qt() -> Any:
     app: Any = QApplication.instance()
     if app is None:
         app = QApplication([])
+        _QT_APP = app
     return app
 
 
@@ -853,7 +858,7 @@ def test_qt_decode_and_provider_lifecycle(tmp_path: Path) -> None:
 
 
 def test_qt_widget_smoke_and_remote_lazy_window() -> None:
-    _require_qt()
+    app = _require_qt()
     from dendro.core.flatpak_remotes import FlatpakRemoteApp
     from dendro.ui.delegates import PackageTreeItemDelegate
     from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
@@ -899,28 +904,35 @@ def test_qt_widget_smoke_and_remote_lazy_window() -> None:
 
         # Remote Flatpak table with 400 rows must NOT enqueue all 400 icons on populate.
         remotes = FlatpakRemotesWidget(icon_provider=provider)
-        remotes.resize(800, 400)
-        apps = tuple(
-            FlatpakRemoteApp(
-                name=f"App {i}",
-                description="Desc",
-                application_id=f"org.demo.App{i}",
-                version="1.0",
-                branch="stable",
-                arch="x86_64",
-                origin="flathub",
-                ref=f"app/org.demo.App{i}/x86_64/stable",
-                installed_size_bytes=0,
-                download_size_bytes=0,
-                installed_size_text="",
-                download_size_text="",
+        try:
+            remotes.resize(800, 400)
+            apps = tuple(
+                FlatpakRemoteApp(
+                    name=f"App {i}",
+                    description="Desc",
+                    application_id=f"org.demo.App{i}",
+                    version="1.0",
+                    branch="stable",
+                    arch="x86_64",
+                    origin="flathub",
+                    ref=f"app/org.demo.App{i}/x86_64/stable",
+                    installed_size_bytes=0,
+                    download_size_bytes=0,
+                    installed_size_text="",
+                    download_size_text="",
+                )
+                for i in range(400)
             )
-            for i in range(400)
-        )
-        remotes._populate_apps_table(apps)
-        assert len(provider._pending) == 0
-        remotes._load_visible_app_icons()
-        assert len(provider._pending) < 100
-        remotes.shutdown()
+            remotes._populate_apps_table(apps)
+            assert len(provider._pending) == 0
+            remotes._load_visible_app_icons()
+            assert len(provider._pending) < 100
+        finally:
+            remotes.shutdown()
+            remotes.close()
+        inspector.set_icon_provider(None)
+        inspector.close()
+        app.processEvents()
     finally:
         provider.shutdown(wait=True, timeout_ms=2000)
+        app.processEvents()
