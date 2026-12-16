@@ -122,6 +122,12 @@ class JeepneyLogindTransport:
         *,
         timeout_ms: int,
     ) -> tuple[Any, ...]:
+        if (
+            isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, int)
+            or timeout_ms <= 0
+        ):
+            raise ValueError("timeout_ms must be a positive integer")
         if len(signatures) != len(arguments):
             raise SystemRebootError(
                 tr("System restart failed"),
@@ -203,28 +209,36 @@ class SystemRebootClient:
                 ),
             )
 
+    def _read_can_reboot_capability(self) -> RebootCapability:
+        """Invoke ``CanReboot()`` and map the wire token, propagating transport errors."""
+        reply = self._get_transport().call_method(
+            "CanReboot",
+            (),
+            (),
+            timeout_ms=LOGIND_CAN_REBOOT_TIMEOUT_MS,
+        )
+        if (
+            not isinstance(reply, (tuple, list))
+            or len(reply) != 1
+            or not isinstance(reply[0], str)
+        ):
+            return RebootCapability.UNAVAILABLE
+        normalized = sanitize_display_text(reply[0], max_length=64).strip().casefold()
+        return _CAN_REBOOT_MAP.get(normalized, RebootCapability.UNAVAILABLE)
+
     def query_reboot_capability(self) -> RebootCapability:
         """Query ``CanReboot()`` when permitted by the runtime environment."""
         if not self._effective_environment().supports_host_reboot_control:
             return RebootCapability.UNAVAILABLE
         try:
-            reply = self._get_transport().call_method(
-                "CanReboot",
-                (),
-                (),
-                timeout_ms=LOGIND_CAN_REBOOT_TIMEOUT_MS,
-            )
+            return self._read_can_reboot_capability()
         except SystemRebootError:
             return RebootCapability.UNAVAILABLE
-        if len(reply) != 1 or not isinstance(reply[0], str):
-            return RebootCapability.UNAVAILABLE
-        normalized = sanitize_display_text(reply[0], max_length=64).strip().casefold()
-        return _CAN_REBOOT_MAP.get(normalized, RebootCapability.UNAVAILABLE)
 
     def trigger_reboot(self, *, interactive: bool = True) -> None:
         """Check ``CanReboot()`` and invoke ``org.freedesktop.login1.Manager.Reboot``."""
         self._require_reboot_support()
-        capability = self.query_reboot_capability()
+        capability = self._read_can_reboot_capability()
         if capability.is_inhibited:
             raise SystemRebootError(
                 tr("System restart is currently inhibited"),
@@ -241,12 +255,24 @@ class SystemRebootClient:
                     "Restart manually from your desktop menu to apply the staged update."
                 ).format(state=capability.value),
             )
-        self._get_transport().call_method(
-            "Reboot",
-            ("b",),
-            (bool(interactive),),
-            timeout_ms=LOGIND_REBOOT_TIMEOUT_MS,
-        )
+        try:
+            self._get_transport().call_method(
+                "Reboot",
+                ("b",),
+                (bool(interactive),),
+                timeout_ms=LOGIND_REBOOT_TIMEOUT_MS,
+            )
+        except SystemRebootError as exc:
+            if exc.dbus_name == "org.freedesktop.login1.BlockedByInhibitorLock":
+                raise SystemRebootError(
+                    tr("System restart is currently inhibited"),
+                    tr(
+                        "Another application or active session holds a shutdown inhibitor lock. "
+                        "Close blocking tasks or restart from your desktop session menu."
+                    ),
+                    dbus_name=exc.dbus_name,
+                ) from exc
+            raise
 
 
 __all__ = (

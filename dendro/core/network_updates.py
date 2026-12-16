@@ -9,6 +9,7 @@ blocking, polling, or triggering privilege prompts.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
@@ -39,7 +40,7 @@ _MILLISECONDS_PER_HOUR: Final[int] = 3_600_000
 
 def normalize_check_interval_hours(raw_value: Any) -> int:
     """Clamp or normalize persisted interval preferences into a valid option."""
-    if isinstance(raw_value, bool) or raw_value is None:
+    if isinstance(raw_value, (bool, float)) or raw_value is None:
         return DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     try:
         hours = int(raw_value)
@@ -85,12 +86,18 @@ def ensure_network_information_backend() -> QNetworkInformation | None:
         instance: QNetworkInformation | None = QNetworkInformation.instance()
         if instance is not None:
             return instance
-        if QNetworkInformation.loadBackendByFeatures(
-            QNetworkInformation.Feature.Metered
+        # PyQt6 exposes ``QNetworkInformation.Feature`` as a plain ``enum.Enum``
+        # rather than ``enum.Flag``, so bitwise OR raises ``TypeError``. Request
+        # ``Metered`` first (Linux's ``networkmanager`` backend provides both),
+        # then fall back to ``Reachability`` and finally the default backend.
+        for required_feature in (
+            QNetworkInformation.Feature.Metered,
+            QNetworkInformation.Feature.Reachability,
         ):
-            instance = QNetworkInformation.instance()
-            if instance is not None:
-                return instance
+            if QNetworkInformation.loadBackendByFeatures(required_feature):
+                instance = QNetworkInformation.instance()
+                if instance is not None:
+                    return instance
         if QNetworkInformation.loadDefaultBackend():
             return QNetworkInformation.instance()
     except (RuntimeError, TypeError):
@@ -111,12 +118,15 @@ def read_network_check_state(
     supports_reachability = False
     reachability_name = "Unknown"
     is_offline = False
+    metered_failed = False
+    reachability_failed = False
 
     try:
         supports_metered = bool(target.supports(QNetworkInformation.Feature.Metered))
         if supports_metered:
             is_metered = bool(target.isMetered())
     except (RuntimeError, TypeError, AttributeError):
+        metered_failed = True
         supports_metered = False
         is_metered = False
 
@@ -126,12 +136,16 @@ def read_network_check_state(
         )
         if supports_reachability:
             reachability = target.reachability()
-            reachability_name = getattr(reachability, "name", str(reachability))
+            reachability_name = getattr(reachability, "name", None) or str(reachability)
             is_offline = reachability == QNetworkInformation.Reachability.Disconnected
     except (RuntimeError, TypeError, AttributeError):
+        reachability_failed = True
         supports_reachability = False
         reachability_name = "Unknown"
         is_offline = False
+
+    if metered_failed and reachability_failed:
+        return NetworkCheckState()
 
     return NetworkCheckState(
         backend_available=True,
@@ -199,13 +213,18 @@ def format_network_status_hint(
     *, skip_on_metered: bool, network_state: NetworkCheckState
 ) -> str:
     """Return concise live connection status copy for Preferences or tooltips."""
-    if not network_state.backend_available or not network_state.supports_metered:
+    if not network_state.backend_available:
         return tr(
             "Metered-network status is not exposed by this desktop backend; "
             "scheduled checks run on the selected cadence."
         )
     if network_state.is_offline:
         return tr("Current connection: offline (scheduled checks resume once online).")
+    if not network_state.supports_metered:
+        return tr(
+            "Metered-network status is not exposed by this desktop backend; "
+            "scheduled checks run on the selected cadence."
+        )
     if network_state.is_metered:
         if skip_on_metered:
             return tr(
@@ -236,12 +255,27 @@ class MeteredNetworkMonitor(QObject):
     def _connect_signals(self) -> None:
         if self._info is None or self._connected:
             return
+        metered_connected = False
         try:
             self._info.isMeteredChanged.connect(self._on_backend_changed)
+            metered_connected = True
             self._info.reachabilityChanged.connect(self._on_backend_changed)
             self._connected = True
         except (RuntimeError, TypeError, AttributeError):
+            if metered_connected:
+                with contextlib.suppress(RuntimeError, TypeError, AttributeError):
+                    self._info.isMeteredChanged.disconnect(self._on_backend_changed)
             self._connected = False
+
+    def shutdown(self) -> None:
+        """Disconnect from the underlying ``QNetworkInformation`` instance."""
+        if self._info is not None and self._connected:
+            for signal_name in ("isMeteredChanged", "reachabilityChanged"):
+                signal = getattr(self._info, signal_name, None)
+                if signal is not None:
+                    with contextlib.suppress(RuntimeError, TypeError, AttributeError):
+                        signal.disconnect(self._on_backend_changed)
+        self._connected = False
 
     def current_state(self) -> NetworkCheckState:
         """Return the latest ``NetworkCheckState`` snapshot."""
@@ -249,3 +283,22 @@ class MeteredNetworkMonitor(QObject):
 
     def _on_backend_changed(self, *_args: Any) -> None:
         self.network_state_changed.emit(self.current_state())
+
+
+__all__ = (
+    "BACKGROUND_CHECK_INTERVAL_OPTIONS",
+    "BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE",
+    "DEFAULT_UPDATE_CHECK_INTERVAL_HOURS",
+    "SKIP_METERED_UPDATES_PREFERENCE",
+    "UPDATE_CHECK_INTERVAL_PREFERENCE",
+    "MeteredNetworkMonitor",
+    "NetworkCheckState",
+    "ScheduledCheckDecision",
+    "ensure_network_information_backend",
+    "evaluate_scheduled_check_gate",
+    "format_network_status_hint",
+    "interval_milliseconds",
+    "normalize_check_interval_hours",
+    "read_network_check_state",
+    "should_show_tray_notification",
+)

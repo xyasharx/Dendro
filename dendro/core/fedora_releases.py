@@ -24,7 +24,11 @@ from urllib.request import Request
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from dendro.core.dnf5daemon_types import OfflineTransactionStatus, _normalise_releasever
+from dendro.core.dnf5daemon_types import (
+    Dnf5DaemonValidationError,
+    OfflineTransactionStatus,
+    _normalise_releasever,
+)
 from dendro.core.host_environment import (
     OS_RELEASE_PATHS,
     HostEnvironmentProbe,
@@ -33,7 +37,6 @@ from dendro.core.host_environment import (
     sanitize_display_text,
 )
 from dendro.core.http_utils import (
-    BoundedRedirectBody,
     HttpsOnlyRedirectHandler,
     build_strict_https_opener,
     read_bounded_stream,
@@ -66,16 +69,27 @@ NETWORK_TOTAL_TIMEOUT_SECONDS: Final[float] = 10.0
 SUPPORT_ENDING_SOON_DAYS: Final[int] = 30
 
 _SAFE_RELEASEVER_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$"
+    r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$", re.ASCII
 )
-_NUMERIC_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:\b.*)?$")
-_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_NUMERIC_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:\b.*)?$", re.ASCII)
+_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+_PRERELEASE_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:beta|alpha|rc\d*|test|branched)\b", re.IGNORECASE | re.ASCII
+)
+_BYTES_OR_STR: Final[tuple[type[Any], ...]] = (str, bytes, bytearray, memoryview)
+_MAX_BODHI_ENTRIES: Final[int] = MAX_BODHI_PAGES * 200
 _monotonic = time.monotonic
+
+
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
 
 
 def parse_iso_support_date(raw_value: str) -> date | None:
     """Parse a strict ISO 8601 ``YYYY-MM-DD`` date from ``os-release`` or Bodhi."""
-    cleaned = sanitize_display_text(str(raw_value or ""), max_length=32).strip()
+    if not isinstance(raw_value, str):
+        return None
+    cleaned = sanitize_display_text(raw_value, max_length=32).strip()
     if not _ISO_DATE_RE.fullmatch(cleaned):
         return None
     try:
@@ -106,7 +120,7 @@ class CurrentFedoraRelease:
 
     @property
     def numeric_version(self) -> int | None:
-        return int(self.version_id) if self.version_id.isdigit() else None
+        return int(self.version_id) if _is_ascii_digits(self.version_id) else None
 
     @property
     def support_end_date(self) -> date | None:
@@ -296,12 +310,12 @@ def validate_target_releasever(
     target_releasever: str, current: CurrentFedoraRelease
 ) -> tuple[str, str, str]:
     """Validate a target ``$releasever`` and return ``(normalized, error, warning)``."""
-    stripped = (target_releasever or "").strip()
+    stripped = target_releasever.strip() if isinstance(target_releasever, str) else ""
     if not stripped:
         return "", tr("Select or enter a target Fedora release version."), ""
     try:
         normalized = _normalise_releasever(stripped)
-    except Exception as exc:
+    except (Dnf5DaemonValidationError, ValueError) as exc:
         detail = getattr(exc, "detail", str(exc))
         return "", detail, ""
 
@@ -317,7 +331,7 @@ def validate_target_releasever(
 
     if (
         current.numeric_version is not None
-        and normalized.isdigit()
+        and _is_ascii_digits(normalized)
         and int(normalized) < current.numeric_version
     ):
         return (
@@ -337,7 +351,7 @@ def validate_target_releasever(
         )
     elif (
         current.numeric_version is not None
-        and normalized.isdigit()
+        and _is_ascii_digits(normalized)
         and int(normalized) - current.numeric_version > 2
     ):
         warning = tr(
@@ -401,8 +415,8 @@ def _target_sort_key(target: FedoraTargetRelease) -> tuple[int, int, int, str]:
         "branched": 3,
         "rawhide": 4,
     }.get(target.status, 5)
-    is_numeric = 0 if target.releasever.isdigit() else 1
-    numeric = int(target.releasever) if target.releasever.isdigit() else 999_999
+    is_numeric = 0 if _is_ascii_digits(target.releasever) else 1
+    numeric = int(target.releasever) if _is_ascii_digits(target.releasever) else 999_999
     return (is_numeric, numeric, tier_order, target.releasever.casefold())
 
 
@@ -428,7 +442,7 @@ def merge_canonical_upgrade_targets(
         stable_versions = [
             int(target.releasever)
             for target in candidates.values()
-            if target.releasever.isdigit() and target.status == "stable"
+            if _is_ascii_digits(target.releasever) and target.status == "stable"
         ]
         min_stable = min(stable_versions) if stable_versions else None
         for fallback in build_local_fallback_targets(current):
@@ -436,7 +450,7 @@ def merge_canonical_upgrade_targets(
             if key in candidates:
                 continue
             if (
-                fallback.releasever.isdigit()
+                _is_ascii_digits(fallback.releasever)
                 and min_stable is not None
                 and int(fallback.releasever) < min_stable
             ):
@@ -452,17 +466,18 @@ def _is_valid_candidate_version(version: str, current: CurrentFedoraRelease) -> 
     if ".." in version:
         return False
     is_rawhide = version.casefold() == "rawhide"
-    if not version.isdigit() and not is_rawhide:
+    is_digits = _is_ascii_digits(version)
+    if not is_digits and not is_rawhide:
         return False
     if current.version_id and version.casefold() == current.version_id.casefold():
         return False
     if (
         current.numeric_version is not None
-        and version.isdigit()
+        and is_digits
         and int(version) <= current.numeric_version
     ):
         return False
-    return not (current.is_rawhide and version.isdigit())
+    return not (current.is_rawhide and is_digits)
 
 
 def _parse_bodhi_entry_fields(
@@ -499,7 +514,7 @@ def parse_bodhi_current_release_support(
 
     entries: list[Mapping[str, Any]] = []
     raw_releases = payload.get("releases")
-    if not isinstance(raw_releases, (str, bytes)) and isinstance(
+    if not isinstance(raw_releases, _BYTES_OR_STR) and isinstance(
         raw_releases, Sequence
     ):
         entries = [entry for entry in raw_releases if isinstance(entry, Mapping)]
@@ -535,7 +550,9 @@ def parse_bodhi_releases(
     if not isinstance(payload, Mapping):
         return ()
     raw_releases = payload.get("releases")
-    if isinstance(raw_releases, (str, bytes)) or not isinstance(raw_releases, Sequence):
+    if isinstance(raw_releases, _BYTES_OR_STR) or not isinstance(
+        raw_releases, Sequence
+    ):
         return ()
 
     candidates: dict[str, FedoraTargetRelease] = {}
@@ -545,7 +562,7 @@ def parse_bodhi_releases(
         parsed = _parse_bodhi_entry_fields(entry)
         if parsed is None:
             continue
-        version, state, eol, _name, long_name = parsed
+        version, state, eol, name, long_name = parsed
         if not _is_valid_candidate_version(version, current):
             continue
         if state not in {"current", "frozen", "pending"}:
@@ -582,7 +599,7 @@ def parse_bodhi_releases(
             detail = tr("Upcoming branched Fedora release prior to final release.")
             is_prerelease = True
 
-        candidates[version] = FedoraTargetRelease(
+        candidate = FedoraTargetRelease(
             releasever=version,
             label=label,
             status=status,
@@ -591,6 +608,22 @@ def parse_bodhi_releases(
             eol=eol,
             is_prerelease=is_prerelease,
         )
+        existing = candidates.get(version)
+        preferred_name = "rawhide" if version == "rawhide" else f"f{version.casefold()}"
+        replace_existing = existing is None or (
+            existing.is_prerelease and not candidate.is_prerelease
+        )
+        if (
+            not replace_existing
+            and existing is not None
+            and existing.is_prerelease == candidate.is_prerelease
+        ):
+            replace_existing = bool(candidate.eol and not existing.eol) or (
+                name.casefold() == preferred_name
+                and bool(candidate.eol or not existing.eol)
+            )
+        if replace_existing:
+            candidates[version] = candidate
 
     return tuple(sorted(candidates.values(), key=_target_sort_key))
 
@@ -599,7 +632,7 @@ def parse_fedora_releases_json(
     payload: Any, current: CurrentFedoraRelease
 ) -> tuple[FedoraTargetRelease, ...]:
     """Parse Fedora targets from ``https://fedoraproject.org/releases.json``."""
-    if isinstance(payload, (str, bytes)) or not isinstance(payload, Sequence):
+    if isinstance(payload, _BYTES_OR_STR) or not isinstance(payload, Sequence):
         return ()
 
     candidates: dict[str, FedoraTargetRelease] = {}
@@ -620,9 +653,7 @@ def parse_fedora_releases_json(
             if match is None:
                 continue
             version = match.group(1)
-            is_prerelease = any(
-                tag in lowered for tag in ("beta", "alpha", "rc", "test", "branched")
-            )
+            is_prerelease = _PRERELEASE_TAG_RE.search(raw_version) is not None
         if not _is_valid_candidate_version(version, current):
             continue
 
@@ -663,9 +694,6 @@ def parse_fedora_releases_json(
     return tuple(sorted(candidates.values(), key=_target_sort_key))
 
 
-_BoundedRedirectBody = BoundedRedirectBody
-
-
 class _HTTPSOnlyRedirectHandler(HttpsOnlyRedirectHandler):
     """Allow at most ``MAX_REDIRECTS`` HTTPS redirects without credential leakage."""
 
@@ -687,15 +715,42 @@ class _HTTPSOnlyRedirectHandler(HttpsOnlyRedirectHandler):
         )
 
 
-def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) -> Any:
+def _fetch_https_json(
+    url: str,
+    *,
+    cancellation: threading.Event | None = None,
+    deadline: float | None = None,
+) -> Any:
     """Download and parse bounded UTF-8 JSON over HTTPS with strict verification."""
+    if not isinstance(url, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"Unsupported URL scheme for release metadata: {url!r}")
     parsed = urlsplit(url)
+    _ = parsed.port
     if parsed.scheme.casefold() != "https" or not parsed.hostname:
         raise ValueError(f"Unsupported URL scheme for release metadata: {url!r}")
+    if any(ch.isspace() for ch in parsed.netloc):
+        raise ValueError(f"Malformed URL for release metadata: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "Refusing release metadata URL containing embedded credentials"
+        )
 
     cancel_ev = cancellation if cancellation is not None else threading.Event()
-    deadline = _monotonic() + NETWORK_TOTAL_TIMEOUT_SECONDS
-    opener = build_strict_https_opener(_HTTPSOnlyRedirectHandler(cancel_ev, deadline))
+    if cancel_ev.is_set():
+        raise RuntimeError("Cancelled")
+
+    now = _monotonic()
+    effective_deadline = (
+        deadline if deadline is not None else now + NETWORK_TOTAL_TIMEOUT_SECONDS
+    )
+    remaining = effective_deadline - now
+    if remaining <= 0:
+        raise TimeoutError("Timed out reading Fedora release metadata")
+    socket_timeout = min(NETWORK_TIMEOUT_SECONDS, max(0.1, remaining))
+
+    opener = build_strict_https_opener(
+        _HTTPSOnlyRedirectHandler(cancel_ev, effective_deadline)
+    )
     request = Request(
         url,
         headers={
@@ -704,16 +759,28 @@ def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) 
         },
         method="GET",
     )
-    with opener.open(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
+    with opener.open(request, timeout=socket_timeout) as response:
+        status = getattr(response, "status", 200)
+        if isinstance(status, int) and not isinstance(status, bool) and status != 200:
+            raise URLError(f"Unexpected HTTP status {status}")
         final_parsed = urlsplit(str(getattr(response, "geturl", lambda: url)()))
-        if final_parsed.scheme.casefold() != "https":
+        if final_parsed.scheme.casefold() != "https" or not final_parsed.hostname:
             raise URLError("Redirected outside HTTPS")
+        headers = getattr(response, "headers", None)
+        raw_length = headers.get("Content-Length") if headers is not None else None
+        if isinstance(raw_length, str) and raw_length.strip():
+            stripped_len = raw_length.strip()
+            if (
+                _is_ascii_digits(stripped_len)
+                and int(stripped_len) > MAX_RELEASE_METADATA_BYTES
+            ):
+                raise ValueError("Fedora release metadata exceeded size limit")
         raw_bytes = read_bounded_stream(
             response,
             max_bytes=MAX_RELEASE_METADATA_BYTES,
             chunk_size=32 * 1024,
             cancellation=cancel_ev,
-            deadline=deadline,
+            deadline=effective_deadline,
             clock=lambda: _monotonic(),
             on_cancelled=lambda: RuntimeError("Cancelled"),
             on_timeout=lambda: TimeoutError(
@@ -723,7 +790,10 @@ def _fetch_https_json(url: str, *, cancellation: threading.Event | None = None) 
                 "Fedora release metadata exceeded size limit"
             ),
         )
-    return json.loads(raw_bytes.decode("utf-8"))
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("Fedora release metadata JSON is too deeply nested") from exc
 
 
 def _fetch_bodhi_releases_payload(
@@ -739,7 +809,7 @@ def _fetch_bodhi_releases_payload(
     raw_releases = payload.get("releases")
     total_pages = payload.get("pages")
     if (
-        isinstance(raw_releases, (str, bytes))
+        isinstance(raw_releases, _BYTES_OR_STR)
         or not isinstance(raw_releases, Sequence)
         or not isinstance(total_pages, int)
         or isinstance(total_pages, bool)
@@ -747,11 +817,11 @@ def _fetch_bodhi_releases_payload(
     ):
         return payload
 
-    combined = list(raw_releases)
+    combined = list(raw_releases[:_MAX_BODHI_ENTRIES])
     page_limit = min(total_pages, MAX_BODHI_PAGES)
     separator = "&" if "?" in BODHI_RELEASES_URL else "?"
     for page in range(2, page_limit + 1):
-        if cancellation.is_set():
+        if cancellation.is_set() or len(combined) >= _MAX_BODHI_ENTRIES:
             break
         try:
             next_payload = fetcher(f"{BODHI_RELEASES_URL}{separator}page={page}")
@@ -760,11 +830,12 @@ def _fetch_bodhi_releases_payload(
         if not isinstance(next_payload, Mapping):
             break
         more_releases = next_payload.get("releases")
-        if isinstance(more_releases, (str, bytes)) or not isinstance(
+        if isinstance(more_releases, _BYTES_OR_STR) or not isinstance(
             more_releases, Sequence
         ):
             break
-        combined.extend(more_releases)
+        remaining_slots = _MAX_BODHI_ENTRIES - len(combined)
+        combined.extend(more_releases[:remaining_slots])
     return {**payload, "releases": combined}
 
 
@@ -776,18 +847,27 @@ def discover_fedora_releases(
 ) -> FedoraReleaseDiscoveryResult:
     """Fetch upstream Fedora targets with deterministic local fallback."""
     cancel_ev = cancellation if cancellation is not None else threading.Event()
-    fetcher = (
-        json_fetcher
-        if json_fetcher is not None
-        else (lambda target_url: _fetch_https_json(target_url, cancellation=cancel_ev))
-    )
+    if json_fetcher is not None:
+        bodhi_fetcher = json_fetcher
+        releases_fetcher = json_fetcher
+    else:
+        bodhi_deadline = _monotonic() + NETWORK_TOTAL_TIMEOUT_SECONDS
+
+        def bodhi_fetcher(target_url: str) -> Any:
+            return _fetch_https_json(
+                target_url, cancellation=cancel_ev, deadline=bodhi_deadline
+            )
+
+        def releases_fetcher(target_url: str) -> Any:
+            return _fetch_https_json(target_url, cancellation=cancel_ev)
+
     current_support_end = ""
     current_release_archived = False
 
     if not cancel_ev.is_set():
         try:
             bodhi_payload = _fetch_bodhi_releases_payload(
-                fetcher, cancellation=cancel_ev
+                bodhi_fetcher, cancellation=cancel_ev
             )
             targets = parse_bodhi_releases(bodhi_payload, current)
             current_support_end, current_release_archived, matched = (
@@ -801,7 +881,7 @@ def discover_fedora_releases(
                 and not cancel_ev.is_set()
             ):
                 try:
-                    single_payload = fetcher(
+                    single_payload = bodhi_fetcher(
                         BODHI_SINGLE_RELEASE_URL_TEMPLATE.format(
                             version=current.numeric_version
                         )
@@ -831,7 +911,7 @@ def discover_fedora_releases(
 
     if not cancel_ev.is_set():
         try:
-            releases_payload = fetcher(FEDORA_RELEASES_JSON_URL)
+            releases_payload = releases_fetcher(FEDORA_RELEASES_JSON_URL)
             targets = parse_fedora_releases_json(releases_payload, current)
             if targets:
                 return FedoraReleaseDiscoveryResult(
@@ -885,6 +965,7 @@ class FedoraReleasesQueryWorker(ShutdownSafeRunnable):
         self._current_release = current_release
         self._json_fetcher = json_fetcher
         self._is_cancelled = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._is_cancelled.set()
