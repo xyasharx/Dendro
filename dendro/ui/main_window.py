@@ -131,6 +131,7 @@ from dendro.core.versionlock_runner import VersionlockRunner
 from dendro.core.worker_lifecycle import (
     WeakBoundSlot,
     WorkerScope,
+    connect_scoped_signal,
     is_qobject_alive,
 )
 from dendro.ui.advisory_dialog import SecurityAdvisoryDialog
@@ -427,7 +428,12 @@ class MainWindow(
         self.tree_view.setModel(self.proxy_model)
 
         self.icon_provider = PackageIconProvider(self)
-        self.icon_provider.icons_ready.connect(self._on_package_icons_ready)
+        connect_scoped_signal(
+            self._worker_scope,
+            self.icon_provider.icons_ready,
+            self._on_package_icons_ready,
+            worker=None,
+        )
 
         self.tree_delegate = PackageTreeItemDelegate(
             self.tree_view, icon_provider=self.icon_provider

@@ -202,7 +202,6 @@ class _IconLoadWorker(ShutdownSafeRunnable):
     def cancel(self) -> None:
         self._cancel_event.set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._cancel_event.is_set():
             return
@@ -252,7 +251,10 @@ class PackageIconProvider(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(cast(Any, parent))
-        self._thread_pool = QThreadPool(self)
+        # Keep the pool unparented: Qt's ~QObject() destroys a child QThreadPool
+        # via waitForDone() without WorkerScope's cancel/timeout and can deadlock
+        # against the PyQt6 GIL if a worker is still active during teardown.
+        self._thread_pool = QThreadPool()
         self._thread_pool.setMaxThreadCount(_WORKER_THREADS)
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
         self._generation = 0

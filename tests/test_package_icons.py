@@ -772,6 +772,23 @@ def _require_qt() -> Any:
     return app
 
 
+def test_ui_package_icons_uses_unparented_thread_pool() -> None:
+    """Prevent Qt ~QObject() from calling waitForDone() on a parented pool under GIL."""
+    import ast
+
+    source = Path("dendro/ui/package_icons.py").read_text(encoding="utf-8")
+    tree = ast.parse(source, filename="dendro/ui/package_icons.py")
+    pool_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "QThreadPool"
+    ]
+    assert pool_calls
+    assert all(not call.args and not call.keywords for call in pool_calls)
+
+
 def test_qt_decode_and_provider_lifecycle(tmp_path: Path) -> None:
     app = _require_qt()
     from PyQt6.QtGui import QImage
@@ -794,6 +811,7 @@ def test_qt_decode_and_provider_lifecycle(tmp_path: Path) -> None:
     assert decode_icon_file_to_qimage(str(bomb), 20) is None
 
     provider = PackageIconProvider()
+    assert provider._thread_pool.parent() is None
     received: list[frozenset[str]] = []
     provider.icons_ready.connect(lambda keys: received.append(keys))
     try:
