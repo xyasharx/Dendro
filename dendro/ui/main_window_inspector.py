@@ -27,7 +27,11 @@ from dendro.core.models import (
     PackageFilterProxyModel,
     TreeItem,
 )
-from dendro.core.worker_lifecycle import connect_scoped_signal, start_scoped_worker
+from dendro.core.worker_lifecycle import (
+    connect_scoped_signal,
+    is_qobject_alive,
+    start_scoped_worker,
+)
 from dendro.ui.motion import fade_in_widget
 from dendro.ui.window_presentation import (
     window_host_environment as _window_host_environment,
@@ -129,7 +133,10 @@ class MainWindowInspectorMixin:
         request_serial: int,
         package_name: str,
     ) -> bool:
-        current_package = self.inspector_panel._current_package
+        inspector = getattr(self, "inspector_panel", None)
+        if inspector is None or not is_qobject_alive(inspector):
+            return False
+        current_package = inspector._current_package
         return (
             inspector_generation == self._inspector_generation
             and request_serial == self._inspector_request_serials.get(kind)
@@ -176,7 +183,10 @@ class MainWindowInspectorMixin:
         package_name: str,
         result: object,
     ) -> None:
-        renderer = getattr(self.inspector_panel, renderer_name)
+        inspector = getattr(self, "inspector_panel", None)
+        if inspector is None or not is_qobject_alive(inspector):
+            return
+        renderer = getattr(inspector, renderer_name)
         self._on_inspector_query_result(
             kind,
             inspector_generation,
@@ -195,7 +205,10 @@ class MainWindowInspectorMixin:
         package_name: str,
         detail: str,
     ) -> None:
-        renderer = getattr(self.inspector_panel, renderer_name)
+        inspector = getattr(self, "inspector_panel", None)
+        if inspector is None or not is_qobject_alive(inspector):
+            return
+        renderer = getattr(inspector, renderer_name)
         self._on_inspector_query_error(
             kind,
             inspector_generation,
@@ -229,12 +242,14 @@ class MainWindowInspectorMixin:
                 error_renderer,
             )
 
-    def _on_tree_item_expanded(self, proxy_index: QModelIndex):
+    def _on_tree_item_expanded(self, proxy_index: QModelIndex) -> None:
+        if not proxy_index.isValid():
+            return
         source_index = self.proxy_model.mapToSource(proxy_index)
         if not source_index.isValid():
             return
-        item: TreeItem = source_index.internalPointer()
-        if item is None:
+        item: TreeItem | None = source_index.internalPointer()
+        if item is None or not item.name:
             return
         if (
             isinstance(item.payload, PackageInfo)
@@ -258,13 +273,15 @@ class MainWindowInspectorMixin:
         target_index: QPersistentModelIndex,
         *,
         max_depth: int = 1,
-    ):
+    ) -> None:
+        if target_index is None or not target_index.isValid():
+            return
         tree_generation = self._package_tree_generation
-        target_item = (
-            QModelIndex(target_index).internalPointer()
-            if target_index.isValid()
-            else None
-        )
+        target_item = QModelIndex(target_index).internalPointer()
+        if not pkg_name:
+            if isinstance(target_item, TreeItem):
+                target_item.is_loading_dependencies = False
+            return
         package_info = (
             target_item.payload
             if isinstance(target_item, TreeItem)
@@ -276,30 +293,30 @@ class MainWindowInspectorMixin:
         )
         base_depth = target_item.depth() + 1 if isinstance(target_item, TreeItem) else 1
         worker_cls = _mw_hook("DependencyTreeWorker", DependencyTreeWorker)
-        worker = worker_cls(
-            root_package=pkg_name,
-            max_depth=max_depth,
-            target_index=target_index,
-            package_info=package_info,
-            ancestor_names=ancestor_names,
-            base_depth=base_depth,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.dependencies_resolved,
-            self._on_dependencies_resolved_for_current_tree,
-            tree_generation,
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_scoped_dependency_query_error,
-            tree_generation,
-            target_index,
-            worker=worker,
-        )
         try:
+            worker = worker_cls(
+                root_package=pkg_name,
+                max_depth=max_depth,
+                target_index=target_index,
+                package_info=package_info,
+                ancestor_names=ancestor_names,
+                base_depth=base_depth,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.dependencies_resolved,
+                self._on_dependencies_resolved_for_current_tree,
+                tree_generation,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_scoped_dependency_query_error,
+                tree_generation,
+                target_index,
+                worker=worker,
+            )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
             self._on_dependency_query_error(
@@ -350,8 +367,10 @@ class MainWindowInspectorMixin:
         )
         self.tree_model.reset_loading_state_for_index(target_index)
 
-    def _on_fetch_reverse_deps_requested(self, package: PackageInfo | str):
+    def _on_fetch_reverse_deps_requested(self, package: PackageInfo | str) -> None:
         pkg_name, package_info = self._inspector_package_target(package)
+        if not pkg_name:
+            return
         inspector_generation, request_serial = self._begin_inspector_request(
             "reverse_dependencies"
         )
@@ -422,150 +441,115 @@ class MainWindowInspectorMixin:
         ):
             self.inspector_panel.set_reverse_dependencies(package_name, dependencies)
 
-    def _on_fetch_capabilities_requested(self, package: PackageInfo | str):
+    def _dispatch_simple_inspector_worker(
+        self,
+        package: PackageInfo | str,
+        *,
+        kind: str,
+        hook_name: str,
+        default_worker_cls: Any,
+        result_signal_name: str,
+        result_renderer_name: str,
+        error_renderer_name: str,
+    ) -> None:
+        """Start a standard ``(package_name, package_info)`` inspector worker."""
         pkg_name, package_info = self._inspector_package_target(package)
-        inspector_generation, request_serial = self._begin_inspector_request(
-            "capabilities"
-        )
-        worker_cls = _mw_hook("PackageCapabilitiesWorker", PackageCapabilitiesWorker)
-        worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        connect_scoped_signal(
-            self,
-            worker.signals.package_capabilities_loaded,
-            self._on_inspector_worker_result,
-            "capabilities",
-            inspector_generation,
-            request_serial,
-            "set_package_capabilities",
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_inspector_worker_error,
-            "capabilities",
-            inspector_generation,
-            request_serial,
-            "set_package_capabilities_error",
-            worker=worker,
-        )
+        if not pkg_name:
+            return
+        inspector_generation, request_serial = self._begin_inspector_request(kind)
+        error_renderer = getattr(self.inspector_panel, error_renderer_name)
+        worker_cls = _mw_hook(hook_name, default_worker_cls)
+        try:
+            worker = worker_cls(package_name=pkg_name, package_info=package_info)
+            connect_scoped_signal(
+                self,
+                getattr(worker.signals, result_signal_name),
+                self._on_inspector_worker_result,
+                kind,
+                inspector_generation,
+                request_serial,
+                result_renderer_name,
+                worker=worker,
+            )
+            connect_scoped_signal(
+                self,
+                worker.signals.error_occurred,
+                self._on_inspector_worker_error,
+                kind,
+                inspector_generation,
+                request_serial,
+                error_renderer_name,
+                worker=worker,
+            )
+        except Exception as error:
+            self._on_inspector_query_error(
+                kind,
+                inspector_generation,
+                request_serial,
+                pkg_name,
+                tr("Could not start RPM inspection: {error_type}: {error}").format(
+                    error_type=type(error).__name__, error=error
+                ),
+                error_renderer,
+            )
+            return
         self._start_inspector_worker(
             worker,
-            "capabilities",
+            kind,
             inspector_generation,
             request_serial,
             pkg_name,
-            self.inspector_panel.set_package_capabilities_error,
+            error_renderer,
         )
 
-    def _on_inspect_files_requested(self, package: PackageInfo | str):
-        pkg_name, package_info = self._inspector_package_target(package)
-        inspector_generation, request_serial = self._begin_inspector_request("files")
-        worker_cls = _mw_hook("PackageFilesWorker", PackageFilesWorker)
-        worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        connect_scoped_signal(
-            self,
-            worker.signals.package_files_loaded,
-            self._on_inspector_worker_result,
-            "files",
-            inspector_generation,
-            request_serial,
-            "set_package_files",
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_inspector_worker_error,
-            "files",
-            inspector_generation,
-            request_serial,
-            "set_package_files_error",
-            worker=worker,
-        )
-        self._start_inspector_worker(
-            worker,
-            "files",
-            inspector_generation,
-            request_serial,
-            pkg_name,
-            self.inspector_panel.set_package_files_error,
+    def _on_fetch_capabilities_requested(self, package: PackageInfo | str) -> None:
+        self._dispatch_simple_inspector_worker(
+            package,
+            kind="capabilities",
+            hook_name="PackageCapabilitiesWorker",
+            default_worker_cls=PackageCapabilitiesWorker,
+            result_signal_name="package_capabilities_loaded",
+            result_renderer_name="set_package_capabilities",
+            error_renderer_name="set_package_capabilities_error",
         )
 
-    def _on_fetch_changelog_requested(self, package: PackageInfo | str):
-        pkg_name, package_info = self._inspector_package_target(package)
-        inspector_generation, request_serial = self._begin_inspector_request(
-            "changelog"
-        )
-        worker_cls = _mw_hook("PackageChangelogWorker", PackageChangelogWorker)
-        worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        connect_scoped_signal(
-            self,
-            worker.signals.package_changelog_loaded,
-            self._on_inspector_worker_result,
-            "changelog",
-            inspector_generation,
-            request_serial,
-            "set_package_changelog",
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_inspector_worker_error,
-            "changelog",
-            inspector_generation,
-            request_serial,
-            "set_package_changelog_error",
-            worker=worker,
-        )
-        self._start_inspector_worker(
-            worker,
-            "changelog",
-            inspector_generation,
-            request_serial,
-            pkg_name,
-            self.inspector_panel.set_package_changelog_error,
+    def _on_inspect_files_requested(self, package: PackageInfo | str) -> None:
+        self._dispatch_simple_inspector_worker(
+            package,
+            kind="files",
+            hook_name="PackageFilesWorker",
+            default_worker_cls=PackageFilesWorker,
+            result_signal_name="package_files_loaded",
+            result_renderer_name="set_package_files",
+            error_renderer_name="set_package_files_error",
         )
 
-    def _on_fetch_scriptlets_requested(self, package: PackageInfo | str):
-        pkg_name, package_info = self._inspector_package_target(package)
-        inspector_generation, request_serial = self._begin_inspector_request(
-            "scriptlets"
-        )
-        worker_cls = _mw_hook("PackageScriptletsWorker", PackageScriptletsWorker)
-        worker = worker_cls(package_name=pkg_name, package_info=package_info)
-        connect_scoped_signal(
-            self,
-            worker.signals.package_scriptlets_loaded,
-            self._on_inspector_worker_result,
-            "scriptlets",
-            inspector_generation,
-            request_serial,
-            "set_package_scriptlets",
-            worker=worker,
-        )
-        connect_scoped_signal(
-            self,
-            worker.signals.error_occurred,
-            self._on_inspector_worker_error,
-            "scriptlets",
-            inspector_generation,
-            request_serial,
-            "set_package_scriptlets_error",
-            worker=worker,
-        )
-        self._start_inspector_worker(
-            worker,
-            "scriptlets",
-            inspector_generation,
-            request_serial,
-            pkg_name,
-            self.inspector_panel.set_package_scriptlets_error,
+    def _on_fetch_changelog_requested(self, package: PackageInfo | str) -> None:
+        self._dispatch_simple_inspector_worker(
+            package,
+            kind="changelog",
+            hook_name="PackageChangelogWorker",
+            default_worker_cls=PackageChangelogWorker,
+            result_signal_name="package_changelog_loaded",
+            result_renderer_name="set_package_changelog",
+            error_renderer_name="set_package_changelog_error",
         )
 
-    def _on_verify_package_files_requested(self, package: PackageInfo | str):
+    def _on_fetch_scriptlets_requested(self, package: PackageInfo | str) -> None:
+        self._dispatch_simple_inspector_worker(
+            package,
+            kind="scriptlets",
+            hook_name="PackageScriptletsWorker",
+            default_worker_cls=PackageScriptletsWorker,
+            result_signal_name="package_scriptlets_loaded",
+            result_renderer_name="set_package_scriptlets",
+            error_renderer_name="set_package_scriptlets_error",
+        )
+
+    def _on_verify_package_files_requested(self, package: PackageInfo | str) -> None:
         pkg_name, package_info = self._inspector_package_target(package)
+        if not pkg_name:
+            return
         inspector_generation, request_serial = self._begin_inspector_request(
             "verification"
         )
@@ -623,12 +607,12 @@ class MainWindowInspectorMixin:
 
     def _on_tree_selection_changed(
         self, selected: QItemSelection, _deselected: QItemSelection
-    ):
+    ) -> None:
         sync_batch = getattr(self, "_sync_batch_selection_bar", None)
         if callable(sync_batch):
             sync_batch()
 
-        indexes = selected.indexes()
+        indexes = selected.indexes() if selected is not None else []
         if not indexes:
             sel_model = getattr(self.tree_view, "selectionModel", lambda: None)()
             if sel_model is not None:
@@ -708,7 +692,7 @@ class MainWindowInspectorMixin:
         splitter_sizes[2] = minimum_width
         self.main_splitter.setSizes(splitter_sizes)
 
-    def _toggle_inspector_panel(self):
+    def _toggle_inspector_panel(self) -> None:
         if self._inspector_panel_is_open():
             _inspector_pane(self).hide()
             _refresh_responsive_panes(self)
@@ -716,4 +700,4 @@ class MainWindowInspectorMixin:
             self._show_inspector_panel()
 
 
-__all__ = ("MainWindowInspectorMixin",)
+__all__ = ("MainWindowInspectorMixin", "_mw_hook")
