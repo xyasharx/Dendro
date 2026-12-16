@@ -12,15 +12,20 @@ import contextlib
 import hashlib
 import json
 import os
+import posixpath
 import re
-import shlex
 import stat
 import struct
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
+
+from dendro.core.desktop_entries import _unescape_desktop_string
+from dendro.core.flatpak_common import strip_ansi_escapes
+from dendro.core.host_environment import sanitize_display_text
 
 APPIMAGE_TYPE1_MAGIC: Final[bytes] = b"AI\x01"
 APPIMAGE_TYPE2_MAGIC: Final[bytes] = b"AI\x02"
@@ -44,8 +49,14 @@ _ELF_MACHINES: Final[dict[int, str]] = {
     243: "riscv64",
 }
 
-_GITHUB_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
-_TAG_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._~+-]{1,128}$")
+_GITHUB_SLUG_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9._-]{1,100}\Z", re.ASCII
+)
+_TAG_SAFE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9._~+-]{1,128}\Z", re.ASCII
+)
+_MAX_GLOB_PATTERN_LENGTH: Final[int] = 128
+_MAX_GLOB_WILDCARDS: Final[int] = 8
 _ARCH_TOKENS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"(?:^|[-_.])(x86_64|amd64|x64)(?:$|[-_.])", re.IGNORECASE), "x86_64"),
     (re.compile(r"(?:^|[-_.])(aarch64|arm64)(?:$|[-_.])", re.IGNORECASE), "aarch64"),
@@ -85,9 +96,9 @@ class AppImageUpdateSpec:
             tag = self.release_tag or "latest"
             return f"GitHub: {self.owner}/{self.repo} ({tag})"
         if self.transport == "zsync":
-            parsed = urlparse(self.zsync_url)
+            parsed = urlsplit(self.zsync_url)
             host = parsed.hostname or self.zsync_url
-            return f"zsync: {host}"
+            return f"zsync: {sanitize_metadata_text(host, max_length=120)}"
         if self.transport:
             return self.transport
         return "None"
@@ -141,38 +152,103 @@ class AppManagerRecord:
     update_url_cleared: bool = False
 
 
+def resolve_xdg_data_home() -> Path:
+    """Return ``$XDG_DATA_HOME`` when absolute, else ``~/.local/share``.
+
+    Per the XDG Base Directory Specification, relative paths are invalid and
+    must be ignored.
+    """
+    raw = os.environ.get("XDG_DATA_HOME", "").strip()
+    if raw and "\x00" not in raw and posixpath.isabs(raw):
+        return Path(raw)
+    return Path.home() / ".local" / "share"
+
+
+def resolve_xdg_config_home() -> Path:
+    """Return ``$XDG_CONFIG_HOME`` when absolute, else ``~/.config``.
+
+    Per the XDG Base Directory Specification, relative paths are invalid and
+    must be ignored.
+    """
+    raw = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if raw and "\x00" not in raw and posixpath.isabs(raw):
+        return Path(raw)
+    return Path.home() / ".config"
+
+
+def _has_unsafe_control_chars(value: str) -> bool:
+    """Return True if ``value`` contains ASCII/C1 control, bidi/format, or surrogate chars."""
+    return any(
+        ord(ch) < 32
+        or 0x7F <= ord(ch) <= 0x9F
+        or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for ch in value
+    )
+
+
+def _normalize_glob_pattern(pattern: str) -> str | None:
+    """Validate and collapse consecutive ``*`` in an asset/tag glob pattern."""
+    if not isinstance(pattern, str):
+        return None
+    cleaned = pattern.strip()
+    if (
+        not cleaned
+        or len(cleaned) > _MAX_GLOB_PATTERN_LENGTH
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or _has_unsafe_control_chars(cleaned)
+    ):
+        return None
+    collapsed = re.sub(r"\*{2,}", "*", cleaned)
+    if collapsed.count("*") > _MAX_GLOB_WILDCARDS:
+        return None
+    return collapsed
+
+
 def sanitize_metadata_text(value: str, *, max_length: int = 200) -> str:
-    """Strip ASCII/C1 control characters and bound untrusted metadata strings."""
-    cleaned_chars = [
-        " " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in value
-    ]
-    collapsed = " ".join("".join(cleaned_chars).split())
-    if len(collapsed) <= max_length:
-        return collapsed
-    return f"{collapsed[: max_length - 1].rstrip()}…"
+    """Strip ANSI escapes, control/bidi/surrogate chars, and bound display length."""
+    if not isinstance(value, str) or max_length <= 0:
+        return ""
+    return sanitize_display_text(strip_ansi_escapes(value), max_length=max_length)
 
 
 def validate_https_url(url: str) -> str | None:
     """Validate that ``url`` is a clean, credential-free ``https://`` URL."""
+    if not isinstance(url, str):
+        return None
+    if "\r" in url or "\n" in url or "\x00" in url:
+        return None
     candidate = url.strip()
     if not candidate or len(candidate) > 2048:
         return None
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in candidate):
+    if "\\" in candidate or _has_unsafe_control_chars(candidate):
         return None
-    parsed = urlparse(candidate)
-    if parsed.scheme.lower() != "https":
+    if any(ch.isspace() for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.casefold() != "https":
         return None
     if (
         not parsed.hostname
+        or "@" in parsed.netloc
         or parsed.username is not None
         or parsed.password is not None
     ):
+        return None
+    if port is not None and not (1 <= port <= 65535):
         return None
     return candidate
 
 
 def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
     """Parse an AppImage Type-1/Type-2 update locator string into a structured spec."""
+    if not isinstance(raw_info, str):
+        return None
     cleaned = raw_info.split("\x00", 1)[0].strip()
     if not cleaned:
         return None
@@ -236,13 +312,8 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
                 supported_builtin=False,
                 reason="Invalid release tag selector in update metadata.",
             )
-        if (
-            not pattern
-            or "/" in pattern
-            or "\\" in pattern
-            or ".." in pattern
-            or any(ord(ch) < 32 for ch in pattern)
-        ):
+        normalized_pattern = _normalize_glob_pattern(pattern)
+        if normalized_pattern is None:
             return AppImageUpdateSpec(
                 transport=transport,
                 raw_info=safe_raw,
@@ -256,7 +327,7 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
             owner=owner,
             repo=repo,
             release_tag=tag,
-            filename_pattern=pattern,
+            filename_pattern=normalized_pattern,
         )
 
     if transport == "github-releases":
@@ -291,18 +362,28 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
                 supported_builtin=False,
                 reason="Invalid release tag selector in update metadata.",
             )
-        if pattern and (
-            "/" in pattern
-            or "\\" in pattern
-            or ".." in pattern
-            or any(ord(ch) < 32 for ch in pattern)
-        ):
-            return AppImageUpdateSpec(
-                transport=transport,
-                raw_info=safe_raw,
-                supported_builtin=False,
-                reason="Invalid asset filename pattern in update metadata.",
-            )
+        normalized_pattern = ""
+        if pattern:
+            checked_pattern = _normalize_glob_pattern(pattern)
+            if checked_pattern is None:
+                return AppImageUpdateSpec(
+                    transport=transport,
+                    raw_info=safe_raw,
+                    supported_builtin=False,
+                    reason="Invalid asset filename pattern in update metadata.",
+                )
+            normalized_pattern = checked_pattern
+        normalized_tag_pattern = ""
+        if tag_pattern:
+            checked_tag_pattern = _normalize_glob_pattern(tag_pattern)
+            if checked_tag_pattern is None:
+                return AppImageUpdateSpec(
+                    transport=transport,
+                    raw_info=safe_raw,
+                    supported_builtin=False,
+                    reason="Invalid release tag pattern in update metadata.",
+                )
+            normalized_tag_pattern = checked_tag_pattern
         return AppImageUpdateSpec(
             transport=transport,
             raw_info=safe_raw,
@@ -310,8 +391,8 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
             owner=owner,
             repo=repo,
             release_tag=tag,
-            filename_pattern=pattern,
-            tag_pattern=tag_pattern,
+            filename_pattern=normalized_pattern,
+            tag_pattern=normalized_tag_pattern,
         )
 
     if transport in {
@@ -319,6 +400,7 @@ def parse_update_info(raw_info: str) -> AppImageUpdateSpec | None:
         "cb-releases-zsync",
         "gitea-releases-zsync",
         "forgejo-releases-zsync",
+        "pling-v1-zsync",
         "bintray-zsync",
     }:
         return AppImageUpdateSpec(
@@ -349,12 +431,37 @@ def parse_user_update_source(
     ``https://github.com/<owner>/<repo>(/releases...)``, ``<owner>/<repo>``, or a
     direct ``https://.../App.AppImage.zsync`` URL.
     """
+    if not isinstance(raw_input, str):
+        return None
     cleaned = raw_input.split("\x00", 1)[0].strip()
     if not cleaned:
         return None
 
-    clean_asset = sanitize_metadata_text(asset_pattern.strip(), max_length=128)
-    clean_tag_pat = sanitize_metadata_text(tag_pattern.strip(), max_length=128)
+    clean_asset = ""
+    if isinstance(asset_pattern, str) and asset_pattern.strip():
+        checked_asset = _normalize_glob_pattern(asset_pattern)
+        if checked_asset is None:
+            return AppImageUpdateSpec(
+                transport="custom-url",
+                raw_info=sanitize_metadata_text(cleaned, max_length=512),
+                supported_builtin=False,
+                source_origin=source_origin,
+                reason="Invalid asset filename pattern in update metadata.",
+            )
+        clean_asset = checked_asset
+
+    clean_tag_pat = ""
+    if isinstance(tag_pattern, str) and tag_pattern.strip():
+        checked_tag = _normalize_glob_pattern(tag_pattern)
+        if checked_tag is None:
+            return AppImageUpdateSpec(
+                transport="custom-url",
+                raw_info=sanitize_metadata_text(cleaned, max_length=512),
+                supported_builtin=False,
+                source_origin=source_origin,
+                reason="Invalid release tag pattern in update metadata.",
+            )
+        clean_tag_pat = checked_tag
 
     if "|" in cleaned:
         spec = parse_update_info(cleaned)
@@ -385,7 +492,8 @@ def parse_user_update_source(
             and parts[1] not in {".", ".."}
         ):
             repo_name = parts[1].removesuffix(".git")
-            cleaned = f"https://github.com/{parts[0]}/{repo_name}"
+            if repo_name and repo_name not in {".", ".."}:
+                cleaned = f"https://github.com/{parts[0]}/{repo_name}"
 
     valid_url = validate_https_url(cleaned)
     if valid_url is None:
@@ -397,7 +505,7 @@ def parse_user_update_source(
             reason="Update link must be a valid credential-free HTTPS URL or GitHub owner/repo.",
         )
 
-    parsed = urlparse(valid_url)
+    parsed = urlsplit(valid_url)
     host = (parsed.hostname or "").lower()
     if parsed.path.lower().endswith(".zsync"):
         return AppImageUpdateSpec(
@@ -457,12 +565,10 @@ def parse_user_update_source(
 
 
 def _open_regular_readonly(path: Path) -> tuple[int, os.stat_result] | None:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
@@ -478,16 +584,25 @@ def _open_regular_readonly(path: Path) -> tuple[int, os.stat_result] | None:
 def _pread_exact_bounded(fd: int, offset: int, length: int) -> bytes:
     if offset < 0 or length <= 0:
         return b""
+    pread = getattr(os, "pread", None)
     try:
-        os.lseek(fd, offset, os.SEEK_SET)
         chunks: list[bytes] = []
         remaining = length
+        cursor = offset
+        if pread is None:
+            os.lseek(fd, offset, os.SEEK_SET)
         while remaining > 0:
-            chunk = os.read(fd, min(65536, remaining))
+            to_read = min(65536, remaining)
+            chunk = (
+                pread(fd, to_read, cursor)
+                if pread is not None
+                else os.read(fd, to_read)
+            )
             if not chunk:
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
+            cursor += len(chunk)
         return b"".join(chunks)
     except OSError:
         return b""
@@ -505,44 +620,44 @@ def _extract_cstr(blob: bytes, offset: int) -> str:
 def _detect_payload_fs(fd: int, payload_offset: int, file_size: int) -> str:
     if payload_offset <= 0 or payload_offset >= file_size:
         return "Unknown"
-    probe = _pread_exact_bounded(fd, payload_offset, 16)
-    if probe.startswith((b"hsqs", b"sqsh")):
-        return "SquashFS"
-    if probe.startswith(b"DWARFS"):
-        return "DwarFS"
-    # Some Type-2 runtimes align payload on page boundaries; probe 4 KiB window.
+    # Read up to 4 KiB + 8 bytes so a payload padded to the next 4 KiB page
+    # boundary is still visible in a single bounded read.
     window = _pread_exact_bounded(
-        fd, payload_offset, min(4096, file_size - payload_offset)
+        fd, payload_offset, min(4096 + 8, file_size - payload_offset)
     )
-    if b"hsqs" in window[:64] or b"sqsh" in window[:64]:
+    if not window:
+        return "Unknown"
+    head = window[:64]
+    if b"hsqs" in head or b"sqsh" in head:
         return "SquashFS"
-    if b"DWARFS" in window[:64]:
+    if b"DWARFS" in head:
         return "DwarFS"
+    # Check common runtime alignment boundaries (512B sector, 4 KiB page).
+    for align in (512, 4096):
+        rel = (align - (payload_offset % align)) % align
+        if 0 < rel < len(window):
+            aligned = window[rel : rel + 8]
+            if aligned.startswith((b"hsqs", b"sqsh")):
+                return "SquashFS"
+            if aligned.startswith(b"DWARFS"):
+                return "DwarFS"
     return "Unknown"
 
 
 def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
     """Inspect an AppImage file's ELF headers, Type magic, ``.upd_info``, and payload."""
+    metadata, _st = _inspect_appimage_elf_with_stat(path)
+    return metadata
+
+
+def _inspect_appimage_elf_with_stat(
+    path: Path,
+) -> tuple[AppImageElfMetadata, os.stat_result | None]:
+    """Inspect ``path`` once via ``fstat`` and return ``(metadata, stat_result)``."""
     opened = _open_regular_readonly(path)
     if opened is None:
-        return AppImageElfMetadata(
-            is_elf=False,
-            is_appimage=False,
-            appimage_type="Unknown",
-            arch="",
-            payload_fs="Unknown",
-            raw_update_info="",
-            update_spec=None,
-            signed_elf=False,
-            size_bytes=0,
-        )
-
-    fd, st = opened
-    file_size = int(st.st_size)
-    try:
-        ehdr = _pread_exact_bounded(fd, 0, 64)
-        if len(ehdr) < 52 or ehdr[:4] != _ELF_MAGIC:
-            return AppImageElfMetadata(
+        return (
+            AppImageElfMetadata(
                 is_elf=False,
                 is_appimage=False,
                 appimage_type="Unknown",
@@ -551,23 +666,48 @@ def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
                 raw_update_info="",
                 update_spec=None,
                 signed_elf=False,
-                size_bytes=file_size,
+                size_bytes=0,
+            ),
+            None,
+        )
+
+    fd, st = opened
+    file_size = int(st.st_size)
+    try:
+        ehdr = _pread_exact_bounded(fd, 0, 64)
+        if len(ehdr) < 52 or ehdr[:4] != _ELF_MAGIC:
+            return (
+                AppImageElfMetadata(
+                    is_elf=False,
+                    is_appimage=False,
+                    appimage_type="Unknown",
+                    arch="",
+                    payload_fs="Unknown",
+                    raw_update_info="",
+                    update_spec=None,
+                    signed_elf=False,
+                    size_bytes=file_size,
+                ),
+                st,
             )
 
         ei_class = ehdr[4]
         ei_data = ehdr[5]
         endian = "<" if ei_data == 1 else ">" if ei_data == 2 else ""
-        if ei_class not in (1, 2) or not endian:
-            return AppImageElfMetadata(
-                is_elf=True,
-                is_appimage=False,
-                appimage_type="Unknown",
-                arch="",
-                payload_fs="Unknown",
-                raw_update_info="",
-                update_spec=None,
-                signed_elf=False,
-                size_bytes=file_size,
+        if ei_class not in (1, 2) or not endian or (ei_class == 2 and len(ehdr) < 64):
+            return (
+                AppImageElfMetadata(
+                    is_elf=True,
+                    is_appimage=False,
+                    appimage_type="Unknown",
+                    arch="",
+                    payload_fs="Unknown",
+                    raw_update_info="",
+                    update_spec=None,
+                    signed_elf=False,
+                    size_bytes=file_size,
+                ),
+                st,
             )
 
         magic_bytes = ehdr[8:11]
@@ -604,7 +744,7 @@ def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
 
         raw_update_info = ""
         signed_elf = False
-        elf_end = 0
+        elf_end = 64 if ei_class == 2 else 52
 
         if (
             e_phoff > 0
@@ -651,14 +791,18 @@ def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
 
             shstrtab = b""
             if 0 <= e_shstrndx < len(sections):
-                _n, _t, str_off, str_size = sections[e_shstrndx]
+                _n, str_type, str_off, str_size = sections[e_shstrndx]
                 if (
-                    0 < str_size <= _MAX_SHSTRTAB_BYTES
-                    and str_off + str_size <= file_size
+                    str_type != _SHT_NOBITS
+                    and str_off <= file_size
+                    and 0 < str_size <= _MAX_SHSTRTAB_BYTES
+                    and str_size <= file_size - str_off
                 ):
                     shstrtab = _pread_exact_bounded(fd, str_off, str_size)
 
-            for sh_name, _sh_type, sh_offset, sh_size in sections:
+            for sh_name, sh_type, sh_offset, sh_size in sections:
+                if sh_type == _SHT_NOBITS or sh_offset > file_size:
+                    continue
                 sec_name = _extract_cstr(shstrtab, sh_name)
                 if sec_name == ".upd_info" and 0 < sh_size <= file_size - sh_offset:
                     upd_bytes = _pread_exact_bounded(
@@ -700,16 +844,19 @@ def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
         }
         update_spec = parse_update_info(raw_update_info) if raw_update_info else None
 
-        return AppImageElfMetadata(
-            is_elf=True,
-            is_appimage=is_appimage,
-            appimage_type=appimage_type,
-            arch=arch,
-            payload_fs=payload_fs,
-            raw_update_info=raw_update_info,
-            update_spec=update_spec,
-            signed_elf=signed_elf,
-            size_bytes=file_size,
+        return (
+            AppImageElfMetadata(
+                is_elf=True,
+                is_appimage=is_appimage,
+                appimage_type=appimage_type,
+                arch=arch,
+                payload_fs=payload_fs,
+                raw_update_info=raw_update_info,
+                update_spec=update_spec,
+                signed_elf=signed_elf,
+                size_bytes=file_size,
+            ),
+            st,
         )
     finally:
         os.close(fd)
@@ -748,20 +895,57 @@ def infer_name_version_arch(filename: str) -> tuple[str, str, str]:
     )
 
 
+def _split_desktop_exec(raw: str) -> list[str]:
+    """Split an ``Exec`` string per FreeDesktop Desktop Entry Spec 1.5.
+
+    Unlike :func:`shlex.split`, quoted arguments inside ``Exec`` unescape
+    ``\\"``, ``\\``` (backtick), ``\\$``, and ``\\\\``.
+    """
+    tokens: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    i = 0
+    length = len(raw)
+    while i < length:
+        ch = raw[i]
+        if in_quotes:
+            if ch == "\\" and i + 1 < length and raw[i + 1] in {'"', "`", "$", "\\"}:
+                current.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_quotes = False
+                i += 1
+                continue
+            current.append(ch)
+            i += 1
+        elif ch == '"':
+            in_quotes = True
+            i += 1
+        elif ch in {" ", "\t"}:
+            if current:
+                tokens.append("".join(current))
+                current.clear()
+            i += 1
+        else:
+            current.append(ch)
+            i += 1
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
 def _extract_exec_binary(exec_value: str) -> str:
     raw = exec_value.strip()
     if not raw:
         return ""
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        tokens = raw.split()
+    tokens = _split_desktop_exec(raw)
     for token in tokens:
         if "=" in token and not token.startswith(("/", "~", ".")):
             continue
         if token == "env":
             continue
-        return token
+        return token.replace("%%", "%")
     return ""
 
 
@@ -784,8 +968,8 @@ def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | 
 
     in_entry = False
     fields: dict[str, str] = {}
-    for line in content.splitlines():
-        stripped = line.strip()
+    for raw_line in content.split("\n"):
+        stripped = raw_line.rstrip("\r").strip()
         if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith("["):
@@ -796,7 +980,7 @@ def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | 
         key, val = stripped.split("=", 1)
         key = key.strip()
         if key not in fields:
-            fields[key] = val.strip()
+            fields[key] = _unescape_desktop_string(val.strip())
 
     return DesktopIntegrationInfo(
         desktop_path=str(desktop_file),
@@ -809,11 +993,11 @@ def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | 
             max_length=48,
         ),
         icon=sanitize_metadata_text(fields.get("Icon", ""), max_length=120),
-        exec_line=sanitize_metadata_text(fields.get("Exec", ""), max_length=256),
+        exec_line=sanitize_metadata_text(fields.get("Exec", ""), max_length=1024),
         update_url=sanitize_metadata_text(
             fields.get("X-AppImage-UpdateURL", ""), max_length=512
         ),
-        tryexec_line=sanitize_metadata_text(fields.get("TryExec", ""), max_length=256),
+        tryexec_line=sanitize_metadata_text(fields.get("TryExec", ""), max_length=1024),
     )
 
 
@@ -826,16 +1010,11 @@ def scan_user_desktop_entries(
     applications_dir: Path | None = None,
 ) -> dict[str, DesktopIntegrationInfo]:
     """Index user-space ``.desktop`` files by resolved ``Exec`` / ``TryExec`` path."""
-    if applications_dir is not None:
-        apps_dir = applications_dir
-    else:
-        data_home = os.environ.get("XDG_DATA_HOME", "").strip()
-        base_data = (
-            Path(os.path.expanduser(data_home))
-            if data_home
-            else (Path.home() / ".local" / "share")
-        )
-        apps_dir = base_data / "applications"
+    apps_dir = (
+        applications_dir
+        if applications_dir is not None
+        else (resolve_xdg_data_home() / "applications")
+    )
     indexed: dict[str, DesktopIntegrationInfo] = {}
     if not apps_dir.is_dir():
         return indexed
@@ -856,13 +1035,12 @@ def scan_user_desktop_entries(
             targets.append(tryexec_target)
 
         for raw_target in targets:
+            if "\x00" in raw_target:
+                continue
             expanded = os.path.expanduser(raw_target)
             indexed[expanded] = info
-            try:
-                resolved = str(Path(expanded).resolve())
-                indexed[resolved] = info
-            except OSError:
-                pass
+            with contextlib.suppress(OSError, ValueError):
+                indexed[str(Path(expanded).resolve())] = info
     return indexed
 
 
@@ -881,7 +1059,7 @@ def _read_bounded_json(path: Path) -> object | None:
         os.close(fd)
     try:
         return json.loads(raw_text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -896,9 +1074,9 @@ def _read_app_manager_custom_values(custom_path: Path) -> dict[str, dict[str, ob
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        name = str(entry.get("name") or "").strip()
-        if name:
-            by_name[name.casefold()] = entry
+        raw_name = entry.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            by_name[raw_name.strip().casefold()] = entry
     return by_name
 
 
@@ -918,20 +1096,41 @@ def _effective_am_str(
     return ("", False)
 
 
+def _coerce_json_bool(value: object, *, default: bool) -> bool:
+    """Parse a JSON boolean safely without treating ``'false'`` as truthy."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no", ""}:
+            return False
+        return default
+    if isinstance(value, int):
+        return value != 0
+    return default
+
+
+def _first_nonempty_str(*values: object) -> str:
+    """Return the first non-empty stripped ``str`` among ``values``."""
+    for value in values:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
 def read_app_manager_installations(
     registry_path: Path | None = None,
 ) -> dict[str, AppManagerRecord]:
     """Read ``kem-a/AppManager``'s ``installations.json`` and ``custom.json`` metadata."""
-    if registry_path is not None:
-        path = registry_path
-    else:
-        data_home = os.environ.get("XDG_DATA_HOME", "").strip()
-        base_data = (
-            Path(os.path.expanduser(data_home))
-            if data_home
-            else (Path.home() / ".local" / "share")
-        )
-        path = base_data / "app-manager" / "installations.json"
+    path = (
+        registry_path
+        if registry_path is not None
+        else (resolve_xdg_data_home() / "app-manager" / "installations.json")
+    )
 
     parsed = _read_bounded_json(path)
     if parsed is None:
@@ -955,19 +1154,18 @@ def read_app_manager_installations(
     for item in records_raw:
         if not isinstance(item, dict):
             continue
-        raw_path = str(
-            item.get("installed_path")
-            or item.get("file_path")
-            or item.get("filePath")
-            or item.get("path")
-            or ""
-        ).strip()
-        if not raw_path:
+        raw_path = _first_nonempty_str(
+            item.get("installed_path"),
+            item.get("file_path"),
+            item.get("filePath"),
+            item.get("path"),
+        )
+        if not raw_path or "\x00" in raw_path:
             continue
         expanded = os.path.expanduser(raw_path)
 
-        base_name = str(item.get("name") or "").strip()
-        original_name = str(item.get("original_name") or base_name).strip()
+        base_name = _first_nonempty_str(item.get("name"))
+        original_name = _first_nonempty_str(item.get("original_name"), base_name)
         custom_entry = (
             custom_map.get(original_name.casefold())
             or custom_map.get(base_name.casefold())
@@ -975,7 +1173,12 @@ def read_app_manager_installations(
         )
 
         # Merge AppManager custom.json overrides into record values without mutating input.
-        merged_custom_name = item.get("custom_name") or custom_entry.get("custom_name")
+        merged_custom_name = (
+            item.get("custom_name")
+            if isinstance(item.get("custom_name"), str)
+            and item.get("custom_name", "").strip()
+            else custom_entry.get("custom_name")
+        )
         effective_name, _ = _effective_am_str(
             merged_custom_name, original_name or base_name
         )
@@ -985,16 +1188,16 @@ def read_app_manager_installations(
             if item.get("custom_update_link") is not None
             else custom_entry.get("custom_update_link")
         )
-        original_update_link = (
-            item.get("original_update_link")
-            or item.get("update_link")
-            or item.get("update_url")
-            or item.get("updateUrl")
+        original_update_link = _first_nonempty_str(
+            item.get("original_update_link"),
+            item.get("update_link"),
+            item.get("update_url"),
+            item.get("updateUrl"),
         )
         effective_update_link, link_cleared = _effective_am_str(
             merged_custom_link, original_update_link
         )
-        zsync_info = str(item.get("zsync_update_info") or "").strip()
+        zsync_info = _first_nonempty_str(item.get("zsync_update_info"))
         if not effective_update_link and not link_cleared and zsync_info:
             effective_update_link = zsync_info
 
@@ -1005,48 +1208,52 @@ def read_app_manager_installations(
         )
         effective_web_page, _ = _effective_am_str(
             merged_custom_web,
-            item.get("original_web_page")
-            or item.get("web_page")
-            or item.get("apphub_page_url"),
+            _first_nonempty_str(
+                item.get("original_web_page"),
+                item.get("web_page"),
+                item.get("apphub_page_url"),
+            ),
         )
 
-        prerelease_enabled = bool(
+        raw_pre = (
             item.get("prerelease_enabled")
             if "prerelease_enabled" in item
-            else custom_entry.get("prerelease_enabled", False)
+            else custom_entry.get("prerelease_enabled")
         )
-        updates_enabled = bool(
+        prerelease_enabled = _coerce_json_bool(raw_pre, default=False)
+        raw_upd = (
             item.get("updates_enabled")
             if "updates_enabled" in item
-            else custom_entry.get("updates_enabled", True)
+            else custom_entry.get("updates_enabled")
         )
-        asset_pattern = str(
-            item.get("update_asset_pattern")
-            or custom_entry.get("update_asset_pattern")
-            or ""
-        ).strip()
-        tag_pattern = str(
-            item.get("update_tag_pattern")
-            or custom_entry.get("update_tag_pattern")
-            or ""
-        ).strip()
-        last_release_tag = str(
-            item.get("last_release_tag") or item.get("zsync_release_tag") or ""
-        ).strip()
-        raw_version = str(
-            item.get("version")
-            or item.get("zsync_release_tag")
-            or item.get("last_release_tag")
-            or ""
-        ).strip()
-        desktop_file = str(item.get("desktop_file") or "").strip()
-        if desktop_file:
+        updates_enabled = _coerce_json_bool(raw_upd, default=True)
+        asset_pattern = _first_nonempty_str(
+            item.get("update_asset_pattern"),
+            custom_entry.get("update_asset_pattern"),
+        )
+        tag_pattern = _first_nonempty_str(
+            item.get("update_tag_pattern"),
+            custom_entry.get("update_tag_pattern"),
+        )
+        last_release_tag = _first_nonempty_str(
+            item.get("last_release_tag"),
+            item.get("zsync_release_tag"),
+        )
+        raw_version = _first_nonempty_str(
+            item.get("version"),
+            item.get("zsync_release_tag"),
+            item.get("last_release_tag"),
+        )
+        desktop_file = _first_nonempty_str(item.get("desktop_file"))
+        if desktop_file and "\x00" not in desktop_file:
             desktop_file = os.path.expanduser(desktop_file)
+        else:
+            desktop_file = ""
 
-        mode_str = str(item.get("mode") or "").strip().lower()
-        is_extracted = bool(
-            item.get("is_extracted")
-            or item.get("extracted")
+        mode_str = _first_nonempty_str(item.get("mode")).lower()
+        is_extracted = (
+            _coerce_json_bool(item.get("is_extracted"), default=False)
+            or _coerce_json_bool(item.get("extracted"), default=False)
             or mode_str == "extracted"
             or "/.installed/" in expanded
         )
@@ -1068,7 +1275,7 @@ def read_app_manager_installations(
             update_url_cleared=link_cleared,
         )
         records[expanded] = record
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ValueError):
             records[str(Path(expanded).resolve())] = record
     return records
 
@@ -1086,6 +1293,9 @@ def compute_file_digest(
         hasher = hashlib.sha256()
     else:
         raise ValueError(f"Unsupported digest algorithm: {algorithm}")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Digest calculation cancelled.")
 
     opened = _open_regular_readonly(path)
     if opened is None:
@@ -1118,6 +1328,8 @@ __all__ = (
     "parse_user_update_source",
     "read_app_manager_installations",
     "read_desktop_entry_file",
+    "resolve_xdg_config_home",
+    "resolve_xdg_data_home",
     "sanitize_metadata_text",
     "scan_user_desktop_entries",
     "validate_https_url",
