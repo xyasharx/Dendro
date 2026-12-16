@@ -33,9 +33,12 @@ from dendro.core.models import (
     query_has_explicit_category_filter,
 )
 from dendro.core.taxonomy import category_label
-from dendro.core.worker_lifecycle import WeakBoundSlot
+from dendro.core.worker_lifecycle import (
+    WeakBoundSlot,
+    is_qobject_alive,
+)
 from dendro.ui.icons import theme_icon
-from dendro.ui.main_window_dialogs import _mw_hook
+from dendro.ui.main_window_inspector import _mw_hook
 from dendro.ui.window_presentation import (
     refresh_window_empty_state as _refresh_window_empty_state,
 )
@@ -47,6 +50,35 @@ from dendro.ui.window_presentation import (
 def _window_host_environment(window: object) -> Any:
     fn = _mw_hook("_window_host_environment", _raw_window_host_environment)
     return fn(window)
+
+
+def _escape_action_text(text: str) -> str:
+    """Escape ampersands so Qt does not interpret dynamic text as a mnemonic."""
+    return (text or "").replace("&", "&&")
+
+
+def _selection_state_counts(
+    selected: list[tuple[QModelIndex, TreeItem]],
+) -> tuple[int, int, int, int]:
+    """Return ``(installable, upgradable, removable, queued)`` counts for rows."""
+    installable = 0
+    upgradable = 0
+    removable = 0
+    queued = 0
+    for _idx, item in selected:
+        payload = item.payload
+        if not isinstance(payload, PackageInfo):
+            continue
+        state = payload.state
+        if state == PackageState.AVAILABLE:
+            installable += 1
+        elif state == PackageState.INSTALLED:
+            removable += 1
+            if payload.has_update:
+                upgradable += 1
+        elif state == PackageState.QUEUED_INSTALL or state in QUEUED_INSTALLED_STATES:
+            queued += 1
+    return installable, upgradable, removable, queued
 
 
 if TYPE_CHECKING:
@@ -167,7 +199,7 @@ class MainWindowActionsMixin:
         )
         if self.sidebar.isVisible():
             sizes = self.main_splitter.sizes()
-            if sizes[0] == 0:
+            if len(sizes) == 3 and sizes[0] == 0:
                 sidebar_w = min(290, max(180, sum(sizes) // 4))
                 self.main_splitter.setSizes(
                     [sidebar_w, max(120, sizes[1] - sidebar_w), sizes[2]]
@@ -189,7 +221,7 @@ class MainWindowActionsMixin:
 
     def _toggle_updates_view(self) -> None:
         """Allow toggling between Updates view and All Packages from the header."""
-        if self.proxy_model._category == "updates_available":
+        if self.proxy_model.category_filter == "updates_available":
             self._reset_to_all_packages()
         else:
             self._filter_to_updates()
@@ -229,7 +261,7 @@ class MainWindowActionsMixin:
         if status_bar is None or proxy_model is None:
             return
 
-        clean = query.strip()
+        clean = (query or "").strip()
         if not clean:
             last_msg = getattr(self, "_last_scope_status_message", "")
             current_fn = getattr(status_bar, "currentMessage", None)
@@ -295,13 +327,16 @@ class MainWindowActionsMixin:
         self._on_sidebar_category_selected("all")
 
     def _on_tree_item_double_clicked(self, proxy_index: QModelIndex) -> None:
+        if not proxy_index.isValid():
+            return
         source_index = self.proxy_model.mapToSource(proxy_index)
         if not source_index.isValid():
             return
-        item: TreeItem = source_index.internalPointer()
+        item: TreeItem | None = source_index.internalPointer()
         if item and item.is_dependency and isinstance(item.payload, DependencyNode):
-            target_pkg = item.payload.resolved_package_name
-            self._navigate_to_package(target_pkg)
+            target_pkg = (item.payload.resolved_package_name or "").strip()
+            if target_pkg:
+                self._navigate_to_package(target_pkg)
 
     def _find_local_package_item(self, target: str) -> TreeItem | None:
         """Find a ``TreeItem`` matching ``target`` (``name.arch`` or ``name``)."""
@@ -330,7 +365,7 @@ class MainWindowActionsMixin:
             source_item = self.tree_model.item_for_package(package)
             display_name = package.full_nevra
         else:
-            pkg_name = package
+            pkg_name = (package or "").strip()
             if not pkg_name:
                 return
             source_item = self._find_local_package_item(pkg_name)
@@ -415,34 +450,7 @@ class MainWindowActionsMixin:
             bar.hide()
             return
 
-        installable = sum(
-            1
-            for _, it in selected
-            if isinstance(it.payload, PackageInfo)
-            and it.payload.state == PackageState.AVAILABLE
-        )
-        upgradable = sum(
-            1
-            for _, it in selected
-            if isinstance(it.payload, PackageInfo)
-            and it.payload.state == PackageState.INSTALLED
-            and it.payload.has_update
-        )
-        removable = sum(
-            1
-            for _, it in selected
-            if isinstance(it.payload, PackageInfo)
-            and it.payload.state == PackageState.INSTALLED
-        )
-        queued = sum(
-            1
-            for _, it in selected
-            if isinstance(it.payload, PackageInfo)
-            and (
-                it.payload.state == PackageState.QUEUED_INSTALL
-                or it.payload.state in QUEUED_INSTALLED_STATES
-            )
-        )
+        installable, upgradable, removable, queued = _selection_state_counts(selected)
 
         allows_mutations = _window_host_environment(self).supports_dnf5_daemon_mutations
         self.batch_summary_label.setText(
@@ -516,6 +524,9 @@ class MainWindowActionsMixin:
                 if isinstance(it.payload, PackageInfo) and it.payload.is_protected
             ]
             if protected:
+                persistent_candidates = [
+                    QPersistentModelIndex(idx) for idx, _it in candidates
+                ]
                 warning_body = "\n\n".join(
                     (
                         tr(
@@ -531,12 +542,22 @@ class MainWindowActionsMixin:
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
-                if reply != QMessageBox.StandardButton.Yes:
+                if reply != QMessageBox.StandardButton.Yes or not is_qobject_alive(
+                    self
+                ):
                     return
-            indexes = [idx for idx, _it in candidates]
+                indexes = [
+                    QModelIndex(pidx)
+                    for pidx in persistent_candidates
+                    if pidx.isValid()
+                ]
+            else:
+                indexes = [idx for idx, _it in candidates]
         else:
             return
 
+        if not indexes:
+            return
         changed = self.tree_model.set_packages_queue_state_batch(indexes, target_state)
         if changed > 0:
             self.status_bar.showMessage(
@@ -597,8 +618,10 @@ class MainWindowActionsMixin:
         self, source_index: QModelIndex, max_depth: int = 4
     ) -> None:
         """Resolve and visually expand multi-hop dependencies for one tree row."""
+        if not source_index.isValid():
+            return
         item: TreeItem | None = source_index.internalPointer()
-        if item is None:
+        if item is None or not item.name:
             return
         item.is_loading_dependencies = True
         pindex = QPersistentModelIndex(source_index)
@@ -621,13 +644,14 @@ class MainWindowActionsMixin:
         indexes = sel_model.selectedRows()
         if not indexes:
             return
-        if len(indexes) == 1:
-            source_idx = self.proxy_model.mapToSource(indexes[0])
-            self.tree_model.toggle_queue_state(source_idx)
-            return
-        for proxy_idx in indexes:
-            source_idx = self.proxy_model.mapToSource(proxy_idx)
-            self.tree_model.toggle_queue_state(source_idx)
+        persistent_sources = [
+            QPersistentModelIndex(src_idx)
+            for proxy_idx in indexes
+            if (src_idx := self.proxy_model.mapToSource(proxy_idx)).isValid()
+        ]
+        for pidx in persistent_sources:
+            if pidx.isValid():
+                self.tree_model.toggle_queue_state(QModelIndex(pidx))
 
     def _on_inspector_queue_action(self, package: object) -> None:
         if not isinstance(package, PackageInfo):
@@ -695,7 +719,7 @@ class MainWindowActionsMixin:
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply == QMessageBox.StandardButton.Yes and is_qobject_alive(self):
             self.tree_model.clear_all_queued()
 
     def _sync_queue_states(self) -> None:
@@ -714,6 +738,8 @@ class MainWindowActionsMixin:
         self._sync_batch_selection_bar()
 
     def _on_tree_context_menu(self, position: QPoint) -> None:
+        if position is None:
+            return
         proxy_index = self.tree_view.indexAt(position)
         if not proxy_index.isValid():
             return
@@ -726,40 +752,27 @@ class MainWindowActionsMixin:
         if item is None:
             return
 
+        persistent_index = QPersistentModelIndex(source_index)
+
+        def _invoke_with_index(
+            owner: Any,
+            pidx: QPersistentModelIndex,
+            callback: Any,
+            _checked: bool = False,
+        ) -> None:
+            if pidx.isValid():
+                resolved = QModelIndex(pidx)
+                if resolved.isValid():
+                    callback(owner, resolved)
+
         menu = QMenu(cast(QWidget, self))
-        host_widget = cast(QWidget, self)
         environment = _window_host_environment(self)
         allows_mutations = environment.supports_dnf5_daemon_mutations
 
         selected_rows = self._selected_package_rows()
         if not item.is_dependency and len(selected_rows) > 1:
-            installable = sum(
-                1
-                for _, it in selected_rows
-                if isinstance(it.payload, PackageInfo)
-                and it.payload.state == PackageState.AVAILABLE
-            )
-            upgradable = sum(
-                1
-                for _, it in selected_rows
-                if isinstance(it.payload, PackageInfo)
-                and it.payload.state == PackageState.INSTALLED
-                and it.payload.has_update
-            )
-            removable = sum(
-                1
-                for _, it in selected_rows
-                if isinstance(it.payload, PackageInfo)
-                and it.payload.state == PackageState.INSTALLED
-            )
-            queued = sum(
-                1
-                for _, it in selected_rows
-                if isinstance(it.payload, PackageInfo)
-                and (
-                    it.payload.state == PackageState.QUEUED_INSTALL
-                    or it.payload.state in QUEUED_INSTALLED_STATES
-                )
+            installable, upgradable, removable, queued = _selection_state_counts(
+                selected_rows
             )
             if allows_mutations:
                 if installable > 0:
@@ -767,7 +780,7 @@ class MainWindowActionsMixin:
                         tr("Queue Install ({count} Selected)").format(
                             count=format_number(installable)
                         ),
-                        host_widget,
+                        menu,
                     )
                     act_install.setIcon(QIcon.fromTheme("list-add"))
                     act_install.triggered.connect(
@@ -785,7 +798,7 @@ class MainWindowActionsMixin:
                         tr("Queue Upgrade ({count} Selected)").format(
                             count=format_number(upgradable)
                         ),
-                        host_widget,
+                        menu,
                     )
                     act_upgrade.setIcon(QIcon.fromTheme("system-software-update"))
                     act_upgrade.triggered.connect(
@@ -803,7 +816,7 @@ class MainWindowActionsMixin:
                         tr("Queue Removal ({count} Selected)").format(
                             count=format_number(removable)
                         ),
-                        host_widget,
+                        menu,
                     )
                     act_remove.setIcon(QIcon.fromTheme("list-remove"))
                     act_remove.triggered.connect(
@@ -821,7 +834,7 @@ class MainWindowActionsMixin:
                         tr("Remove {count} Selected from Queue").format(
                             count=format_number(queued)
                         ),
-                        host_widget,
+                        menu,
                     )
                     act_clear.setIcon(QIcon.fromTheme("edit-undo"))
                     act_clear.triggered.connect(self._batch_clear_queued)
@@ -848,7 +861,7 @@ class MainWindowActionsMixin:
                         ("dependency", tr("Mark as Dependency")),
                         ("weak", tr("Mark as Weak Dependency")),
                     ):
-                        mark_act = QAction(label, host_widget)
+                        mark_act = QAction(label, mark_menu)
                         mark_act.setEnabled(can_mark)
                         mark_act.triggered.connect(
                             WeakBoundSlot(
@@ -870,7 +883,7 @@ class MainWindowActionsMixin:
                 tr("Copy {count} Package Names").format(
                     count=format_number(len(selected_rows))
                 ),
-                host_widget,
+                menu,
             )
             act_copy_many.setIcon(QIcon.fromTheme("edit-copy"))
             act_copy_many.triggered.connect(self._batch_copy_names)
@@ -880,7 +893,8 @@ class MainWindowActionsMixin:
                 if viewport is not None:
                     menu.exec(viewport.mapToGlobal(position))
             finally:
-                menu.deleteLater()
+                if is_qobject_alive(menu):
+                    menu.deleteLater()
             return
 
         if not item.is_dependency:
@@ -894,110 +908,107 @@ class MainWindowActionsMixin:
                     item.payload, PackageInfo
                 ):
                     if has_up:
-                        up_ver = item.payload.available_update_version
+                        up_ver = _escape_action_text(
+                            item.payload.available_update_version
+                        )
                         up_text = (
                             tr("Queue Upgrade (-> {version})").format(version=up_ver)
                             if up_ver
                             else tr("Queue Upgrade")
                         )
-                        up_act = QAction(up_text, host_widget)
+                        up_act = QAction(up_text, menu)
                         up_act.setIcon(QIcon.fromTheme("system-software-update"))
                         up_act.triggered.connect(
                             WeakBoundSlot(
                                 self,
-                                lambda owner, idx, _checked=False: (
-                                    owner.tree_model.toggle_queue_state(idx)
+                                _invoke_with_index,
+                                persistent_index,
+                                lambda owner, idx: owner.tree_model.toggle_queue_state(
+                                    idx
                                 ),
-                                source_index,
                                 pass_owner=True,
                             )
                         )
                         menu.addAction(up_act)
 
-                    reinstall_act = QAction(tr("Queue Reinstall"), host_widget)
+                    reinstall_act = QAction(tr("Queue Reinstall"), menu)
                     reinstall_act.setIcon(theme_icon("view-refresh", "system-run"))
                     reinstall_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner._queue_package_reinstall(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner._queue_package_reinstall(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(reinstall_act)
 
-                    downgrade_act = QAction(tr("Downgrade…"), host_widget)
+                    downgrade_act = QAction(tr("Downgrade…"), menu)
                     downgrade_act.setIcon(theme_icon("go-down", "view-refresh"))
                     downgrade_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner._open_downgrade_dialog(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner._open_downgrade_dialog(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(downgrade_act)
 
-                    sync_act = QAction(tr("Sync to Repo Version"), host_widget)
+                    sync_act = QAction(tr("Sync to Repo Version"), menu)
                     sync_act.setIcon(theme_icon("emblem-synchronizing", "view-refresh"))
                     sync_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner._sync_package_to_repo_version(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner._sync_package_to_repo_version(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(sync_act)
 
-                    rm_act = QAction(tr("Queue Removal"), host_widget)
+                    rm_act = QAction(tr("Queue Removal"), menu)
                     rm_act.setIcon(QIcon.fromTheme("list-remove"))
                     rm_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner._force_queue_removal(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner._force_queue_removal(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(rm_act)
                 else:
-                    in_act = QAction(tr("Queue Installation"), host_widget)
+                    in_act = QAction(tr("Queue Installation"), menu)
                     in_act.setIcon(QIcon.fromTheme("list-add"))
                     in_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner.tree_model.toggle_queue_state(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner.tree_model.toggle_queue_state(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(in_act)
 
                     if environment.supports_dnf5_daemon_queries:
-                        ver_act = QAction(
-                            tr("Select Version / Repository…"), host_widget
-                        )
+                        ver_act = QAction(tr("Select Version / Repository…"), menu)
                         ver_act.setIcon(
                             theme_icon("system-software-install", "list-add")
                         )
                         ver_act.triggered.connect(
                             WeakBoundSlot(
                                 self,
-                                lambda owner, idx, _checked=False: (
-                                    owner._open_install_version_dialog(idx)
+                                _invoke_with_index,
+                                persistent_index,
+                                lambda owner, idx: owner._open_install_version_dialog(
+                                    idx
                                 ),
-                                source_index,
                                 pass_owner=True,
                             )
                         )
@@ -1010,28 +1021,26 @@ class MainWindowActionsMixin:
                     state == PackageState.QUEUED_INSTALL
                     and environment.supports_dnf5_daemon_queries
                 ):
-                    ver_act = QAction(tr("Select Version / Repository…"), host_widget)
+                    ver_act = QAction(tr("Select Version / Repository…"), menu)
                     ver_act.setIcon(theme_icon("system-software-install", "list-add"))
                     ver_act.triggered.connect(
                         WeakBoundSlot(
                             self,
-                            lambda owner, idx, _checked=False: (
-                                owner._open_install_version_dialog(idx)
-                            ),
-                            source_index,
+                            _invoke_with_index,
+                            persistent_index,
+                            lambda owner, idx: owner._open_install_version_dialog(idx),
                             pass_owner=True,
                         )
                     )
                     menu.addAction(ver_act)
-                cancel_act = QAction(tr("Remove from Queue"), host_widget)
+                cancel_act = QAction(tr("Remove from Queue"), menu)
                 cancel_act.setIcon(QIcon.fromTheme("edit-undo"))
                 cancel_act.triggered.connect(
                     WeakBoundSlot(
                         self,
-                        lambda owner, idx, _checked=False: (
-                            owner.tree_model.toggle_queue_state(idx)
-                        ),
-                        source_index,
+                        _invoke_with_index,
+                        persistent_index,
+                        lambda owner, idx: owner.tree_model.toggle_queue_state(idx),
                         pass_owner=True,
                     )
                 )
@@ -1042,7 +1051,7 @@ class MainWindowActionsMixin:
                 state == PackageState.INSTALLED or state in QUEUED_INSTALLED_STATES
             ) and isinstance(item.payload, PackageInfo):
                 rev_deps_act = QAction(
-                    tr("Show Reverse Dependents (What Requires This)"), host_widget
+                    tr("Show Reverse Dependents (What Requires This)"), menu
                 )
                 rev_deps_act.setIcon(theme_icon("system-search", "edit-find"))
                 rev_deps_act.triggered.connect(
@@ -1062,7 +1071,7 @@ class MainWindowActionsMixin:
                     if environment.normalizes_rpm_mtimes
                     else tr("Verify File Integrity (rpm -V)")
                 )
-                verify_act = QAction(verify_label, host_widget)
+                verify_act = QAction(verify_label, menu)
                 verify_act.setIcon(theme_icon("security-high", "system-run"))
                 verify_act.triggered.connect(
                     WeakBoundSlot(
@@ -1076,9 +1085,7 @@ class MainWindowActionsMixin:
                 )
                 menu.addAction(verify_act)
 
-                drift_act = QAction(
-                    tr("Scan Config Drift (.rpmnew / .rpmsave)…"), host_widget
-                )
+                drift_act = QAction(tr("Scan Config Drift (.rpmnew / .rpmsave)…"), menu)
                 drift_act.setIcon(theme_icon("document-properties", "edit-find"))
                 drift_act.triggered.connect(
                     WeakBoundSlot(
@@ -1096,12 +1103,11 @@ class MainWindowActionsMixin:
                 vl_menu = menu.addMenu(tr("DNF5 Versionlock"))
                 if vl_menu is not None:
                     can_vl_mutate = environment.supports_versionlock_helper
-                    if item.payload.version.strip():
+                    if (item.payload.version or "").strip():
+                        escaped_ver = _escape_action_text(item.payload.version)
                         vl_add_act = QAction(
-                            tr("Lock Version ({version})").format(
-                                version=item.payload.version
-                            ),
-                            host_widget,
+                            tr("Lock Version ({version})").format(version=escaped_ver),
+                            vl_menu,
                         )
                         vl_add_act.setEnabled(can_vl_mutate)
                         vl_add_act.triggered.connect(
@@ -1118,9 +1124,9 @@ class MainWindowActionsMixin:
 
                         vl_excl_act = QAction(
                             tr("Exclude Version ({version})").format(
-                                version=item.payload.version
+                                version=escaped_ver
                             ),
-                            host_widget,
+                            vl_menu,
                         )
                         vl_excl_act.setEnabled(can_vl_mutate)
                         vl_excl_act.triggered.connect(
@@ -1136,7 +1142,7 @@ class MainWindowActionsMixin:
                         vl_menu.addAction(vl_excl_act)
 
                     if item.payload.is_versionlocked:
-                        vl_del_act = QAction(tr("Remove Versionlock"), host_widget)
+                        vl_del_act = QAction(tr("Remove Versionlock"), vl_menu)
                         vl_del_act.setEnabled(can_vl_mutate)
                         vl_del_act.triggered.connect(
                             WeakBoundSlot(
@@ -1151,7 +1157,7 @@ class MainWindowActionsMixin:
                         vl_menu.addAction(vl_del_act)
 
                     vl_menu.addSeparator()
-                    vl_manage_act = QAction(tr("Manage Versionlocks…"), host_widget)
+                    vl_manage_act = QAction(tr("Manage Versionlocks…"), vl_menu)
                     vl_manage_act.triggered.connect(
                         WeakBoundSlot(
                             self,
@@ -1179,7 +1185,7 @@ class MainWindowActionsMixin:
                             ("dependency", tr("Mark as Dependency")),
                             ("weak", tr("Mark as Weak Dependency")),
                         ):
-                            mark_act = QAction(label, host_widget)
+                            mark_act = QAction(label, mark_menu)
                             mark_act.setCheckable(True)
                             mark_act.setChecked(current_reason == reason_val)
                             mark_act.setEnabled(
@@ -1200,29 +1206,29 @@ class MainWindowActionsMixin:
                             )
                             mark_menu.addAction(mark_act)
 
-            copy_chain_act = QAction(tr("Copy Dependency Chain"), host_widget)
+            copy_chain_act = QAction(tr("Copy Dependency Chain"), menu)
             copy_chain_act.setIcon(theme_icon("view-list-tree", "edit-copy"))
             copy_chain_act.triggered.connect(
                 WeakBoundSlot(
                     self,
-                    lambda owner, idx, _checked=False: owner._copy_dependency_chain(
-                        idx
-                    ),
-                    source_index,
+                    _invoke_with_index,
+                    persistent_index,
+                    lambda owner, idx: owner._copy_dependency_chain(idx),
                     pass_owner=True,
                 )
             )
             menu.addAction(copy_chain_act)
 
-            expand_subtree_act = QAction(tr("Expand Full Dependency Tree"), host_widget)
+            expand_subtree_act = QAction(tr("Expand Full Dependency Tree"), menu)
             expand_subtree_act.setIcon(theme_icon("view-list-tree", "go-down"))
             expand_subtree_act.triggered.connect(
                 WeakBoundSlot(
                     self,
-                    lambda owner, idx, _checked=False: owner._expand_dependency_subtree(
+                    _invoke_with_index,
+                    persistent_index,
+                    lambda owner, idx: owner._expand_dependency_subtree(
                         idx, max_depth=4
                     ),
-                    source_index,
                     pass_owner=True,
                 )
             )
@@ -1230,7 +1236,7 @@ class MainWindowActionsMixin:
 
             menu.addSeparator()
 
-        copy_name_act = QAction(tr("Copy Package Name"), host_widget)
+        copy_name_act = QAction(tr("Copy Package Name"), menu)
         copy_name_act.setIcon(QIcon.fromTheme("edit-copy"))
         copy_name_act.triggered.connect(
             WeakBoundSlot(
@@ -1247,9 +1253,12 @@ class MainWindowActionsMixin:
             if viewport is not None:
                 menu.exec(viewport.mapToGlobal(position))
         finally:
-            menu.deleteLater()
+            if is_qobject_alive(menu):
+                menu.deleteLater()
 
     def _queue_package_reinstall(self, source_index: QModelIndex) -> None:
+        if not source_index.isValid():
+            return
         environment = _window_host_environment(self)
         if not environment.supports_dnf5_daemon_mutations:
             _title, detail = environment.dnf5_daemon_unavailable(
@@ -1268,37 +1277,44 @@ class MainWindowActionsMixin:
                 )
 
     def _force_queue_removal(self, source_index: QModelIndex) -> None:
+        if not source_index.isValid():
+            return
         if not _window_host_environment(self).supports_dnf5_daemon_mutations:
             return
         item: TreeItem | None = source_index.internalPointer()
-        if item and isinstance(item.payload, PackageInfo):
-            item.payload.state = PackageState.QUEUED_REMOVE
-            item.payload.queued_target_spec = ""
-            item.payload.queued_target_version = ""
-            left_idx = self.tree_model.index(
-                source_index.row(), 0, source_index.parent()
-            )
-            right_idx = self.tree_model.index(
-                source_index.row(),
-                self.tree_model.columnCount() - 1,
-                source_index.parent(),
-            )
-            self.tree_model.dataChanged.emit(left_idx, right_idx)
-            self.tree_model.queue_state_changed.emit()
+        if (
+            item is None
+            or item.is_dependency
+            or not isinstance(item.payload, PackageInfo)
+        ):
+            return
+        if (
+            item.payload.state != PackageState.INSTALLED
+            and item.payload.state not in QUEUED_INSTALLED_STATES
+        ):
+            return
+        self.tree_model.set_package_queue_state(
+            source_index, PackageState.QUEUED_REMOVE
+        )
 
     def _copy_dependency_chain(self, source_index: QModelIndex) -> None:
         """Format the loaded multi-hop dependency tree into indented plain text."""
+        if not source_index.isValid():
+            return
         item: TreeItem | None = source_index.internalPointer()
         if not item:
             return
 
         lines: list[str] = [f"{item.name} {item.version}"]
+        visited: set[int] = {id(item)}
 
         def _append_children(parent_item: TreeItem, prefix: str) -> None:
             children = parent_item.child_items
             for idx, child in enumerate(children):
                 is_last = idx == len(children) - 1
                 branch = "└── " if is_last else "├── "
+                child_id = id(child)
+                is_revisited = child_id in visited
                 req_note = (
                     " ("
                     + tr("requires {requirement}").format(
@@ -1310,14 +1326,18 @@ class MainWindowActionsMixin:
                 )
                 cycle_note = (
                     f" [{tr('Cycle')}]"
-                    if isinstance(child.payload, DependencyNode)
-                    and child.payload.is_cycle
+                    if is_revisited
+                    or (
+                        isinstance(child.payload, DependencyNode)
+                        and child.payload.is_cycle
+                    )
                     else ""
                 )
                 lines.append(
                     f"{prefix}{branch}{child.name} [{child.version}]{req_note}{cycle_note}"
                 )
-                if child.child_items:
+                if not is_revisited and child.child_items:
+                    visited.add(child_id)
                     next_prefix = prefix + ("    " if is_last else "│   ")
                     _append_children(child, next_prefix)
 
