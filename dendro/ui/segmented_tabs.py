@@ -5,6 +5,8 @@ from __future__ import annotations
 from PyQt6.QtCore import QCoreApplication, QEvent, QSize, Qt
 from PyQt6.QtWidgets import QTabBar, QTabWidget, QWidget
 
+from dendro.core.worker_lifecycle import is_qobject_alive
+
 
 class SegmentedTabBar(QTabBar):
     """Tab bar for segmented-pill tabs with optional proportional full-width fill.
@@ -86,18 +88,13 @@ class SegmentedTabWidget(QTabWidget):
         self._syncing_tab_bar = False
         self.setTabBar(SegmentedTabBar(self, fill_tabs=fill_tabs))
         self.setDocumentMode(True)
-        bar = self.tabBar()
-        if bar is not None:
-            bar.setDrawBase(False)
-            bar.setExpanding(False)
-            bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
     def sync_tab_bar_geometry(self, *, relayout: bool = False) -> None:
         """Keep the segmented pill bar spanning the full width of the tab widget."""
         if self._syncing_tab_bar or self.width() <= 0:
             return
         bar = self.tabBar()
-        if bar is None:
+        if bar is None or not is_qobject_alive(bar):
             return
         self._syncing_tab_bar = True
         try:
@@ -124,6 +121,8 @@ class SegmentedTabWidget(QTabWidget):
         self.sync_tab_bar_geometry(relayout=True)
 
     def changeEvent(self, event) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
         if event.type() in (
             QEvent.Type.FontChange,
@@ -139,3 +138,9 @@ class SegmentedTabWidget(QTabWidget):
     def tabRemoved(self, index: int) -> None:
         super().tabRemoved(index)
         self.sync_tab_bar_geometry(relayout=True)
+
+
+__all__ = (
+    "SegmentedTabBar",
+    "SegmentedTabWidget",
+)

@@ -16,10 +16,14 @@ base size still comes from the user's setting.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Final
 
-from PyQt6.QtGui import QFont, QFontMetrics
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtGui import QFont, QFontDatabase, QFontMetrics
+from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+
+_UNSAFE_QSS_VALUE_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f;{}]")
 
 # Every size the interface uses, as a point offset from the application font.
 #
@@ -50,9 +54,10 @@ def application_font_base() -> QFont:
     deriving every size from it is what makes the interface follow that setting.
     """
     app: Any = QApplication.instance()
-    if app is None:
+    font_getter = getattr(app, "font", None)
+    if not callable(font_getter):
         return QFont()
-    return QFont(app.font())
+    return QFont(font_getter())
 
 
 def _point_size(base: QFont, delta: int) -> float:
@@ -74,6 +79,39 @@ def _point_size(base: QFont, delta: int) -> float:
     return max(MINIMUM_POINT_SIZE, size + delta)
 
 
+def _apply_font_size(target: QFont, reference: QFont, delta: int) -> bool:
+    """Copy ``reference``'s size unit onto ``target`` shifted by ``delta`` pt.
+
+    Returns ``True`` when ``reference`` carried an explicit point or pixel size.
+    """
+    if reference.pointSizeF() > 0:
+        target.setPointSizeF(_point_size(reference, delta))
+        return True
+    pixels = reference.pixelSize()
+    if pixels > 0:
+        # One point is 4/3 px at Qt's 96 dpi reference.
+        target.setPixelSize(max(MINIMUM_POINT_SIZE, round(pixels + delta / 0.75)))
+        return True
+    return False
+
+
+def _apply_font_style(
+    font: QFont,
+    *,
+    weight: QFont.Weight | int | None,
+    bold: bool,
+    letter_spacing: float | None,
+) -> None:
+    if bold:
+        font.setWeight(QFont.Weight.Bold)
+    elif weight is not None:
+        font.setWeight(QFont.Weight(weight))
+    if letter_spacing is not None:
+        spacing = float(letter_spacing)
+        if math.isfinite(spacing):
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
+
+
 def scaled_font(
     delta: int = 0,
     *,
@@ -88,21 +126,10 @@ def scaled_font(
     offsets stay relative to one another instead of compounding.
     """
     font = QFont(base if base is not None else application_font_base())
-    if font.pointSizeF() > 0:
-        font.setPointSizeF(_point_size(font, delta))
-    else:
-        # The base was measured in pixels. Stay in pixels so the size keeps
-        # following the user's setting instead of being re-derived from an
-        # assumed screen density: one point is 4/3 px at Qt's 96 dpi reference.
-        pixels = font.pixelSize()
-        baseline = pixels if pixels > 0 else DEFAULT_POINT_SIZE / 0.75
+    if not _apply_font_size(font, font, delta):
+        baseline = DEFAULT_POINT_SIZE / 0.75
         font.setPixelSize(max(MINIMUM_POINT_SIZE, round(baseline + delta / 0.75)))
-    if bold:
-        font.setWeight(QFont.Weight.Bold)
-    elif weight is not None:
-        font.setWeight(QFont.Weight(weight))
-    if letter_spacing is not None:
-        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(letter_spacing))
+    _apply_font_style(font, weight=weight, bold=bold, letter_spacing=letter_spacing)
     return font
 
 
@@ -128,29 +155,23 @@ def scaled_fixed_font(
     letter_spacing: float | None = None,
 ) -> QFont:
     """Return the system fixed-width font scaled with the application font."""
-    from PyQt6.QtGui import QFontDatabase
-
     fixed = QFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
     app_base = application_font_base()
-    if app_base.pointSizeF() > 0:
-        fixed.setPointSizeF(_point_size(app_base, delta))
-    elif app_base.pixelSize() > 0:
-        fixed.setPixelSize(
-            max(MINIMUM_POINT_SIZE, round(app_base.pixelSize() + delta / 0.75))
-        )
-    elif fixed.pointSizeF() > 0:
-        fixed.setPointSizeF(_point_size(fixed, delta))
-    else:
-        pixels = fixed.pixelSize()
-        baseline = pixels if pixels > 0 else DEFAULT_POINT_SIZE / 0.75
+    if not _apply_font_size(fixed, app_base, delta) and not _apply_font_size(
+        fixed, fixed, delta
+    ):
+        baseline = DEFAULT_POINT_SIZE / 0.75
         fixed.setPixelSize(max(MINIMUM_POINT_SIZE, round(baseline + delta / 0.75)))
-    if bold:
-        fixed.setWeight(QFont.Weight.Bold)
-    elif weight is not None:
-        fixed.setWeight(QFont.Weight(weight))
-    if letter_spacing is not None:
-        fixed.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(letter_spacing))
+    _apply_font_style(fixed, weight=weight, bold=bold, letter_spacing=letter_spacing)
     return fixed
+
+
+def _safe_qss_declaration(prop: str, value: str) -> str:
+    """Build one QSS declaration, rejecting characters that break out of it."""
+    stripped = value.strip()
+    if not stripped or _UNSAFE_QSS_VALUE_RE.search(stripped):
+        raise ValueError(f"Unsafe QSS value for {prop!r}: {value!r}")
+    return f"{prop}: {stripped};"
 
 
 def style_text(
@@ -172,9 +193,9 @@ def style_text(
     font = apply_scaled_font(widget, delta, weight=weight, bold=bold)
     declarations = []
     if color:
-        declarations.append(f"color: {color};")
+        declarations.append(_safe_qss_declaration("color", color))
     if padding:
-        declarations.append(f"padding: {padding};")
+        declarations.append(_safe_qss_declaration("padding", padding))
     widget.setStyleSheet(" ".join(declarations))
     return font
 
@@ -268,8 +289,6 @@ def apply_labelled_fonts(root: QWidget) -> None:
     miss a label the way per-site calls can, and it keeps the table in step with
     widgets built by helper functions.
     """
-    from PyQt6.QtWidgets import QLabel
-
     apply_labelled_font(root)
     for label in root.findChildren(QLabel):
         apply_labelled_font(label)
@@ -283,3 +302,22 @@ def text_width(widget: QWidget, text: str) -> int:
     disagreement that elides labels which should fit.
     """
     return QFontMetrics(widget.font()).horizontalAdvance(text)
+
+
+__all__ = (
+    "BODY_PT_DELTA",
+    "DEFAULT_POINT_SIZE",
+    "DETAIL_PT_DELTA",
+    "HEADING_PT_DELTA",
+    "MINIMUM_POINT_SIZE",
+    "OVERLINE_PT_DELTA",
+    "TITLE_PT_DELTA",
+    "application_font_base",
+    "apply_labelled_font",
+    "apply_labelled_fonts",
+    "apply_scaled_font",
+    "scaled_fixed_font",
+    "scaled_font",
+    "style_text",
+    "text_width",
+)

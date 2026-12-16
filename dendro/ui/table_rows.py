@@ -66,22 +66,39 @@ class WholeRowFitter(QObject):
         self._capped = False
         self._floor_applied = False
         parent = view.parentWidget()
-        self._parent_ref: weakref.ref[object] | None = (
-            weakref.ref(parent) if parent is not None else None
-        )
-        if parent is not None:
-            cast(Any, parent).installEventFilter(self)
-        viewport = view.viewport()
-        self._viewport_ref: weakref.ref[object] | None = (
-            weakref.ref(viewport) if viewport is not None else None
-        )
-        if viewport is not None:
-            cast(Any, viewport).installEventFilter(self)
+        self._parent_ref: weakref.ref[object] | None = None
+        self._viewport_ref: weakref.ref[object] | None = None
+        self._replace_watched_parent(None, parent)
+        self._replace_watched_viewport(None, view.viewport())
         # Show / ParentChange are delivered to the view itself. Without this
         # install those events never reach eventFilter, which is how a table
         # that created a fitter but forgot ``installEventFilter`` stayed
         # clipped until a later reload happened to call :meth:`fit`.
         cast(Any, view).installEventFilter(self)
+
+    def _replace_watched_parent(
+        self, current: QObject | None, new_parent: object | None
+    ) -> None:
+        if new_parent is current:
+            return
+        if current is not None:
+            current.removeEventFilter(cast(Any, self))
+        self._parent_ref = weakref.ref(new_parent) if new_parent is not None else None
+        if new_parent is not None:
+            cast(Any, new_parent).installEventFilter(self)
+
+    def _replace_watched_viewport(
+        self, current: QObject | None, new_viewport: object | None
+    ) -> None:
+        if new_viewport is current:
+            return
+        if current is not None:
+            current.removeEventFilter(cast(Any, self))
+        self._viewport_ref = (
+            weakref.ref(new_viewport) if new_viewport is not None else None
+        )
+        if new_viewport is not None:
+            cast(Any, new_viewport).installEventFilter(self)
 
     def _view(self) -> QAbstractItemView | None:
         view = self._view_ref()
@@ -143,33 +160,13 @@ class WholeRowFitter(QObject):
             else:
                 self.fit()
             return False
-        if watched is view and view is not None:
+        if watched is view:
             if event_type == QEvent.Type.ParentAboutToChange:
-                if parent is not None:
-                    parent.removeEventFilter(cast(Any, self))
-                self._parent_ref = None
+                self._replace_watched_parent(parent, None)
             elif event_type == QEvent.Type.ParentChange:
-                new_parent = view.parentWidget()
-                if new_parent is not parent:
-                    if parent is not None:
-                        parent.removeEventFilter(cast(Any, self))
-                    self._parent_ref = (
-                        weakref.ref(new_parent) if new_parent is not None else None
-                    )
-                    if new_parent is not None:
-                        cast(Any, new_parent).installEventFilter(self)
+                self._replace_watched_parent(parent, view.parentWidget())
             elif event_type == QEvent.Type.Show:
-                current_viewport = view.viewport()
-                if current_viewport is not viewport:
-                    if viewport is not None:
-                        viewport.removeEventFilter(cast(Any, self))
-                    self._viewport_ref = (
-                        weakref.ref(current_viewport)
-                        if current_viewport is not None
-                        else None
-                    )
-                    if current_viewport is not None:
-                        cast(Any, current_viewport).installEventFilter(self)
+                self._replace_watched_viewport(viewport, view.viewport())
                 self.fit()
         return False
 
@@ -223,7 +220,7 @@ class WholeRowFitter(QObject):
                         view.setMinimumHeight(floor)
                         self._floor = floor
                         self._floor_applied = True
-                if viewport_height % row_height == 0:
+                if viewport_height <= 0 or viewport_height % row_height == 0:
                     if not self._pending_refit:
                         return
                     continue
@@ -315,27 +312,48 @@ def fit_table_columns(
         needed.append(width + cell_padding)
 
     sorted_column = header.sortIndicatorSection()
-    if 0 <= sorted_column < len(needed):
+    sort_shown_fn = getattr(header, "isSortIndicatorShown", None)
+    sort_indicator_shown = bool(sort_shown_fn()) if callable(sort_shown_fn) else True
+    if sort_indicator_shown and 0 <= sorted_column < len(needed):
         needed[sorted_column] += sort_indicator_width
+
+    if not needed:
+        if row_fitter is not None:
+            row_fitter.fit()
+        return
 
     viewport = table.viewport()
     available = viewport.width() if viewport is not None else 0
-    expand = [column for column in expand_columns if 0 <= column < len(needed)]
+    seen_expand: set[int] = set()
+    expand: list[int] = []
+    matched_weights: list[int] = []
+    use_weights = expand_weights is not None and len(expand_weights) == len(
+        expand_columns
+    )
+    for raw_idx, column in enumerate(expand_columns):
+        if 0 <= column < len(needed) and column not in seen_expand:
+            seen_expand.add(column)
+            expand.append(column)
+            raw_weight = (
+                expand_weights[raw_idx]
+                if use_weights and expand_weights is not None
+                else 1
+            )
+            matched_weights.append(max(0, int(raw_weight)))
     if available > 0 and expand:
-        weights = (
-            list(expand_weights) if expand_weights is not None else [1] * len(expand)
-        )
-        if len(weights) != len(expand):
-            weights = [1] * len(expand)
+        weights = matched_weights if sum(matched_weights) > 0 else [1] * len(expand)
         total = sum(needed)
         if total < available:
             surplus = available - total
-            weight_sum = sum(weights) or 1
+            weight_sum = sum(weights)
+            last_positive = max(i for i, w in enumerate(weights) if w > 0)
             allocated = 0
             for index, column in enumerate(expand):
+                if weights[index] <= 0:
+                    continue
                 extra = (
                     surplus - allocated
-                    if index == len(expand) - 1
+                    if index == last_positive
                     else (surplus * weights[index]) // weight_sum
                 )
                 needed[column] += extra
@@ -354,3 +372,13 @@ def fit_table_columns(
         header.resizeSection(column, width)
     if row_fitter is not None:
         row_fitter.fit()
+
+
+__all__ = (
+    "CELL_PADDING",
+    "HEADER_LETTER_SPACING",
+    "SORT_INDICATOR_WIDTH",
+    "WholeRowFitter",
+    "configure_eliding_table",
+    "fit_table_columns",
+)

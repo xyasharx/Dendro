@@ -2,28 +2,39 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from PyQt6.QtCore import QByteArray, QSize
 from PyQt6.QtGui import QIcon, QImage, QPixmap
 
+from dendro.core.process_utils import is_running_in_flatpak
 from dendro.core.settings import ICON_CACHE_REFRESH_VERSION_KEY, get_app_settings
 from dendro.ui.icon_data import ICON_SVGS
 
 LOGGER = logging.getLogger(__name__)
 
-APPLICATION_ICON_NAME = "io.github.xyasharx.Dendro"
-DESKTOP_ICON_NAME = "dendro"
-_APP_ICON_PNG_SIZES: tuple[int, ...] = (512, 256, 128)
-_HEADLESS_QT_PLATFORMS: frozenset[str] = frozenset({"offscreen", "minimal"})
-_SYSTEM_HICOLOR_DIRS: tuple[Path, ...] = (
+APPLICATION_ICON_NAME: Final[str] = "io.github.xyasharx.Dendro"
+DESKTOP_ICON_NAME: Final[str] = "dendro"
+_APP_ICON_PNG_SIZES: Final[tuple[int, ...]] = (512, 256, 128)
+_HEADLESS_QT_PLATFORMS: Final[frozenset[str]] = frozenset({"offscreen", "minimal"})
+_KDE_ICON_NOTIFY_TIMEOUT_S: Final[float] = 0.5
+_SYSTEM_HICOLOR_DIRS: Final[tuple[Path, ...]] = (
     Path("/app/share/icons/hicolor"),
     Path("/usr/local/share/icons/hicolor"),
     Path("/usr/share/icons/hicolor"),
 )
+
+
+def _is_file_safe(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
 
 def theme_icon(*names: str) -> QIcon:
@@ -34,6 +45,8 @@ def theme_icon(*names: str) -> QIcon:
     a working fallback. Check ``isNull()`` explicitly instead.
     """
     for name in names:
+        if not name:
+            continue
         icon: QIcon = QIcon.fromTheme(name)
         if not icon.isNull():
             return icon
@@ -75,12 +88,12 @@ def _icon_from_local_files(
     icon = QIcon()
     added_png = False
     for size, path in png_candidates:
-        if path.is_file():
+        if _is_file_safe(path):
             icon.addFile(str(path), QSize(size, size))
             added_png = True
     if added_png and not icon.isNull():
         return icon
-    if svg_candidate.is_file():
+    if _is_file_safe(svg_candidate):
         svg_icon = QIcon(str(svg_candidate))
         if not svg_icon.isNull():
             return svg_icon
@@ -180,12 +193,21 @@ def resolve_application_icon(
 
 def _emit_kde_icon_changed() -> bool:
     """Broadcast KDE's KIconLoader refresh signal on the session bus."""
+    if importlib.util.find_spec("jeepney") is None:
+        return False
+
     from jeepney import DBusAddress, new_signal
     from jeepney.io.blocking import open_dbus_connection
 
     emitter = DBusAddress("/KIconLoader", interface="org.kde.KIconLoader")
     signal_msg = new_signal(emitter, "iconChanged", signature="i", body=(0,))
-    with open_dbus_connection(bus="SESSION", auth_timeout=0.5) as conn:
+    with open_dbus_connection(
+        bus="SESSION", auth_timeout=_KDE_ICON_NOTIFY_TIMEOUT_S
+    ) as conn:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(_KDE_ICON_NOTIFY_TIMEOUT_S)
         conn.send(signal_msg)
     return True
 
@@ -203,6 +225,8 @@ def notify_desktop_icon_cache_if_upgraded(
     once after upgrading Dendro prompts active panels and trays to re-read the
     updated hicolor directory without requiring a logout or shell restart.
     """
+    if not isinstance(version, str):
+        return False
     normalized_version = version.strip()
     if not normalized_version or normalized_version == "unknown":
         return False
@@ -211,7 +235,7 @@ def notify_desktop_icon_cache_if_upgraded(
     if qpa_platform in _HEADLESS_QT_PLATFORMS:
         return False
 
-    if Path("/.flatpak-info").exists():
+    if is_running_in_flatpak():
         return False
 
     try:
@@ -223,7 +247,7 @@ def notify_desktop_icon_cache_if_upgraded(
         previous_version = str(
             settings.value(ICON_CACHE_REFRESH_VERSION_KEY, "", type=str) or ""
         ).strip()
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         LOGGER.debug("Unable to read icon-cache refresh marker", exc_info=True)
         return False
 
@@ -234,7 +258,7 @@ def notify_desktop_icon_cache_if_upgraded(
     try:
         send_signal = _emit_kde_icon_changed if emitter is None else emitter
         sent = bool(send_signal())
-    except Exception:
+    except (OSError, TimeoutError, KeyError, ValueError, RuntimeError):
         LOGGER.debug(
             "Best-effort KIconLoader.iconChanged broadcast skipped",
             exc_info=True,
@@ -243,7 +267,18 @@ def notify_desktop_icon_cache_if_upgraded(
     try:
         settings.setValue(ICON_CACHE_REFRESH_VERSION_KEY, normalized_version)
         settings.sync()
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         LOGGER.debug("Unable to persist icon-cache refresh marker", exc_info=True)
 
     return sent
+
+
+__all__ = (
+    "APPLICATION_ICON_NAME",
+    "DESKTOP_ICON_NAME",
+    "app_icon",
+    "bundled_icon",
+    "notify_desktop_icon_cache_if_upgraded",
+    "resolve_application_icon",
+    "theme_icon",
+)
