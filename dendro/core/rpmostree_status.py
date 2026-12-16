@@ -86,7 +86,7 @@ def _unwrap_dbus_value(value: Any, *, depth: int = 0) -> Any:
     """
     if depth > _MAX_UNWRAP_DEPTH:
         return None
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     if isinstance(value, Mapping):
         return {
@@ -117,7 +117,9 @@ class JeepneyRpmOstreePropertyTransport:
         address: str | None = None,
         connection: DBusConnection | None = None,
     ) -> None:
-        self._timeout_ms = max(1_000, int(timeout_ms))
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
+            raise ValueError("timeout_ms must be an integer")
+        self._timeout_ms = max(1_000, timeout_ms)
         self._address = address
         self._connection = connection
 
@@ -140,7 +142,8 @@ class JeepneyRpmOstreePropertyTransport:
         except DbusTransportError as exc:
             title = (
                 "Invalid rpm-ostree reply"
-                if "could not be decoded" in exc.title.lower()
+                if exc.kind == "validation"
+                or "could not be decoded" in exc.title.lower()
                 else "rpm-ostree status is unavailable"
             )
             raise RpmOstreeStatusError(
@@ -174,11 +177,14 @@ def _clean_selector(raw: Any) -> str:
     return value
 
 
+_BYTES_OR_STR: Final[tuple[type[Any], ...]] = (str, bytes, bytearray, memoryview)
+
+
 def _extract_string_set(mapping: Mapping[str, Any], key: str) -> frozenset[str]:
     raw = mapping.get(key)
     if raw is None:
         return frozenset()
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+    if isinstance(raw, _BYTES_OR_STR) or not isinstance(raw, Sequence):
         raise RpmOstreeStatusError(
             "Invalid rpm-ostree reply",
             f"Deployment field '{key}' must be a string list.",
@@ -238,7 +244,7 @@ def _normalize_epoch_field(raw_epoch: Any) -> str | None:
         cleaned = _clean_selector(raw_epoch)
         if not cleaned or cleaned == "(none)":
             return "0"
-        return cleaned if cleaned.isdigit() else None
+        return cleaned if cleaned.isascii() and cleaned.isdigit() else None
     return None
 
 
@@ -250,7 +256,7 @@ def _parse_gv_nevra(entry: Any) -> tuple[str, str, str, str] | None:
     ``(name, epoch, version, release, arch)`` test and compatibility fixtures
     are also accepted. Returns ``(name, name_arch, nevra, full_nevra)`` or ``None``.
     """
-    if isinstance(entry, (str, bytes)) or not isinstance(entry, Sequence):
+    if isinstance(entry, _BYTES_OR_STR) or not isinstance(entry, Sequence):
         return None
     if len(entry) == 6:
         raw_nevra, raw_name, raw_epoch, raw_ver, raw_rel, raw_arch = entry
@@ -278,16 +284,20 @@ def _parse_gv_nevra(entry: Any) -> tuple[str, str, str, str] | None:
     return (name, f"{name}.{arch}", nevra, full_nevra)
 
 
-def _format_rpm_tuple(entry: Sequence[Any]) -> tuple[str, ...]:
+def _format_rpm_tuple(
+    entry: Sequence[Any],
+    *,
+    parsed: tuple[str, str, str, str] | None = None,
+) -> tuple[str, ...]:
     """Convert an ``rpm-ostreed`` ``gv_nevra`` tuple into matchable selectors."""
-    parsed = _parse_gv_nevra(entry)
-    if parsed is None:
+    resolved = parsed if parsed is not None else _parse_gv_nevra(entry)
+    if resolved is None:
         return ()
     if len(entry) == 6 and isinstance(entry[0], str):
         wire_nevra = _clean_selector(entry[0])
-        if wire_nevra and wire_nevra not in parsed:
-            return (*parsed, wire_nevra)
-    return parsed
+        if wire_nevra and wire_nevra not in resolved:
+            return (*resolved, wire_nevra)
+    return resolved
 
 
 def _iter_replacement_pairs(raw: Any) -> list[tuple[Any, Any]]:
@@ -301,9 +311,9 @@ def _iter_replacement_pairs(raw: Any) -> list[tuple[Any, Any]]:
     sequences: list[Sequence[Any]] = []
     if isinstance(raw, Mapping):
         for _source, group in list(raw.items())[:_MAX_PACKAGE_SELECTORS]:
-            if isinstance(group, Sequence) and not isinstance(group, (str, bytes)):
+            if isinstance(group, Sequence) and not isinstance(group, _BYTES_OR_STR):
                 sequences.append(group)
-    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+    elif isinstance(raw, Sequence) and not isinstance(raw, _BYTES_OR_STR):
         sequences.append(raw)
 
     pairs: list[tuple[Any, Any]] = []
@@ -311,7 +321,7 @@ def _iter_replacement_pairs(raw: Any) -> list[tuple[Any, Any]]:
         for pair in seq[:_MAX_PACKAGE_SELECTORS]:
             if (
                 isinstance(pair, Sequence)
-                and not isinstance(pair, (str, bytes))
+                and not isinstance(pair, _BYTES_OR_STR)
                 and len(pair) >= 1
             ):
                 new_item = pair[0]
@@ -333,15 +343,15 @@ def _extract_override_selectors_and_diffs(
     # requested-base-remote-replacements has signature a(sas): [(source, [pkgs]), ...]
     remote_requested = mapping.get("requested-base-remote-replacements")
     if isinstance(remote_requested, Sequence) and not isinstance(
-        remote_requested, (str, bytes)
+        remote_requested, _BYTES_OR_STR
     ):
         for group in remote_requested[:_MAX_PACKAGE_SELECTORS]:
             if (
                 isinstance(group, Sequence)
-                and not isinstance(group, (str, bytes))
+                and not isinstance(group, _BYTES_OR_STR)
                 and len(group) == 2
                 and isinstance(group[1], Sequence)
-                and not isinstance(group[1], (str, bytes))
+                and not isinstance(group[1], _BYTES_OR_STR)
             ):
                 for raw_pkg in group[1][:_MAX_PACKAGE_SELECTORS]:
                     selector = _clean_selector(raw_pkg)
@@ -355,7 +365,7 @@ def _extract_override_selectors_and_diffs(
             new_parsed = _parse_gv_nevra(new_item)
             if new_parsed is None:
                 continue
-            selectors.update(_format_rpm_tuple(new_item))
+            selectors.update(_format_rpm_tuple(new_item, parsed=new_parsed))
             old_parsed = _parse_gv_nevra(old_item) if old_item is not None else None
             # Upstream a(vv) wire order is (new, old); render human diff as old -> new.
             diff_text = (
@@ -375,9 +385,9 @@ def _extract_override_selectors_and_diffs(
 def _extract_removed_base_selectors(mapping: Mapping[str, Any]) -> frozenset[str]:
     selectors = set(_extract_string_set(mapping, "requested-base-removals"))
     resolved = mapping.get("base-removals")
-    if isinstance(resolved, Sequence) and not isinstance(resolved, (str, bytes)):
+    if isinstance(resolved, Sequence) and not isinstance(resolved, _BYTES_OR_STR):
         for entry in resolved[:_MAX_PACKAGE_SELECTORS]:
-            if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+            if isinstance(entry, Sequence) and not isinstance(entry, _BYTES_OR_STR):
                 selectors.update(_format_rpm_tuple(entry))
                 if len(selectors) >= _MAX_PACKAGE_SELECTORS:
                     break
@@ -591,7 +601,7 @@ def _parse_deployment(raw: Any) -> RpmOstreeDeployment:
 
 def parse_deployments_variant(raw_deployments: Any) -> RpmOstreeHostStatus:
     """Validate an unwrapped ``Sysroot.Deployments`` (``aa{sv}``) payload."""
-    if isinstance(raw_deployments, (str, bytes)) or not isinstance(
+    if isinstance(raw_deployments, _BYTES_OR_STR) or not isinstance(
         raw_deployments, Sequence
     ):
         raise RpmOstreeStatusError(
@@ -610,21 +620,22 @@ def parse_deployments_variant(raw_deployments: Any) -> RpmOstreeHostStatus:
         )
 
     deployments = [_parse_deployment(item) for item in raw_deployments]
-    booted = next((dep for dep in deployments if dep.booted), None)
-    if booted is None:
+    booted_entry = next(
+        ((idx, dep) for idx, dep in enumerate(deployments) if dep.booted),
+        None,
+    )
+    if booted_entry is None:
         raise RpmOstreeStatusError(
             "rpm-ostree status is unavailable",
             "No deployment in 'Sysroot.Deployments' is marked as booted.",
         )
+    booted_index, booted = booted_entry
 
     def _same_stateroot(candidate: RpmOstreeDeployment) -> bool:
         # Match upstream rpm-ostree stateroot scoping so multi-stateroot hosts
         # never report a foreign osname deployment as pending or rollback.
-        if booted.osname and candidate.osname:
-            return candidate.osname == booted.osname
         return booted.osname == candidate.osname
 
-    booted_index = deployments.index(booted)
     pending = next(
         (
             dep
@@ -710,6 +721,7 @@ class RpmOstreeStatusWorker(ShutdownSafeRunnable):
         self.signals = RpmOstreeStatusSignals()
         self._loader = loader
         self._is_cancelled = threading.Event()
+        self.setAutoDelete(True)
 
     def cancel(self) -> None:
         self._is_cancelled.set()
@@ -729,8 +741,9 @@ class RpmOstreeStatusWorker(ShutdownSafeRunnable):
             return
         except Exception as exc:  # Defensive worker boundary.
             if not self._is_cancelled.is_set():
+                detail = sanitize_display_text(str(exc), max_length=240)
                 self.signals.failed.emit(
-                    f"Unexpected rpm-ostree query error: {type(exc).__name__}: {exc}"
+                    f"Unexpected rpm-ostree query error: {type(exc).__name__}: {detail}"
                 )
             return
         if not self._is_cancelled.is_set():

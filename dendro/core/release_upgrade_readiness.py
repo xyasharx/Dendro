@@ -10,6 +10,9 @@ claiming success.
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import math
 import os
 import shutil
 import threading
@@ -24,7 +27,11 @@ from urllib.request import Request
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from dendro.core.dnf5daemon_types import DnfRepository, TransactionPlan
+from dendro.core.dnf5daemon_types import (
+    Dnf5DaemonError,
+    DnfRepository,
+    TransactionPlan,
+)
 from dendro.core.fedora_releases import (
     FEDORA_RELEASES_JSON_URL,
     CurrentFedoraRelease,
@@ -45,6 +52,7 @@ NETWORK_PROBE_URL: Final[str] = FEDORA_RELEASES_JSON_URL
 NETWORK_PROBE_TIMEOUT_SECONDS: Final[float] = 6.0
 NETWORK_PROBE_TOTAL_TIMEOUT_SECONDS: Final[float] = 10.0
 MAX_NETWORK_PROBE_BYTES: Final[int] = 64 * 1024
+LOGGER = logging.getLogger(__name__)
 
 # DNF5 offline/system-upgrade default storage locations (normal installroot).
 # state/datadir:   /usr/lib/sysimage/libdnf5/offline
@@ -142,6 +150,10 @@ class PlanRepoImpact:
     removed_package_nevras: tuple[str, ...] = ()
     replaced_package_nevras: tuple[str, ...] = ()
     downgraded_package_nevras: tuple[str, ...] = ()
+    total_third_party_count: int | None = None
+    total_removed_count: int | None = None
+    total_replaced_count: int | None = None
+    total_downgraded_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,10 +203,25 @@ def _normalize_repo_id(repo_id: str) -> str:
     return _safe_text(repo_id, max_length=200).casefold().strip()
 
 
+def _coerce_optional_int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _url_host(url: str) -> str:
+    if not isinstance(url, str):
+        return ""
     try:
-        host = urlsplit((url or "").strip()).hostname
-    except Exception:
+        host = urlsplit(url.strip()).hostname
+    except ValueError:
         return ""
     return (host or "").casefold().rstrip(".")
 
@@ -368,7 +395,8 @@ def _check_disk_space(
         return ()
 
     checks: list[DiskSpaceCheck] = []
-    seen_mount_devices: set[tuple[int, int]] = set()
+    seen_mount_devices: set[int] = set()
+    use_real_fs = disk_usage_fn is shutil.disk_usage and exists_fn is os.path.exists
     for path, label in _DEFAULT_DISK_PATHS:
         if path != "/" and not exists_fn(path):
             # Skip optional paths (like /boot) when absent.
@@ -398,13 +426,13 @@ def _check_disk_space(
             )
             continue
 
-        # Deduplicate by filesystem identity where possible.
-        st_dev: tuple[int, int] | None = None
-        try:
-            st = os.stat(path_to_probe)
-            st_dev = (int(st.st_dev), 0)
-        except OSError:
-            st_dev = None
+        # Deduplicate by filesystem identity when probing the real host filesystem.
+        st_dev: int | None = None
+        if use_real_fs:
+            try:
+                st_dev = int(os.stat(path_to_probe).st_dev)
+            except OSError:
+                st_dev = None
         if st_dev is not None and st_dev in seen_mount_devices and path != "/":
             # Same filesystem as one already reported; keep /boot separate only if different.
             continue
@@ -412,12 +440,10 @@ def _check_disk_space(
             seen_mount_devices.add(st_dev)
 
         mount_point = path_to_probe
-        try:
+        if use_real_fs:
             # Best-effort mount-point display.
-            candidate = os.path.realpath(path_to_probe)
-            mount_point = candidate
-        except OSError:
-            pass
+            with contextlib.suppress(OSError):
+                mount_point = os.path.realpath(path_to_probe)
 
         checks.append(
             DiskSpaceCheck(
@@ -494,6 +520,16 @@ def _disk_space_findings(
             )
     detail = "; ".join(measured_lines)
 
+    extra_install = (
+        required_install_delta_bytes
+        if (
+            isinstance(required_install_delta_bytes, int)
+            and not isinstance(required_install_delta_bytes, bool)
+            and required_install_delta_bytes > 0
+        )
+        else 0
+    )
+
     # Evaluate against known plan sizes when available.
     if required_download_bytes is not None and required_download_bytes > 0:
         # The download goes to /var/lib/dnf (or same filesystem). Use that check if present.
@@ -501,8 +537,17 @@ def _disk_space_findings(
         needed = required_download_bytes
         if relevant and relevant.available_bytes is not None:
             available = relevant.available_bytes
-            # Add conservative headroom for metadata/temp files and install overhead.
-            headroom = max(2 * 1024**3, int(needed * 0.20))
+            shares_root = (
+                download_check is None
+                or root_check is None
+                or (
+                    bool(download_check.mount_point)
+                    and download_check.mount_point == root_check.mount_point
+                )
+            )
+            install_reserve = extra_install if shares_root else 0
+            # Add conservative headroom for metadata/temp files and install growth.
+            headroom = max(2 * 1024**3, int(needed * 0.20), install_reserve)
             if available < needed:
                 findings.append(
                     ReadinessFinding(
@@ -579,11 +624,18 @@ def _disk_space_findings(
         for space_check in checks:
             if space_check.available_bytes is None:
                 continue
+            # /boot < 300 MiB gets its own dedicated warning below; avoid duplicating it.
+            if (
+                space_check.path == "/boot"
+                and space_check.available_bytes < 300 * 1024 * 1024
+            ):
+                continue
             # Warn below 5 GiB on the download/root filesystem; 1 GiB on /boot.
             threshold = 1 * 1024**3 if space_check.path == "/boot" else 5 * 1024**3
             if space_check.available_bytes < threshold:
                 low.append((space_check, threshold))
         if low:
+            low.sort(key=lambda item: (item[0].available_bytes or 0) / item[1])
             low_check, _low_threshold = low[0]
             findings.append(
                 ReadinessFinding(
@@ -663,6 +715,7 @@ def _probe_network(
     redirect_handler_cls: type[HttpsOnlyRedirectHandler] = HttpsOnlyRedirectHandler,
     request_cls: type[Request] = Request,
     clock: Callable[[], float] = time.monotonic,
+    cancellation: threading.Event | None = None,
 ) -> ReadinessFinding:
     if in_flatpak:
         return ReadinessFinding(
@@ -677,36 +730,93 @@ def _probe_network(
             ),
         )
 
-    deadline = clock() + max(0.1, float(total_timeout_seconds))
-    redirect_handler = redirect_handler_cls(
-        deadline=deadline,
-        clock=clock,
-        max_redirects=3,
-        on_too_many_redirects=lambda: URLError("Too many HTTPS redirects"),
-        on_timeout=lambda: TimeoutError("Network probe timed out"),
-    )
-    opener = opener_builder(redirect_handler)
-    req = request_cls(
-        url, headers={"Accept": "application/json", "User-Agent": "Dendro/1.0"}
-    )
+    for label, candidate in (
+        ("timeout_seconds", timeout_seconds),
+        ("total_timeout_seconds", total_timeout_seconds),
+    ):
+        if (
+            isinstance(candidate, bool)
+            or not isinstance(candidate, (int, float))
+            or not math.isfinite(candidate)
+            or candidate <= 0
+        ):
+            raise ValueError(f"{label} must be a positive finite number")
+
+    cancel_ev = cancellation if cancellation is not None else threading.Event()
+    safe_url = _safe_text(url, max_length=240)
     try:
-        with opener.open(req, timeout=timeout_seconds) as response:
-            # Read a small bounded amount to confirm the endpoint is actually reachable.
+        if not isinstance(url, str) or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url
+        ):
+            raise ValueError("Refusing malformed network probe URL")
+        parsed = urlsplit(url)
+        _ = parsed.port
+        if parsed.scheme.casefold() != "https" or not parsed.hostname:
+            raise ValueError("Refusing non-HTTPS network probe URL")
+        if any(ch.isspace() for ch in parsed.netloc):
+            raise ValueError("Refusing malformed network probe URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Refusing network probe URL containing credentials")
+        if cancel_ev.is_set():
+            raise RuntimeError("Network probe cancelled")
+
+        now = clock()
+        deadline = now + max(0.1, float(total_timeout_seconds))
+        socket_timeout = min(float(timeout_seconds), max(0.1, deadline - now))
+        redirect_handler = redirect_handler_cls(
+            cancellation=cancel_ev,
+            deadline=deadline,
+            clock=clock,
+            max_redirects=3,
+            strip_sensitive_headers=True,
+            on_cancelled=lambda: RuntimeError("Network probe cancelled"),
+            on_too_many_redirects=lambda: URLError("Too many HTTPS redirects"),
+            on_timeout=lambda: TimeoutError("Network probe timed out"),
+        )
+        opener = opener_builder(redirect_handler)
+        req = request_cls(
+            url, headers={"Accept": "application/json", "User-Agent": "Dendro"}
+        )
+        with opener.open(req, timeout=socket_timeout) as response:
+            status = getattr(response, "status", 200)
+            if (
+                isinstance(status, int)
+                and not isinstance(status, bool)
+                and not (200 <= status < 300)
+            ):
+                raise URLError(f"Unexpected HTTP status {status}")
+            final_parsed = urlsplit(str(getattr(response, "geturl", lambda: url)()))
+            if final_parsed.scheme.casefold() != "https" or not final_parsed.hostname:
+                raise URLError("Redirected outside HTTPS")
+            # Read a bounded prefix to confirm the endpoint is reachable without
+            # failing when the remote document exceeds MAX_NETWORK_PROBE_BYTES.
             remaining = MAX_NETWORK_PROBE_BYTES
             while remaining > 0:
+                if cancel_ev.is_set():
+                    raise RuntimeError("Network probe cancelled")
                 if clock() > deadline:
                     raise TimeoutError("Network probe timed out")
                 chunk = response.read(min(8192, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
+    except RuntimeError:
+        if cancel_ev.is_set():
+            return ReadinessFinding(
+                severity=ReadinessSeverity.UNAVAILABLE,
+                title=tr("Network connectivity could not be confirmed"),
+                detail=tr(
+                    "Dendro could not reach {url} ({error}). The release upgrade download needs network access to Fedora mirrors and metadata."
+                ).format(url=safe_url, error="cancelled"),
+            )
+        raise
     except (TimeoutError, URLError, HTTPError, OSError, ValueError) as exc:
         return ReadinessFinding(
             severity=ReadinessSeverity.WARNING,
             title=tr("Network connectivity could not be confirmed"),
             detail=tr(
                 "Dendro could not reach {url} ({error}). The release upgrade download needs network access to Fedora mirrors and metadata."
-            ).format(url=url, error=_safe_text(str(exc), max_length=200)),
+            ).format(url=safe_url, error=_safe_text(str(exc), max_length=200)),
             guidance=tr(
                 "Check the host network connection, DNS, VPN/proxy settings, and access to Fedora mirrors before resolving or staging the upgrade."
             ),
@@ -717,7 +827,7 @@ def _probe_network(
         title=tr("Network connectivity confirmed (best effort)"),
         detail=tr(
             "Dendro reached {url} successfully. Individual DNF mirrors may still vary."
-        ).format(url=url),
+        ).format(url=safe_url),
     )
 
 
@@ -831,7 +941,7 @@ def _target_findings(
     current_release: CurrentFedoraRelease | None,
 ) -> list[ReadinessFinding]:
     findings: list[ReadinessFinding] = []
-    target = (target_releasever or "").strip()
+    target = target_releasever.strip() if isinstance(target_releasever, str) else ""
     if not target:
         findings.append(
             ReadinessFinding(
@@ -857,6 +967,7 @@ def _target_findings(
             )
         elif (
             current_release.numeric_version is not None
+            and target.isascii()
             and target.isdigit()
             and int(target) < current_release.numeric_version
         ):
@@ -894,7 +1005,7 @@ def analyze_plan_repo_impact(
         if item.is_skipped:
             continue
         action = item.action.casefold()
-        nevra = item.nevra
+        nevra = _safe_text(item.nevra, max_length=240)
         if action == "remove":
             removed.append(nevra)
         elif action == "replaced":
@@ -922,11 +1033,13 @@ def analyze_plan_repo_impact(
             key = nevra.casefold()
             if key not in seen_third:
                 seen_third.add(key)
-                third_party.append(
-                    f"{nevra} ({item.package.get('repo_id') or item.package.get('repo') or repo_id})"
+                display_repo = _safe_text(
+                    item.package.get("repo_id") or item.package.get("repo") or repo_id,
+                    max_length=120,
                 )
+                third_party.append(f"{nevra} ({display_repo})")
 
-    # Bound output for UI safety.
+    # Bound output for UI safety while retaining exact totals for findings.
     def _cap(values: list[str], limit: int = 40) -> tuple[str, ...]:
         if len(values) <= limit:
             return tuple(values)
@@ -937,6 +1050,10 @@ def analyze_plan_repo_impact(
         removed_package_nevras=_cap(removed),
         replaced_package_nevras=_cap(replaced),
         downgraded_package_nevras=_cap(downgraded),
+        total_third_party_count=len(third_party),
+        total_removed_count=len(removed),
+        total_replaced_count=len(replaced),
+        total_downgraded_count=len(downgraded),
     )
 
 
@@ -961,7 +1078,17 @@ def plan_impact_findings(impact: PlanRepoImpact) -> list[ReadinessFinding]:
         )
 
     if impact.removed_package_nevras or impact.replaced_package_nevras:
-        count = len(impact.removed_package_nevras) + len(impact.replaced_package_nevras)
+        removed_count = (
+            impact.total_removed_count
+            if impact.total_removed_count is not None
+            else len(impact.removed_package_nevras)
+        )
+        replaced_count = (
+            impact.total_replaced_count
+            if impact.total_replaced_count is not None
+            else len(impact.replaced_package_nevras)
+        )
+        count = removed_count + replaced_count
         sample_items = list(impact.removed_package_nevras[:6]) + list(
             impact.replaced_package_nevras[:4]
         )
@@ -1012,6 +1139,7 @@ def assess_release_upgrade_readiness(
     network_probe_fn: Callable[..., ReadinessFinding] = _probe_network,
     disk_usage_fn: Callable[[str], Any] = shutil.disk_usage,
     exists_fn: Callable[[str], bool] = os.path.exists,
+    cancellation: threading.Event | None = None,
 ) -> ReleaseUpgradeReadinessReport:
     """Compute a best-effort readiness report for a release upgrade."""
 
@@ -1023,7 +1151,11 @@ def assess_release_upgrade_readiness(
     # Network (best effort).
     network_available: bool | None = None
     if probe_network:
-        net_finding = network_probe_fn(in_flatpak=sandboxed)
+        net_finding = (
+            network_probe_fn(in_flatpak=sandboxed, cancellation=cancellation)
+            if network_probe_fn is _probe_network
+            else network_probe_fn(in_flatpak=sandboxed)
+        )
         findings.append(net_finding)
         if net_finding.severity is ReadinessSeverity.OK:
             network_available = True
@@ -1036,12 +1168,12 @@ def assess_release_upgrade_readiness(
     required_download: int | None = None
     required_delta: int | None = None
     if plan is not None:
-        try:
-            required_download = int(plan.download_size_total_bytes)
-            required_delta = int(plan.install_size_delta_bytes)
-        except Exception:
-            required_download = None
-            required_delta = None
+        required_download = _coerce_optional_int(
+            getattr(plan, "download_size_total_bytes", None)
+        )
+        required_delta = _coerce_optional_int(
+            getattr(plan, "install_size_delta_bytes", None)
+        )
     disk_checks = _check_disk_space(
         in_flatpak=sandboxed,
         disk_usage_fn=disk_usage_fn,
@@ -1094,7 +1226,7 @@ def assess_release_upgrade_readiness(
         repo_summaries=repo_summaries,
         disk_checks=disk_checks,
         plan_impact=impact,
-        network_probe_url=NETWORK_PROBE_URL,
+        network_probe_url=NETWORK_PROBE_URL if probe_network else "",
         network_available=network_available,
     )
 
@@ -1134,11 +1266,12 @@ def assess_release_upgrade_plan_readiness(
         )
 
     # Disk space vs actual plan.
-    required_download: int | None = None
-    try:
-        required_download = int(plan.download_size_total_bytes)
-    except Exception:
-        required_download = None
+    required_download = _coerce_optional_int(
+        getattr(plan, "download_size_total_bytes", None)
+    )
+    required_delta = _coerce_optional_int(
+        getattr(plan, "install_size_delta_bytes", None)
+    )
     disk_checks = _check_disk_space(
         in_flatpak=sandboxed,
         disk_usage_fn=disk_usage_fn,
@@ -1149,9 +1282,7 @@ def assess_release_upgrade_plan_readiness(
             disk_checks,
             in_flatpak=sandboxed,
             required_download_bytes=required_download,
-            required_install_delta_bytes=getattr(
-                plan, "install_size_delta_bytes", None
-            ),
+            required_install_delta_bytes=required_delta,
         )
     )
 
@@ -1229,9 +1360,13 @@ class ReleaseUpgradeReadinessWorker(ShutdownSafeRunnable):
             if self.dnf_client is not None:
                 try:
                     repositories = self.dnf_client.list_repositories()
-                except Exception:
+                except (Dnf5DaemonError, OSError, RuntimeError, TimeoutError) as exc:
                     # Repo list is optional for the report; the report will
                     # include an "unavailable" finding.
+                    LOGGER.debug(
+                        "Skipping repository risk inventory during readiness check: %s",
+                        exc,
+                    )
                     repositories = None
             if self._is_cancelled.is_set():
                 return
@@ -1243,6 +1378,7 @@ class ReleaseUpgradeReadinessWorker(ShutdownSafeRunnable):
                 plan=None,
                 in_flatpak=self.in_flatpak,
                 probe_network=self.probe_network,
+                cancellation=self._is_cancelled,
             )
         except Exception as exc:
             if not self._is_cancelled.is_set():
@@ -1253,3 +1389,26 @@ class ReleaseUpgradeReadinessWorker(ShutdownSafeRunnable):
             return
         if not self._is_cancelled.is_set():
             self.signals.loaded.emit(report)
+
+
+__all__ = (
+    "MAX_NETWORK_PROBE_BYTES",
+    "NETWORK_PROBE_TIMEOUT_SECONDS",
+    "NETWORK_PROBE_TOTAL_TIMEOUT_SECONDS",
+    "NETWORK_PROBE_URL",
+    "DiskSpaceCheck",
+    "PlanRepoImpact",
+    "ReadinessFinding",
+    "ReadinessSeverity",
+    "ReleaseUpgradeReadinessReport",
+    "ReleaseUpgradeReadinessSignals",
+    "ReleaseUpgradeReadinessWorker",
+    "RepoRiskSummary",
+    "analyze_plan_repo_impact",
+    "assess_release_upgrade_plan_readiness",
+    "assess_release_upgrade_readiness",
+    "classify_repo_origin",
+    "plan_impact_findings",
+    "recovery_guidance_findings",
+    "summarize_repositories",
+)

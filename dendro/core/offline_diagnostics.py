@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final
@@ -30,6 +31,7 @@ from dendro.core.dnf5daemon_types import (
     OfflineTransactionStatus,
 )
 from dendro.core.host_environment import sanitize_display_text
+from dendro.core.process_utils import get_clean_env
 
 DEFAULT_OFFLINE_STATE_FILE: Final[str] = (
     "/usr/lib/sysimage/libdnf5/offline/offline-transaction-state.toml"
@@ -164,17 +166,23 @@ def _sanitize_short(value: object, *, max_length: int = 256) -> str:
 
 def _coerce_int(value: object) -> int:
     if isinstance(value, bool):
-        return int(value)
+        return 0
     if isinstance(value, int):
         return value
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.isdigit():
+        if stripped.isascii() and stripped.isdigit():
             try:
                 return int(stripped)
             except ValueError:
                 return 0
     return 0
+
+
+def _validate_positive_limit(name: str, value: int, *, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return max(1, min(value, maximum))
 
 
 def _format_realtime_usec(raw_usec: int) -> str:
@@ -189,19 +197,29 @@ def _format_realtime_usec(raw_usec: int) -> str:
 
 
 def _read_bounded_text_file(path: str, *, max_bytes: int = 128 * 1024) -> str:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("invalid offline state file path")
     flags = os.O_RDONLY
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     descriptor = os.open(path, flags)
     try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError("offline state file must be a regular file")
         chunks: list[bytes] = []
-        remaining = max_bytes
-        while remaining > 0:
-            chunk = os.read(descriptor, min(8192, remaining))
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(descriptor, min(8192, limit - total))
             if not chunk:
                 break
             chunks.append(chunk)
-            remaining -= len(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("offline state file exceeds maximum supported size")
         return b"".join(chunks).decode("utf-8", errors="replace")
     finally:
         os.close(descriptor)
@@ -216,13 +234,14 @@ def read_offline_state_file(
     ``read_error`` set when the file exists but cannot be read or parsed.
     """
 
+    safe_path = path if isinstance(path, str) else ""
     try:
         content = _read_bounded_text_file(path)
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return OfflineStateFileSnapshot(
-            path=path,
+            path=sanitize_display_text(safe_path, max_length=512),
             read_error=sanitize_display_text(str(exc), max_length=256),
         )
 
@@ -270,19 +289,8 @@ def read_offline_state_file(
         and bool(rpmdb_cookie.strip()),
     )
     if state_version not in _SUPPORTED_STATE_VERSIONS:
-        return OfflineStateFileSnapshot(
-            path=path,
-            status=snapshot.status,
-            cachedir=snapshot.cachedir,
-            target_releasever=snapshot.target_releasever,
-            system_releasever=snapshot.system_releasever,
-            verb=snapshot.verb,
-            cmd_line=snapshot.cmd_line,
-            poweroff_after=snapshot.poweroff_after,
-            module_platform_id=snapshot.module_platform_id,
-            state_version=state_version,
-            rpmdb_cookie_present=snapshot.rpmdb_cookie_present,
-            read_error=f"unsupported state version {state_version}",
+        return replace(
+            snapshot, read_error=f"unsupported state version {state_version}"
         )
     return snapshot
 
@@ -340,15 +348,21 @@ def _run_capture(
 ) -> subprocess.CompletedProcess[str]:
     return runner(
         list(args),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
         timeout=timeout_seconds,
+        env=get_clean_env(),
     )
 
 
 def _journalctl_command(*extra_args: str) -> list[str]:
-    binary = _JOURNALCTL_BIN if os.path.exists(_JOURNALCTL_BIN) else "journalctl"
+    binary = (
+        _JOURNALCTL_BIN
+        if os.path.isfile(_JOURNALCTL_BIN) and os.access(_JOURNALCTL_BIN, os.X_OK)
+        else "journalctl"
+    )
     return [binary, "--no-pager", *extra_args]
 
 
@@ -394,11 +408,14 @@ def list_offline_boot_entries(
     localized CLI output.
     """
 
+    effective_max_entries = _validate_positive_limit(
+        "max_entries", max_entries, maximum=1_000
+    )
     command = _journalctl_command(
         "-o",
         "json",
         "-n",
-        str(max(1, max_entries * 4)),
+        str(effective_max_entries * 4),
         f"MESSAGE_ID={OFFLINE_STARTED_MESSAGE_ID}",
         f"MESSAGE_ID={OFFLINE_FINISHED_MESSAGE_ID}",
     )
@@ -425,10 +442,11 @@ def list_offline_boot_entries(
         )
 
     output = result.stdout or ""
-    if len(output.encode("utf-8", errors="replace")) > _MAX_JOURNAL_JSON_BYTES:
-        output = output.encode("utf-8", errors="replace")[
-            :_MAX_JOURNAL_JSON_BYTES
-        ].decode("utf-8", errors="replace")
+    encoded_output = output.encode("utf-8", errors="replace")
+    if len(encoded_output) > _MAX_JOURNAL_JSON_BYTES:
+        output = encoded_output[:_MAX_JOURNAL_JSON_BYTES].decode(
+            "utf-8", errors="replace"
+        )
 
     if result.returncode != 0 and not output.strip():
         # journalctl exits 1 for "no entries" on some systems; treat as empty
@@ -511,8 +529,8 @@ def list_offline_boot_entries(
         )
 
     entries.sort(key=lambda item: (item.timestamp_utc_usec, item.boot_id), reverse=True)
-    if len(entries) > max_entries:
-        entries = entries[:max_entries]
+    if len(entries) > effective_max_entries:
+        entries = entries[:effective_max_entries]
     return OfflineBootListResult(entries=tuple(entries), command=tuple(command))
 
 
@@ -530,6 +548,12 @@ def read_offline_boot_log(
     falls back to DNF5 offline marker messages for the same boot.
     """
 
+    effective_max_lines = _validate_positive_limit(
+        "max_lines", max_lines, maximum=50_000
+    )
+    effective_max_bytes = _validate_positive_limit(
+        "max_bytes", max_bytes, maximum=16 * 1024 * 1024
+    )
     normalized_boot_id = _normalize_boot_id(boot_id)
     if not normalized_boot_id:
         return OfflineLogResult(
@@ -548,7 +572,7 @@ def read_offline_boot_log(
         "short-iso",
         "--no-hostname",
         "-n",
-        str(max(1, max_lines)),
+        str(effective_max_lines),
     )
     fallback_command = _journalctl_command(
         "--boot",
@@ -557,12 +581,12 @@ def read_offline_boot_log(
         "short-iso",
         "--no-hostname",
         "-n",
-        str(max(1, max_lines)),
+        str(effective_max_lines),
         f"MESSAGE_ID={OFFLINE_STARTED_MESSAGE_ID}",
         f"MESSAGE_ID={OFFLINE_FINISHED_MESSAGE_ID}",
     )
 
-    def _run(command: list[str]) -> tuple[str, str, int | None, str]:
+    def _run(command: list[str]) -> tuple[str, str, int | None]:
         try:
             result = _run_capture(
                 command,
@@ -570,32 +594,31 @@ def read_offline_boot_log(
                 runner=runner,
             )
         except FileNotFoundError:
-            return "", "journalctl is not available on this system.", None, ""
+            return "", "journalctl is not available on this system.", None
         except subprocess.TimeoutExpired:
             return (
                 "",
                 "Timed out while reading the offline transaction journal log.",
                 None,
-                "",
             )
         except OSError as exc:
-            return "", sanitize_display_text(str(exc), max_length=256), None, ""
+            return "", sanitize_display_text(str(exc), max_length=256), None
         stdout = result.stdout or ""
         stderr = _sanitize_short(result.stderr, max_length=256)
-        return stdout, stderr, result.returncode, ""
+        return stdout, stderr, result.returncode
 
-    stdout, stderr, returncode, _ = _run(primary_command)
+    stdout, stderr, returncode = _run(primary_command)
     command_used = primary_command
 
-    if returncode != 0 and not (stdout or "").strip():
+    if returncode is not None and returncode != 0 and not (stdout or "").strip():
         # Retry with marker-only view: it works even if the service unit name is
         # not present in the journal for this boot.
-        fallback_stdout, fallback_stderr, fallback_code, _ = _run(fallback_command)
+        fallback_stdout, fallback_stderr, fallback_code = _run(fallback_command)
         stdout, stderr, returncode = fallback_stdout, fallback_stderr, fallback_code
         command_used = fallback_command
     elif returncode == 0 and not (stdout or "").strip():
         # Unit produced no lines; try marker-only so we still show something.
-        fallback_stdout, fallback_stderr, fallback_code, _ = _run(fallback_command)
+        fallback_stdout, fallback_stderr, fallback_code = _run(fallback_command)
         if (fallback_stdout or "").strip() or fallback_code == 0:
             stdout, stderr, returncode = fallback_stdout, fallback_stderr, fallback_code
             command_used = fallback_command
@@ -611,12 +634,12 @@ def read_offline_boot_log(
     text = stdout or ""
     encoded = text.encode("utf-8", errors="replace")
     truncated = False
-    if len(encoded) > max_bytes:
-        text = encoded[:max_bytes].decode("utf-8", errors="replace")
+    if len(encoded) > effective_max_bytes:
+        text = encoded[-effective_max_bytes:].decode("utf-8", errors="replace")
         truncated = True
     lines = text.splitlines()
-    if len(lines) > max_lines:
-        text = "\n".join(lines[-max_lines:])
+    if len(lines) > effective_max_lines:
+        text = "\n".join(lines[-effective_max_lines:])
         truncated = True
     text = text.strip("\n")
 
@@ -707,3 +730,25 @@ def classify_offline_status(
     if status.phase is OfflineTransactionPhase.NONE:
         return OfflineCurrentStateKind.NONE
     return OfflineCurrentStateKind.UNKNOWN
+
+
+__all__ = (
+    "DEFAULT_OFFLINE_STATE_FILE",
+    "OFFLINE_FINISHED_MESSAGE_ID",
+    "OFFLINE_REBOOT_REQUESTED_MESSAGE_ID",
+    "OFFLINE_STARTED_MESSAGE_ID",
+    "OfflineAttemptOutcome",
+    "OfflineBootEntry",
+    "OfflineBootListResult",
+    "OfflineCurrentStateKind",
+    "OfflineLogResult",
+    "OfflineStateFileSnapshot",
+    "Runner",
+    "classify_offline_status",
+    "format_offline_boot_command",
+    "list_offline_boot_entries",
+    "offline_log_unavailable_hint",
+    "probe_invalidated_offline_state",
+    "read_offline_boot_log",
+    "read_offline_state_file",
+)

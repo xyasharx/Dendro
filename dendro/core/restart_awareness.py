@@ -16,6 +16,7 @@ strictly non-privileged layers:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -39,6 +40,7 @@ from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 DEFAULT_DNF5_BINARY: Final[str] = "/usr/bin/dnf5"
 _MAX_CLI_OUTPUT_BYTES: Final[int] = 512 * 1024
+_MAX_JSON_ITEMS: Final[int] = 16_384
 _DEFAULT_PROBE_TIMEOUT_SECONDS: Final[float] = 10.0
 
 Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
@@ -321,6 +323,8 @@ class RestartImpactReport:
 
 def is_reboot_core_package(package_name: str) -> bool:
     """Return True when ``package_name`` belongs to core boot/libc/systemd sets."""
+    if not isinstance(package_name, str):
+        return False
     clean = package_name.strip()
     if not clean:
         return False
@@ -334,6 +338,8 @@ def is_reboot_core_package(package_name: str) -> bool:
 
 def is_session_restart_package(package_name: str) -> bool:
     """Return True when ``package_name`` affects compositor, GPU, or audio session."""
+    if not isinstance(package_name, str):
+        return False
     clean = package_name.strip()
     if not clean:
         return False
@@ -347,6 +353,8 @@ def is_session_restart_package(package_name: str) -> bool:
 
 def mapped_service_units_for_package(package_name: str) -> tuple[str, ...]:
     """Return known systemd units associated with ``package_name``."""
+    if not isinstance(package_name, str):
+        return ()
     return _PACKAGE_SERVICE_UNITS_CF.get(package_name.strip().casefold(), ())
 
 
@@ -439,29 +447,45 @@ def analyze_transaction_plan_restart_impact(
     return analyze_changes_restart_impact(snapshot_plan_items(plan))
 
 
-def _decode_bounded_output(raw: bytes | str) -> str:
-    if isinstance(raw, bytes):
-        return raw[:_MAX_CLI_OUTPUT_BYTES].decode("utf-8", errors="replace")
+def _decode_bounded_output(raw: bytes | bytearray | str | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw[:_MAX_CLI_OUTPUT_BYTES]).decode("utf-8", errors="replace")
     return str(raw)[:_MAX_CLI_OUTPUT_BYTES]
+
+
+def _load_json_bounded(stripped: str) -> Any:
+    try:
+        return json.loads(stripped)
+    except RecursionError as exc:
+        raise ValueError(
+            "JSON output from dnf5 needs-restarting is too deeply nested."
+        ) from exc
 
 
 def parse_dnf5_needs_restarting_reboot_json(
     raw_text: str,
 ) -> tuple[bool, tuple[str, ...]]:
     """Parse ``dnf5 needs-restarting --reboothint --json`` stdout safely."""
+    if not isinstance(raw_text, str):
+        raise ValueError("JSON output from dnf5 needs-restarting must be text.")
     stripped = raw_text.strip()
     if not stripped:
         raise ValueError("Empty JSON output from dnf5 needs-restarting.")
-    payload: Any = json.loads(stripped)
+    payload: Any = _load_json_bounded(stripped)
     items = payload if isinstance(payload, list) else [payload]
     reboot_required = False
     packages: list[str] = []
     seen: set[str] = set()
     found_record = False
-    for entry in items:
+    for entry in items[:_MAX_JSON_ITEMS]:
         if not isinstance(entry, dict):
             continue
-        entry_type = str(entry.get("type", "") or "").strip().casefold()
+        raw_type = entry.get("type")
+        if raw_type is not None and not isinstance(raw_type, str):
+            continue
+        entry_type = (raw_type or "").strip().casefold()
         if entry_type and entry_type != "reboot":
             continue
         raw_flag = entry.get("reboot_required")
@@ -470,13 +494,15 @@ def parse_dnf5_needs_restarting_reboot_json(
             reboot_required = reboot_required or raw_flag
         raw_pkgs = entry.get("packages")
         if isinstance(raw_pkgs, list):
-            for pkg in raw_pkgs:
+            for pkg in raw_pkgs[:_MAX_JSON_ITEMS]:
                 if not isinstance(pkg, str):
                     continue
                 cleaned = sanitize_display_text(pkg, max_length=160).strip()
                 if cleaned and cleaned not in seen:
                     seen.add(cleaned)
                     packages.append(cleaned)
+                    if len(packages) >= _MAX_JSON_ITEMS:
+                        break
     if not found_record:
         raise ValueError("dnf5 needs-restarting JSON output omitted 'reboot_required'.")
     return reboot_required, tuple(sorted(packages, key=str.casefold))
@@ -484,20 +510,25 @@ def parse_dnf5_needs_restarting_reboot_json(
 
 def parse_dnf5_needs_restarting_services_json(raw_text: str) -> tuple[str, ...]:
     """Parse ``dnf5 needs-restarting --services --json`` stdout safely."""
+    if not isinstance(raw_text, str):
+        raise ValueError("JSON output from dnf5 needs-restarting must be text.")
     stripped = raw_text.strip()
     if not stripped:
         return ()
-    payload: Any = json.loads(stripped)
+    payload: Any = _load_json_bounded(stripped)
     if not isinstance(payload, list):
         raise ValueError(
             "dnf5 needs-restarting --services --json did not return a list."
         )
     units: list[str] = []
     seen: set[str] = set()
-    for entry in payload:
+    for entry in payload[:_MAX_JSON_ITEMS]:
         if not isinstance(entry, dict):
             continue
-        entry_type = str(entry.get("type", "") or "").strip().casefold()
+        raw_type = entry.get("type")
+        if raw_type is not None and not isinstance(raw_type, str):
+            continue
+        entry_type = (raw_type or "").strip().casefold()
         if entry_type and entry_type != "unit":
             continue
         raw_unit = entry.get("unit")
@@ -512,7 +543,13 @@ def parse_dnf5_needs_restarting_services_json(raw_text: str) -> tuple[str, ...]:
 
 def resolve_dnf5_binary(explicit_path: str | None = None) -> str | None:
     """Locate the host ``dnf5`` executable if installed."""
-    if explicit_path:
+    if explicit_path is not None:
+        if (
+            not isinstance(explicit_path, str)
+            or not explicit_path
+            or "\x00" in explicit_path
+        ):
+            return None
         if os.path.isfile(explicit_path) and os.access(explicit_path, os.X_OK):
             return explicit_path
         return None
@@ -530,6 +567,7 @@ def probe_dnf5_needs_restarting(
     binary_path: str | None = None,
     runner: Runner = subprocess.run,
     timeout: float = _DEFAULT_PROBE_TIMEOUT_SECONDS,
+    cancellation: threading.Event | None = None,
 ) -> Dnf5NeedsRestartingCliResult:
     """Run read-only ``dnf5 needs-restarting --json`` on eligible traditional hosts.
 
@@ -539,11 +577,23 @@ def probe_dnf5_needs_restarting(
     D-Bus error (such as dnf5 issue #2562 for ``--services``) degrades cleanly
     without elevating privileges or raising.
     """
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError("timeout must be a positive finite number")
+    if cancellation is not None and cancellation.is_set():
+        return Dnf5NeedsRestartingCliResult(cli_available=False)
+
     env = environment or detect_host_environment()
     if (
         env.kind is not HostEnvironmentKind.TRADITIONAL_FEDORA
         or env.is_flatpak
         or env.usr_read_only
+        or env.ostree_booted
+        or env.bootc_composefs
     ):
         return Dnf5NeedsRestartingCliResult(
             cli_available=False,
@@ -607,7 +657,7 @@ def probe_dnf5_needs_restarting(
             )
         )
 
-    if reboot_ok:
+    if reboot_ok and (cancellation is None or not cancellation.is_set()):
         try:
             svc_proc = runner(
                 [dnf5_exe, "needs-restarting", "--services", "--json"],
@@ -693,7 +743,7 @@ class RestartImpactWorker(ShutdownSafeRunnable):
     ) -> None:
         super().__init__()
         self.changes = tuple(changes)
-        self.environment = environment or detect_host_environment()
+        self.environment = environment
         self.probe_cli = probe_cli
         self.binary_path = binary_path
         self.runner = runner
@@ -712,13 +762,42 @@ class RestartImpactWorker(ShutdownSafeRunnable):
         if self._is_cancelled.is_set():
             return
         if self.probe_cli:
+            environment = (
+                self.environment
+                if self.environment is not None
+                else detect_host_environment()
+            )
             cli_result = probe_dnf5_needs_restarting(
-                environment=self.environment,
+                environment=environment,
                 binary_path=self.binary_path,
                 runner=self.runner,
+                cancellation=self._is_cancelled,
             )
             merged = merge_restart_impact_reports(plan_report, cli_result)
         else:
             merged = plan_report
         if not self._is_cancelled.is_set():
             self.signals.completed.emit(merged)
+
+
+__all__ = (
+    "DEFAULT_DNF5_BINARY",
+    "PACKAGE_SERVICE_UNITS",
+    "Dnf5NeedsRestartingCliResult",
+    "PlanChangeSnapshot",
+    "RestartImpactReport",
+    "RestartImpactSignals",
+    "RestartImpactWorker",
+    "Runner",
+    "analyze_changes_restart_impact",
+    "analyze_transaction_plan_restart_impact",
+    "is_reboot_core_package",
+    "is_session_restart_package",
+    "mapped_service_units_for_package",
+    "merge_restart_impact_reports",
+    "parse_dnf5_needs_restarting_reboot_json",
+    "parse_dnf5_needs_restarting_services_json",
+    "probe_dnf5_needs_restarting",
+    "resolve_dnf5_binary",
+    "snapshot_plan_items",
+)
