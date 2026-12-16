@@ -32,15 +32,26 @@ from dendro.core.release_upgrade_readiness import (
     ReadinessSeverity,
     ReleaseUpgradeReadinessReport,
     RepoRiskSummary,
+    assess_release_upgrade_plan_readiness,
 )
 from dendro.core.restart_awareness import (
     analyze_changes_restart_impact,
     analyze_transaction_plan_restart_impact,
 )
+from dendro.core.settings import get_app_settings
 from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.styles import get_delegate_palette
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+_VALID_FINISH_ACTIONS: frozenset[str] = frozenset({"reboot", "poweroff"})
+
+
+def _current_theme_choice() -> str:
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
 
 
 class TransactionPlanReviewDialog(QDialog):
@@ -54,6 +65,7 @@ class TransactionPlanReviewDialog(QDialog):
         readiness_report: ReleaseUpgradeReadinessReport | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setModal(True)
         self._plan = plan
         self._readiness_report = readiness_report
         if plan.request.is_system_upgrade:
@@ -62,12 +74,12 @@ class TransactionPlanReviewDialog(QDialog):
                     target=plan.request.system_upgrade_releasever
                 )
             )
-            self.setMinimumSize(540, 420)
             fit_size_to_available_geometry(self, 780, 560)
+            self.setMinimumSize(min(540, self.width()), min(420, self.height()))
         else:
             self.setWindowTitle(tr("Review DNF5 Transaction Plan"))
-            self.setMinimumSize(520, 360)
             fit_size_to_available_geometry(self, 760, 500)
+            self.setMinimumSize(min(520, self.width()), min(360, self.height()))
         self._init_ui()
         apply_labelled_fonts(self)
 
@@ -85,14 +97,17 @@ class TransactionPlanReviewDialog(QDialog):
         """Return ``'reboot'`` or ``'poweroff'`` for offline boot completion."""
         if not self.stage_for_next_boot():
             return "reboot"
-        return str(self.finish_action_combo.currentData() or "reboot")
+        raw = self.finish_action_combo.currentData()
+        return (
+            raw if isinstance(raw, str) and raw in _VALID_FINISH_ACTIONS else "reboot"
+        )
 
     def transaction_comment(self) -> str:
         """Return the optional user-entered transaction comment, stripped."""
-        return self.comment_input.text().strip()
+        return self.comment_input.text().replace("\x00", "").strip()
 
     def _sync_offline_controls(self) -> None:
-        staged = self.stage_checkbox.isChecked()
+        staged = self.stage_for_next_boot()
         self.offline_options_frame.setVisible(staged)
         if (
             hasattr(self, "restart_impact_note")
@@ -110,17 +125,13 @@ class TransactionPlanReviewDialog(QDialog):
                 self.execute_button.setText(tr("Stage for Next Boot"))
 
     def _build_plan_readiness_report(self) -> ReleaseUpgradeReadinessReport:
-        from dendro.core.release_upgrade_readiness import (
-            assess_release_upgrade_plan_readiness,
-        )
-
         target = self._plan.request.system_upgrade_releasever
         base = self._readiness_report
         repo_summaries: tuple[RepoRiskSummary, ...] = ()
         network_available: bool | None = None
-        wizard_context_available = base is not None and base.target_releasever == target
-        if wizard_context_available:
-            assert base is not None
+        wizard_context_available = False
+        if base is not None and base.target_releasever == target:
+            wizard_context_available = True
             repo_summaries = base.repo_summaries
             network_available = base.network_available
 
@@ -232,13 +243,15 @@ class TransactionPlanReviewDialog(QDialog):
             ReadinessSeverity.OK: tr("OK"),
             ReadinessSeverity.UNAVAILABLE: tr("UNAVAILABLE"),
         }
+        palette = get_delegate_palette(_current_theme_choice())
         severity_color = {
-            ReadinessSeverity.BLOCKER: "#b42318",
-            ReadinessSeverity.WARNING: "#b54708",
-            ReadinessSeverity.INFO: "#175cd3",
-            ReadinessSeverity.OK: "#027a48",
-            ReadinessSeverity.UNAVAILABLE: "#475467",
+            ReadinessSeverity.BLOCKER: palette["badge_fg_missing"].name(),
+            ReadinessSeverity.WARNING: palette["badge_fg_queued_in"].name(),
+            ReadinessSeverity.INFO: palette["accent"].name(),
+            ReadinessSeverity.OK: palette["badge_fg_installed"].name(),
+            ReadinessSeverity.UNAVAILABLE: palette["text_dim"].name(),
         }
+        default_color = palette["text_dim"].name()
 
         # Show only the most relevant findings (avoid overwhelming the dialog).
         for finding in report.findings:
@@ -247,7 +260,7 @@ class TransactionPlanReviewDialog(QDialog):
                 "Host appears to be a Fedora RPM system"
             ):
                 continue
-            color = severity_color.get(finding.severity, "#475467")
+            color = severity_color.get(finding.severity, default_color)
             label = severity_label.get(finding.severity, finding.severity.value.upper())
             text = QLabel(
                 f"<p style='margin:0;'>"
@@ -262,16 +275,16 @@ class TransactionPlanReviewDialog(QDialog):
                 + "</p>"
             )
             text.setTextFormat(Qt.TextFormat.RichText)
+            text.setOpenExternalLinks(False)
             text.setWordWrap(True)
-            text.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-                | Qt.TextInteractionFlag.LinksAccessibleByMouse
-            )
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             frame_layout.addWidget(text)
 
         layout.addWidget(frame)
 
-    def _summary_cell(self, title: str, value, *, widget: bool = False) -> QWidget:
+    def _summary_cell(
+        self, title: str, value: object, *, widget: bool = False
+    ) -> QWidget:
         """One label/value pair in the plan summary strip."""
         cell = QWidget()
         cell_layout = QVBoxLayout(cell)
@@ -279,12 +292,14 @@ class TransactionPlanReviewDialog(QDialog):
         cell_layout.setSpacing(2)
         caption = QLabel(title)
         caption.setObjectName("SubtleHelpLabel")
+        caption.setTextFormat(Qt.TextFormat.PlainText)
         cell_layout.addWidget(caption)
-        if widget:
+        if widget and isinstance(value, QWidget):
             cell_layout.addWidget(value)
         else:
             text = QLabel(str(value))
             text.setObjectName("StatFieldValue")
+            text.setTextFormat(Qt.TextFormat.PlainText)
             cell_layout.addWidget(text)
         return cell
 
@@ -301,6 +316,7 @@ class TransactionPlanReviewDialog(QDialog):
             else tr("DNF5 daemon resolved the following changes")
         )
         heading.setObjectName("DialogTitleLabel")
+        heading.setTextFormat(Qt.TextFormat.PlainText)
         heading.setWordWrap(True)
         layout.addWidget(heading)
 
@@ -312,13 +328,14 @@ class TransactionPlanReviewDialog(QDialog):
             warning_layout.setSpacing(6)
             header_layout = QHBoxLayout()
             header_layout.setSpacing(SPACE_SM)
-            icon_label = QLabel()
             warning_icon = theme_icon("dialog-warning")
             if not warning_icon.isNull():
+                icon_label = QLabel()
                 icon_label.setPixmap(warning_icon.pixmap(22, 22))
                 header_layout.addWidget(icon_label)
             title = QLabel(tr("Protected package removal detected"))
             title.setObjectName("PlanWarningTitle")
+            title.setTextFormat(Qt.TextFormat.PlainText)
             header_layout.addWidget(title, stretch=1)
             warning_layout.addLayout(header_layout)
 
@@ -326,10 +343,12 @@ class TransactionPlanReviewDialog(QDialog):
                 html.escape(pkg, quote=True) for pkg in self._plan.critical_removals
             )
             description = QLabel(
-                tr(
-                    "The daemon-resolved plan removes protected packages: {packages}. "
-                    "Review every package change before continuing; this may leave the "
-                    "system unbootable or without a graphical session."
+                html.escape(
+                    tr(
+                        "The daemon-resolved plan removes protected packages: {packages}. "
+                        "Review every package change before continuing; this may leave the "
+                        "system unbootable or without a graphical session."
+                    )
                 ).format(packages=f"<b>{packages}</b>")
             )
             description.setTextFormat(Qt.TextFormat.RichText)
@@ -339,15 +358,16 @@ class TransactionPlanReviewDialog(QDialog):
         else:
             safe_layout = QHBoxLayout()
             safe_layout.setSpacing(SPACE_SM)
-            safe_icon = QLabel()
             icon = theme_icon("emblem-ok-symbolic", "dialog-ok-apply")
             if not icon.isNull():
+                safe_icon = QLabel()
                 safe_icon.setPixmap(icon.pixmap(20, 20))
                 safe_layout.addWidget(safe_icon)
             safe_label = QLabel(
                 tr("No protected system package is scheduled for removal.")
             )
             safe_label.setObjectName("PlanSafeLabel")
+            safe_label.setTextFormat(Qt.TextFormat.PlainText)
             safe_label.setWordWrap(True)
             safe_layout.addWidget(safe_label, stretch=1)
             layout.addLayout(safe_layout)
@@ -357,6 +377,7 @@ class TransactionPlanReviewDialog(QDialog):
         delta = self._plan.install_size_delta_bytes
         disk_label = QLabel(tr("no change") if delta == 0 else _signed_size(delta))
         disk_label.setObjectName("StatFieldValue")
+        disk_label.setTextFormat(Qt.TextFormat.PlainText)
         disk_label.setToolTip(
             tr(
                 "Net change in installed size. Removals free the space they report, "
@@ -461,6 +482,7 @@ class TransactionPlanReviewDialog(QDialog):
 
         detail_label = QLabel(tr("Resolved package changes"))
         detail_label.setObjectName("SectionHeadingLabel")
+        detail_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(detail_label)
 
         self.plan_text = QTextEdit()
@@ -573,6 +595,7 @@ class TransactionPlanReviewDialog(QDialog):
                 f"{self._restart_impact.headline()}. {self._restart_impact.detail_text()}"
             )
             self.restart_impact_note.setObjectName("SubtleHelpLabel")
+            self.restart_impact_note.setTextFormat(Qt.TextFormat.PlainText)
             self.restart_impact_note.setWordWrap(True)
             layout.addWidget(self.restart_impact_note)
 
@@ -584,6 +607,7 @@ class TransactionPlanReviewDialog(QDialog):
             cancel_button.setIcon(cancel_icon)
         cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_button.clicked.connect(self.reject)
+        self.cancel_button = cancel_button
 
         self.execute_button = QPushButton(tr("Execute and Authenticate"))
         self.execute_button.setObjectName("ApplyButton")
@@ -598,8 +622,9 @@ class TransactionPlanReviewDialog(QDialog):
             # Authenticate" on a harmless plan.
             self.execute_button.setObjectName("DangerButton")
             self.execute_button.setAutoDefault(False)
+            self.execute_button.setDefault(False)
             cancel_button.setDefault(True)
-        self.execute_button.clicked.connect(self.accept)
+        self.execute_button.clicked.connect(self._on_execute_clicked)
 
         button_layout.addWidget(cancel_button)
         button_layout.addStretch(1)
@@ -617,7 +642,18 @@ class TransactionPlanReviewDialog(QDialog):
         self.setTabOrder(self.finish_action_combo, cancel_button)
         self.setTabOrder(cancel_button, self.execute_button)
 
-    def changeEvent(self, event) -> None:
+    def _on_execute_clicked(self) -> None:
+        self.execute_button.setEnabled(False)
+        self.accept()
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange and hasattr(self, "plan_text"):
-            self.plan_text.setFont(scaled_fixed_font())
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "plan_text"):
+                self.plan_text.setFont(scaled_fixed_font())
+
+
+__all__ = ("TransactionPlanReviewDialog",)

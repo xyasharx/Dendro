@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Final, cast
+from collections.abc import Iterable, Mapping
+from typing import Any, Final
 
 from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtGui import QBrush, QColor, QKeyEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -37,6 +37,7 @@ from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import app_icon, theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -45,6 +46,34 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Status",
     "Summary",
 )
+
+
+def _current_theme_choice() -> str:
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _coerce_non_negative_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _set_dynamic_property(widget: QWidget, name: str, value: str) -> None:
+    if widget.property(name) == value:
+        return
+    widget.setProperty(name, value)
+    if (style := widget.style()) is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+
 
 _INSTALLED_GROUP_STATES: Final[frozenset[PackageState]] = frozenset(
     {
@@ -111,8 +140,8 @@ class CompsGroupsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Fedora Comps Groups & Collections"))
-        self.setMinimumSize(820, 540)
         fit_size_to_available_geometry(self, 1040, 680)
+        self.setMinimumSize(min(820, self.width()), min(540, self.height()))
 
         self._groups: tuple[DnfCompsGroup, ...] = ()
         self._filtered_groups: list[DnfCompsGroup] = []
@@ -147,6 +176,7 @@ class CompsGroupsDialog(QDialog):
 
         self.title_label = QLabel(tr("Fedora Comps Groups & Collections"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         title_col.addWidget(self.title_label)
 
@@ -157,6 +187,7 @@ class CompsGroupsDialog(QDialog):
             )
         )
         self.subtitle_label.setObjectName("SubtleHelpLabel")
+        self.subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self.subtitle_label.setWordWrap(True)
         title_col.addWidget(self.subtitle_label)
         header_row.addLayout(title_col, stretch=1)
@@ -164,7 +195,7 @@ class CompsGroupsDialog(QDialog):
         self.refresh_btn = QPushButton(tr("Refresh"))
         self.refresh_btn.setIcon(app_icon("header-refresh", "view-refresh"))
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.refresh_btn.clicked.connect(self.refresh_requested.emit)
+        self.refresh_btn.clicked.connect(self._on_refresh_clicked)
         header_row.addWidget(self.refresh_btn, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header_row)
 
@@ -177,6 +208,7 @@ class CompsGroupsDialog(QDialog):
         notice_layout.setSpacing(8)
         self.notice_label = QLabel()
         self.notice_label.setObjectName("CompsGroupsNoticeText")
+        self.notice_label.setTextFormat(Qt.TextFormat.PlainText)
         self.notice_label.setWordWrap(True)
         notice_layout.addWidget(self.notice_label, stretch=1)
         self.notice_card.hide()
@@ -213,11 +245,13 @@ class CompsGroupsDialog(QDialog):
 
         self.group_count_label = QLabel()
         self.group_count_label.setObjectName("SubtleHelpLabel")
+        self.group_count_label.setTextFormat(Qt.TextFormat.PlainText)
         filter_row.addWidget(self.group_count_label)
         layout.addLayout(filter_row)
 
         # Master-Detail Splitter
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
         layout.addWidget(self.splitter, stretch=1)
 
         # Left Pane: Group List
@@ -248,22 +282,26 @@ class CompsGroupsDialog(QDialog):
         badge_row.setSpacing(8)
         self.group_title_label = QLabel(tr("Select a group"))
         self.group_title_label.setObjectName("CompsGroupTitle")
+        self.group_title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.group_title_label.setWordWrap(True)
         badge_row.addWidget(self.group_title_label, stretch=1)
 
         self.group_id_badge = QLabel()
         self.group_id_badge.setObjectName("CompsGroupIdBadge")
+        self.group_id_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.group_id_badge.hide()
         badge_row.addWidget(self.group_id_badge)
 
         self.group_status_badge = QLabel()
         self.group_status_badge.setObjectName("CompsGroupStatusBadge")
+        self.group_status_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.group_status_badge.setProperty("statusTone", "available")
         self.group_status_badge.hide()
         badge_row.addWidget(self.group_status_badge)
 
         self.group_hidden_badge = QLabel()
         self.group_hidden_badge.setObjectName("CompsGroupStatusBadge")
+        self.group_hidden_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.group_hidden_badge.setProperty("statusTone", "hidden")
         self.group_hidden_badge.hide()
         badge_row.addWidget(self.group_hidden_badge)
@@ -271,6 +309,7 @@ class CompsGroupsDialog(QDialog):
 
         self.group_meta_label = QLabel()
         self.group_meta_label.setObjectName("CompsGroupMetaLabel")
+        self.group_meta_label.setTextFormat(Qt.TextFormat.PlainText)
         self.group_meta_label.setWordWrap(True)
         self.group_meta_label.hide()
         detail_layout.addWidget(self.group_meta_label)
@@ -279,6 +318,7 @@ class CompsGroupsDialog(QDialog):
             tr("Select a Fedora Comps group on the left to inspect its packages.")
         )
         self.group_description_label.setObjectName("SubtleHelpLabel")
+        self.group_description_label.setTextFormat(Qt.TextFormat.PlainText)
         self.group_description_label.setWordWrap(True)
         detail_layout.addWidget(self.group_description_label)
         right_layout.addWidget(self.detail_card)
@@ -361,8 +401,7 @@ class CompsGroupsDialog(QDialog):
         self.packages_table.setColumnWidth(0, 220)
         self.packages_table.itemChanged.connect(self._on_package_item_changed)
         self._row_fitter = WholeRowFitter(self.packages_table)
-        cast(Any, self.packages_table).installEventFilter(self._row_fitter)
-        cast(Any, self.packages_table).installEventFilter(self)
+        QObject.installEventFilter(self.packages_table, self)
         right_layout.addWidget(self.packages_table, stretch=1)
 
         self.splitter.addWidget(right_pane)
@@ -375,6 +414,7 @@ class CompsGroupsDialog(QDialog):
         bottom_bar.setSpacing(8)
         self.selection_summary_label = QLabel()
         self.selection_summary_label.setObjectName("SubtleHelpLabel")
+        self.selection_summary_label.setTextFormat(Qt.TextFormat.PlainText)
         bottom_bar.addWidget(self.selection_summary_label, stretch=1)
 
         self.stage_remove_btn = QPushButton(
@@ -425,21 +465,30 @@ class CompsGroupsDialog(QDialog):
             max(240, self.fontMetrics().averageCharWidth() * 30)
         )
 
+    def _on_refresh_clicked(self) -> None:
+        if not self._loading:
+            self.refresh_requested.emit()
+
     def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if event is not None and event.type() == QEvent.Type.FontChange:
+        if event.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
             self._sync_scaled_chrome()
             if self._active_group is not None:
                 self._populate_packages_table()
+        elif event.type() == QEvent.Type.LanguageChange and hasattr(self, "group_list"):
+            self.retranslate()
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if (
             event is not None
+            and not self._loading
             and watched is getattr(self, "packages_table", None)
             and event.type() == QEvent.Type.KeyPress
-            and getattr(event, "key", lambda: None)()
-            in (Qt.Key.Key_Space, Qt.Key.Key_Select)
+            and isinstance(event, QKeyEvent)
+            and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select)
         ):
             row = self.packages_table.currentRow()
             if row >= 0:
@@ -466,35 +515,42 @@ class CompsGroupsDialog(QDialog):
             self.notice_card.hide()
             return
         self.notice_label.setText(self._notice_text)
-        self.notice_card.setProperty("noticeTone", tone)
-        if (style := self.notice_card.style()) is not None:
-            style.unpolish(self.notice_card)
-            style.polish(self.notice_card)
+        _set_dynamic_property(self.notice_card, "noticeTone", tone)
         self.notice_card.show()
 
     def set_mutations_supported(self, supported: bool, reason: str = "") -> None:
         """Disable package staging on read-only hosts while preserving browsing."""
+        previous_reason = self._mutations_reason
         self._mutations_supported = bool(supported)
         self._mutations_reason = reason.strip()
         if (
             not self._mutations_supported
             and self._mutations_reason
-            and not self._notice_text
+            and (not self._notice_text or self._notice_text == previous_reason)
         ):
             self._set_notice(self._mutations_reason, tone="warn")
+        elif (
+            self._mutations_supported
+            and previous_reason
+            and self._notice_text == previous_reason
+        ):
+            self._set_notice("")
         self._update_action_buttons()
 
     def set_loading(self, loading: bool, message: str = "") -> None:
         """Show inline loading feedback while querying ``comps.Group.list``."""
         self._loading = bool(loading)
-        self.refresh_btn.setEnabled(not loading)
-        if loading:
+        self.refresh_btn.setEnabled(not self._loading)
+        if self._loading:
             self._set_notice(
                 message or tr("Loading Fedora Comps groups from DNF5…"),
                 tone="info",
             )
-        elif self._notice_tone == "info" and not self._groups:
-            self._set_notice("")
+        elif self._notice_tone == "info":
+            if not self._mutations_supported and self._mutations_reason:
+                self._set_notice(self._mutations_reason, tone="warn")
+            else:
+                self._set_notice("")
         self._update_action_buttons()
 
     def set_error(self, title: str, detail: str) -> None:
@@ -505,13 +561,22 @@ class CompsGroupsDialog(QDialog):
         self._set_notice(message, tone="error")
         self._update_action_buttons()
 
-    def set_groups(
-        self, groups: tuple[DnfCompsGroup, ...] | list[DnfCompsGroup], notice: str = ""
-    ) -> None:
+    def set_groups(self, groups: Iterable[DnfCompsGroup], notice: str = "") -> None:
         """Populate the browser with Comps groups and apply active filters."""
         self._loading = False
         self.refresh_btn.setEnabled(True)
         self._groups = tuple(groups)
+        valid_ids = {group.groupid for group in self._groups}
+        self._group_check_states = {
+            gid: states
+            for gid, states in self._group_check_states.items()
+            if gid in valid_ids
+        }
+        self._enriched_metadata = {
+            gid: meta
+            for gid, meta in self._enriched_metadata.items()
+            if gid in valid_ids
+        }
         if notice.strip():
             self._set_notice(notice, tone="warn")
         elif not self._mutations_supported and self._mutations_reason:
@@ -588,7 +653,7 @@ class CompsGroupsDialog(QDialog):
         self._group_check_states[group.groupid] = initial
         return initial
 
-    def _apply_group_filters(self) -> None:
+    def _apply_group_filters(self, *_args: object, emit_signal: bool = True) -> None:
         query = self.search_input.text().strip().casefold()
         scope = str(self.scope_combo.currentData() or "all")
         show_hidden = self.show_hidden_checkbox.isChecked()
@@ -654,9 +719,9 @@ class CompsGroupsDialog(QDialog):
                 self.group_list.setCurrentRow(target_row)
 
         if target_row >= 0:
-            self._select_group(filtered[target_row])
+            self._select_group(filtered[target_row], emit_signal=emit_signal)
         else:
-            self._select_group(None)
+            self._select_group(None, emit_signal=emit_signal)
 
     def _on_group_list_selection(
         self,
@@ -670,7 +735,9 @@ class CompsGroupsDialog(QDialog):
         if isinstance(group, DnfCompsGroup):
             self._select_group(group)
 
-    def _select_group(self, group: DnfCompsGroup | None) -> None:
+    def _select_group(
+        self, group: DnfCompsGroup | None, *, emit_signal: bool = True
+    ) -> None:
         self._active_group = group
         if group is None:
             self.group_title_label.setText(
@@ -709,12 +776,11 @@ class CompsGroupsDialog(QDialog):
         self.group_status_badge.setText(
             tr("Installed") if group.installed else tr("Available")
         )
-        self.group_status_badge.setProperty(
-            "statusTone", "installed" if group.installed else "available"
+        _set_dynamic_property(
+            self.group_status_badge,
+            "statusTone",
+            "installed" if group.installed else "available",
         )
-        if (style := self.group_status_badge.style()) is not None:
-            style.unpolish(self.group_status_badge)
-            style.polish(self.group_status_badge)
         self.group_status_badge.show()
 
         if not group.uservisible:
@@ -752,7 +818,8 @@ class CompsGroupsDialog(QDialog):
 
         self._refresh_tier_combo(group)
         self._populate_packages_table()
-        self.group_selected.emit(group)
+        if emit_signal:
+            self.group_selected.emit(group)
 
     @staticmethod
     def _tier_counts(group: DnfCompsGroup) -> dict[str, int]:
@@ -833,112 +900,127 @@ class CompsGroupsDialog(QDialog):
         rows = self._visible_group_packages(group)
         enriched = self._enriched_metadata.get(group.groupid, {})
 
-        theme_choice = str(get_app_settings().value("theme", "system"))
-        pal = get_delegate_palette(theme_choice)
+        pal = get_delegate_palette(_current_theme_choice())
+        sorting_enabled = self.packages_table.isSortingEnabled()
 
         with QSignalBlocker(self.packages_table):
-            self.packages_table.setRowCount(len(rows))
-            for row_idx, pkg in enumerate(rows):
-                local_info = self._package_index.get(pkg.name)
-                remote_info = enriched.get(pkg.name, {})
-                state = local_info.state if local_info is not None else None
+            self.packages_table.setSortingEnabled(False)
+            try:
+                self.packages_table.clearSelection()
+                self.packages_table.setRowCount(len(rows))
+                for row_idx, pkg in enumerate(rows):
+                    local_info = self._package_index.get(pkg.name)
+                    remote_info = enriched.get(pkg.name, {})
+                    state = local_info.state if local_info is not None else None
 
-                # Column 0: Checkable Package Name
-                name_item = QTableWidgetItem(pkg.name)
-                name_item.setData(Qt.ItemDataRole.UserRole, pkg.name)
-                name_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                name_item.setCheckState(
-                    Qt.CheckState.Checked
-                    if checks.get(pkg.name, False)
-                    else Qt.CheckState.Unchecked
-                )
-                if pkg.condition:
-                    name_item.setToolTip(
-                        tr("Conditional on package '{condition}'").format(
-                            condition=pkg.condition
+                    # Column 0: Checkable Package Name
+                    name_item = QTableWidgetItem(pkg.name)
+                    name_item.setData(Qt.ItemDataRole.UserRole, pkg.name)
+                    name_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled
+                        | Qt.ItemFlag.ItemIsSelectable
+                        | Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    name_item.setCheckState(
+                        Qt.CheckState.Checked
+                        if checks.get(pkg.name, False)
+                        else Qt.CheckState.Unchecked
+                    )
+                    if pkg.condition:
+                        name_item.setToolTip(
+                            tr("Conditional on package '{condition}'").format(
+                                condition=pkg.condition
+                            )
                         )
-                    )
-                self.packages_table.setItem(row_idx, 0, name_item)
+                    self.packages_table.setItem(row_idx, 0, name_item)
 
-                # Column 1: Comps Membership Tier
-                tier_text = _tier_label(pkg.type_tier)
-                tier_item = QTableWidgetItem(tier_text)
-                tier_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                if pkg.type_tier == "mandatory":
-                    tier_item.setForeground(QBrush(QColor(pal["accent"])))
-                elif pkg.type_tier == "optional":
-                    tier_item.setForeground(QBrush(QColor(pal["text_dim"])))
-                else:
-                    tier_item.setForeground(QBrush(QColor(pal["text_main"])))
-                if pkg.condition:
-                    tier_item.setToolTip(
-                        tr("Condition: {condition}").format(condition=pkg.condition)
+                    # Column 1: Comps Membership Tier
+                    tier_text = _tier_label(pkg.type_tier)
+                    tier_item = QTableWidgetItem(tier_text)
+                    tier_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
                     )
-                self.packages_table.setItem(row_idx, 1, tier_item)
+                    if pkg.type_tier == "mandatory":
+                        tier_item.setForeground(QBrush(QColor(pal["accent"])))
+                    elif pkg.type_tier == "optional":
+                        tier_item.setForeground(QBrush(QColor(pal["text_dim"])))
+                    else:
+                        tier_item.setForeground(QBrush(QColor(pal["text_main"])))
+                    if pkg.condition:
+                        tier_item.setToolTip(
+                            tr("Condition: {condition}").format(condition=pkg.condition)
+                        )
+                    self.packages_table.setItem(row_idx, 1, tier_item)
 
-                # Column 2: Current Installed / Queued Status
-                status_text = _state_label(state)
-                status_item = QTableWidgetItem(status_text)
-                status_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                if state == PackageState.INSTALLED:
-                    status_item.setForeground(QBrush(QColor(pal["badge_fg_installed"])))
-                elif state == PackageState.QUEUED_INSTALL:
-                    status_item.setForeground(QBrush(QColor(pal["badge_fg_queued_in"])))
-                elif state == PackageState.QUEUED_REMOVE:
-                    status_item.setForeground(QBrush(QColor(pal["badge_fg_queued_rm"])))
-                elif state in _INSTALLED_GROUP_STATES:
-                    status_item.setForeground(QBrush(QColor(pal["badge_fg_update"])))
-                else:
-                    status_item.setForeground(QBrush(QColor(pal["text_secondary"])))
-                self.packages_table.setItem(row_idx, 2, status_item)
-
-                # Column 3: Summary / Version / Condition
-                summary_parts: list[str] = []
-                if local_info is not None:
-                    if local_info.full_version:
-                        summary_parts.append(local_info.full_version)
-                    if local_info.summary:
-                        summary_parts.append(local_info.summary)
-                elif remote_info:
-                    ver = str(remote_info.get("version", "") or "").strip()
-                    rel = str(remote_info.get("release", "") or "").strip()
-                    full_ver = f"{ver}-{rel}" if ver and rel else ver
-                    arch = str(remote_info.get("arch", "") or "").strip()
-                    size_bytes = int(remote_info.get("install_size", 0) or 0)
-                    if full_ver and arch:
-                        summary_parts.append(f"{full_ver}.{arch}")
-                    elif full_ver:
-                        summary_parts.append(full_ver)
-                    if size_bytes > 0:
-                        summary_parts.append(format_byte_size(size_bytes))
-                    summary = str(remote_info.get("summary", "") or "").strip()
-                    if summary:
-                        summary_parts.append(summary)
-                if pkg.condition:
-                    summary_parts.append(
-                        tr("Condition: {condition}").format(condition=pkg.condition)
+                    # Column 2: Current Installed / Queued Status
+                    status_text = _state_label(state)
+                    status_item = QTableWidgetItem(status_text)
+                    status_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
                     )
-                summary_text = " — ".join(summary_parts) if summary_parts else ""
-                summary_item = QTableWidgetItem(summary_text)
-                summary_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                )
-                summary_item.setToolTip(summary_text)
-                self.packages_table.setItem(row_idx, 3, summary_item)
+                    if state == PackageState.INSTALLED:
+                        status_item.setForeground(
+                            QBrush(QColor(pal["badge_fg_installed"]))
+                        )
+                    elif state == PackageState.QUEUED_INSTALL:
+                        status_item.setForeground(
+                            QBrush(QColor(pal["badge_fg_queued_in"]))
+                        )
+                    elif state == PackageState.QUEUED_REMOVE:
+                        status_item.setForeground(
+                            QBrush(QColor(pal["badge_fg_queued_rm"]))
+                        )
+                    elif state in _INSTALLED_GROUP_STATES:
+                        status_item.setForeground(
+                            QBrush(QColor(pal["badge_fg_update"]))
+                        )
+                    else:
+                        status_item.setForeground(QBrush(QColor(pal["text_secondary"])))
+                    self.packages_table.setItem(row_idx, 2, status_item)
+
+                    # Column 3: Summary / Version / Condition
+                    summary_parts: list[str] = []
+                    if local_info is not None:
+                        if local_info.full_version:
+                            summary_parts.append(local_info.full_version)
+                        if local_info.summary:
+                            summary_parts.append(local_info.summary)
+                    elif remote_info:
+                        ver = str(remote_info.get("version", "") or "").strip()
+                        rel = str(remote_info.get("release", "") or "").strip()
+                        full_ver = f"{ver}-{rel}" if ver and rel else ver
+                        arch = str(remote_info.get("arch", "") or "").strip()
+                        size_bytes = _coerce_non_negative_int(
+                            remote_info.get("install_size", 0)
+                        )
+                        if full_ver and arch:
+                            summary_parts.append(f"{full_ver}.{arch}")
+                        elif full_ver:
+                            summary_parts.append(full_ver)
+                        if size_bytes > 0:
+                            summary_parts.append(format_byte_size(size_bytes))
+                        summary = str(remote_info.get("summary", "") or "").strip()
+                        if summary:
+                            summary_parts.append(summary)
+                    if pkg.condition:
+                        summary_parts.append(
+                            tr("Condition: {condition}").format(condition=pkg.condition)
+                        )
+                    summary_text = " — ".join(summary_parts) if summary_parts else ""
+                    summary_item = QTableWidgetItem(summary_text)
+                    summary_item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    )
+                    summary_item.setToolTip(summary_text)
+                    self.packages_table.setItem(row_idx, 3, summary_item)
+            finally:
+                self.packages_table.setSortingEnabled(sorting_enabled)
 
         self._row_fitter.fit()
         self._update_action_buttons()
 
-    def _on_package_item_changed(self, item: QTableWidgetItem) -> None:
-        if item.column() != 0 or self._active_group is None:
+    def _on_package_item_changed(self, item: QTableWidgetItem | None) -> None:
+        if item is None or item.column() != 0 or self._active_group is None:
             return
         pkg_name = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if not pkg_name:
@@ -951,7 +1033,7 @@ class CompsGroupsDialog(QDialog):
     # Quick Selection Presets & Staging Calculations
     # -------------------------------------------------------------------------
     def _select_mandatory_and_default(self) -> None:
-        if self._active_group is None:
+        if self._loading or self._active_group is None:
             return
         checks = self._ensure_group_checks(self._active_group)
         for pkg in self._active_group.packages:
@@ -964,7 +1046,7 @@ class CompsGroupsDialog(QDialog):
         self._populate_packages_table()
 
     def _select_with_optional(self) -> None:
-        if self._active_group is None:
+        if self._loading or self._active_group is None:
             return
         checks = self._ensure_group_checks(self._active_group)
         for pkg in self._active_group.packages:
@@ -977,7 +1059,7 @@ class CompsGroupsDialog(QDialog):
         self._populate_packages_table()
 
     def _select_installed_only(self) -> None:
-        if self._active_group is None:
+        if self._loading or self._active_group is None:
             return
         checks = self._ensure_group_checks(self._active_group)
         for pkg in self._active_group.packages:
@@ -989,7 +1071,7 @@ class CompsGroupsDialog(QDialog):
         self._populate_packages_table()
 
     def _clear_group_selection(self) -> None:
-        if self._active_group is None:
+        if self._loading or self._active_group is None:
             return
         checks = self._ensure_group_checks(self._active_group)
         for pkg in self._active_group.packages:
@@ -1095,14 +1177,14 @@ class CompsGroupsDialog(QDialog):
             )
 
     def _on_stage_install_clicked(self) -> None:
-        if self._active_group is None:
+        if self._loading or not self._mutations_supported or self._active_group is None:
             return
         targets = self.checked_install_packages()
         if targets:
             self.stage_install_requested.emit(self._active_group, targets)
 
     def _on_stage_remove_clicked(self) -> None:
-        if self._active_group is None:
+        if self._loading or not self._mutations_supported or self._active_group is None:
             return
         targets = self.checked_remove_packages()
         if targets:
@@ -1160,4 +1242,12 @@ class CompsGroupsDialog(QDialog):
             [tr(label) for label in COLUMN_HEADERS]
         )
         self.close_btn.setText(tr("Close"))
-        self._apply_group_filters()
+        if self._loading and self._notice_tone == "info":
+            self._set_notice(tr("Loading Fedora Comps groups from DNF5…"), tone="info")
+        self._apply_group_filters(emit_signal=False)
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "CompsGroupsDialog",
+)

@@ -10,11 +10,11 @@ rather than a generic privileged command runner.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, cast
+from typing import Final
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QTextCursor
+from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QKeyEvent, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -54,6 +54,7 @@ from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The repository table's columns are named here so the extraction tool can see
@@ -65,6 +66,20 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Display Name",
     "Channel Origin",
 )
+
+
+def _current_theme_choice() -> str:
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _default_capability_text() -> str:
+    return tr(
+        "Repository enable/disable uses Fedora's DNF5 daemon. To add a repository, provide a direct HTTPS "
+        ".repo configuration address or a Fedora COPR shorthand (copr:owner/project or owner/project); "
+        "Dendro downloads it as your user account, validates it, and asks its fixed Polkit helper to create "
+        "one new configuration file."
+    )
 
 
 class RepoManagerDialog(QDialog):
@@ -81,10 +96,14 @@ class RepoManagerDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("System Software Repositories"))
         fit_size_to_available_geometry(self, 860, 630)
+        self.setMinimumSize(min(680, self.width()), min(480, self.height()))
         self._repos: list[RepoInfo] = []
         self._loading = False
         self._busy = False
+        self._operation_cancellable = False
         self._read_only = False
+        self._read_only_note = ""
+        self._load_error_active = False
         self._populating_table = False
         self._init_ui()
         apply_labelled_fonts(self)
@@ -97,19 +116,20 @@ class RepoManagerDialog(QDialog):
 
         header_bar = QHBoxLayout()
         header_bar.setSpacing(SPACE_SM)
-        header_icon = QLabel(self)
         title_icon = theme_icon("system-software-install", "software-properties")
         if not title_icon.isNull():
+            header_icon = QLabel(self)
             header_icon.setPixmap(
                 title_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
             )
             header_bar.addWidget(header_icon)
         self.title_label = QLabel(tr("System Software Repositories"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.btn_refresh = QPushButton(tr("Refresh"))
         self.btn_refresh.setIcon(theme_icon("view-refresh"))
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         header_bar.addWidget(self.title_label, stretch=1)
         header_bar.addWidget(self.btn_refresh)
         layout.addLayout(header_bar)
@@ -119,19 +139,12 @@ class RepoManagerDialog(QDialog):
         capability_layout = QHBoxLayout(capability)
         capability_layout.setContentsMargins(*COMPACT_CARD_MARGINS)
         capability_layout.setSpacing(SPACE_SM)
-        capability_icon = QLabel(self)
         info_icon = theme_icon("dialog-information")
         if not info_icon.isNull():
+            capability_icon = QLabel(self)
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
             capability_layout.addWidget(capability_icon)
-        self.capability_label = QLabel(
-            tr(
-                "Repository enable/disable uses Fedora's DNF5 daemon. To add a repository, provide a direct HTTPS "
-                ".repo configuration address or a Fedora COPR shorthand (copr:owner/project or owner/project); "
-                "Dendro downloads it as your user account, validates it, and asks its fixed Polkit helper to create "
-                "one new configuration file."
-            )
-        )
+        self.capability_label = QLabel(_default_capability_text())
         self.capability_label.setTextFormat(Qt.TextFormat.PlainText)
         self.capability_label.setWordWrap(True)
         capability_layout.addWidget(self.capability_label, stretch=1)
@@ -146,6 +159,7 @@ class RepoManagerDialog(QDialog):
             tr("Add HTTPS repository URL (.repo) or COPR project (copr:owner/project)")
         )
         self.add_label.setObjectName("SectionHeadingLabel")
+        self.add_label.setTextFormat(Qt.TextFormat.PlainText)
         self.add_label.setWordWrap(True)
         add_layout.addWidget(self.add_label)
         add_row = QHBoxLayout()
@@ -216,8 +230,7 @@ class RepoManagerDialog(QDialog):
         # in half; this filter also lets Space toggle a selected row regardless
         # of which column currently holds the table focus cursor.
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
-        cast(Any, self.table).installEventFilter(self)
+        QObject.installEventFilter(self.table, self)
         layout.addWidget(self.table, stretch=1)
 
         self.operation_panel = QFrame()
@@ -235,7 +248,7 @@ class RepoManagerDialog(QDialog):
 
         self.btn_cancel_operation = QPushButton(tr("Cancel"))
         self.btn_cancel_operation.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_cancel_operation.clicked.connect(self.cancel_operation_requested.emit)
+        self.btn_cancel_operation.clicked.connect(self._on_cancel_operation_clicked)
 
         self.btn_dismiss_operation = QPushButton(tr("Dismiss"))
         self.btn_dismiss_operation.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -353,18 +366,34 @@ class RepoManagerDialog(QDialog):
             max(92, self.fontMetrics().lineSpacing() * 4 + 18)
         )
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange and hasattr(self, "operation_log"):
-            self._sync_scaled_chrome()
-            if self._repos:
-                self._populate_table(self._repos)
-                self._filter_table(self.filter_input.text())
+    def _on_refresh_clicked(self) -> None:
+        if not self._busy and not self._read_only and not self._loading:
+            self.refresh_requested.emit()
 
-    def eventFilter(self, watched, event) -> bool:
+    def _on_cancel_operation_clicked(self) -> None:
+        if self._busy and self._operation_cancellable:
+            self.cancel_operation_requested.emit()
+
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "operation_log"):
+                self._sync_scaled_chrome()
+                if self._repos:
+                    self._populate_table(self._repos)
+                    self._filter_table(self.filter_input.text())
+        elif event.type() == QEvent.Type.LanguageChange and hasattr(self, "table"):
+            self.retranslate()
+
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         if (
-            watched is getattr(self, "table", None)
+            event is not None
+            and watched is getattr(self, "table", None)
             and event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
             and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select)
             and not self._read_only
             and not self._busy
@@ -385,19 +414,22 @@ class RepoManagerDialog(QDialog):
                     return True
         return super().eventFilter(watched, event)
 
+    def _set_loaded_status(self) -> None:
+        count = len(self._repos)
+        self.status_label.setText(
+            tr_plural(
+                "Loaded {count} repository from the DNF5 daemon.",
+                "Loaded {count} repositories from the DNF5 daemon.",
+                count,
+            ).format(count=format_number(count))
+        )
+
     def retranslate(self) -> None:
         self.setWindowTitle(tr("System Software Repositories"))
         self.title_label.setText(tr("System Software Repositories"))
         self.btn_refresh.setText(tr("Refresh"))
         if not self._read_only:
-            self.capability_label.setText(
-                tr(
-                    "Repository enable/disable uses Fedora's DNF5 daemon. To add a repository, provide a direct HTTPS "
-                    ".repo configuration address or a Fedora COPR shorthand (copr:owner/project or owner/project); "
-                    "Dendro downloads it as your user account, validates it, and asks its fixed Polkit helper to create "
-                    "one new configuration file."
-                )
-            )
+            self.capability_label.setText(_default_capability_text())
         self.add_label.setText(
             tr("Add HTTPS repository URL (.repo) or COPR project (copr:owner/project)")
         )
@@ -455,27 +487,26 @@ class RepoManagerDialog(QDialog):
             tr("Delete one third-party .repo file through Dendro's constrained helper.")
         )
         self.close_btn.setText(tr("Close"))
-        if self._repos:
+        if self._loading:
+            self.status_label.setText(tr("Loading repositories from the DNF5 daemon…"))
+        elif self._repos and not self._load_error_active:
             self._populate_table(self._repos)
             self._filter_table(self.filter_input.text())
-            count = len(self._repos)
-            self.status_label.setText(
-                tr_plural(
-                    "Loaded {count} repository from the DNF5 daemon.",
-                    "Loaded {count} repositories from the DNF5 daemon.",
-                    count,
-                ).format(count=format_number(count))
-            )
+            self._set_loaded_status()
 
     def set_loading(self, loading: bool, detail: str = "") -> None:
-        self._loading = loading
-        if loading:
+        self._loading = bool(loading)
+        if self._loading:
+            self._load_error_active = False
             self.status_label.setText(
                 detail or tr("Loading repositories from the DNF5 daemon…")
             )
+        elif not self._load_error_active and not self._busy and self._repos:
+            self._set_loaded_status()
         self._update_enabled_state()
 
     def set_repositories(self, repositories: Sequence[DnfRepository]) -> None:
+        self._load_error_active = False
         self._repos = [
             _repo_info_from_daemon(repository) for repository in repositories
         ]
@@ -489,29 +520,33 @@ class RepoManagerDialog(QDialog):
         )
         self._populate_table(self._repos)
         self._loading = False
-        count = len(self._repos)
-        self.status_label.setText(
-            tr_plural(
-                "Loaded {count} repository from the DNF5 daemon.",
-                "Loaded {count} repositories from the DNF5 daemon.",
-                count,
-            ).format(count=format_number(count))
-        )
+        self._set_loaded_status()
         self._filter_table(self.filter_input.text())
         self._update_enabled_state()
 
     def set_load_error(self, title: str, detail: str) -> None:
         self._loading = False
-        self.table.setRowCount(0)
-        self.status_label.setText(f"{title}: {detail}")
+        self._load_error_active = True
+        self._repos = []
+        self._populating_table = True
+        try:
+            self.table.clearSelection()
+            self.table.setRowCount(0)
+        finally:
+            self._populating_table = False
+        self.status_label.setText(
+            f"{title}: {detail}" if title and detail else (title or detail)
+        )
         self._update_enabled_state()
 
     def set_busy(self, busy: bool) -> None:
-        self._busy = busy
-        if busy:
+        self._busy = bool(busy)
+        if self._busy:
             self.status_label.setText(
                 tr("A repository operation is active. Waiting for its terminal result…")
             )
+        else:
+            self._operation_cancellable = False
         self._update_enabled_state()
 
     def start_operation(
@@ -523,6 +558,7 @@ class RepoManagerDialog(QDialog):
     ) -> None:
         """Show inline progress, log output, and truthful cancellation controls."""
         self._busy = True
+        self._operation_cancellable = bool(cancellable)
         self.status_label.setText(description)
         self.operation_status_label.setText(description)
         self._set_operation_status_tone("neutral")
@@ -585,6 +621,7 @@ class RepoManagerDialog(QDialog):
     ) -> None:
         """Present inline success or error feedback without modal popups."""
         self._busy = False
+        self._operation_cancellable = False
         self._update_enabled_state()
         self.btn_cancel_operation.hide()
         self.btn_dismiss_operation.show()
@@ -625,8 +662,14 @@ class RepoManagerDialog(QDialog):
     def set_read_only_mode(self, read_only: bool, *, note: str = "") -> None:
         """Disable repository mutations in environments where DNF5 changes are unsafe."""
         self._read_only = bool(read_only)
-        if note:
-            self.capability_label.setText(note)
+        if self._read_only:
+            if note:
+                self._read_only_note = note
+            if self._read_only_note:
+                self.capability_label.setText(self._read_only_note)
+        else:
+            self._read_only_note = ""
+            self.capability_label.setText(_default_capability_text())
         self._sync_checkbox_editability()
         self._update_enabled_state()
 
@@ -650,7 +693,7 @@ class RepoManagerDialog(QDialog):
     def _update_enabled_state(self) -> None:
         enabled = not self._loading and not self._busy
         allow_mutations = not self._busy and not self._read_only
-        self.btn_refresh.setEnabled(not self._busy and not self._read_only)
+        self.btn_refresh.setEnabled(enabled and not self._read_only)
         self.repo_address_input.setEnabled(allow_mutations)
         self.btn_add_repo.setEnabled(allow_mutations)
         self.filter_input.setEnabled(enabled and not self._read_only)
@@ -660,11 +703,26 @@ class RepoManagerDialog(QDialog):
             enabled and not self._read_only and bool(self._repos)
         )
 
+    def _selected_repo_id(self) -> str | None:
+        sel_model = self.table.selectionModel()
+        rows = sel_model.selectedRows() if sel_model is not None else []
+        if not rows:
+            return None
+        row = rows[0].row()
+        if self.table.isRowHidden(row):
+            return None
+        check_item = self.table.item(row, 0)
+        raw_id = check_item.data(Qt.ItemDataRole.UserRole) if check_item else None
+        return raw_id if isinstance(raw_id, str) and raw_id else None
+
     def _populate_table(self, repositories: Sequence[RepoInfo]) -> None:
-        settings = get_app_settings()
-        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        palette = get_delegate_palette(_current_theme_choice())
+        previous_id = self._selected_repo_id()
+        sorting_enabled = self.table.isSortingEnabled()
         self._populating_table = True
+        self.table.setSortingEnabled(False)
         try:
+            self.table.clearSelection()
             self.table.clearContents()
             self.table.setRowCount(len(repositories))
 
@@ -710,22 +768,45 @@ class RepoManagerDialog(QDialog):
                 origin, color = _repository_origin(repository, palette)
                 origin_item = QTableWidgetItem(origin)
                 origin_item.setForeground(color)
-                origin_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                origin_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
                 self.table.setItem(row, 0, check_item)
                 self.table.setItem(row, 1, id_item)
                 self.table.setItem(row, 2, name_item)
                 self.table.setItem(row, 3, origin_item)
         finally:
+            self.table.setSortingEnabled(sorting_enabled)
+            if previous_id is not None:
+                for row in range(self.table.rowCount()):
+                    cell = self.table.item(row, 0)
+                    if (
+                        cell is not None
+                        and cell.data(Qt.ItemDataRole.UserRole) == previous_id
+                    ):
+                        self.table.selectRow(row)
+                        break
             self._populating_table = False
 
         # Row heights are only known once the rows exist.
         self._row_fitter.fit()
 
-    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._populating_table or item.column() != 0:
+    def _on_table_item_changed(self, item: QTableWidgetItem | None) -> None:
+        if self._populating_table or item is None or item.column() != 0:
             return
         repository_id = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(repository_id, str) or not repository_id:
+            return
+        if self._read_only or self._busy or self._loading:
+            repo = next((r for r in self._repos if r.id == repository_id), None)
+            if repo is not None:
+                self._populating_table = True
+                try:
+                    item.setCheckState(
+                        Qt.CheckState.Checked
+                        if repo.enabled
+                        else Qt.CheckState.Unchecked
+                    )
+                finally:
+                    self._populating_table = False
             return
         enabled = item.checkState() == Qt.CheckState.Checked
         tooltip = (
@@ -738,14 +819,12 @@ class RepoManagerDialog(QDialog):
             # Updating item roles inside itemChanged re-emits itemChanged.
             if item.toolTip() != tooltip:
                 item.setToolTip(tooltip)
-            self._apply_row_enabled_style(item.row(), enabled)
         finally:
             self._populating_table = False
         self._on_repo_toggled(repository_id, enabled, item.row())
 
     def _apply_row_enabled_style(self, row: int, enabled: bool) -> None:
-        settings = get_app_settings()
-        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        palette = get_delegate_palette(_current_theme_choice())
         for column in (1, 2):
             item = self.table.item(row, column)
             if item is not None:
@@ -779,8 +858,15 @@ class RepoManagerDialog(QDialog):
             self.table.setRowHidden(
                 row, bool(query) and not any(query in value for value in values)
             )
+        if (sel_model := self.table.selectionModel()) is not None:
+            for index in sel_model.selectedRows():
+                if self.table.isRowHidden(index.row()):
+                    self.table.clearSelection()
+                    break
 
     def _on_add_repo_clicked(self) -> None:
+        if self._read_only or self._busy:
+            return
         raw_input = self.repo_address_input.text()
         if not raw_input.strip():
             QMessageBox.information(
@@ -823,8 +909,13 @@ class RepoManagerDialog(QDialog):
             tr("Add Repository Configuration"),
             prompt_text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if (
+            reply == QMessageBox.StandardButton.Yes
+            and not self._read_only
+            and not self._busy
+        ):
             self.repo_add_requested.emit(address)
 
     def _trigger_refresh_metadata(self) -> None:
@@ -837,6 +928,8 @@ class RepoManagerDialog(QDialog):
         self._on_clean_cache_mode_selected("all")
 
     def _on_clean_cache_mode_selected(self, cache_type: str) -> None:
+        if self._read_only or self._busy:
+            return
         if cache_type == "expire-cache":
             self.clean_cache_requested.emit("expire-cache")
             return
@@ -845,11 +938,13 @@ class RepoManagerDialog(QDialog):
             prompt = tr(
                 "Ask the DNF5 daemon to remove cached downloaded RPM archives without discarding repository metadata?"
             )
-        else:
+        elif cache_type == "all":
             title = tr("Clean All DNF Caches")
             prompt = tr(
                 "Ask the DNF5 daemon to remove all cached downloaded RPM archives, database caches, and repository metadata?"
             )
+        else:
+            return
         reply = QMessageBox.question(
             self,
             title,
@@ -857,23 +952,24 @@ class RepoManagerDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if (
+            reply == QMessageBox.StandardButton.Yes
+            and not self._read_only
+            and not self._busy
+        ):
             self.clean_cache_requested.emit(cache_type)
 
     def _on_remove_repo_clicked(self) -> None:
-        sel_model = self.table.selectionModel()
-        selected_rows = sel_model.selectedRows() if sel_model is not None else []
-        if not selected_rows:
+        if self._read_only or self._busy or self._loading:
+            return
+        selected_id = self._selected_repo_id()
+        if selected_id is None:
             QMessageBox.information(
                 self, tr("No Selection"), tr("Select a repository row to remove.")
             )
             return
-        row = selected_rows[0].row()
-        id_item = self.table.item(row, 1)
-        if id_item is None:
-            return
         repository = next(
-            (item for item in self._repos if item.id == id_item.text()), None
+            (item for item in self._repos if item.id == selected_id), None
         )
         if repository is None:
             return
@@ -932,7 +1028,16 @@ class RepoManagerDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if (
+            reply == QMessageBox.StandardButton.Yes
+            and not self._read_only
+            and not self._busy
+            and not self._loading
+            and any(
+                item.id == repository.id and item.repo_file == repository.repo_file
+                for item in self._repos
+            )
+        ):
             self.repo_remove_requested.emit(repository.id, repository.repo_file)
 
 
@@ -1004,3 +1109,9 @@ def _repository_origin(
     if repository.is_copr:
         return tr("COPR Community"), palette["badge_fg_installed"]
     return tr("Third-Party"), palette["badge_fg_queued_in"]
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "RepoManagerDialog",
+)
