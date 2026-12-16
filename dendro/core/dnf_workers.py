@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
+import inspect
 import logging
 import os
 import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import cmp_to_key
 from typing import Any, Final
 
@@ -61,6 +63,7 @@ from dendro.core.package_types import (
     HistoryPackageChange,
     PackageInfo,
     PackageState,
+    _normalise_rpm_epoch,
     compare_rpm_evr,
 )
 from dendro.core.process_utils import (
@@ -104,6 +107,52 @@ def get_host_environment() -> HostEnvironment:
     return environment
 
 
+def _is_executable_file(path: str) -> bool:
+    """Return True when ``path`` refers to an executable regular file."""
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _c_locale_clean_env() -> dict[str, str]:
+    """Return a sanitized subprocess environment pinned to the C locale."""
+    env = get_clean_env()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def _require_non_bool_int(value: Any, name: str) -> int:
+    """Convert ``value`` to ``int`` while rejecting ``bool`` mistakes."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, got bool.")
+    return int(value)
+
+
+def _emit_if_active(cancel_event: threading.Event, signal: Any, *args: Any) -> None:
+    """Emit ``signal`` only while ``cancel_event`` has not been set."""
+    if not cancel_event.is_set():
+        signal.emit(*args)
+
+
+def _accepts_keyword_args(fn: Callable[..., Any], *names: str) -> bool:
+    """Return True when ``fn`` accepts all specified keyword arguments."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
+        return True
+    accepted = {
+        param.name
+        for param in params
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    return all(name in accepted for name in names)
+
+
 def get_dnf_binary_path() -> str:
     """Return a local DNF binary only when read-only DNF CLI queries apply."""
     in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
@@ -113,10 +162,13 @@ def get_dnf_binary_path() -> str:
     if not host_env_fn().supports_dnf_cli_queries:
         return ""
     for candidate in ("/usr/bin/dnf5", "/usr/bin/dnf"):
-        if os.path.exists(candidate):
+        if _is_executable_file(candidate):
             return candidate
     found = shutil.which("dnf5") or shutil.which("dnf")
-    return os.path.realpath(found) if found and os.path.exists(found) else ""
+    if not found:
+        return ""
+    resolved = os.path.realpath(found)
+    return resolved if _is_executable_file(resolved) else ""
 
 
 _DEFAULT_GET_DNF_BINARY_PATH: Final = get_dnf_binary_path
@@ -182,26 +234,37 @@ class SecurityAdvisoryWorker(ShutdownSafeRunnable):
     def run(self) -> None:
         if self._is_cancelled.is_set():
             return
+        _in_flatpak, _effective_env, _dnf_bin_fn, _cli_hooked, client_factory = (
+            _effective_runtime(self._client_factory)
+        )
         client: Any = None
         try:
-            client = self._client_factory()
+            client = client_factory()
             advisories = client.list_security_advisories()
         except Dnf5DaemonError as error:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(error.title, error.detail)
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                error.title,
+                error.detail,
+            )
             return
         except Exception as error:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    tr("Could not read security advisories"),
-                    f"{type(error).__name__}: {error}",
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                tr("Could not read security advisories"),
+                f"{type(error).__name__}: {error}",
+            )
             return
         finally:
             if client is not None:
                 _close_client_quietly(client)
-        if not self._is_cancelled.is_set():
-            self.signals.security_advisories_loaded.emit(list(advisories))
+        _emit_if_active(
+            self._is_cancelled,
+            self.signals.security_advisories_loaded,
+            list(advisories),
+        )
 
 
 class UserInstalledQueryWorker(ShutdownSafeRunnable):
@@ -269,20 +332,23 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
                     raw_records
                 )
             except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError):
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak or (
                     not cli_hooked and not effective_env.supports_dnf_cli_queries
                 ):
-                    if not self._is_cancelled.is_set():
-                        detail = (
-                            flatpak_read_only_unavailable(
-                                "User-installed package detection"
-                            )
-                            if in_flatpak
-                            else effective_env.feature_unavailable(
-                                "User-installed package detection"
-                            )
+                    detail = (
+                        flatpak_read_only_unavailable(
+                            "User-installed package detection"
                         )
-                        self.signals.error_occurred.emit("", detail)
+                        if in_flatpak
+                        else effective_env.feature_unavailable(
+                            "User-installed package detection"
+                        )
+                    )
+                    _emit_if_active(
+                        self._is_cancelled, self.signals.error_occurred, "", detail
+                    )
                     return
             except Dnf5DaemonError as exc:
                 if not self._is_cancelled.is_set():
@@ -353,7 +419,7 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=_c_locale_clean_env(),
                 check=False,
                 timeout=35,
             )
@@ -364,7 +430,9 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
                     res.stderr.strip()
                     or f"{dnf_bin} repoquery exited with status {res.returncode}."
                 )
-                self.signals.error_occurred.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
                     "",
                     tr("Could not identify user-installed packages: {detail}").format(
                         detail=detail
@@ -374,23 +442,20 @@ class UserInstalledQueryWorker(ShutdownSafeRunnable):
             user_pkg_nevras = _parse_dnf_package_identity_output(
                 res.stdout, "DNF user-installed package query"
             )
-            self.signals.userinstalled_loaded.emit(user_pkg_nevras)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Could not identify user-installed packages: {detail}").format(
-                        detail=describe_subprocess_failure(exc)
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.userinstalled_loaded,
+                user_pkg_nevras,
+            )
         except Exception as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Could not identify user-installed packages: {detail}").format(
-                        detail=describe_subprocess_failure(exc)
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Could not identify user-installed packages: {detail}").format(
+                    detail=describe_subprocess_failure(exc)
+                ),
+            )
 
 
 class OrphanQueryWorker(ShutdownSafeRunnable):
@@ -406,34 +471,39 @@ class OrphanQueryWorker(ShutdownSafeRunnable):
 
     @pyqtSlot()
     def run(self):
-        in_flatpak = _backend_hook("is_running_in_flatpak", is_running_in_flatpak)
-        if in_flatpak():
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "", flatpak_read_only_unavailable("Unneeded-package detection")
-                )
+        if self._is_cancelled.is_set():
             return
-        host_env_fn = _backend_hook("get_host_environment", get_host_environment)
-        environment = host_env_fn()
-        dnf_bin_fn = _backend_hook("get_dnf_binary_path", get_dnf_binary_path)
-        default_dnf_fn = _backend_hook(
-            "_DEFAULT_GET_DNF_BINARY_PATH", _DEFAULT_GET_DNF_BINARY_PATH
+        in_flatpak, environment, dnf_bin_fn, cli_hooked, _client_factory = (
+            _effective_runtime(_DEFAULT_DNF5_DAEMON_CLIENT)
         )
-        if dnf_bin_fn is default_dnf_fn and not environment.supports_orphan_detection:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "", environment.feature_unavailable("Unneeded-package detection")
-                )
+        if in_flatpak:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                flatpak_read_only_unavailable("Unneeded-package detection"),
+            )
+            return
+        if not cli_hooked and not environment.supports_orphan_detection:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                environment.feature_unavailable("Unneeded-package detection"),
+            )
             return
         dnf_bin = dnf_bin_fn()
         if not dnf_bin:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr(
-                        "Unneeded-package detection requires an installed 'dnf5' or 'dnf' command on this RPM host."
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr(
+                    "Unneeded-package detection requires an installed 'dnf5' or 'dnf' command on this RPM host."
+                ),
+            )
+            return
+        if self._is_cancelled.is_set():
             return
 
         try:
@@ -451,7 +521,7 @@ class OrphanQueryWorker(ShutdownSafeRunnable):
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=_c_locale_clean_env(),
                 check=False,
                 timeout=35,
             )
@@ -462,7 +532,9 @@ class OrphanQueryWorker(ShutdownSafeRunnable):
                     res.stderr.strip()
                     or f"{dnf_bin} repoquery exited with status {res.returncode}."
                 )
-                self.signals.error_occurred.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
                     "",
                     tr("Could not identify unneeded packages: {detail}").format(
                         detail=detail
@@ -472,23 +544,18 @@ class OrphanQueryWorker(ShutdownSafeRunnable):
             orphan_nevras = _parse_dnf_package_identity_output(
                 res.stdout, "DNF unneeded-package query"
             )
-            self.signals.orphans_loaded.emit(orphan_nevras)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Could not identify unneeded packages: {detail}").format(
-                        detail=describe_subprocess_failure(exc)
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled, self.signals.orphans_loaded, orphan_nevras
+            )
         except Exception as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Could not identify unneeded packages: {detail}").format(
-                        detail=describe_subprocess_failure(exc)
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Could not identify unneeded packages: {detail}").format(
+                    detail=describe_subprocess_failure(exc)
+                ),
+            )
 
 
 class DnfHistoryWorker(ShutdownSafeRunnable):
@@ -504,7 +571,7 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
         super().__init__()
         self.signals = BackendSignals()
         self.package_name = str(package_name or "").strip()
-        self.limit = int(limit)
+        self.limit = _require_non_bool_int(limit, "limit")
         self._client_factory = client_factory
         self._is_cancelled = threading.Event()
 
@@ -514,6 +581,16 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
     @pyqtSlot()
     def run(self) -> None:
         if self._is_cancelled.is_set():
+            return
+        if "\x00" in self.package_name:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Could not read DNF history: {detail}").format(
+                    detail="package name contains a NUL byte"
+                ),
+            )
             return
 
         in_flatpak, effective_env, dnf_bin_fn, cli_hooked, client_factory = (
@@ -527,8 +604,11 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
             and not effective_env.supports_dnf5_daemon_queries
             and not effective_env.supports_dnf_cli_queries
         ):
-            self.signals.error_occurred.emit(
-                "", effective_env.feature_unavailable("DNF history")
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                effective_env.feature_unavailable("DNF history"),
             )
             return
 
@@ -551,31 +631,48 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                     _history_entry_from_daemon_transaction(tx) for tx in transactions
                 ]
             except Dnf5DaemonUnsupportedError:
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak:
-                    self.signals.error_occurred.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         "",
                         "DNF history requires DNF5 5.4 or newer on the host daemon, "
                         "and host CLI fallback is unavailable in Flatpak.",
                     )
                     return
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-                    self.signals.error_occurred.emit(
-                        "", effective_env.feature_unavailable("DNF history")
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
+                        "",
+                        effective_env.feature_unavailable("DNF history"),
                     )
                     return
             except Dnf5DaemonUnavailable:
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak:
-                    self.signals.error_occurred.emit(
-                        "", flatpak_read_only_unavailable("DNF history")
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
+                        "",
+                        flatpak_read_only_unavailable("DNF history"),
                     )
                     return
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-                    self.signals.error_occurred.emit(
-                        "", effective_env.feature_unavailable("DNF history")
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
+                        "",
+                        effective_env.feature_unavailable("DNF history"),
                     )
                     return
             except Dnf5DaemonError as exc:
-                self.signals.error_occurred.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
                     "",
                     tr("Could not read DNF history: {detail}").format(
                         detail=exc.detail
@@ -583,31 +680,46 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                 )
                 return
             except Exception as exc:
-                self.signals.error_occurred.emit(
-                    "", tr("Could not read DNF history: {detail}").format(detail=exc)
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
+                    "",
+                    tr("Could not read DNF history: {detail}").format(detail=exc),
                 )
                 return
             else:
-                self.signals.history_loaded.emit(history_list)
+                _emit_if_active(
+                    self._is_cancelled, self.signals.history_loaded, history_list
+                )
                 return
             finally:
                 if client is not None:
                     _close_client_quietly(client)
 
+        if self._is_cancelled.is_set():
+            return
         if in_flatpak:
-            self.signals.error_occurred.emit(
-                "", flatpak_read_only_unavailable("DNF history")
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                flatpak_read_only_unavailable("DNF history"),
             )
             return
         if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-            self.signals.error_occurred.emit(
-                "", effective_env.feature_unavailable("DNF history")
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                effective_env.feature_unavailable("DNF history"),
             )
             return
 
         dnf_bin = dnf_bin_fn()
         if not dnf_bin:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr(
                     "DNF history requires an installed 'dnf5' or 'dnf' command on this RPM host."
@@ -617,15 +729,15 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
 
         is_dnf5_fn = _backend_hook("_is_dnf5_binary", _is_dnf5_binary)
         uses_dnf5_json = is_dnf5_fn(dnf_bin)
-        history_env = get_clean_env()
+        # Pin the C locale on both the --json probe and table fallback so
+        # translated stderr cannot hide "Unknown argument '--json'".
+        history_env = _c_locale_clean_env()
         command = [dnf_bin, "history", "list"]
         if uses_dnf5_json:
             if self.package_name:
                 command.append(f"--contains-pkgs={self.package_name}")
             command.append("--json")
         else:
-            history_env["LC_ALL"] = "C"
-            history_env["LANG"] = "C"
             if self.package_name:
                 command.extend(["--", self.package_name])
 
@@ -639,10 +751,10 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                 check=False,
                 timeout=15,
             )
+            if self._is_cancelled.is_set():
+                return
             if uses_dnf5_json and _dnf5_json_option_is_unsupported(res):
                 uses_dnf5_json = False
-                history_env["LC_ALL"] = "C"
-                history_env["LANG"] = "C"
                 fallback_cmd = [dnf_bin, "history", "list"]
                 if self.package_name:
                     fallback_cmd.append(f"--contains-pkgs={self.package_name}")
@@ -655,14 +767,15 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                     check=False,
                     timeout=15,
                 )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Could not read DNF history: {detail}").format(
-                        detail=describe_subprocess_failure(exc)
-                    ),
-                )
+        except Exception as exc:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Could not read DNF history: {detail}").format(
+                    detail=describe_subprocess_failure(exc)
+                ),
+            )
             return
 
         if self._is_cancelled.is_set():
@@ -672,8 +785,11 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                 res.stderr.strip()
                 or f"{dnf_bin} history list exited with status {res.returncode}."
             )
-            self.signals.error_occurred.emit(
-                "", tr("Could not read DNF history: {detail}").format(detail=detail)
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Could not read DNF history: {detail}").format(detail=detail),
             )
             return
 
@@ -681,11 +797,18 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
             try:
                 history_list = _parse_dnf5_history_json(res.stdout)
             except RuntimeError as exc:
-                self.signals.error_occurred.emit(
-                    "", tr("Could not read DNF history: {detail}").format(detail=exc)
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
+                    "",
+                    tr("Could not read DNF history: {detail}").format(detail=exc),
                 )
                 return
-            self.signals.history_loaded.emit(history_list)
+            if self.limit > 0:
+                history_list = history_list[: self.limit]
+            _emit_if_active(
+                self._is_cancelled, self.signals.history_loaded, history_list
+            )
             return
 
         history_list = []
@@ -733,7 +856,9 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
             )
 
         if malformed_line:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr("Could not read DNF history: {detail}").format(
                     detail=(
@@ -742,7 +867,9 @@ class DnfHistoryWorker(ShutdownSafeRunnable):
                 ),
             )
             return
-        self.signals.history_loaded.emit(history_list)
+        if self.limit > 0:
+            history_list = history_list[: self.limit]
+        _emit_if_active(self._is_cancelled, self.signals.history_loaded, history_list)
 
 
 class DnfHistoryInfoWorker(ShutdownSafeRunnable):
@@ -755,7 +882,7 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
         client_factory: Callable[[], Dnf5DaemonClient] = Dnf5DaemonClient,
     ) -> None:
         super().__init__()
-        self.tx_id = int(tx_id)
+        self.tx_id = _require_non_bool_int(tx_id, "tx_id")
         self._client_factory = client_factory
         self.signals = BackendSignals()
         self._is_cancelled = threading.Event()
@@ -768,7 +895,9 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
         if self._is_cancelled.is_set():
             return
         if self.tx_id < 1:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 str(self.tx_id),
                 tr("Invalid transaction ID for package details."),
             )
@@ -777,6 +906,9 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
             _effective_runtime(self._client_factory)
         )
         custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+        no_cli_fallback = in_flatpak or (
+            not cli_hooked and not effective_env.supports_dnf_cli_queries
+        )
 
         if effective_env.supports_dnf5_daemon_queries or custom_client:
             client: Any = None
@@ -789,7 +921,7 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                     (tx for tx in transactions if tx.transaction_id == self.tx_id),
                     None,
                 )
-                if match is None and in_flatpak:
+                if match is None and no_cli_fallback:
                     all_transactions = client.list_history(limit=0)
                     if self._is_cancelled.is_set():
                         return
@@ -803,75 +935,112 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                     )
                 if match is not None:
                     entry = _history_entry_from_daemon_transaction(match)
-                    self.signals.history_info_loaded.emit(
-                        self.tx_id, list(entry.packages)
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.history_info_loaded,
+                        self.tx_id,
+                        list(entry.packages),
                     )
                     return
-                if in_flatpak:
-                    self.signals.error_occurred.emit(
+                if no_cli_fallback:
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         str(self.tx_id),
                         f"Transaction #{self.tx_id} was not found in DNF5 daemon history.",
                     )
                     return
             except Dnf5DaemonUnsupportedError:
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak:
-                    self.signals.error_occurred.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         str(self.tx_id),
                         "Detailed transaction diffs require DNF5 5.4 or newer on the "
                         "host daemon, and host CLI fallback is unavailable in Flatpak.",
                     )
                     return
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-                    self.signals.error_occurred.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         str(self.tx_id),
                         effective_env.feature_unavailable("Detailed transaction diffs"),
                     )
                     return
             except Dnf5DaemonUnavailable:
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak:
-                    self.signals.error_occurred.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         str(self.tx_id),
                         flatpak_read_only_unavailable("Detailed transaction diffs"),
                     )
                     return
                 if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-                    self.signals.error_occurred.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.error_occurred,
                         str(self.tx_id),
                         effective_env.feature_unavailable("Detailed transaction diffs"),
                     )
                     return
             except Dnf5DaemonError as exc:
-                self.signals.error_occurred.emit(str(self.tx_id), exc.detail)
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
+                    str(self.tx_id),
+                    exc.detail,
+                )
                 return
             except Exception as exc:
-                self.signals.error_occurred.emit(str(self.tx_id), str(exc))
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
+                    str(self.tx_id),
+                    str(exc),
+                )
                 return
             finally:
                 if client is not None:
                     _close_client_quietly(client)
 
+        if self._is_cancelled.is_set():
+            return
         if in_flatpak:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 str(self.tx_id),
                 flatpak_read_only_unavailable("Detailed transaction diffs"),
             )
             return
         if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 str(self.tx_id),
                 effective_env.feature_unavailable("Detailed transaction diffs"),
             )
             return
         dnf_bin = dnf_bin_fn()
         if not dnf_bin:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 str(self.tx_id),
                 tr("Per-package details require 'dnf5' on this RPM host."),
             )
             return
         is_dnf5_fn = _backend_hook("_is_dnf5_binary", _is_dnf5_binary)
         if not is_dnf5_fn(dnf_bin):
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 str(self.tx_id),
                 tr("Machine-readable transaction diffs require 'dnf5'."),
             )
@@ -882,16 +1051,17 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=_c_locale_clean_env(),
                 check=False,
                 timeout=15,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    str(self.tx_id),
-                    describe_subprocess_failure(exc),
-                )
+        except Exception as exc:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                str(self.tx_id),
+                describe_subprocess_failure(exc),
+            )
             return
 
         if self._is_cancelled.is_set():
@@ -901,16 +1071,32 @@ class DnfHistoryInfoWorker(ShutdownSafeRunnable):
                 res.stderr.strip()
                 or f"{dnf_bin} history info exited with status {res.returncode}."
             )
-            self.signals.error_occurred.emit(str(self.tx_id), detail)
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                str(self.tx_id),
+                detail,
+            )
             return
         try:
             packages: tuple[HistoryPackageChange, ...] = _parse_dnf5_history_info_json(
                 res.stdout
             )
         except RuntimeError as exc:
-            self.signals.error_occurred.emit(str(self.tx_id), str(exc))
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                str(self.tx_id),
+                str(exc),
+            )
             return
-        self.signals.history_info_loaded.emit(self.tx_id, packages)
+        # Emit a list on both daemon and CLI paths so callers observe one type.
+        _emit_if_active(
+            self._is_cancelled,
+            self.signals.history_info_loaded,
+            self.tx_id,
+            list(packages),
+        )
 
 
 class RecentChangesWorker(ShutdownSafeRunnable):
@@ -926,7 +1112,7 @@ class RecentChangesWorker(ShutdownSafeRunnable):
     ) -> None:
         super().__init__()
         self.signals = BackendSignals()
-        self.since = since
+        self.since = None if since is None else _require_non_bool_int(since, "since")
         self.include_advisory = bool(include_advisory)
         self.all_advisories = bool(all_advisories)
         self._client_factory = client_factory
@@ -945,8 +1131,11 @@ class RecentChangesWorker(ShutdownSafeRunnable):
         custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
 
         if not custom_client and not effective_env.supports_dnf5_daemon_queries:
-            self.signals.error_occurred.emit(
-                "", effective_env.feature_unavailable("Recent package changes")
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                effective_env.feature_unavailable("Recent package changes"),
             )
             return
 
@@ -959,7 +1148,9 @@ class RecentChangesWorker(ShutdownSafeRunnable):
                 all_advisories=self.all_advisories,
             )
         except Dnf5DaemonUnsupportedError:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr(
                     "Recent package changes require DNF5 daemon 5.2.15 or newer on the host."
@@ -967,7 +1158,9 @@ class RecentChangesWorker(ShutdownSafeRunnable):
             )
             return
         except Dnf5DaemonUnavailable:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 flatpak_read_only_unavailable("Recent package changes")
                 if in_flatpak
@@ -975,7 +1168,9 @@ class RecentChangesWorker(ShutdownSafeRunnable):
             )
             return
         except Dnf5DaemonError as exc:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr("Could not load recent package changes: {detail}").format(
                     detail=exc.detail
@@ -983,7 +1178,9 @@ class RecentChangesWorker(ShutdownSafeRunnable):
             )
             return
         except Exception as exc:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr("Could not load recent package changes: {detail}").format(
                     detail=exc
@@ -994,8 +1191,7 @@ class RecentChangesWorker(ShutdownSafeRunnable):
             if client is not None:
                 _close_client_quietly(client)
 
-        if not self._is_cancelled.is_set():
-            self.signals.recent_changes_loaded.emit(summary)
+        _emit_if_active(self._is_cancelled, self.signals.recent_changes_loaded, summary)
 
 
 class SystemUpdatesCheckWorker(ShutdownSafeRunnable):
@@ -1023,17 +1219,18 @@ class SystemUpdatesCheckWorker(ShutdownSafeRunnable):
 
         client: Any = None
         try:
-            if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT:
-                host_env_fn = _backend_hook(
-                    "get_host_environment", get_host_environment
+            _in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, factory = (
+                _effective_runtime(self._client_factory)
+            )
+            custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+            if not custom_client and not effective_env.supports_dnf5_daemon_queries:
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
+                    "",
+                    effective_env.feature_unavailable("System update checks"),
                 )
-                environment = host_env_fn()
-                if not environment.supports_dnf5_daemon_queries:
-                    if not self._is_cancelled.is_set():
-                        self.signals.error_occurred.emit(
-                            "", environment.feature_unavailable("System update checks")
-                        )
-                    return
+                return
 
             if self.force_refresh:
                 self.signals.status_update.emit(
@@ -1044,11 +1241,6 @@ class SystemUpdatesCheckWorker(ShutdownSafeRunnable):
                     tr("Checking DNF5 daemon for available updates…")
                 )
 
-            factory = (
-                _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
-                if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT
-                else self._client_factory
-            )
             client = factory()
             combined_fn = getattr(
                 client, "list_available_updates_with_security_advisories", None
@@ -1063,12 +1255,15 @@ class SystemUpdatesCheckWorker(ShutdownSafeRunnable):
                 advisory_fn = getattr(client, "list_security_advisories", None)
                 if updates and callable(advisory_fn):
                     try:
-                        advisories = advisory_fn(
-                            availability="updates",
-                            types=("security",),
-                        )
-                    except TypeError:
-                        advisories = advisory_fn()
+                        # Check the callable's signature explicitly instead of
+                        # catching TypeError so internal TypeErrors stay loud.
+                        if _accepts_keyword_args(advisory_fn, "availability", "types"):
+                            advisories = advisory_fn(
+                                availability="updates",
+                                types=("security",),
+                            )
+                        else:
+                            advisories = advisory_fn()
                     except (Dnf5DaemonUnsupportedError, Dnf5DaemonCallError) as exc:
                         LOGGER.warning(
                             "Could not query security advisories for updates: %s",
@@ -1106,6 +1301,8 @@ def parse_remote_search_query(query: str) -> tuple[str, str]:
     ``('patterns', glob_spec)``.
     """
     clean = str(query or "").strip()
+    if not clean:
+        return ("patterns", "")
     lowered = clean.casefold()
     for prefix in ("whatprovides:", "provides:"):
         if lowered.startswith(prefix):
@@ -1145,8 +1342,8 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
     ):
         super().__init__()
         self.signals = BackendSignals()
-        self.query = query.strip()
-        self.limit = limit
+        self.query = str(query or "").strip()
+        self.limit = max(0, _require_non_bool_int(limit, "limit"))
         self._client_factory = client_factory
         self._is_cancelled = threading.Event()
 
@@ -1173,8 +1370,11 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
         best_by_repo: dict[tuple[str, str], Any] = {}
 
         def _record_evr_tuple(record: Any) -> tuple[str, str, str]:
-            epoch = (record.epoch or "0").strip() or "0"
-            return (epoch, record.version, record.release)
+            return (
+                _normalise_rpm_epoch(getattr(record, "epoch", "0")),
+                record.version,
+                record.release,
+            )
 
         for record in records:
             if self._is_cancelled.is_set():
@@ -1326,15 +1526,32 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             and not effective_env.supports_dnf5_daemon_queries
             and not effective_env.supports_dnf_cli_queries
         ):
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 effective_env.feature_unavailable("Remote repository search"),
             )
             return
 
         search_mode, spec = parse_remote_search_query(self.query)
-        if not spec:
-            self.signals.remote_search_finished.emit(self.query, [])
+        if not spec or self.limit == 0:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.remote_search_finished,
+                self.query,
+                [],
+            )
+            return
+        if "\x00" in spec:
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Remote repository search failed: {detail}").format(
+                    detail="search query contains a NUL byte"
+                ),
+            )
             return
 
         if effective_env.supports_dnf5_daemon_queries or custom_client:
@@ -1419,18 +1636,21 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     records, include_provides=True, comps=comps
                 )
             except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError):
+                if self._is_cancelled.is_set():
+                    return
                 if in_flatpak or (
                     not cli_hooked and not effective_env.supports_dnf_cli_queries
                 ):
-                    if not self._is_cancelled.is_set():
-                        detail = (
-                            flatpak_read_only_unavailable("Remote repository search")
-                            if in_flatpak
-                            else effective_env.feature_unavailable(
-                                "Remote repository search"
-                            )
+                    detail = (
+                        flatpak_read_only_unavailable("Remote repository search")
+                        if in_flatpak
+                        else effective_env.feature_unavailable(
+                            "Remote repository search"
                         )
-                        self.signals.error_occurred.emit("", detail)
+                    )
+                    _emit_if_active(
+                        self._is_cancelled, self.signals.error_occurred, "", detail
+                    )
                     return
             except Dnf5DaemonError as exc:
                 if not self._is_cancelled.is_set():
@@ -1458,14 +1678,20 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                 if client is not None:
                     _close_client_quietly(client)
 
+        if self._is_cancelled.is_set():
+            return
         if in_flatpak:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 flatpak_read_only_unavailable("Remote repository search"),
             )
             return
         if not cli_hooked and not effective_env.supports_dnf_cli_queries:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 effective_env.feature_unavailable("Remote repository search"),
             )
@@ -1473,7 +1699,9 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
 
         dnf_bin = dnf_bin_fn()
         if not dnf_bin:
-            self.signals.error_occurred.emit(
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
                 "",
                 tr(
                     "Remote repository search requires an installed 'dnf5' or 'dnf' command on this RPM host."
@@ -1504,14 +1732,16 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
             *(("--latest-limit=10",) if use_dnf5_capabilities else ()),
             "-q",
             f"--queryformat={qf}",
-            *(
-                ("--whatprovides",)
-                if search_mode == "whatprovides"
-                else (("--whatrequires",) if search_mode == "whatrequires" else ())
-            ),
-            "--",
-            spec,
         ]
+        # DNF repoquery's --whatprovides / --whatrequires take a capability
+        # argument; using '=' prevents '--' from being consumed as the value
+        # while still blocking option injection when ``spec`` starts with '-'.
+        if search_mode == "whatprovides":
+            cmd.append(f"--whatprovides={spec}")
+        elif search_mode == "whatrequires":
+            cmd.append(f"--whatrequires={spec}")
+        else:
+            cmd.extend(("--", spec))
 
         try:
             self.signals.status_update.emit(
@@ -1524,7 +1754,7 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                 capture_output=True,
                 text=True,
                 errors="replace",
-                env=get_clean_env(),
+                env=_c_locale_clean_env(),
                 check=False,
                 timeout=20,
             )
@@ -1537,7 +1767,9 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     res.stderr.strip()
                     or f"{dnf_bin} repoquery exited with status {res.returncode}."
                 )
-                self.signals.error_occurred.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.error_occurred,
                     "",
                     tr("Remote repository search failed: {detail}").format(
                         detail=detail
@@ -1555,25 +1787,22 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     records, include_provides=use_dnf5_capabilities
                 )
 
-            if not self._is_cancelled.is_set():
-                self.signals.remote_search_finished.emit(self.query, results)
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.remote_search_finished,
+                self.query,
+                results,
+            )
 
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Remote repository search failed: {detail}").format(
-                        detail=f"{type(exc).__name__}: {exc}"
-                    ),
-                )
         except Exception as exc:
-            if not self._is_cancelled.is_set():
-                self.signals.error_occurred.emit(
-                    "",
-                    tr("Remote repository search failed: {detail}").format(
-                        detail=f"{type(exc).__name__}: {exc}"
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.error_occurred,
+                "",
+                tr("Remote repository search failed: {detail}").format(
+                    detail=f"{type(exc).__name__}: {exc}"
+                ),
+            )
 
 
 class OfflineStatusSignals(QObject):
@@ -1633,14 +1862,19 @@ class OfflineStatusQueryWorker(ShutdownSafeRunnable):
                 effective_env.supports_host_reboot_control
                 and status.is_scheduled_for_boot
             ):
-                if self._reboot_client_factory is not None:
-                    reboot_client = self._reboot_client_factory()
-                else:
-                    reboot_client = SystemRebootClient(
-                        environment_detector=lambda: effective_env,
-                        flatpak_detector=lambda: in_flatpak,
-                    )
-                reboot_capability = reboot_client.query_reboot_capability()
+                reboot_client: Any = None
+                try:
+                    if self._reboot_client_factory is not None:
+                        reboot_client = self._reboot_client_factory()
+                    else:
+                        reboot_client = SystemRebootClient(
+                            environment_detector=lambda: effective_env,
+                            flatpak_detector=lambda: in_flatpak,
+                        )
+                    reboot_capability = reboot_client.query_reboot_capability()
+                finally:
+                    if reboot_client is not None:
+                        _close_client_quietly(reboot_client)
             else:
                 reboot_capability = RebootCapability.UNAVAILABLE
         except Dnf5DaemonError as error:
@@ -1777,26 +2011,19 @@ class PackageVersionsQueryWorker(ShutdownSafeRunnable):
 
         client: Any = None
         try:
-            if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT:
-                host_env_fn = _backend_hook(
-                    "get_host_environment", get_host_environment
-                )
-                environment = host_env_fn()
-                if not environment.supports_dnf5_daemon_queries:
-                    if not self._is_cancelled.is_set():
-                        self.signals.failed.emit(
-                            self.package_name,
-                            environment.feature_unavailable(
-                                "Repository version inspection"
-                            ),
-                        )
-                    return
-
-            factory = (
-                _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
-                if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT
-                else self._client_factory
+            _in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, factory = (
+                _effective_runtime(self._client_factory)
             )
+            custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+            if not custom_client and not effective_env.supports_dnf5_daemon_queries:
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.failed,
+                    self.package_name,
+                    effective_env.feature_unavailable("Repository version inspection"),
+                )
+                return
+
             client = factory()
             versions = client.list_package_versions(
                 self.package_name,
@@ -1860,6 +2087,19 @@ class CompsGroupsQueryWorker(ShutdownSafeRunnable):
     def cancel(self) -> None:
         self._is_cancelled.set()
 
+    @staticmethod
+    def _sort_groups(groups: tuple[DnfCompsGroup, ...]) -> tuple[DnfCompsGroup, ...]:
+        return tuple(
+            sorted(
+                groups,
+                key=lambda g: (
+                    g.order_int,
+                    g.display_name.casefold(),
+                    g.groupid.casefold(),
+                ),
+            )
+        )
+
     def _load_local_fallback(self) -> tuple[DnfCompsGroup, ...]:
         catalog = FedoraCompsCatalog(load_comps=False)
         groups = catalog.load_local_comps_groups(lang=self.lang)
@@ -1869,7 +2109,43 @@ class CompsGroupsQueryWorker(ShutdownSafeRunnable):
             groups = tuple(group for group in groups if not group.installed)
         if not self.with_hidden:
             groups = tuple(group for group in groups if group.uservisible)
-        return groups
+        if self.patterns:
+            lowered_patterns = tuple(str(p).strip().casefold() for p in self.patterns)
+            groups = tuple(
+                group
+                for group in groups
+                if any(
+                    fnmatch.fnmatchcase(group.groupid.casefold(), pattern)
+                    or fnmatch.fnmatchcase(group.display_name.casefold(), pattern)
+                    for pattern in lowered_patterns
+                )
+            )
+        if self.contains_pkgs:
+            required_pkgs = frozenset(
+                str(pkg).strip().casefold() for pkg in self.contains_pkgs
+            )
+            groups = tuple(
+                group
+                for group in groups
+                if any(
+                    member.name.casefold() in required_pkgs for member in group.packages
+                )
+            )
+        return self._sort_groups(groups)
+
+    def _load_local_fallback_safe(self) -> tuple[DnfCompsGroup, ...] | None:
+        """Load local cached Comps XML, emitting ``failed`` on unexpected errors."""
+        try:
+            return self._load_local_fallback()
+        except Exception as exc:
+            LOGGER.warning("Local Comps metadata fallback failed", exc_info=True)
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.failed,
+                tr("Could not load Fedora Comps groups"),
+                f"{type(exc).__name__}: {exc}",
+            )
+            return None
 
     @pyqtSlot()
     def run(self) -> None:
@@ -1882,16 +2158,20 @@ class CompsGroupsQueryWorker(ShutdownSafeRunnable):
         custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
 
         if not effective_env.supports_dnf5_daemon_queries and not custom_client:
-            local_groups = self._load_local_fallback()
-            if self._is_cancelled.is_set():
+            local_groups = self._load_local_fallback_safe()
+            if local_groups is None or self._is_cancelled.is_set():
                 return
             if local_groups:
-                self.signals.groups_loaded.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.groups_loaded,
                     local_groups,
                     tr("Showing local cached Comps metadata in read-only mode."),
                 )
             else:
-                self.signals.failed.emit(
+                _emit_if_active(
+                    self._is_cancelled,
+                    self.signals.failed,
                     tr("Fedora Comps groups unavailable"),
                     effective_env.feature_unavailable("Fedora Comps groups"),
                 )
@@ -1911,26 +2191,23 @@ class CompsGroupsQueryWorker(ShutdownSafeRunnable):
             )
             if self._is_cancelled.is_set():
                 return
-            sorted_groups = tuple(
-                sorted(
-                    groups,
-                    key=lambda g: (
-                        g.order_int,
-                        g.display_name.casefold(),
-                        g.groupid.casefold(),
-                    ),
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.groups_loaded,
+                self._sort_groups(groups),
+                "",
             )
-            self.signals.groups_loaded.emit(sorted_groups, "")
         except (Dnf5DaemonUnavailable, Dnf5DaemonUnsupportedError) as exc:
             if self._is_cancelled.is_set():
                 return
             if not custom_client:
-                local_groups = self._load_local_fallback()
-                if self._is_cancelled.is_set():
+                local_groups = self._load_local_fallback_safe()
+                if local_groups is None or self._is_cancelled.is_set():
                     return
                 if local_groups:
-                    self.signals.groups_loaded.emit(
+                    _emit_if_active(
+                        self._is_cancelled,
+                        self.signals.groups_loaded,
                         local_groups,
                         tr(
                             "Showing local cached Comps metadata in read-only mode "
@@ -1938,7 +2215,9 @@ class CompsGroupsQueryWorker(ShutdownSafeRunnable):
                         ),
                     )
                     return
-            self.signals.failed.emit(exc.title, exc.detail)
+            _emit_if_active(
+                self._is_cancelled, self.signals.failed, exc.title, exc.detail
+            )
         except Dnf5DaemonError as exc:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(exc.title, exc.detail)
@@ -2033,10 +2312,17 @@ class CompsGroupPackageMetadataWorker(ShutdownSafeRunnable):
 
             enriched: dict[str, dict[str, Any]] = {}
             for rec in records:
+                if self._is_cancelled.is_set():
+                    return
+                if not isinstance(rec, Mapping):
+                    continue
                 name = str(rec.get("name", "") or "").strip()
                 if not name:
                     continue
                 arch = str(rec.get("arch", "") or "").strip()
+                epoch = _normalise_rpm_epoch(rec.get("epoch", "0"))
+                version = str(rec.get("version", "") or "").strip()
+                release = str(rec.get("release", "") or "").strip()
                 existing = enriched.get(name)
                 if existing is not None:
                     prev_arch = str(existing.get("arch", ""))
@@ -2048,19 +2334,37 @@ class CompsGroupPackageMetadataWorker(ShutdownSafeRunnable):
                     new_rank = (
                         2 if arch == host_arch else (1 if arch == "noarch" else 0)
                     )
-                    if new_rank <= prev_rank:
+                    if new_rank < prev_rank:
                         continue
+                    if new_rank == prev_rank:
+                        prev_evr = (
+                            str(existing.get("epoch", "0")),
+                            str(existing.get("version", "")),
+                            str(existing.get("release", "")),
+                        )
+                        if compare_rpm_evr((epoch, version, release), prev_evr) <= 0:
+                            continue
+                raw_size = rec.get("install_size", 0)
+                if isinstance(raw_size, bool) or raw_size is None:
+                    install_size = 0
+                else:
+                    try:
+                        install_size = max(0, int(raw_size))
+                    except (TypeError, ValueError):
+                        install_size = 0
                 enriched[name] = {
                     "name": name,
-                    "epoch": str(rec.get("epoch", "0") or "0").strip() or "0",
-                    "version": str(rec.get("version", "") or "").strip(),
-                    "release": str(rec.get("release", "") or "").strip(),
+                    "epoch": epoch,
+                    "version": version,
+                    "release": release,
                     "arch": arch,
                     "repo_id": str(rec.get("repo_id", "") or "").strip(),
-                    "install_size": int(rec.get("install_size", 0) or 0),
+                    "install_size": install_size,
                     "summary": str(rec.get("summary", "") or "").strip(),
                 }
-            self.signals.loaded.emit(self.groupid, enriched)
+            _emit_if_active(
+                self._is_cancelled, self.signals.loaded, self.groupid, enriched
+            )
         except Exception as exc:
             if not self._is_cancelled.is_set():
                 self.signals.failed.emit(self.groupid, f"{type(exc).__name__}: {exc}")
@@ -2096,12 +2400,10 @@ class SystemRebootWorker(ShutdownSafeRunnable):
     def run(self) -> None:
         if self._is_cancelled.is_set():
             return
-        in_flatpak = bool(
-            _backend_hook("is_running_in_flatpak", is_running_in_flatpak)()
+        in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, _factory = (
+            _effective_runtime(_DEFAULT_DNF5_DAEMON_CLIENT)
         )
-        host_env_fn = _backend_hook("get_host_environment", get_host_environment)
-        raw_env = host_env_fn()
-        effective_env = HostEnvironment.flatpak() if in_flatpak else raw_env
+        client: Any = None
         try:
             client = (
                 self._reboot_client_factory()
@@ -2113,18 +2415,22 @@ class SystemRebootWorker(ShutdownSafeRunnable):
             )
             client.trigger_reboot(interactive=True)
         except SystemRebootError as error:
-            if not self._is_cancelled.is_set():
-                self.signals.failed.emit(error.title, error.detail)
+            _emit_if_active(
+                self._is_cancelled, self.signals.failed, error.title, error.detail
+            )
             return
         except Exception as error:
-            if not self._is_cancelled.is_set():
-                self.signals.failed.emit(
-                    tr("System restart failed"),
-                    f"{type(error).__name__}: {error}",
-                )
+            _emit_if_active(
+                self._is_cancelled,
+                self.signals.failed,
+                tr("System restart failed"),
+                f"{type(error).__name__}: {error}",
+            )
             return
-        if not self._is_cancelled.is_set():
-            self.signals.succeeded.emit()
+        finally:
+            if client is not None:
+                _close_client_quietly(client)
+        _emit_if_active(self._is_cancelled, self.signals.succeeded)
 
 
 class InstalledKernelsSignals(QObject):
@@ -2162,24 +2468,19 @@ class InstalledKernelsQueryWorker(ShutdownSafeRunnable):
             if self._client is not None:
                 client: Any = self._client
             else:
-                if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT:
-                    host_env_fn = _backend_hook(
-                        "get_host_environment", get_host_environment
-                    )
-                    environment = host_env_fn()
-                    if not environment.supports_dnf5_daemon_queries:
-                        if not self._is_cancelled.is_set():
-                            title, detail = environment.dnf5_daemon_unavailable(
-                                tr("inspect installed Linux kernels")
-                            )
-                            self.signals.failed.emit(title, detail)
-                        return
-
-                factory = (
-                    _backend_hook("Dnf5DaemonClient", Dnf5DaemonClient)
-                    if self._client_factory is _DEFAULT_DNF5_DAEMON_CLIENT
-                    else self._client_factory
+                _in_flatpak, effective_env, _dnf_bin_fn, _cli_hooked, factory = (
+                    _effective_runtime(self._client_factory)
                 )
+                custom_client = self._client_factory is not _DEFAULT_DNF5_DAEMON_CLIENT
+                if not custom_client and not effective_env.supports_dnf5_daemon_queries:
+                    title, detail = effective_env.dnf5_daemon_unavailable(
+                        tr("inspect installed Linux kernels")
+                    )
+                    _emit_if_active(
+                        self._is_cancelled, self.signals.failed, title, detail
+                    )
+                    return
+
                 owned_client = factory()
                 client = owned_client
             inventory = client.list_installed_kernels(
@@ -2269,6 +2570,10 @@ __all__ = (
     "DnfHistoryWorker",
     "InstalledKernelsQueryWorker",
     "InstalledKernelsSignals",
+    "OfflineBootListSignals",
+    "OfflineBootListWorker",
+    "OfflineBootLogSignals",
+    "OfflineBootLogWorker",
     "OfflineStatusQueryWorker",
     "OfflineStatusSignals",
     "OfflineTransactionPhase",
@@ -2287,4 +2592,5 @@ __all__ = (
     "VersionlockSignals",
     "get_dnf_binary_path",
     "get_host_environment",
+    "parse_remote_search_query",
 )

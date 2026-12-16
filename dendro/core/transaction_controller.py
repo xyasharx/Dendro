@@ -8,11 +8,13 @@ mutating operation while one plan is active.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, cast
+from types import MappingProxyType
+from typing import Any, Final, cast
 
 from PyQt6.QtCore import QObject, QThreadPool, pyqtSignal, pyqtSlot
 
@@ -44,6 +46,47 @@ class TransactionState(Enum):
     EXECUTING = auto()
     CANCELLING = auto()
     MAINTENANCE = auto()
+
+
+_BUSY_STATES: Final[frozenset[TransactionState]] = frozenset(
+    {
+        TransactionState.RESOLVING,
+        TransactionState.EXECUTING,
+        TransactionState.CANCELLING,
+        TransactionState.MAINTENANCE,
+    }
+)
+_CACHE_CLEAN_METADATA: Final[MappingProxyType[str, tuple[str, str, str]]] = (
+    MappingProxyType(
+        {
+            "expire-cache": (
+                "refresh DNF repository metadata",
+                "refresh metadata cache",
+                "Requesting DNF5 daemon authorization to expire cached repository metadata…\n",
+            ),
+            "packages": (
+                "clean downloaded RPM packages",
+                "clean downloaded packages",
+                "Requesting DNF5 daemon authorization to remove cached RPM packages…\n",
+            ),
+            "metadata": (
+                "clean repository metadata cache",
+                "clean metadata cache",
+                "Requesting DNF5 daemon authorization to clean cached repository metadata…\n",
+            ),
+            "dbcache": (
+                "clean repository database cache",
+                "clean database cache",
+                "Requesting DNF5 daemon authorization to clean repository database caches…\n",
+            ),
+            "all": (
+                "clean the DNF cache",
+                "clean DNF cache",
+                "Requesting DNF5 daemon authorization to clean the package cache…\n",
+            ),
+        }
+    )
+)
 
 
 class _TaskSignals(QObject):
@@ -130,8 +173,16 @@ class DnfTransactionController(QObject):
         super().__init__(cast(Any, parent))
         self._client = client
         self._protected_packages_provider = protected_packages_provider
-        self._thread_pool = thread_pool or QThreadPool()
         self._owns_thread_pool = thread_pool is None
+        if thread_pool is None:
+            owned_pool = QThreadPool()
+            # Reserve at least two threads so a cancellation task can run while
+            # a download/execution call is blocked on D-Bus on 1-vCPU hosts.
+            if owned_pool.maxThreadCount() < 2:
+                owned_pool.setMaxThreadCount(2)
+            self._thread_pool = owned_pool
+        else:
+            self._thread_pool = thread_pool
         self._worker_scope = WorkerScope(
             self,
             thread_pool=self._thread_pool if self._owns_thread_pool else None,
@@ -151,12 +202,7 @@ class DnfTransactionController(QObject):
 
     @property
     def is_busy(self) -> bool:
-        return self._state in {
-            TransactionState.RESOLVING,
-            TransactionState.EXECUTING,
-            TransactionState.CANCELLING,
-            TransactionState.MAINTENANCE,
-        }
+        return self._state in _BUSY_STATES
 
     @property
     def has_ready_plan(self) -> bool:
@@ -175,19 +221,19 @@ class DnfTransactionController(QObject):
         effective_allow_erasing = bool(allow_erasing or request.allow_erasing)
         self._cancel_requested_while_resolving = False
         self._set_state(TransactionState.RESOLVING)
-        if allow_erasing:
-            self.log_received.emit(
-                "Retrying transaction resolution with package erasing enabled…\n"
-            )
-        elif effective_allow_erasing:
-            self.log_received.emit(
-                "Resolving package changes with package erasing enabled…\n"
-            )
-        else:
-            self.log_received.emit(
-                "Resolving package changes through Fedora's DNF5 daemon…\n"
-            )
         try:
+            if allow_erasing:
+                self.log_received.emit(
+                    "Retrying transaction resolution with package erasing enabled…\n"
+                )
+            elif effective_allow_erasing:
+                self.log_received.emit(
+                    "Resolving package changes with package erasing enabled…\n"
+                )
+            else:
+                self.log_received.emit(
+                    "Resolving package changes through Fedora's DNF5 daemon…\n"
+                )
             self._start(
                 _Operation(
                     "resolve",
@@ -209,9 +255,20 @@ class DnfTransactionController(QObject):
                     )
                 ),
             )
-        except Dnf5DaemonError:
+        except Exception:
             self._set_state(TransactionState.IDLE)
             raise
+
+    def _detach_progress_best_effort(self, plan: TransactionPlan) -> str:
+        """Detach progress listeners during startup unwinding without masking errors."""
+        try:
+            self._client.detach_progress(plan)
+        except Exception as cleanup_error:
+            return (
+                " Progress-subscription cleanup also failed: "
+                f"{type(cleanup_error).__name__}: {cleanup_error}"
+            )
+        return ""
 
     def execute_ready_plan(self, *, comment: str = "") -> None:
         normalized_comment = _normalise_transaction_comment(comment)
@@ -228,10 +285,14 @@ class DnfTransactionController(QObject):
                 "Stage the transaction offline and reboot to apply it safely.",
             )
         self._set_state(TransactionState.EXECUTING)
-        self.progress_changed.emit(0)
-        self.log_received.emit(
-            "Requesting Polkit authorization from the DNF5 daemon…\n"
-        )
+        try:
+            self.progress_changed.emit(0)
+            self.log_received.emit(
+                "Requesting Polkit authorization from the DNF5 daemon…\n"
+            )
+        except Exception:
+            self._set_state(TransactionState.READY)
+            raise
         try:
             self._client.attach_progress(
                 plan, self.log_received.emit, self.progress_changed.emit
@@ -240,14 +301,7 @@ class DnfTransactionController(QObject):
             # Subscription setup happens before the worker starts.  It must
             # never strand the controller in EXECUTING when an unexpected Qt
             # D-Bus or transport exception escapes the client boundary.
-            cleanup_detail = ""
-            try:
-                self._client.detach_progress(plan)
-            except Exception as cleanup_error:
-                cleanup_detail = (
-                    " Progress-subscription cleanup also failed: "
-                    f"{type(cleanup_error).__name__}: {cleanup_error}"
-                )
+            cleanup_detail = self._detach_progress_best_effort(plan)
             self._set_state(TransactionState.READY)
             if isinstance(exc, Dnf5DaemonError):
                 if cleanup_detail:
@@ -266,17 +320,10 @@ class DnfTransactionController(QObject):
                 _Operation("execute", "execute package transaction", plan),
                 lambda: self._execute_and_close(plan, comment=normalized_comment),
             )
-        except Dnf5DaemonError as error:
-            cleanup_detail = ""
-            try:
-                self._client.detach_progress(plan)
-            except Exception as cleanup_error:
-                cleanup_detail = (
-                    " Progress-subscription cleanup also failed: "
-                    f"{type(cleanup_error).__name__}: {cleanup_error}"
-                )
+        except Exception as error:
+            cleanup_detail = self._detach_progress_best_effort(plan)
             self._set_state(TransactionState.READY)
-            if cleanup_detail:
+            if isinstance(error, Dnf5DaemonError) and cleanup_detail:
                 raise Dnf5DaemonError(
                     error.title,
                     error.detail + cleanup_detail,
@@ -289,8 +336,8 @@ class DnfTransactionController(QObject):
             return
         plan = self._plan
         self._set_state(TransactionState.CANCELLING)
-        self.log_received.emit("Discarding the resolved transaction plan…\n")
         try:
+            self.log_received.emit("Discarding the resolved transaction plan…\n")
             self._start(
                 _Operation("discard", "discard transaction plan", plan),
                 lambda: self._client.discard(plan),
@@ -301,6 +348,9 @@ class DnfTransactionController(QObject):
                 "Could not queue plan cleanup; the resolved plan remains available for retry.\n"
             )
             self.operation_failed.emit(error.title, error.detail)
+        except Exception:
+            self._set_state(TransactionState.READY)
+            raise
 
     def request_cancellation(self) -> None:
         """Honor the daemon's cancellation boundary; never kill an RPM transaction."""
@@ -318,12 +368,15 @@ class DnfTransactionController(QObject):
             return
         if self._state != TransactionState.EXECUTING or self._plan is None:
             return
-        if any(operation.kind == "cancel" for operation in self._operations.values()):
+        if any(
+            operation.kind == "cancel" and operation.plan is self._plan
+            for operation in self._operations.values()
+        ):
             return
         plan = self._plan
         self._set_state(TransactionState.CANCELLING)
-        self.log_received.emit("Requesting DNF5 download cancellation…\n")
         try:
+            self.log_received.emit("Requesting DNF5 download cancellation…\n")
             self._start(
                 _Operation("cancel", "cancel package transaction", plan),
                 lambda: self._client.request_cancellation(plan),
@@ -335,6 +388,9 @@ class DnfTransactionController(QObject):
             self.log_received.emit(
                 f"Could not queue the DNF cancellation request: {error.detail}\n"
             )
+        except Exception:
+            self._set_state(TransactionState.EXECUTING)
+            raise
 
     def _start_maintenance(
         self,
@@ -352,10 +408,10 @@ class DnfTransactionController(QObject):
             self._release_host_operation()
             raise
         self._set_state(TransactionState.MAINTENANCE)
-        self.log_received.emit(log_message)
         try:
+            self.log_received.emit(log_message)
             self._start(_Operation("maintenance", operation_label), callable_operation)
-        except Dnf5DaemonError:
+        except Exception:
             self._set_state(TransactionState.IDLE)
             raise
 
@@ -374,34 +430,7 @@ class DnfTransactionController(QObject):
 
     def clean_cache(self, cache_type: str = "all") -> None:
         normalized = _normalise_cache_clean_type(cache_type)
-        meta = {
-            "expire-cache": (
-                "refresh DNF repository metadata",
-                "refresh metadata cache",
-                "Requesting DNF5 daemon authorization to expire cached repository metadata…\n",
-            ),
-            "packages": (
-                "clean downloaded RPM packages",
-                "clean downloaded packages",
-                "Requesting DNF5 daemon authorization to remove cached RPM packages…\n",
-            ),
-            "metadata": (
-                "clean repository metadata cache",
-                "clean metadata cache",
-                "Requesting DNF5 daemon authorization to clean cached repository metadata…\n",
-            ),
-            "dbcache": (
-                "clean repository database cache",
-                "clean database cache",
-                "Requesting DNF5 daemon authorization to clean repository database caches…\n",
-            ),
-            "all": (
-                "clean the DNF cache",
-                "clean DNF cache",
-                "Requesting DNF5 daemon authorization to clean the package cache…\n",
-            ),
-        }
-        guard_action, operation_label, log_message = meta[normalized]
+        guard_action, operation_label, log_message = _CACHE_CLEAN_METADATA[normalized]
 
         def _run_clean() -> None:
             self._client.clean_cache(normalized)
@@ -486,15 +515,15 @@ class DnfTransactionController(QObject):
             )
         plan = self._plan
         self._set_state(TransactionState.EXECUTING)
-        if download_only:
-            self.log_received.emit(
-                "Requesting Polkit authorization to download packages for offline pre-staging…\n"
-            )
-        else:
-            self.log_received.emit(
-                "Requesting Polkit authorization to stage this transaction for the next boot…\n"
-            )
         try:
+            if download_only:
+                self.log_received.emit(
+                    "Requesting Polkit authorization to download packages for offline pre-staging…\n"
+                )
+            else:
+                self.log_received.emit(
+                    "Requesting Polkit authorization to stage this transaction for the next boot…\n"
+                )
             self._start(
                 _Operation(
                     "stage",
@@ -511,9 +540,80 @@ class DnfTransactionController(QObject):
                     comment=normalized_comment,
                 ),
             )
-        except Dnf5DaemonError:
+        except Exception:
             self._set_state(TransactionState.READY)
             raise
+
+    def _run_plan_and_close(
+        self,
+        plan: TransactionPlan,
+        runner: Callable[[], TransactionExecutionResult | None],
+        *,
+        failed_and_cleanup_title: str,
+        invalid_result_title: str,
+        invalid_result_verb: str,
+    ) -> _ExecutionOutcome:
+        """Execute ``runner`` and always close ``plan`` even on unexpected failures."""
+        execution_error: Dnf5DaemonError | None = None
+        result: TransactionExecutionResult | None = None
+        try:
+            result = runner()
+        except Dnf5DaemonError as exc:
+            execution_error = exc
+        except Exception as exc:
+            execution_error = Dnf5DaemonError(
+                "Unexpected transaction error", f"{type(exc).__name__}: {exc}"
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._client.close_after_execution(plan)
+            raise
+
+        if (
+            execution_error is None
+            and isinstance(result, TransactionExecutionResult)
+            and result.completed_signal_received
+            and not result.completed_successfully
+        ):
+            execution_error = Dnf5DaemonError(
+                "RPM transaction failed",
+                "The daemon completed the transaction with a failure status.",
+            )
+
+        def _invalid_result_detail() -> str:
+            if result is None:
+                return f"The daemon returned no transaction result after {invalid_result_verb}."
+            return (
+                f"The daemon returned an unexpected transaction result "
+                f"({type(result).__name__}) after {invalid_result_verb}."
+            )
+
+        try:
+            self._client.close_after_execution(plan)
+        except Exception as raw_cleanup_error:
+            cleanup_detail = (
+                raw_cleanup_error.detail
+                if isinstance(raw_cleanup_error, Dnf5DaemonError)
+                else f"{type(raw_cleanup_error).__name__}: {raw_cleanup_error}"
+            )
+            if execution_error is not None:
+                raise Dnf5DaemonError(
+                    failed_and_cleanup_title,
+                    f"{execution_error.detail}\n\nSession cleanup also failed: {cleanup_detail}",
+                ) from raw_cleanup_error
+            if not isinstance(result, TransactionExecutionResult):
+                raise Dnf5DaemonError(
+                    invalid_result_title,
+                    f"{_invalid_result_detail()} "
+                    f"Session cleanup also failed: {cleanup_detail}",
+                ) from raw_cleanup_error
+            return _ExecutionOutcome(result, cleanup_detail)
+
+        if execution_error is not None:
+            raise execution_error
+        if not isinstance(result, TransactionExecutionResult):
+            raise Dnf5DaemonError(invalid_result_title, _invalid_result_detail())
+        return _ExecutionOutcome(result)
 
     def _stage_and_close(
         self,
@@ -524,87 +624,47 @@ class DnfTransactionController(QObject):
         comment: str = "",
     ) -> _ExecutionOutcome:
         normalized_comment = _normalise_transaction_comment(comment)
-        staging_error: Dnf5DaemonError | None = None
-        try:
+
+        def _run_stage() -> TransactionExecutionResult | None:
             if (
                 not download_only
                 and finish_action == "reboot"
                 and normalized_comment == "Dendro"
             ):
-                result = self._client.execute_offline(plan)
-            else:
-                kwargs: dict[str, Any] = {
-                    "download_only": download_only,
-                    "finish_action": finish_action,
-                }
-                if normalized_comment != "Dendro":
-                    kwargs["comment"] = normalized_comment
-                result = self._client.execute_offline(plan, **kwargs)
-        except Dnf5DaemonError as exc:
-            staging_error = exc
-            result = None
-        try:
-            self._client.close_after_execution(plan)
-        except Dnf5DaemonError as cleanup_error:
-            if staging_error is not None:
-                raise Dnf5DaemonError(
-                    "Staging failed and daemon cleanup failed",
-                    f"{staging_error.detail}\n\nSession cleanup also failed: {cleanup_error.detail}",
-                ) from cleanup_error
-            if result is None:
-                raise Dnf5DaemonError(
-                    "DNF5 daemon returned an invalid offline execution result",
-                    "The daemon returned no transaction result after staging. "
-                    f"Session cleanup also failed: {cleanup_error.detail}",
-                ) from cleanup_error
-            return _ExecutionOutcome(result, cleanup_error.detail)
-        if staging_error is not None:
-            raise staging_error
-        if result is None:
-            raise Dnf5DaemonError(
-                "DNF5 daemon returned an invalid offline execution result",
-                "The daemon returned no transaction result after staging.",
-            )
-        return _ExecutionOutcome(result)
+                return self._client.execute_offline(plan)
+            kwargs: dict[str, Any] = {
+                "download_only": download_only,
+                "finish_action": finish_action,
+            }
+            if normalized_comment != "Dendro":
+                kwargs["comment"] = normalized_comment
+            return self._client.execute_offline(plan, **kwargs)
+
+        return self._run_plan_and_close(
+            plan,
+            _run_stage,
+            failed_and_cleanup_title="Staging failed and daemon cleanup failed",
+            invalid_result_title="DNF5 daemon returned an invalid offline execution result",
+            invalid_result_verb="staging",
+        )
 
     def _execute_and_close(
         self, plan: TransactionPlan, *, comment: str = ""
     ) -> _ExecutionOutcome:
         normalized_comment = _normalise_transaction_comment(comment)
-        execution_error: Dnf5DaemonError | None = None
-        try:
+
+        def _run_execute() -> TransactionExecutionResult | None:
             if normalized_comment == "Dendro":
-                result = self._client.execute(plan)
-            else:
-                result = self._client.execute(plan, comment=normalized_comment)
-        except Dnf5DaemonError as exc:
-            execution_error = exc
-            result = None
+                return self._client.execute(plan)
+            return self._client.execute(plan, comment=normalized_comment)
 
-        try:
-            self._client.close_after_execution(plan)
-        except Dnf5DaemonError as cleanup_error:
-            if execution_error is not None:
-                raise Dnf5DaemonError(
-                    "Transaction failed and daemon cleanup failed",
-                    f"{execution_error.detail}\n\nSession cleanup also failed: {cleanup_error.detail}",
-                ) from cleanup_error
-            if result is None:
-                raise Dnf5DaemonError(
-                    "DNF5 daemon returned an invalid execution result",
-                    "The daemon returned no transaction result after execution. "
-                    f"Session cleanup also failed: {cleanup_error.detail}",
-                ) from cleanup_error
-            return _ExecutionOutcome(result, cleanup_error.detail)
-
-        if execution_error is not None:
-            raise execution_error
-        if result is None:
-            raise Dnf5DaemonError(
-                "DNF5 daemon returned an invalid execution result",
-                "The daemon returned no transaction result after execution.",
-            )
-        return _ExecutionOutcome(result)
+        return self._run_plan_and_close(
+            plan,
+            _run_execute,
+            failed_and_cleanup_title="Transaction failed and daemon cleanup failed",
+            invalid_result_title="DNF5 daemon returned an invalid execution result",
+            invalid_result_verb="execution",
+        )
 
     def _require_idle(self, action: str) -> None:
         if self._state != TransactionState.IDLE:
@@ -631,27 +691,65 @@ class DnfTransactionController(QObject):
         if self._host_operation_gate is not None:
             self._host_operation_gate.release(self._host_operation_owner)
 
+    def _cancel_stale_plan_cancellations(self, plan: TransactionPlan | None) -> None:
+        """Drop pending cancel tasks targeting a plan that has already terminated."""
+        if plan is None:
+            return
+        stale_ids = [
+            op_id
+            for op_id, op in self._operations.items()
+            if op.kind == "cancel" and op.plan is plan
+        ]
+        for op_id in stale_ids:
+            self._operations.pop(op_id, None)
+            task = self._tasks.pop(op_id, None)
+            if task is not None:
+                task.cancel()
+
+    def _is_cancelling_active_plan(self, plan: TransactionPlan | None) -> bool:
+        """Return True when ``plan`` is currently cancelling an in-flight run."""
+        return (
+            self._state == TransactionState.CANCELLING
+            and plan is not None
+            and self._plan is plan
+            and any(
+                op.kind in {"execute", "stage"} and op.plan is plan
+                for op in self._operations.values()
+            )
+        )
+
     def _start(
         self, operation: _Operation, callable_operation: Callable[[], object]
     ) -> None:
+        scope = getattr(self, "_worker_scope", None)
+        if isinstance(scope, WorkerScope) and scope.is_closed:
+            raise Dnf5DaemonError(
+                "Could not start DNF5 operation",
+                f"{operation.label}: transaction controller has been shut down.",
+            )
+        if self._thread_pool is None:
+            raise Dnf5DaemonError(
+                "Could not start DNF5 operation",
+                f"{operation.label}: worker scheduler is unavailable.",
+            )
         self._next_operation_id += 1
         operation_id = self._next_operation_id
         task = _DaemonTask(operation_id, callable_operation)
         self._operations[operation_id] = operation
         self._tasks[operation_id] = task
-        connect_scoped_signal(
-            self._worker_scope,
-            task.signals.succeeded,
-            self._on_task_succeeded,
-            worker=task,
-        )
-        connect_scoped_signal(
-            self._worker_scope,
-            task.signals.failed,
-            self._on_task_failed,
-            worker=task,
-        )
         try:
+            connect_scoped_signal(
+                self._worker_scope,
+                task.signals.succeeded,
+                self._on_task_succeeded,
+                worker=task,
+            )
+            connect_scoped_signal(
+                self._worker_scope,
+                task.signals.failed,
+                self._on_task_failed,
+                worker=task,
+            )
             start_scoped_worker(
                 self._worker_scope,
                 self._thread_pool,
@@ -661,6 +759,11 @@ class DnfTransactionController(QObject):
         except Exception as exc:
             self._operations.pop(operation_id, None)
             self._tasks.pop(operation_id, None)
+            task.cancel()
+            with contextlib.suppress(RuntimeError, TypeError):
+                task.signals.succeeded.disconnect()
+            with contextlib.suppress(RuntimeError, TypeError):
+                task.signals.failed.disconnect()
             raise Dnf5DaemonError(
                 "Could not start DNF5 operation",
                 f"{operation.label}: {type(exc).__name__}: {exc}",
@@ -708,6 +811,7 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "execute":
+            self._cancel_stale_plan_cancellations(operation.plan)
             if not isinstance(result, _ExecutionOutcome):
                 self._fail_internal("Execution returned an invalid result")
                 return
@@ -721,6 +825,7 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "stage":
+            self._cancel_stale_plan_cancellations(operation.plan)
             if not isinstance(result, _ExecutionOutcome):
                 self._fail_internal("Staging returned an invalid result")
                 return
@@ -744,6 +849,8 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "cancel":
+            if operation.plan is not None and self._plan is not operation.plan:
+                return
             accepted, detail = (
                 result
                 if isinstance(result, tuple) and len(result) == 2
@@ -759,7 +866,7 @@ class DnfTransactionController(QObject):
                     + (f": {detail}" if detail else ".")
                     + "\n"
                 )
-                if self._state == TransactionState.CANCELLING:
+                if self._is_cancelling_active_plan(operation.plan):
                     self._set_state(TransactionState.EXECUTING)
             return
 
@@ -795,8 +902,10 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "cancel":
+            if operation.plan is not None and self._plan is not operation.plan:
+                return
             self.log_received.emit(f"DNF cancellation request failed: {error.detail}\n")
-            if self._state == TransactionState.CANCELLING:
+            if self._is_cancelling_active_plan(operation.plan):
                 self._set_state(TransactionState.EXECUTING)
             return
 
@@ -809,6 +918,7 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "execute":
+            self._cancel_stale_plan_cancellations(operation.plan)
             self._plan = None
             self._set_state(TransactionState.IDLE)
             self.transaction_finished.emit(False, error.detail)
@@ -816,6 +926,7 @@ class DnfTransactionController(QObject):
             return
 
         if operation.kind == "stage":
+            self._cancel_stale_plan_cancellations(operation.plan)
             self._plan = None
             self._set_state(TransactionState.IDLE)
             self.log_received.emit(f"{error.title}: {error.detail}\n")
@@ -842,31 +953,47 @@ class DnfTransactionController(QObject):
         self.operation_failed.emit(error.title, error.detail)
 
     def _fail_internal(self, detail: str) -> None:
+        self._cancel_requested_while_resolving = False
         self._plan = None
         self._set_state(TransactionState.IDLE)
         self.operation_failed.emit("Internal transaction lifecycle error", detail)
 
     def shutdown(self, *, timeout_ms: int = 2000) -> bool:
         """Drain any controller-owned thread pool before closing the DNF client."""
+        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
+            raise TypeError(
+                f"shutdown timeout_ms must be an integer, got {type(timeout_ms).__name__}."
+            )
+        clamped_timeout_ms = max(0, timeout_ms)
+        had_active_tasks = bool(self._tasks)
         for task in tuple(self._tasks.values()):
             task.cancel()
         self._operations.clear()
         self._tasks.clear()
+        self._cancel_requested_while_resolving = False
+        owns_pool = bool(getattr(self, "_owns_thread_pool", False))
         scope = getattr(self, "_worker_scope", None)
         if isinstance(scope, WorkerScope):
-            return scope.shutdown(
-                wait=bool(getattr(self, "_owns_thread_pool", False)),
-                timeout_ms=timeout_ms,
+            drained = scope.shutdown(
+                wait=owns_pool,
+                timeout_ms=clamped_timeout_ms,
             )
-        if not getattr(self, "_owns_thread_pool", False):
-            return True
-        clear_fn = getattr(self._thread_pool, "clear", None)
-        if callable(clear_fn):
-            clear_fn()
-        wait_fn = getattr(self._thread_pool, "waitForDone", None)
-        if callable(wait_fn):
-            return bool(wait_fn(timeout_ms))
-        return True
+        elif not owns_pool:
+            drained = True
+        else:
+            clear_fn = getattr(self._thread_pool, "clear", None)
+            if callable(clear_fn):
+                clear_fn()
+            wait_fn = getattr(self._thread_pool, "waitForDone", None)
+            drained = bool(wait_fn(clamped_timeout_ms)) if callable(wait_fn) else True
+        # Release the gate only when no background task can still be executing
+        # against the shared daemon session (no tasks were active, or our owned
+        # thread pool has completely drained).
+        if not had_active_tasks or (owns_pool and drained):
+            self._plan = None
+            self._state = TransactionState.IDLE
+            self._release_host_operation()
+        return drained
 
     def _set_state(self, state: TransactionState) -> None:
         if state == self._state:
@@ -875,3 +1002,10 @@ class DnfTransactionController(QObject):
         if state == TransactionState.IDLE:
             self._release_host_operation()
         self.state_changed.emit(state)
+
+
+__all__ = (
+    "DnfTransactionController",
+    "TransactionRequest",
+    "TransactionState",
+)
