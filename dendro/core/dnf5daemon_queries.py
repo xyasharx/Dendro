@@ -7,6 +7,8 @@ import os
 import select
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -52,7 +54,7 @@ from dendro.core.dnf5daemon_types import (
     build_installed_kernels_inventory,
     build_package_repo_versions,
 )
-from dendro.core.package_types import PackageCapabilities
+from dendro.core.package_types import PackageCapabilities, _normalise_rpm_epoch
 from dendro.core.worker_lifecycle import ShutdownSafeRunnable
 
 if TYPE_CHECKING:
@@ -128,14 +130,100 @@ _ADVISORY_ATTRS: Final[tuple[str, ...]] = (
     "collections",
 )
 
+# Documented filter enums in dnf5daemon-dbus-api(8).
+_VALID_RPM_SCOPES: Final[frozenset[str]] = frozenset(
+    {"all", "installed", "available", "upgrades", "upgradable"}
+)
+_VALID_GROUP_SCOPES: Final[frozenset[str]] = frozenset(
+    {"all", "installed", "available"}
+)
+_VALID_ADVISORY_AVAILABILITIES: Final[frozenset[str]] = frozenset(
+    {"available", "all", "installed", "updates"}
+)
+
+# Defensive ceilings for Rpm.list_fd NDJSON pipe streaming.
+_MAX_FD_LINE_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_FD_STREAM_BYTES: Final[int] = 256 * 1024 * 1024
+_MAX_FD_RECORDS: Final[int] = 250_000
+_FD_STREAM_JOIN_TIMEOUT_S: Final[float] = 30.0
+_MAX_FINISHED_TRANSFERS: Final[int] = 128
+
+_MIN_INT32: Final[int] = -(2**31)
+_MAX_INT32: Final[int] = 2**31 - 1
+
+_CACHE_CLEAN_ACTION_DESCRIPTIONS: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "expire-cache": "expire cached DNF5 repository metadata",
+        "packages": "clean cached DNF5 RPM package archives",
+        "metadata": "clean cached DNF5 repository metadata",
+        "dbcache": "clean DNF5 repository database caches",
+        "all": "clean DNF5 metadata and package caches",
+    }
+)
+_CACHE_CLEAN_ERROR_TITLES: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "expire-cache": "DNF metadata refresh failed",
+        "packages": "DNF package cache clean failed",
+        "metadata": "DNF metadata cache clean failed",
+        "dbcache": "DNF database cache clean failed",
+        "all": "DNF cache clean failed",
+    }
+)
+_PLACEHOLDER_CAPABILITY_REPOS: Final[frozenset[str]] = frozenset(
+    {
+        "Repositories",
+        "Fedora Project",
+        "Fedora / Red Hat",
+        "RPM Fusion",
+        "Fedora COPR",
+        "Third-Party / Local",
+        "@System",
+    }
+)
+
+
+def _require_string_sequence(
+    values: object,
+    label: str,
+    *,
+    strip: bool = False,
+) -> tuple[str, ...]:
+    """Validate that a query filter is a sequence of strings, not a bare string."""
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise Dnf5DaemonValidationError(
+            "Invalid query filter",
+            f"{label} must be a sequence of strings, not {type(values).__name__}.",
+        )
+    result: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise Dnf5DaemonValidationError(
+                "Invalid query filter",
+                f"{label} entries must be strings, not {type(item).__name__}.",
+            )
+        if strip:
+            cleaned = item.strip()
+            if cleaned:
+                result.append(cleaned)
+        else:
+            result.append(item)
+    return tuple(result)
+
 
 def _create_pipe() -> tuple[int, int]:
     """Create a non-inheritable OS pipe."""
     if hasattr(os, "pipe2"):
         return os.pipe2(os.O_CLOEXEC)
     read_fd, write_fd = os.pipe()
-    os.set_inheritable(read_fd, False)
-    os.set_inheritable(write_fd, False)
+    try:
+        os.set_inheritable(read_fd, False)
+        os.set_inheritable(write_fd, False)
+    except BaseException:
+        with suppress(OSError):
+            os.close(read_fd)
+        with suppress(OSError):
+            os.close(write_fd)
+        raise
     return read_fd, write_fd
 
 
@@ -263,25 +351,11 @@ class _Dnf5DaemonQueriesMixin:
 
     def clean_cache(self: _Dnf5QueryHost, cache_type: str = "all") -> None:
         normalized = _normalise_cache_clean_type(cache_type)
-        action_descriptions = {
-            "expire-cache": "expire cached DNF5 repository metadata",
-            "packages": "clean cached DNF5 RPM package archives",
-            "metadata": "clean cached DNF5 repository metadata",
-            "dbcache": "clean DNF5 repository database caches",
-            "all": "clean DNF5 metadata and package caches",
-        }
-        error_titles = {
-            "expire-cache": "DNF metadata refresh failed",
-            "packages": "DNF package cache clean failed",
-            "metadata": "DNF metadata cache clean failed",
-            "dbcache": "DNF database cache clean failed",
-            "all": "DNF cache clean failed",
-        }
-        self._require_daemon_mutations(action_descriptions[normalized])
+        self._require_daemon_mutations(_CACHE_CLEAN_ACTION_DESCRIPTIONS[normalized])
         self._clean_cache(
             normalized,
             interactive=True,
-            error_title=error_titles[normalized],
+            error_title=_CACHE_CLEAN_ERROR_TITLES[normalized],
             invalid_reply_detail="The daemon did not provide a valid cache-cleaning result.",
         )
 
@@ -509,12 +583,19 @@ class _Dnf5DaemonQueriesMixin:
         def _on_finished(arguments: tuple[Any, ...]) -> None:
             if len(arguments) < 2:
                 return
-            ok = bool(arguments[0])
-            sig_transfer_id = str(arguments[1] or "")
+            if not isinstance(arguments[0], bool) or not isinstance(arguments[1], str):
+                return
+            ok = arguments[0]
+            sig_transfer_id = arguments[1]
             error_msg = _as_text(arguments[2] if len(arguments) > 2 else "").strip()
             if not sig_transfer_id:
                 return
             with condition:
+                if (
+                    sig_transfer_id not in finished
+                    and len(finished) >= _MAX_FINISHED_TRANSFERS
+                ):
+                    finished.pop(next(iter(finished)))
                 finished[sig_transfer_id] = (ok, error_msg)
                 condition.notify_all()
 
@@ -536,55 +617,109 @@ class _Dnf5DaemonQueriesMixin:
                 exc_info=True,
             )
 
-        read_fd, write_fd = _create_pipe()
         records: list[dict[str, Any]] = []
         reader_errors: list[str] = []
+        limit_exceeded = False
+        result: tuple[bool, str] | None = None
+        stop_event = threading.Event()
+        max_line_bytes = _MAX_FD_LINE_BYTES
+        max_stream_bytes = _MAX_FD_STREAM_BYTES
+        max_records = _MAX_FD_RECORDS
 
-        def _read_stream() -> None:
-            buffer = bytearray()
-            poller = select.poll() if cancel_event is not None else None
-            if poller is not None:
+        class _StreamLimitError(ValueError):
+            """Raised internally when a package FD stream exceeds safety bounds."""
+
+        def _should_stop() -> bool:
+            return stop_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        try:
+            read_fd, write_fd = _create_pipe()
+
+            def _read_stream() -> None:
+                nonlocal limit_exceeded
+                buffer = bytearray()
+                total_bytes = 0
+                poller = select.poll()
                 poller.register(read_fd, select.POLLIN | select.POLLHUP)
-            try:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
-                    if poller is not None:
+                try:
+                    while True:
+                        if _should_stop():
+                            return
                         events = poller.poll(50)
                         if not events:
                             continue
-                    chunk = os.read(read_fd, 65536)
-                    if not chunk:
-                        break
-                    buffer.extend(chunk)
-                    while True:
-                        newline = buffer.find(b"\n")
-                        if newline < 0:
+                        if any(event & select.POLLNVAL for _fd, event in events):
+                            raise OSError(
+                                "Package stream pipe descriptor became invalid."
+                            )
+                        chunk = os.read(read_fd, 65536)
+                        if not chunk:
                             break
-                        raw_line = bytes(buffer[:newline]).rstrip(b"\r")
-                        del buffer[: newline + 1]
-                        if not raw_line.strip():
-                            continue
-                        text = raw_line.decode("utf-8")
+                        total_bytes += len(chunk)
+                        if total_bytes > max_stream_bytes:
+                            raise _StreamLimitError(
+                                f"Rpm.list_fd stream exceeded {max_stream_bytes} bytes."
+                            )
+                        buffer.extend(chunk)
+                        while True:
+                            newline = buffer.find(b"\n")
+                            if newline < 0:
+                                if len(buffer) > max_line_bytes:
+                                    raise _StreamLimitError(
+                                        f"Rpm.list_fd record exceeded {max_line_bytes} bytes."
+                                    )
+                                break
+                            if newline > max_line_bytes:
+                                raise _StreamLimitError(
+                                    f"Rpm.list_fd record exceeded {max_line_bytes} bytes."
+                                )
+                            raw_line = bytes(buffer[:newline]).rstrip(b"\r")
+                            del buffer[: newline + 1]
+                            if not raw_line.strip():
+                                continue
+                            if len(records) >= max_records:
+                                raise _StreamLimitError(
+                                    f"Rpm.list_fd stream exceeded {max_records} records."
+                                )
+                            text = raw_line.decode("utf-8")
+                            records.append(_parse_fd_package_json_line(text))
+                    if buffer.strip() and not _should_stop():
+                        if len(buffer) > max_line_bytes:
+                            raise _StreamLimitError(
+                                f"Rpm.list_fd record exceeded {max_line_bytes} bytes."
+                            )
+                        if len(records) >= max_records:
+                            raise _StreamLimitError(
+                                f"Rpm.list_fd stream exceeded {max_records} records."
+                            )
+                        text = bytes(buffer).decode("utf-8")
                         records.append(_parse_fd_package_json_line(text))
-                if buffer.strip() and not (
-                    cancel_event is not None and cancel_event.is_set()
-                ):
-                    text = bytes(buffer).decode("utf-8")
-                    records.append(_parse_fd_package_json_line(text))
-            except (UnicodeDecodeError, ValueError, OSError) as exc:
-                reader_errors.append(str(exc))
-            finally:
-                os.close(read_fd)
+                except _StreamLimitError as exc:
+                    limit_exceeded = True
+                    reader_errors.append(str(exc))
+                except (UnicodeDecodeError, ValueError, OSError) as exc:
+                    reader_errors.append(str(exc))
+                finally:
+                    with suppress(OSError):
+                        os.close(read_fd)
 
-        reader_thread = threading.Thread(
-            target=_read_stream,
-            name="dendro-rpm-list-fd-reader",
-            daemon=True,
-        )
-        reader_thread.start()
-        transfer_id = ""
-        try:
+            reader_thread = threading.Thread(
+                target=_read_stream,
+                name="dendro-rpm-list-fd-reader",
+                daemon=True,
+            )
+            try:
+                reader_thread.start()
+            except BaseException:
+                with suppress(OSError):
+                    os.close(read_fd)
+                with suppress(OSError):
+                    os.close(write_fd)
+                raise
+
+            transfer_id = ""
             try:
                 try:
                     response = self._call(
@@ -595,7 +730,8 @@ class _Dnf5DaemonQueriesMixin:
                         (options, write_fd),
                     )
                 finally:
-                    os.close(write_fd)
+                    with suppress(OSError):
+                        os.close(write_fd)
 
                 if (
                     len(response) != 1
@@ -607,21 +743,28 @@ class _Dnf5DaemonQueriesMixin:
                         "Rpm.list_fd did not return a transfer identifier.",
                     )
                 transfer_id = response[0]
-            finally:
-                reader_thread.join(timeout=30.0)
+            except BaseException:
+                stop_event.set()
+                reader_thread.join(timeout=1.0)
+                raise
 
-            if cancel_event is not None and cancel_event.is_set():
-                return ()
-
+            reader_thread.join(timeout=_FD_STREAM_JOIN_TIMEOUT_S)
             if reader_thread.is_alive():
+                stop_event.set()
+                reader_thread.join(timeout=1.0)
+                if cancel_event is not None and cancel_event.is_set():
+                    return ()
                 raise Dnf5DaemonCallError(
                     "DNF5 daemon package stream stalled",
                     "The DNF5 daemon did not finish streaming package data in time.",
                 )
 
+            if cancel_event is not None and cancel_event.is_set():
+                return ()
+
             with condition:
                 result = finished.get(transfer_id)
-                if result is None and subscription is not None:
+                if result is None and subscription is not None and not limit_exceeded:
                     condition.wait_for(lambda: transfer_id in finished, timeout=0.5)
                     result = finished.get(transfer_id)
         finally:
@@ -635,7 +778,16 @@ class _Dnf5DaemonQueriesMixin:
                         exc_info=True,
                     )
 
-        if result is not None and not result[0]:
+        if limit_exceeded and reader_errors:
+            raise Dnf5DaemonCallError(
+                "DNF5 daemon returned invalid package data",
+                reader_errors[0],
+            )
+        if (
+            result is not None
+            and not result[0]
+            and not (reader_errors and "broken pipe" in result[1].casefold())
+        ):
             raise Dnf5DaemonCallError(
                 "DNF5 daemon package query failed",
                 result[1] or "Rpm.list_fd failed while streaming packages.",
@@ -681,8 +833,29 @@ class _Dnf5DaemonQueriesMixin:
         self._require_daemon_queries("query DNF5 packages")
         if cancel_event is not None and cancel_event.is_set():
             return ()
+        normalized_scope = scope.strip().lower() if isinstance(scope, str) else ""
+        if normalized_scope not in _VALID_RPM_SCOPES:
+            raise Dnf5DaemonValidationError(
+                "Invalid package query scope",
+                f"Unsupported RPM package scope {scope!r}.",
+            )
+        normalized_patterns = _require_string_sequence(patterns, "patterns")
+        normalized_attrs = _require_string_sequence(package_attrs, "package_attrs")
+        normalized_metadata_types = _require_string_sequence(
+            optional_metadata_types, "optional_metadata_types", strip=True
+        )
+        if latest_limit is not None:
+            if isinstance(latest_limit, bool) or not isinstance(latest_limit, int):
+                raise TypeError(
+                    "list_packages_fd latest_limit must be an integer, got "
+                    f"{type(latest_limit).__name__}."
+                )
+            if latest_limit < _MIN_INT32 or latest_limit > _MAX_INT32:
+                raise ValueError(
+                    f"list_packages_fd latest_limit out of 32-bit range: {latest_limit}."
+                )
         options: dict[str, Any] = {
-            "scope": scope,
+            "scope": normalized_scope,
             "interactive": bool(interactive),
             "with_src": bool(with_src),
             "with_nevra": bool(with_nevra),
@@ -691,8 +864,8 @@ class _Dnf5DaemonQueriesMixin:
             "with_binaries": bool(with_binaries),
             "icase": bool(icase),
         }
-        if patterns:
-            options["patterns"] = tuple(patterns)
+        if normalized_patterns:
+            options["patterns"] = normalized_patterns
         for option_name, values in (
             ("whatprovides", whatprovides),
             ("whatrequires", whatrequires),
@@ -706,13 +879,13 @@ class _Dnf5DaemonQueriesMixin:
             ("repo", repo),
             ("arch", arch),
         ):
-            cleaned = tuple(str(v).strip() for v in values if str(v).strip())
+            cleaned = _require_string_sequence(values, option_name, strip=True)
             if cleaned:
                 options[option_name] = cleaned
-        if package_attrs:
-            options["package_attrs"] = tuple(package_attrs)
+        if normalized_attrs:
+            options["package_attrs"] = normalized_attrs
         if latest_limit is not None:
-            options["latest-limit"] = int(latest_limit)
+            options["latest-limit"] = latest_limit
 
         return self._with_session(
             lambda session_path: self._stream_packages_fd_in_session(
@@ -720,7 +893,7 @@ class _Dnf5DaemonQueriesMixin:
             ),
             load_system_repo=load_system_repo,
             load_available_repos=load_available_repos,
-            optional_metadata_types=optional_metadata_types,
+            optional_metadata_types=normalized_metadata_types,
         )
 
     def query_package_capabilities(
@@ -744,8 +917,10 @@ class _Dnf5DaemonQueriesMixin:
             )
         arch_clean = str(arch or "").strip()
         pattern = f"{name_clean}.{arch_clean}" if arch_clean else name_clean
-        normalized_scope = scope.strip().lower()
-        if normalized_scope not in {"all", "installed", "available"}:
+        normalized_scope = (
+            scope.strip().lower() if isinstance(scope, str) else "available"
+        )
+        if normalized_scope not in _VALID_GROUP_SCOPES:
             normalized_scope = "available"
         load_system = normalized_scope in {"all", "installed"}
         load_available = normalized_scope in {"all", "available"}
@@ -756,16 +931,7 @@ class _Dnf5DaemonQueriesMixin:
             if (
                 repo_clean
                 and normalized_scope != "installed"
-                and repo_clean
-                not in {
-                    "Repositories",
-                    "Fedora Project",
-                    "Fedora / Red Hat",
-                    "RPM Fusion",
-                    "Fedora COPR",
-                    "Third-Party / Local",
-                    "@System",
-                }
+                and repo_clean not in _PLACEHOLDER_CAPABILITY_REPOS
             )
             else ()
         )
@@ -787,7 +953,11 @@ class _Dnf5DaemonQueriesMixin:
             load_available_repos=load_available,
             cancel_event=cancel_event,
         )
-        if not records and repo_filter:
+        if (
+            not records
+            and repo_filter
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
             records = self.list_packages_fd(
                 scope=normalized_scope,
                 patterns=(pattern,),
@@ -810,9 +980,7 @@ class _Dnf5DaemonQueriesMixin:
             )
 
         selected: Mapping[str, Any] = records[0]
-        target_epoch = str(epoch or "").strip()
-        if target_epoch in {"", "(none)"}:
-            target_epoch = "0"
+        target_epoch = _normalise_rpm_epoch(epoch)
         target_version = str(version or "").strip()
         target_release = str(release or "").strip()
         for candidate in records:
@@ -820,7 +988,7 @@ class _Dnf5DaemonQueriesMixin:
                 continue
             if arch_clean and str(candidate.get("arch") or "").strip() != arch_clean:
                 continue
-            cand_epoch = str(candidate.get("epoch") or "").strip() or "0"
+            cand_epoch = _normalise_rpm_epoch(candidate.get("epoch"))
             cand_ver = str(candidate.get("version") or "").strip()
             cand_rel = str(candidate.get("release") or "").strip()
             if target_version and target_release:
@@ -844,7 +1012,11 @@ class _Dnf5DaemonQueriesMixin:
             if isinstance(raw_val, Sequence) and not isinstance(
                 raw_val, (bytes, bytearray)
             ):
-                return tuple(str(item).strip() for item in raw_val if str(item).strip())
+                return tuple(
+                    str(item).strip()
+                    for item in raw_val
+                    if item is not None and str(item).strip()
+                )
             return ()
 
         return PackageCapabilities.from_sequences(
@@ -876,22 +1048,29 @@ class _Dnf5DaemonQueriesMixin:
     ) -> tuple[DnfCompsGroup, ...]:
         """Return Fedora Comps groups via ``org.rpm.dnf.v0.comps.Group.list``."""
         self._require_daemon_queries("list DNF5 Comps groups")
-        normalized_scope = scope.strip().lower()
-        if normalized_scope not in {"all", "installed", "available"}:
+        normalized_scope = scope.strip().lower() if isinstance(scope, str) else ""
+        if normalized_scope not in _VALID_GROUP_SCOPES:
             raise Dnf5DaemonValidationError(
                 "Invalid group query scope",
                 f"Unsupported Comps group scope {scope!r}.",
             )
+        normalized_patterns = _require_string_sequence(patterns, "patterns")
+        normalized_contains = _require_string_sequence(contains_pkgs, "contains_pkgs")
+        normalized_attributes = (
+            _require_string_sequence(attributes, "attributes")
+            if attributes is not None
+            else None
+        )
 
         base_options: dict[str, Any] = {
             "scope": normalized_scope,
             "with_hidden": bool(with_hidden),
             "interactive": bool(interactive),
         }
-        if patterns:
-            base_options["patterns"] = tuple(patterns)
-        if contains_pkgs:
-            base_options["contains_pkgs"] = tuple(contains_pkgs)
+        if normalized_patterns:
+            base_options["patterns"] = normalized_patterns
+        if normalized_contains:
+            base_options["contains_pkgs"] = normalized_contains
         if not match_group_id:
             base_options["match_group_id"] = False
         if match_group_name:
@@ -900,8 +1079,8 @@ class _Dnf5DaemonQueriesMixin:
         if cleaned_lang:
             base_options["lang"] = cleaned_lang
 
-        if attributes is not None:
-            attr_tiers: tuple[tuple[str, ...], ...] = (tuple(attributes),)
+        if normalized_attributes is not None:
+            attr_tiers: tuple[tuple[str, ...], ...] = (normalized_attributes,)
         else:
             attr_tiers = (
                 DEFAULT_COMPS_GROUP_ATTRIBUTES,
@@ -1007,13 +1186,17 @@ class _Dnf5DaemonQueriesMixin:
             raise TypeError(
                 f"list_history since must be an integer, got {type(since).__name__}."
             )
+        normalized_tx_attrs = _require_string_sequence(
+            transaction_attrs, "transaction_attrs"
+        )
+        normalized_pkg_attrs = _require_string_sequence(package_attrs, "package_attrs")
         options: dict[str, Any] = {
             "reverse": bool(reverse),
             "include_packages": bool(include_packages),
-            "transaction_attrs": tuple(transaction_attrs),
+            "transaction_attrs": normalized_tx_attrs,
         }
-        if include_packages and package_attrs:
-            options["package_attrs"] = tuple(package_attrs)
+        if include_packages and normalized_pkg_attrs:
+            options["package_attrs"] = normalized_pkg_attrs
         if limit > 0:
             options["limit"] = DbusInt64(limit)
         if since is not None:
@@ -1063,6 +1246,7 @@ class _Dnf5DaemonQueriesMixin:
             raise TypeError(
                 f"list_recent_changes since must be an integer, got {type(since).__name__}."
             )
+        normalized_pkg_attrs = _require_string_sequence(package_attrs, "package_attrs")
         options: dict[str, Any] = {
             "upgraded_packages": bool(upgraded_packages),
             "downgraded_packages": bool(downgraded_packages),
@@ -1072,8 +1256,8 @@ class _Dnf5DaemonQueriesMixin:
             "all_advisories": bool(all_advisories),
             "interactive": False,
         }
-        if package_attrs:
-            options["package_attrs"] = tuple(package_attrs)
+        if normalized_pkg_attrs:
+            options["package_attrs"] = normalized_pkg_attrs
         if since is not None:
             options["since"] = DbusInt64(since)
 
@@ -1104,17 +1288,24 @@ class _Dnf5DaemonQueriesMixin:
     ) -> tuple[SecurityAdvisory, ...]:
         """Return the security advisories that affect this system."""
         self._require_daemon_queries("read DNF5 security advisories")
-        if refresh:
-            self._expire_metadata_cache("Could not refresh DNF security metadata")
+        normalized_availability = (
+            availability.strip().lower() if isinstance(availability, str) else ""
+        )
+        if normalized_availability not in _VALID_ADVISORY_AVAILABILITIES:
+            raise Dnf5DaemonValidationError(
+                "Invalid advisory availability",
+                f"Unsupported advisory availability {availability!r}.",
+            )
+        normalized_types = _require_string_sequence(types, "types")
         options: dict[str, Any] = {
             "advisory_attrs": _ADVISORY_ATTRS,
-            "availability": availability,
+            "availability": normalized_availability,
             "with_cve": False,
             "with_bz": False,
             "interactive": False,
         }
-        if types:
-            options["types"] = tuple(types)
+        if normalized_types:
+            options["types"] = normalized_types
         for option_name, values in (
             ("severities", severities),
             ("contains_pkgs", contains_pkgs),
@@ -1122,9 +1313,11 @@ class _Dnf5DaemonQueriesMixin:
             ("reference_bzs", reference_bzs),
             ("names", names),
         ):
-            cleaned = tuple(str(v).strip() for v in values if str(v).strip())
+            cleaned = _require_string_sequence(values, option_name, strip=True)
             if cleaned:
                 options[option_name] = cleaned
+        if refresh:
+            self._expire_metadata_cache("Could not refresh DNF security metadata")
         response = self._with_session(
             lambda session_path: self._call(
                 session_path,
@@ -1214,7 +1407,7 @@ class _Dnf5DaemonQueriesMixin:
             repositories.append(
                 DnfRepository(
                     identifier=repo_id,
-                    name=_as_text(raw.get("name", repo_id)) or repo_id,
+                    name=_as_text(raw.get("name", repo_id)).strip() or repo_id,
                     enabled=raw_enabled,
                     baseurl=baseurl,
                     repo_file=_as_text(raw.get("repofile", "")),
@@ -1268,3 +1461,15 @@ class RepositoryListWorker(ShutdownSafeRunnable):
         else:
             if not self._is_cancelled.is_set():
                 self.signals.loaded.emit(repositories)
+
+
+__all__ = (
+    "_ADVISORY_ATTRS",
+    "_KERNEL_QUERY_PACKAGE_ATTRS",
+    "_UPDATE_PACKAGE_ATTRS",
+    "_VERSION_QUERY_PACKAGE_ATTRS",
+    "RepositoryListSignals",
+    "RepositoryListWorker",
+    "_Dnf5DaemonQueriesMixin",
+    "_create_pipe",
+)

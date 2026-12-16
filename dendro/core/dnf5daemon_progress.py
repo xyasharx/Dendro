@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from dendro.core.dnf5daemon_parsers import (
     _key_import_arguments,
@@ -22,6 +22,7 @@ from dendro.core.dnf5daemon_types import (
     REPOSITORY_INTERFACE,
     RPM_INTERFACE,
     Dnf5DaemonCallError,
+    Dnf5DaemonPlanError,
     RepositoryKeyPrompt,
     TransactionPlan,
     _as_text,
@@ -30,14 +31,20 @@ from dendro.core.dnf5daemon_types import (
 
 LOGGER = logging.getLogger(__name__)
 
+# libdnf5::repo::DownloadCallbacks::TransferStatus (dnf5daemon-dbus-api(8)).
+_TRANSFER_STATUS_SUCCESSFUL: Final[int] = 0
+_TRANSFER_STATUS_ALREADY_EXISTS: Final[int] = 1
+_MAX_TRACKED_DECLINED_SESSIONS: Final[int] = 64
+
 
 class _Dnf5ClientProtocol(Protocol):
     _lock: threading.RLock
+    _transport: DbusTransport | None
     _plans: dict[str, TransactionPlan]
     _subscriptions: dict[str, list[object]]
     _progress: dict[str, _PlanProgress]
     _key_responders: dict[str, _RepositoryKeyResponder]
-    _declined_keys: list[str]
+    _declined_keys: dict[str, list[str]]
     _key_import_policy: Callable[[], bool] | None
     _key_import_prompt: Callable[[RepositoryKeyPrompt], bool | None] | None
 
@@ -115,13 +122,22 @@ class _RepositoryKeyResponder:
         self._declined_callback = declined
         self._lock = threading.RLock()
         self._tokens: list[tuple[DbusTransport, object]] = []
+        self._watched_sessions: set[str] = set()
+        self._stopped = False
 
     def watch(self, transport: DbusTransport, session_path: str) -> None:
         """Subscribe to this session's key prompts, best effort."""
+        with self._lock:
+            if self._stopped:
+                return
+            self._watched_sessions.add(session_path)
         wanted = [(KEY_IMPORT_REQUEST_SIGNAL, self._requested)]
         if self._imported_callback is not None:
             wanted.append((KEY_IMPORTED_SIGNAL, self._reported_imported))
         for signal, callback in wanted:
+            with self._lock:
+                if self._stopped:
+                    return
             try:
                 token = transport.subscribe(
                     session_path, BASE_INTERFACE, signal, callback
@@ -132,11 +148,20 @@ class _RepositoryKeyResponder:
                 )
                 continue
             with self._lock:
-                self._tokens.append((transport, token))
+                if self._stopped:
+                    should_drop = True
+                else:
+                    self._tokens.append((transport, token))
+                    should_drop = False
+            if should_drop:
+                with suppress(Exception):
+                    transport.unsubscribe(token)
+                return
 
     def stop(self) -> None:
         """Drop every subscription installed by :meth:`watch`."""
         with self._lock:
+            self._stopped = True
             tokens = tuple(self._tokens)
             self._tokens.clear()
         for transport, token in tokens:
@@ -147,7 +172,15 @@ class _RepositoryKeyResponder:
                     "Could not stop watching repository key prompts.", exc_info=True
                 )
 
+    def _accepts_session(self, session_path: str) -> bool:
+        with self._lock:
+            if self._stopped:
+                return False
+            return not self._watched_sessions or session_path in self._watched_sessions
+
     def _reported_imported(self, arguments: tuple[Any, ...]) -> None:
+        if arguments and not self._accepts_session(str(arguments[0])):
+            return
         callback = self._imported_callback
         if callback is None:
             return
@@ -189,15 +222,26 @@ class _RepositoryKeyResponder:
         except Exception:
             LOGGER.exception("Could not interpret a repository key import request.")
             return
+        if not self._accepts_session(prompt.session_path):
+            LOGGER.debug(
+                "Ignoring repository key import request for unwatched session %s.",
+                _single_line(prompt.session_path, max_length=256),
+            )
+            return
         decided = self._decide(prompt)
         try:
             self._confirm(prompt.session_path, prompt.key_id, decided)
         except Exception as exc:
             LOGGER.exception(
-                "Could not answer the key import prompt for %s.", prompt.key_id
+                "Could not answer the key import prompt for %s.",
+                _single_line(prompt.key_id, max_length=128),
             )
             prompt = replace(
-                prompt, key_url=f"{prompt.key_url} ({type(exc).__name__}: {exc})"
+                prompt,
+                key_url=(
+                    f"{prompt.key_url} "
+                    f"({type(exc).__name__}: {_single_line(exc, max_length=256)})"
+                ),
             )
             self._report_declined(prompt)
             return
@@ -239,6 +283,11 @@ class _PlanProgress:
             LOGGER.warning(
                 "Ignoring malformed DNF5 progress signal: %s is boolean, not an integer.",
                 field,
+            )
+            return None
+        if isinstance(value, float):
+            LOGGER.warning(
+                "Ignoring malformed DNF5 progress signal: %s is not an integer.", field
             )
             return None
         try:
@@ -287,14 +336,20 @@ class _PlanProgress:
                 total,
                 min(downloaded, total) if total else downloaded,
             )
-            known_total = sum(
-                item_total for item_total, _item_done in self.downloads.values()
-            )
-            known_done = sum(
-                item_done for _item_total, item_done in self.downloads.values()
-            )
-        if known_total:
-            self._set_progress(int((known_done / known_total) * 30))
+            percent = self._download_percent_locked()
+        if percent is not None:
+            self._set_progress(percent)
+
+    def _download_percent_locked(self) -> int | None:
+        known_total = 0
+        known_done = 0
+        for item_total, item_done in self.downloads.values():
+            if item_total > 0:
+                known_total += item_total
+                known_done += min(item_done, item_total)
+        if not known_total:
+            return None
+        return min(30, (known_done * 30) // known_total)
 
     def download_end(self, values: tuple[Any, ...]) -> None:
         if not self._belongs_to_session(values) or len(values) < 4:
@@ -302,8 +357,18 @@ class _PlanProgress:
         status = self._non_negative_integer(values[2], "download transfer status")
         if status is None:
             return
-        if status != 0:
-            self.emit_log(f"Download failed: {values[3]}\n")
+        if status in {_TRANSFER_STATUS_SUCCESSFUL, _TRANSFER_STATUS_ALREADY_EXISTS}:
+            download_id = str(values[1])
+            percent: int | None = None
+            with self._lock:
+                entry = self.downloads.get(download_id)
+                if entry is not None and entry[0] > 0:
+                    self.downloads[download_id] = (entry[0], entry[0])
+                    percent = self._download_percent_locked()
+            if percent is not None:
+                self._set_progress(percent)
+            return
+        self.emit_log(f"Download failed: {_single_line(values[3])}\n")
 
     def transaction_before_begin(self, values: tuple[Any, ...]) -> None:
         if not self._belongs_to_session(values) or len(values) < 2:
@@ -330,7 +395,7 @@ class _PlanProgress:
             action_total = self.action_total
             completed_actions = len(self.completed_actions)
         if action_total:
-            self._set_progress(30 + int((completed_actions / action_total) * 60))
+            self._set_progress(min(90, 30 + (completed_actions * 60) // action_total))
 
     def transaction_verify_progress(self, values: tuple[Any, ...]) -> None:
         if not self._belongs_to_session(values) or len(values) < 3:
@@ -340,7 +405,7 @@ class _PlanProgress:
         if processed is None or total is None:
             return
         if total:
-            self._set_progress(90 + int((min(processed, total) / total) * 10))
+            self._set_progress(90 + (min(processed, total) * 10) // total)
 
     def transaction_script_error(self, values: tuple[Any, ...]) -> None:
         if self._belongs_to_session(values) and len(values) >= 4:
@@ -361,8 +426,14 @@ class _PlanProgress:
             )
             return
         with self._lock:
-            self.completed_signal_received = True
-            self.completed_successfully = values[1]
+            already_received = self.completed_signal_received
+            if not already_received:
+                self.completed_signal_received = True
+                self.completed_successfully = values[1]
+            else:
+                self.completed_successfully = self.completed_successfully and values[1]
+        if already_received:
+            return
         if values[1]:
             self._set_progress(100)
             self.emit_log("RPM transaction completed.\n")
@@ -424,7 +495,12 @@ class _Dnf5DaemonProgressMixin:
                 subscriptions.append(
                     subscribe_fn(plan.session_path, interface, signal, callback)
                 )
-        except Exception as subscribe_error:
+        except BaseException as subscribe_error:
+            if not isinstance(subscribe_error, Exception):
+                for subscription in subscriptions:
+                    with suppress(Exception):
+                        transport.unsubscribe(subscription)
+                raise
             with self._lock:
                 self._subscriptions[plan.token] = subscriptions
                 self._progress[plan.token] = tracker
@@ -442,14 +518,25 @@ class _Dnf5DaemonProgressMixin:
                 f"{type(subscribe_error).__name__}: {subscribe_error}",
             ) from subscribe_error
         with self._lock:
-            self._subscriptions[plan.token] = subscriptions
-            self._progress[plan.token] = tracker
+            still_active = self._plans.get(plan.token) is plan and not plan._closed
+            if still_active:
+                self._subscriptions[plan.token] = subscriptions
+                self._progress[plan.token] = tracker
+        if not still_active:
+            for subscription in subscriptions:
+                with suppress(Exception):
+                    transport.unsubscribe(subscription)
+            raise Dnf5DaemonPlanError(
+                "Transaction preview expired",
+                "This resolved plan has already been discarded, executed, or replaced. Resolve it again before continuing.",
+            )
 
     def detach_progress(self: _Dnf5ClientProtocol, plan: TransactionPlan) -> None:
         """Unsubscribe every tracker callback, retaining tokens that need retry."""
         with self._lock:
             subscriptions = tuple(self._subscriptions.get(plan.token, ()))
-        if not subscriptions:
+            transport = self._transport
+        if not subscriptions or transport is None:
             with self._lock:
                 self._subscriptions.pop(plan.token, None)
                 self._progress.pop(plan.token, None)
@@ -459,7 +546,7 @@ class _Dnf5DaemonProgressMixin:
         remaining: list[object] = []
         for subscription in subscriptions:
             try:
-                self._get_transport().unsubscribe(subscription)
+                transport.unsubscribe(subscription)
             except Exception as exc:
                 remaining.append(subscription)
                 failures.append(f"{type(exc).__name__}: {exc}")
@@ -513,12 +600,20 @@ class _Dnf5DaemonProgressMixin:
         )
         try:
             responder.watch(self._get_transport(), session_path)
-        except Exception as watch_error:
+        except BaseException as watch_error:
             with suppress(Exception):
                 responder.stop()
             try:
                 self._close_session_path(session_path)
             except Exception as cleanup_error:
+                if not isinstance(watch_error, Exception):
+                    LOGGER.debug(
+                        "Failed to close daemon session %s while unwinding %s.",
+                        session_path,
+                        type(watch_error).__name__,
+                        exc_info=True,
+                    )
+                    raise watch_error from None
                 raise Dnf5DaemonCallError(
                     "DNF5 daemon cleanup failed",
                     f"{watch_error}; additionally, closing the daemon session failed: {cleanup_error}",
@@ -565,15 +660,17 @@ class _Dnf5DaemonProgressMixin:
             return
         LOGGER.info(
             "The DNF5 daemon imported a repository OpenPGP key (%s, %s).",
-            key_id,
-            fingerprint or "unknown fingerprint",
+            _single_line(key_id, max_length=128) or "unknown key",
+            _single_line(fingerprint, max_length=128) or "unknown fingerprint",
         )
 
     def _report_declined_key(
         self: _Dnf5ClientProtocol, prompt: RepositoryKeyPrompt
     ) -> None:
-        key = prompt.key_id or "unknown key"
-        fingerprint = prompt.fingerprint or "unknown fingerprint"
+        key = _single_line(prompt.key_id, max_length=128) or "unknown key"
+        fingerprint = (
+            _single_line(prompt.fingerprint, max_length=128) or "unknown fingerprint"
+        )
         message = (
             f"Repository signing key {key} ({fingerprint}) was not trusted, so the "
             "repository that needs it was left out of this transaction. Import the "
@@ -582,19 +679,33 @@ class _Dnf5DaemonProgressMixin:
         )
         LOGGER.warning(
             "Declined to import a repository signing key in session %s: %s",
-            prompt.session_path,
+            _single_line(prompt.session_path, max_length=256),
             message,
         )
         with self._lock:
-            if message not in self._declined_keys:
-                self._declined_keys.append(message)
+            session_notices = self._declined_keys.get(prompt.session_path)
+            if session_notices is None:
+                while len(self._declined_keys) >= _MAX_TRACKED_DECLINED_SESSIONS:
+                    self._declined_keys.pop(next(iter(self._declined_keys)))
+                session_notices = []
+                self._declined_keys[prompt.session_path] = session_notices
+            if message not in session_notices:
+                session_notices.append(message)
 
-    def take_declined_key_notices(self: _Dnf5ClientProtocol) -> tuple[str, ...]:
+    def take_declined_key_notices(
+        self: _Dnf5ClientProtocol, *, session_path: str | None = None
+    ) -> tuple[str, ...]:
         """Return and clear notices about repositories skipped for a missing key."""
         with self._lock:
-            notices = tuple(self._declined_keys)
+            if session_path is not None:
+                return tuple(self._declined_keys.pop(session_path, ()))
+            seen: list[str] = []
+            for session_notices in self._declined_keys.values():
+                for notice in session_notices:
+                    if notice not in seen:
+                        seen.append(notice)
             self._declined_keys.clear()
-        return notices
+        return tuple(seen)
 
 
 def _finalize_plan(client: _Dnf5ClientProtocol, plan: TransactionPlan) -> None:
@@ -604,6 +715,10 @@ def _finalize_plan(client: _Dnf5ClientProtocol, plan: TransactionPlan) -> None:
         client.detach_progress(plan)
     except Exception as exc:
         failures.append(f"progress subscriptions: {type(exc).__name__}: {exc}")
+    except BaseException:
+        with suppress(Exception):
+            client._close_plan(plan)
+        raise
     try:
         client._close_plan(plan)
     except Exception as exc:
@@ -613,3 +728,10 @@ def _finalize_plan(client: _Dnf5ClientProtocol, plan: TransactionPlan) -> None:
             "DNF5 daemon cleanup failed",
             "\n".join(failures),
         )
+
+
+__all__ = (
+    "_Dnf5DaemonProgressMixin",
+    "_PlanProgress",
+    "_RepositoryKeyResponder",
+)
