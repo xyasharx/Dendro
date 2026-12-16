@@ -9,12 +9,14 @@ clipboard terminal-command helpers.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
-from typing import Any, Final, cast
+from typing import Final
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -69,6 +71,7 @@ from dendro.ui.inspector_widgets import ChevronTreeWidget
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 # The transaction table's columns are named here so the extraction tool can see
@@ -130,8 +133,26 @@ def _coerce_int(value: object, default: int = 0) -> int:
     return default
 
 
-def _format_unix_timestamp(timestamp: int) -> str:
-    if timestamp <= 0:
+def _current_theme_choice() -> str:
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _default_capability_notice() -> str:
+    return tr(
+        "Read-only history viewer: Fedora's DNF5 system daemon exposes transaction logs without a "
+        "rollback RPC. Inspect package diffs here, review recently applied advisories, or preview an "
+        "approximate reverse plan before making changes."
+    )
+
+
+def _format_unix_timestamp(timestamp: int | float) -> str:
+    if (
+        isinstance(timestamp, bool)
+        or not isinstance(timestamp, (int, float))
+        or not math.isfinite(timestamp)
+        or timestamp <= 0
+    ):
         return "—"
     try:
         return (
@@ -163,16 +184,21 @@ class DnfHistoryDialog(QDialog):
         parent: QWidget | None = None,
         *,
         initial_package: str = "",
-    ):
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("DNF Transaction History"))
-        self.setMinimumSize(860, 560)
         fit_size_to_available_geometry(self, 1040, 680)
+        self.setMinimumSize(min(860, self.width()), min(560, self.height()))
         self._entries: list[HistoryEntry] = []
         self._filtered_entries: list[HistoryEntry] = []
         self._history_request_serial = 0
+        self._history_loading = False
+        self._history_error_active = False
+        self._history_loaded_once = False
         self._recent_request_serial = 0
         self._recent_loaded_once = False
+        self._recent_loading = False
+        self._recent_error_active = False
         self._recent_summary: RecentChangesSummary | None = None
         self._package_scope = initial_package.strip()
         self._undo_supported = True
@@ -193,13 +219,7 @@ class DnfHistoryDialog(QDialog):
         if not self._undo_supported and tooltip:
             self.capability_notice_label.setText(tooltip)
         elif self._undo_supported:
-            self.capability_notice_label.setText(
-                tr(
-                    "Read-only history viewer: Fedora's DNF5 system daemon exposes transaction logs without a "
-                    "rollback RPC. Inspect package diffs here, review recently applied advisories, or preview an "
-                    "approximate reverse plan before making changes."
-                )
-            )
+            self.capability_notice_label.setText(_default_capability_notice())
         self._update_action_buttons()
 
     def package_scope(self) -> str:
@@ -221,9 +241,9 @@ class DnfHistoryDialog(QDialog):
         # ---------------------------------------------------------------------
         header_layout = QHBoxLayout()
         header_layout.setSpacing(SPACE_SM)
-        header_icon = QLabel(self)
         hist_icon = theme_icon("document-open-recent", "view-history")
         if not hist_icon.isNull():
+            header_icon = QLabel(self)
             header_icon.setPixmap(
                 hist_icon.pixmap(ICON_SIZE_HEADER_GLYPH, ICON_SIZE_HEADER_GLYPH)
             )
@@ -231,6 +251,7 @@ class DnfHistoryDialog(QDialog):
 
         self.title_label = QLabel(tr("System Package Transaction History"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
 
         self.refresh_btn = QPushButton(tr("Refresh"))
         self.refresh_btn.setIcon(theme_icon("view-refresh"))
@@ -251,13 +272,7 @@ class DnfHistoryDialog(QDialog):
             capability_icon = QLabel(self)
             capability_icon.setPixmap(info_icon.pixmap(18, 18))
             capability_layout.addWidget(capability_icon)
-        self.capability_notice_label = QLabel(
-            tr(
-                "Read-only history viewer: Fedora's DNF5 system daemon exposes transaction logs without a "
-                "rollback RPC. Inspect package diffs here, review recently applied advisories, or preview an "
-                "approximate reverse plan before making changes."
-            )
-        )
+        self.capability_notice_label = QLabel(_default_capability_notice())
         self.capability_notice_label.setObjectName("HistoryCapabilityLabel")
         self.capability_notice_label.setTextFormat(Qt.TextFormat.PlainText)
         self.capability_notice_label.setWordWrap(True)
@@ -402,7 +417,6 @@ class DnfHistoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         if (sel_model := self.table.selectionModel()) is not None:
             sel_model.selectionChanged.connect(self._update_action_buttons)
         self.table.itemDoubleClicked.connect(self._on_table_item_double_clicked)
@@ -459,7 +473,6 @@ class DnfHistoryDialog(QDialog):
         self.diff_tree.setMinimumHeight(130)
         self.diff_tree.itemSelectionChanged.connect(self._update_go_to_package_button)
         self.diff_tree.currentItemChanged.connect(self._update_go_to_package_button)
-        self.diff_tree.itemDoubleClicked.connect(self._on_diff_tree_item_activated)
         self.diff_tree.itemActivated.connect(self._on_diff_tree_item_activated)
         detail_layout.addWidget(self.diff_tree, stretch=2)
 
@@ -486,6 +499,7 @@ class DnfHistoryDialog(QDialog):
         controls_row.setSpacing(8)
 
         self.recent_scope_label = QLabel(tr("Window:"))
+        self.recent_scope_label.setTextFormat(Qt.TextFormat.PlainText)
         self.recent_scope_combo = QComboBox()
         self.recent_scope_combo.setAccessibleName(tr("Recent changes time window"))
         for key, label in _RECENT_SCOPE_OPTIONS:
@@ -563,7 +577,6 @@ class DnfHistoryDialog(QDialog):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self._recent_row_fitter = WholeRowFitter(self.recent_table)
-        cast(Any, self.recent_table).installEventFilter(self._recent_row_fitter)
         self.recent_table.itemDoubleClicked.connect(self._on_recent_item_double_clicked)
         tab_layout.addWidget(self.recent_table, stretch=1)
 
@@ -575,21 +588,75 @@ class DnfHistoryDialog(QDialog):
         if (bar := self.tabs.tabBar()) is not None:
             bar.setFont(tab_font)
 
-    def changeEvent(self, event) -> None:
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange and hasattr(
-            self, "detail_command_view"
-        ):
+        if event.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
-            self._apply_tab_font()
-            self.detail_command_view.setFont(scaled_fixed_font())
-            min_cmd_h = max(68, self.fontMetrics().lineSpacing() * 3 + 18)
-            self.detail_command_view.setMinimumHeight(min_cmd_h)
-            self.detail_command_view.setMaximumHeight(max(96, min_cmd_h + 24))
-            if self._filtered_entries:
-                self._populate_table(self._filtered_entries)
-            if self._recent_summary is not None:
-                self._populate_recent_table()
+            if hasattr(self, "detail_command_view"):
+                self._apply_tab_font()
+                self.detail_command_view.setFont(scaled_fixed_font())
+                min_cmd_h = max(68, self.fontMetrics().lineSpacing() * 3 + 18)
+                self.detail_command_view.setMinimumHeight(min_cmd_h)
+                self.detail_command_view.setMaximumHeight(max(96, min_cmd_h + 24))
+                if self._filtered_entries:
+                    self._populate_table(self._filtered_entries)
+                if self._recent_summary is not None:
+                    self._populate_recent_table()
+        elif event.type() == QEvent.Type.LanguageChange and hasattr(self, "table"):
+            self.retranslate()
+
+    def _set_history_loaded_status(self) -> None:
+        count = len(self._entries)
+        if count:
+            if self._package_scope:
+                self.status_label.setText(
+                    tr_plural(
+                        "Loaded {count} DNF transaction affecting {package}.",
+                        "Loaded {count} DNF transactions affecting {package}.",
+                        count,
+                    ).format(
+                        count=format_number(count),
+                        package=self._package_scope,
+                    )
+                )
+            else:
+                self.status_label.setText(
+                    tr_plural(
+                        "Loaded {count} DNF transaction.",
+                        "Loaded {count} DNF transactions.",
+                        count,
+                    ).format(count=format_number(count))
+                )
+        else:
+            self.status_label.setText(
+                tr("No DNF transactions found matching package {package}.").format(
+                    package=self._package_scope
+                )
+                if self._package_scope
+                else tr("No DNF transactions were found.")
+            )
+
+    def _update_recent_status_label(self, summary: RecentChangesSummary) -> None:
+        adv_count = sum(1 for item in summary.all_changes if item.advisories)
+        if summary.total_count == 0:
+            self.recent_status_label.setText(
+                tr("No package changes found for the selected time window.")
+            )
+        else:
+            self.recent_status_label.setText(
+                tr(
+                    "{upgraded} upgraded · {installed} installed · {downgraded} downgraded · "
+                    "{removed} removed ({advisory_pkgs} with applied advisories)"
+                ).format(
+                    upgraded=format_number(len(summary.upgraded)),
+                    installed=format_number(len(summary.installed)),
+                    downgraded=format_number(len(summary.downgraded)),
+                    removed=format_number(len(summary.removed)),
+                    advisory_pkgs=format_number(adv_count),
+                )
+            )
 
     def retranslate(self) -> None:
         self.setWindowTitle(tr("DNF Transaction History"))
@@ -622,8 +689,9 @@ class DnfHistoryDialog(QDialog):
 
         self.recent_scope_label.setText(tr("Window:"))
         self.recent_scope_combo.setAccessibleName(tr("Recent changes time window"))
-        for index, (_key, label) in enumerate(_RECENT_SCOPE_OPTIONS):
-            self.recent_scope_combo.setItemText(index, tr(label))
+        with QSignalBlocker(self.recent_scope_combo):
+            for index, (_key, label) in enumerate(_RECENT_SCOPE_OPTIONS):
+                self.recent_scope_combo.setItemText(index, tr(label))
         self.recent_include_advisory_cb.setText(
             tr("Include applied security advisories")
         )
@@ -644,18 +712,25 @@ class DnfHistoryDialog(QDialog):
         self._sync_package_scope_ui()
         if self._entries:
             self._filter_table(self.search_input.text())
-            count = len(self._entries)
-            self.status_label.setText(
-                tr_plural(
-                    "Loaded {count} DNF transaction.",
-                    "Loaded {count} DNF transactions.",
-                    count,
-                ).format(count=format_number(count))
-            )
+        if self._history_loading:
+            self.status_label.setText(tr("Loading DNF transaction history…"))
+        elif self._history_error_active:
+            pass
+        elif self._history_loaded_once or self._entries:
+            self._set_history_loaded_status()
         else:
             self.status_label.setText(tr("Loading DNF transaction history…"))
-        if self._recent_summary is not None:
+        if self._recent_loading:
+            self.recent_status_label.setText(
+                tr("Loading recently changed packages and applied advisories…")
+            )
+        elif self._recent_summary is not None and not self._recent_error_active:
             self._populate_recent_table()
+            self._update_recent_status_label(self._recent_summary)
+        elif not self._recent_loaded_once and not self._recent_error_active:
+            self.recent_status_label.setText(
+                tr("Switch to this tab to load recently changed packages.")
+            )
         self._update_action_buttons()
 
     def _sync_package_scope_ui(self) -> None:
@@ -674,7 +749,10 @@ class DnfHistoryDialog(QDialog):
 
     def _on_refresh_clicked(self) -> None:
         if self.tabs.currentWidget() is self.recent_tab:
-            self._request_recent_changes()
+            if not self._recent_loading:
+                self._request_recent_changes()
+            return
+        if self._history_loading:
             return
         if self._package_scope:
             self.package_filter_requested.emit(self._package_scope)
@@ -693,9 +771,10 @@ class DnfHistoryDialog(QDialog):
         self.set_package_scope("")
         self.package_filter_requested.emit("")
 
-    def _on_tab_changed(self, _index: int) -> None:
+    def _on_tab_changed(self, index: int) -> None:
         if (
-            hasattr(self, "recent_tab")
+            index >= 0
+            and hasattr(self, "recent_tab")
             and self.tabs.currentWidget() is self.recent_tab
             and not self._recent_loaded_once
         ):
@@ -724,6 +803,8 @@ class DnfHistoryDialog(QDialog):
     def set_history_loading(self) -> int:
         """Start one identified load without erasing previously loaded rows."""
         self._history_request_serial += 1
+        self._history_loading = True
+        self._history_error_active = False
         self.status_label.setText(tr("Loading DNF transaction history…"))
         self.status_label.setStyleSheet("")
         self.status_label.setToolTip("")
@@ -753,40 +834,15 @@ class DnfHistoryDialog(QDialog):
 
     @pyqtSlot(list)
     def set_history_entries(self, entries: list[HistoryEntry]) -> None:
+        self._history_loading = False
+        self._history_error_active = False
+        self._history_loaded_once = True
         self._entries = list(entries)
         self._loading_info_tx_ids.clear()
         self._failed_info_tx_ids.clear()
         self._filter_table(self.search_input.text())
         self.refresh_btn.setEnabled(True)
-        if entries:
-            count = len(entries)
-            if self._package_scope:
-                self.status_label.setText(
-                    tr_plural(
-                        "Loaded {count} DNF transaction affecting {package}.",
-                        "Loaded {count} DNF transactions affecting {package}.",
-                        count,
-                    ).format(
-                        count=format_number(count),
-                        package=self._package_scope,
-                    )
-                )
-            else:
-                self.status_label.setText(
-                    tr_plural(
-                        "Loaded {count} DNF transaction.",
-                        "Loaded {count} DNF transactions.",
-                        count,
-                    ).format(count=format_number(count))
-                )
-        else:
-            self.status_label.setText(
-                tr("No DNF transactions found matching package {package}.").format(
-                    package=self._package_scope
-                )
-                if self._package_scope
-                else tr("No DNF transactions were found.")
-            )
+        self._set_history_loaded_status()
         self.status_label.setStyleSheet("")
         self.status_label.setToolTip("")
         self._update_action_buttons()
@@ -794,6 +850,8 @@ class DnfHistoryDialog(QDialog):
     @pyqtSlot(str, str)
     def set_history_error(self, _package_name: str, detail: str) -> None:
         """Keep existing rows, but visibly distinguish a failed refresh from no history."""
+        self._history_loading = False
+        self._history_error_active = True
         self.refresh_btn.setEnabled(True)
         suffix = (
             " " + tr("Showing the last successfully loaded entries.")
@@ -808,8 +866,7 @@ class DnfHistoryDialog(QDialog):
             if summary
             else tr("Could not load DNF history.")
         )
-        settings = get_app_settings()
-        pal = get_delegate_palette(settings.value("theme", "auto", type=str))
+        pal = get_delegate_palette(_current_theme_choice())
         self.status_label.setText(f"{message}{suffix}")
         style_text(
             self.status_label,
@@ -824,30 +881,32 @@ class DnfHistoryDialog(QDialog):
         self, tx_id: int, packages: Sequence[HistoryPackageChange]
     ) -> bool:
         """Populate per-package diff for a CLI-fetched transaction."""
-        self._loading_info_tx_ids.discard(tx_id)
-        self._failed_info_tx_ids.pop(tx_id, None)
+        normalized_id = _coerce_int(tx_id)
+        self._loading_info_tx_ids.discard(normalized_id)
+        self._failed_info_tx_ids.pop(normalized_id, None)
         updated = False
         for entry in self._entries:
-            if entry.id == tx_id:
+            if _coerce_int(entry.id) == normalized_id:
                 entry.packages = tuple(packages)
                 updated = True
                 break
         if not updated:
             return False
         selected = self._selected_entry()
-        if selected is not None and selected.id == tx_id:
+        if selected is not None and _coerce_int(selected.id) == normalized_id:
             if not self.detail_panel.isHidden():
                 self._populate_detail_panel(selected)
             self._update_action_buttons()
         return True
 
     def set_transaction_info_error(self, tx_id: int, detail: str) -> None:
-        self._loading_info_tx_ids.discard(tx_id)
-        self._failed_info_tx_ids[tx_id] = detail
+        normalized_id = _coerce_int(tx_id)
+        self._loading_info_tx_ids.discard(normalized_id)
+        self._failed_info_tx_ids[normalized_id] = detail
         selected = self._selected_entry()
         if (
             selected is not None
-            and selected.id == tx_id
+            and _coerce_int(selected.id) == normalized_id
             and not self.detail_panel.isHidden()
         ):
             self._populate_detail_panel(selected)
@@ -858,6 +917,8 @@ class DnfHistoryDialog(QDialog):
     def set_recent_changes_loading(self) -> int:
         self._recent_request_serial += 1
         self._recent_loaded_once = True
+        self._recent_loading = True
+        self._recent_error_active = False
         self.recent_status_label.setText(
             tr("Loading recently changed packages and applied advisories…")
         )
@@ -871,27 +932,12 @@ class DnfHistoryDialog(QDialog):
     ) -> bool:
         if request_serial != self._recent_request_serial:
             return False
+        self._recent_loading = False
+        self._recent_error_active = False
         self.recent_refresh_btn.setEnabled(True)
         self._recent_summary = summary
         self._populate_recent_table()
-        adv_count = sum(1 for item in summary.all_changes if item.advisories)
-        if summary.total_count == 0:
-            self.recent_status_label.setText(
-                tr("No package changes found for the selected time window.")
-            )
-        else:
-            self.recent_status_label.setText(
-                tr(
-                    "{upgraded} upgraded · {installed} installed · {downgraded} downgraded · "
-                    "{removed} removed ({advisory_pkgs} with applied advisories)"
-                ).format(
-                    upgraded=format_number(len(summary.upgraded)),
-                    installed=format_number(len(summary.installed)),
-                    downgraded=format_number(len(summary.downgraded)),
-                    removed=format_number(len(summary.removed)),
-                    advisory_pkgs=format_number(adv_count),
-                )
-            )
+        self._update_recent_status_label(summary)
         self.recent_status_label.setStyleSheet("")
         self.recent_status_label.setToolTip("")
         return True
@@ -901,12 +947,13 @@ class DnfHistoryDialog(QDialog):
     ) -> bool:
         if request_serial != self._recent_request_serial:
             return False
+        self._recent_loading = False
+        self._recent_error_active = True
         self.recent_refresh_btn.setEnabled(True)
         summary = " ".join(detail.split())
         if len(summary) > 360:
             summary = f"{summary[:357].rstrip()}…"
-        settings = get_app_settings()
-        pal = get_delegate_palette(settings.value("theme", "auto", type=str))
+        pal = get_delegate_palette(_current_theme_choice())
         self.recent_status_label.setText(
             tr("Could not load recent package changes: {detail}").format(detail=summary)
             if summary
@@ -947,68 +994,78 @@ class DnfHistoryDialog(QDialog):
                     continue
             rows.append(item)
 
-        settings = get_app_settings()
-        theme_choice = settings.value("theme", "auto", type=str)
-        pal = get_delegate_palette(theme_choice)
+        pal = get_delegate_palette(_current_theme_choice())
         mono_font = scaled_fixed_font()
+        sorting_enabled = self.recent_table.isSortingEnabled()
 
-        self.recent_table.setRowCount(len(rows))
-        for row_idx, item in enumerate(rows):
-            pkg_label = item.name_arch or item.name
-            pkg_item = QTableWidgetItem(pkg_label)
-            pkg_item.setData(Qt.ItemDataRole.UserRole, pkg_label)
-            pkg_item.setToolTip(
-                tr("Double-click to inspect {package} in Dendro.").format(
-                    package=pkg_label
-                )
-            )
+        with QSignalBlocker(self.recent_table):
+            self.recent_table.setSortingEnabled(False)
+            try:
+                self.recent_table.clearSelection()
+                self.recent_table.clearContents()
+                self.recent_table.setRowCount(len(rows))
+                for row_idx, item in enumerate(rows):
+                    pkg_label = item.name_arch or item.name
+                    pkg_item = QTableWidgetItem(pkg_label)
+                    pkg_item.setData(Qt.ItemDataRole.UserRole, pkg_label)
+                    pkg_item.setToolTip(
+                        tr("Double-click to inspect {package} in Dendro.").format(
+                            package=pkg_label
+                        )
+                    )
 
-            change_label = recent_change_message(item.change_type)
-            change_item = QTableWidgetItem(change_label)
-            change_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if item.change_type == "installed":
-                change_item.setForeground(pal["badge_fg_installed"])
-            elif item.change_type == "removed":
-                change_item.setForeground(pal["badge_fg_missing"])
-            elif item.change_type == "upgraded":
-                change_item.setForeground(pal["accent"])
-            elif item.change_type == "downgraded":
-                change_item.setForeground(pal["badge_fg_tag"])
+                    change_label = recent_change_message(item.change_type)
+                    change_item = QTableWidgetItem(change_label)
+                    change_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    if item.change_type == "installed":
+                        change_item.setForeground(pal["badge_fg_installed"])
+                    elif item.change_type == "removed":
+                        change_item.setForeground(pal["badge_fg_missing"])
+                    elif item.change_type == "upgraded":
+                        change_item.setForeground(pal["accent"])
+                    elif item.change_type == "downgraded":
+                        change_item.setForeground(pal["badge_fg_tag"])
 
-            if item.original_evr and item.evr:
-                ver_text = f"{item.original_evr} → {item.evr}"
-            else:
-                ver_text = item.evr or "—"
-            ver_item = QTableWidgetItem(ver_text)
-            ver_item.setFont(mono_font)
-            ver_item.setToolTip(ver_text)
+                    if item.original_evr and item.evr:
+                        ver_text = f"{item.original_evr} → {item.evr}"
+                    else:
+                        ver_text = item.evr or "—"
+                    ver_item = QTableWidgetItem(ver_text)
+                    ver_item.setFont(mono_font)
+                    ver_item.setToolTip(ver_text)
 
-            adv_text = ", ".join(item.advisories) if item.advisories else "—"
-            adv_item = QTableWidgetItem(adv_text)
-            adv_item.setFont(mono_font)
-            if item.advisories:
-                adv_item.setForeground(pal["badge_fg_update"])
-                adv_item.setToolTip("\n".join(item.advisories))
+                    adv_text = ", ".join(item.advisories) if item.advisories else "—"
+                    adv_item = QTableWidgetItem(adv_text)
+                    adv_item.setFont(mono_font)
+                    if item.advisories:
+                        adv_item.setForeground(pal["badge_fg_update"])
+                        adv_item.setToolTip("\n".join(item.advisories))
 
-            dt_text = _format_unix_timestamp(item.transaction_time)
-            dt_item = QTableWidgetItem(dt_text)
-            dt_item.setFont(mono_font)
+                    dt_text = _format_unix_timestamp(item.transaction_time)
+                    dt_item = QTableWidgetItem(dt_text)
+                    dt_item.setFont(mono_font)
 
-            summary_parts = [part for part in (item.summary, item.repo_id) if part]
-            summary_item = QTableWidgetItem(item.summary or "—")
-            if summary_parts:
-                summary_item.setToolTip(" · ".join(summary_parts))
+                    summary_parts = [
+                        part for part in (item.summary, item.repo_id) if part
+                    ]
+                    summary_item = QTableWidgetItem(item.summary or "—")
+                    if summary_parts:
+                        summary_item.setToolTip(" · ".join(summary_parts))
 
-            self.recent_table.setItem(row_idx, 0, pkg_item)
-            self.recent_table.setItem(row_idx, 1, change_item)
-            self.recent_table.setItem(row_idx, 2, ver_item)
-            self.recent_table.setItem(row_idx, 3, adv_item)
-            self.recent_table.setItem(row_idx, 4, dt_item)
-            self.recent_table.setItem(row_idx, 5, summary_item)
+                    self.recent_table.setItem(row_idx, 0, pkg_item)
+                    self.recent_table.setItem(row_idx, 1, change_item)
+                    self.recent_table.setItem(row_idx, 2, ver_item)
+                    self.recent_table.setItem(row_idx, 3, adv_item)
+                    self.recent_table.setItem(row_idx, 4, dt_item)
+                    self.recent_table.setItem(row_idx, 5, summary_item)
+            finally:
+                self.recent_table.setSortingEnabled(sorting_enabled)
 
         self._recent_row_fitter.fit()
 
-    def _on_recent_item_double_clicked(self, item: QTableWidgetItem) -> None:
+    def _on_recent_item_double_clicked(self, item: QTableWidgetItem | None) -> None:
+        if item is None:
+            return
         row = item.row()
         pkg_cell = self.recent_table.item(row, 0)
         if pkg_cell is None:
@@ -1021,54 +1078,79 @@ class DnfHistoryDialog(QDialog):
     # Transactions Table & Diff Panel
     # -------------------------------------------------------------------------
     def _populate_table(self, entries: list[HistoryEntry]) -> None:
+        previous = self._selected_entry()
+        previous_id = _coerce_int(previous.id) if previous is not None else None
         self._filtered_entries = list(entries)
-        settings = get_app_settings()
-        theme_choice = settings.value("theme", "auto", type=str)
-        pal = get_delegate_palette(theme_choice)
-
+        pal = get_delegate_palette(_current_theme_choice())
         mono_font = scaled_fixed_font()
-        self.table.setRowCount(len(entries))
-        for row, entry in enumerate(entries):
-            tx_id = _coerce_int(entry.id)
-            id_item = QTableWidgetItem(f"#{tx_id}")
-            id_item.setData(Qt.ItemDataRole.UserRole, tx_id)
-            id_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            id_item.setFont(mono_font)
+        sorting_enabled = self.table.isSortingEnabled()
 
-            action_item = QTableWidgetItem(entry.action)
-            action_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        selection_model = self.table.selectionModel()
+        sel_ctx = (
+            QSignalBlocker(selection_model)
+            if selection_model is not None
+            else nullcontext()
+        )
+        with QSignalBlocker(self.table), sel_ctx:
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.clearContents()
+                self.table.setRowCount(len(entries))
+                for row, entry in enumerate(entries):
+                    tx_id = _coerce_int(entry.id)
+                    id_item = QTableWidgetItem(f"#{tx_id}")
+                    id_item.setData(Qt.ItemDataRole.UserRole, tx_id)
+                    id_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    id_item.setFont(mono_font)
 
-            act_lower = entry.action.lower()
-            if "install" in act_lower:
-                action_item.setForeground(pal["badge_fg_installed"])
-            elif "erase" in act_lower or "remove" in act_lower:
-                action_item.setForeground(pal["badge_fg_missing"])
-            elif "upgrade" in act_lower or "update" in act_lower:
-                action_item.setForeground(pal["accent"])
+                    action_item = QTableWidgetItem(entry.action)
+                    action_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
 
-            dt_item = QTableWidgetItem(entry.date_time)
-            dt_item.setFont(mono_font)
+                    act_lower = entry.action.lower()
+                    if "install" in act_lower:
+                        action_item.setForeground(pal["badge_fg_installed"])
+                    elif "erase" in act_lower or "remove" in act_lower:
+                        action_item.setForeground(pal["badge_fg_missing"])
+                    elif "upgrade" in act_lower or "update" in act_lower:
+                        action_item.setForeground(pal["accent"])
 
-            alt_count = _coerce_int(entry.altered_count)
-            alt_item = QTableWidgetItem(
-                tr("{count} pkgs").format(count=format_number(alt_count))
-            )
-            alt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            alt_item.setFont(mono_font)
+                    dt_item = QTableWidgetItem(entry.date_time)
+                    dt_item.setFont(mono_font)
 
-            cmd_item = QTableWidgetItem(entry.command_line)
-            cmd_item.setFont(mono_font)
-            cmd_item.setToolTip(entry.command_line)
+                    alt_count = _coerce_int(entry.altered_count)
+                    alt_item = QTableWidgetItem(
+                        tr("{count} pkgs").format(count=format_number(alt_count))
+                    )
+                    alt_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
+                    alt_item.setFont(mono_font)
 
-            self.table.setItem(row, 0, id_item)
-            self.table.setItem(row, 1, action_item)
-            self.table.setItem(row, 2, dt_item)
-            self.table.setItem(row, 3, alt_item)
-            self.table.setItem(row, 4, cmd_item)
+                    cmd_item = QTableWidgetItem(entry.command_line)
+                    cmd_item.setFont(mono_font)
+                    cmd_item.setToolTip(entry.command_line)
+
+                    self.table.setItem(row, 0, id_item)
+                    self.table.setItem(row, 1, action_item)
+                    self.table.setItem(row, 2, dt_item)
+                    self.table.setItem(row, 3, alt_item)
+                    self.table.setItem(row, 4, cmd_item)
+            finally:
+                self.table.setSortingEnabled(sorting_enabled)
+
+            if self.table.rowCount() > 0:
+                target_row = 0
+                if previous_id is not None:
+                    for row in range(self.table.rowCount()):
+                        cell = self.table.item(row, 0)
+                        if (
+                            cell is not None
+                            and cell.data(Qt.ItemDataRole.UserRole) == previous_id
+                        ):
+                            target_row = row
+                            break
+                self.table.selectRow(target_row)
 
         self._row_fitter.fit()
-        if entries:
-            self.table.selectRow(0)
         self._update_action_buttons()
 
     @staticmethod
@@ -1146,7 +1228,7 @@ class DnfHistoryDialog(QDialog):
         elif entry is not None:
             self.copy_undo_btn.setToolTip(
                 tr("Copy terminal command: {command}").format(
-                    command=f"sudo dnf history undo {entry.id}"
+                    command=f"sudo dnf history undo {_coerce_int(entry.id)}"
                 )
             )
             if can_reverse:
@@ -1205,8 +1287,7 @@ class DnfHistoryDialog(QDialog):
                 )
             return
 
-        settings = get_app_settings()
-        pal = get_delegate_palette(settings.value("theme", "auto", type=str))
+        pal = get_delegate_palette(_current_theme_choice())
         mono_font = scaled_fixed_font()
 
         grouped: dict[str, list[HistoryPackageChange]] = {}
@@ -1227,47 +1308,55 @@ class DnfHistoryDialog(QDialog):
             ).format(count=format_number(total_pkgs))
         )
 
-        for action_key in ordered_keys:
-            items = grouped[action_key]
-            group_label = (
-                f"{history_action_message(action_key)} ({format_number(len(items))})"
-            )
-            group_node = QTreeWidgetItem(self.diff_tree, [group_label, "", "", ""])
-            group_node.setFlags(group_node.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-            action_cf = action_key.casefold()
-            if action_cf in {"install", "reinstall"}:
-                group_color = pal["badge_fg_installed"]
-            elif action_cf in {"upgrade", "update"}:
-                group_color = pal["accent"]
-            elif action_cf == "downgrade":
-                group_color = pal["badge_fg_tag"]
-            elif action_cf in {"remove", "erase"}:
-                group_color = pal["badge_fg_missing"]
-            else:
-                group_color = pal["text_main"]
-            group_node.setForeground(0, group_color)
+        sorting_enabled = self.diff_tree.isSortingEnabled()
+        with QSignalBlocker(self.diff_tree):
+            self.diff_tree.setSortingEnabled(False)
+            try:
+                for action_key in ordered_keys:
+                    items = grouped[action_key]
+                    group_label = f"{history_action_message(action_key)} ({format_number(len(items))})"
+                    group_node = QTreeWidgetItem(
+                        self.diff_tree, [group_label, "", "", ""]
+                    )
+                    group_node.setFlags(
+                        group_node.flags() & ~Qt.ItemFlag.ItemIsSelectable
+                    )
+                    action_cf = action_key.casefold()
+                    if action_cf in {"install", "reinstall"}:
+                        group_color = pal["badge_fg_installed"]
+                    elif action_cf in {"upgrade", "update"}:
+                        group_color = pal["accent"]
+                    elif action_cf == "downgrade":
+                        group_color = pal["badge_fg_tag"]
+                    elif action_cf in {"remove", "erase"}:
+                        group_color = pal["badge_fg_missing"]
+                    else:
+                        group_color = pal["text_main"]
+                    group_node.setForeground(0, group_color)
 
-            for pkg in items:
-                pkg_label = pkg.name_arch or pkg.name
-                if pkg.original_evr and pkg.evr:
-                    ver_label = f"{pkg.original_evr} → {pkg.evr}"
-                else:
-                    ver_label = pkg.evr or "—"
-                repo_label = pkg.repo_id or "—"
-                reason_label = history_reason_message(pkg.reason)
-                child = QTreeWidgetItem(
-                    group_node,
-                    [pkg_label, ver_label, repo_label, reason_label],
-                )
-                child.setData(0, Qt.ItemDataRole.UserRole, pkg_label)
-                child.setFont(1, mono_font)
-                child.setToolTip(
-                    0,
-                    tr("Double-click to inspect {package} in Dendro.").format(
-                        package=pkg_label
-                    ),
-                )
-            group_node.setExpanded(True)
+                    for pkg in items:
+                        pkg_label = pkg.name_arch or pkg.name
+                        if pkg.original_evr and pkg.evr:
+                            ver_label = f"{pkg.original_evr} → {pkg.evr}"
+                        else:
+                            ver_label = pkg.evr or "—"
+                        repo_label = pkg.repo_id or "—"
+                        reason_label = history_reason_message(pkg.reason)
+                        child = QTreeWidgetItem(
+                            group_node,
+                            [pkg_label, ver_label, repo_label, reason_label],
+                        )
+                        child.setData(0, Qt.ItemDataRole.UserRole, pkg_label)
+                        child.setFont(1, mono_font)
+                        child.setToolTip(
+                            0,
+                            tr("Double-click to inspect {package} in Dendro.").format(
+                                package=pkg_label
+                            ),
+                        )
+                    group_node.setExpanded(True)
+            finally:
+                self.diff_tree.setSortingEnabled(sorting_enabled)
 
     def _selected_diff_item(self) -> QTreeWidgetItem | None:
         items = self.diff_tree.selectedItems()
@@ -1333,8 +1422,8 @@ class DnfHistoryDialog(QDialog):
         self._populate_diff_tree(entry)
 
         command_line = entry.command_line or tr("(No command line recorded)")
-        info_cmd = f"sudo dnf history info {entry.id}"
-        undo_cmd = f"sudo dnf history undo {entry.id}"
+        info_cmd = f"sudo dnf history info {tx_id}"
+        undo_cmd = f"sudo dnf history undo {tx_id}"
         self.detail_command_view.setPlainText(
             "\n".join(
                 (
@@ -1385,10 +1474,11 @@ class DnfHistoryDialog(QDialog):
         entry = self._selected_entry()
         if entry is None or not self._undo_supported:
             return
-        command = f"sudo dnf history undo {entry.id}"
+        command = f"sudo dnf history undo {_coerce_int(entry.id)}"
         clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(command)
+        if clipboard is None:
+            return
+        clipboard.setText(command)
         self._copied_undo_command = command
         self.status_label.setText(
             tr("Copied terminal command: {command}").format(command=command)
@@ -1396,16 +1486,21 @@ class DnfHistoryDialog(QDialog):
         self.status_label.setStyleSheet("")
 
     @pyqtSlot(QTableWidgetItem)
-    def _on_table_item_double_clicked(self, _item: QTableWidgetItem) -> None:
-        self._open_detail_for_selected()
+    def _on_table_item_double_clicked(self, item: QTableWidgetItem | None) -> None:
+        if item is not None:
+            self._open_detail_for_selected()
 
     @pyqtSlot(QTreeWidgetItem, int)
-    def _on_diff_tree_item_activated(self, item: QTreeWidgetItem, _col: int) -> None:
-        self._emit_navigate_for_diff_item(item)
+    def _on_diff_tree_item_activated(
+        self, item: QTreeWidgetItem | None, _col: int
+    ) -> None:
+        if item is not None:
+            self._emit_navigate_for_diff_item(item)
 
     @pyqtSlot(int)
-    def _on_recent_scope_changed(self, _idx: int) -> None:
-        self._request_recent_changes()
+    def _on_recent_scope_changed(self, index: int) -> None:
+        if index >= 0:
+            self._request_recent_changes()
 
     @pyqtSlot(bool)
     def _on_recent_include_advisory_toggled(self, _checked: bool) -> None:
@@ -1418,3 +1513,11 @@ class DnfHistoryDialog(QDialog):
     @pyqtSlot(str)
     def _on_recent_search_changed(self, _text: str) -> None:
         self._populate_recent_table()
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "DIFF_COLUMN_HEADERS",
+    "RECENT_COLUMN_HEADERS",
+    "DnfHistoryDialog",
+)

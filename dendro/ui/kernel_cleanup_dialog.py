@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
-from typing import Any, Final, cast
+from typing import Final
 
-from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import (
+    QAbstractItemModel,
+    QEvent,
+    QModelIndex,
+    QRectF,
+    QSize,
+    Qt,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QMouseEvent, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -41,6 +50,7 @@ from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter, configure_eliding_table
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -53,8 +63,17 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
 )
 
 
-def _format_install_timestamp(epoch_seconds: int) -> str:
-    if epoch_seconds <= 0:
+def _current_theme_choice() -> str:
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _format_install_timestamp(epoch_seconds: int | float) -> str:
+    if (
+        isinstance(epoch_seconds, bool)
+        or not math.isfinite(epoch_seconds)
+        or epoch_seconds <= 0
+    ):
         return tr("Unknown")
     try:
         return (
@@ -83,7 +102,7 @@ def _coerce_check_state(raw_value: object) -> Qt.CheckState | None:
 class _KernelSelectDelegate(QStyledItemDelegate):
     """Paint high-contrast centered checkboxes (and a protected dash) in column 0."""
 
-    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         hint = super().sizeHint(option, index)
         return QSize(max(36, hint.width()), max(28, hint.height()))
 
@@ -91,9 +110,9 @@ class _KernelSelectDelegate(QStyledItemDelegate):
         self,
         painter: QPainter | None,
         option: QStyleOptionViewItem,
-        index,
+        index: QModelIndex,
     ) -> None:
-        if painter is None:
+        if painter is None or not index.isValid():
             return
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
@@ -106,8 +125,7 @@ class _KernelSelectDelegate(QStyledItemDelegate):
                 QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget
             )
 
-        settings = get_app_settings()
-        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        palette = get_delegate_palette(_current_theme_choice())
         check_state = _coerce_check_state(index.data(Qt.ItemDataRole.CheckStateRole))
 
         painter.save()
@@ -173,13 +191,14 @@ class _KernelSelectDelegate(QStyledItemDelegate):
     def editorEvent(
         self,
         event: QEvent | None,
-        model,
+        model: QAbstractItemModel | None,
         option: QStyleOptionViewItem,
-        index,
+        index: QModelIndex,
     ) -> bool:
         if (
             event is not None
             and model is not None
+            and index.isValid()
             and event.type() == QEvent.Type.MouseButtonRelease
             and isinstance(event, QMouseEvent)
             and event.button() == Qt.MouseButton.LeftButton
@@ -209,8 +228,8 @@ class KernelCleanupDialog(QDialog):
         self.setObjectName("KernelCleanupDialog")
         self.setWindowTitle(tr("Installed Linux Kernels"))
         self.setModal(True)
-        self.setMinimumSize(640, 420)
         fit_size_to_available_geometry(self, 860, 560)
+        self.setMinimumSize(min(640, self.width()), min(420, self.height()))
 
         self._inventory: InstalledKernelsInventory | None = None
         self._loading = False
@@ -230,6 +249,7 @@ class KernelCleanupDialog(QDialog):
 
         self.title_label = QLabel(tr("Installed Linux Kernels"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
@@ -240,6 +260,7 @@ class KernelCleanupDialog(QDialog):
             )
         )
         self.subtitle_label.setObjectName("SubtleHelpLabel")
+        self.subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self.subtitle_label.setWordWrap(True)
         layout.addWidget(self.subtitle_label)
 
@@ -311,7 +332,7 @@ class KernelCleanupDialog(QDialog):
         self.btn_refresh = QPushButton(tr("Refresh"))
         self.btn_refresh.setIcon(theme_icon("view-refresh"))
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
         controls_row.addWidget(self.btn_refresh)
         layout.addLayout(controls_row)
 
@@ -345,19 +366,21 @@ class KernelCleanupDialog(QDialog):
         self._select_delegate = _KernelSelectDelegate(self.table)
         self.table.setItemDelegateForColumn(0, self._select_delegate)
         self._row_fitter = WholeRowFitter(self.table)
-        cast(Any, self.table).installEventFilter(self._row_fitter)
         layout.addWidget(self.table, stretch=1)
 
         bottom_bar = QHBoxLayout()
         bottom_bar.setSpacing(8)
         self.btn_close = QPushButton(tr("Close"))
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setDefault(True)
         self.btn_close.clicked.connect(self.reject)
         bottom_bar.addStretch(1)
         bottom_bar.addWidget(self.btn_close)
 
         self.btn_remove = QPushButton(tr("Queue Kernel Removal…"))
         self.btn_remove.setObjectName("DangerButton")
+        self.btn_remove.setAutoDefault(False)
+        self.btn_remove.setDefault(False)
         self.btn_remove.setIcon(theme_icon("user-trash", "edit-delete"))
         self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.setEnabled(False)
@@ -372,6 +395,20 @@ class KernelCleanupDialog(QDialog):
         self.setTabOrder(self.table, self.btn_close)
         self.setTabOrder(self.btn_close, self.btn_remove)
 
+    def _group_at_row(self, row: int) -> KernelReleaseGroup | None:
+        if row < 0 or row >= self.table.rowCount():
+            return None
+        item = self.table.item(row, 0)
+        if item is not None:
+            stored = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(stored, KernelReleaseGroup):
+                return stored
+        return None
+
+    def _on_refresh_clicked(self) -> None:
+        if not self._loading:
+            self.refresh_requested.emit()
+
     def _repopulate_preserving_selection(self, *, allow_selection: bool = True) -> None:
         if self._inventory is None:
             return
@@ -384,8 +421,14 @@ class KernelCleanupDialog(QDialog):
         if checked_ids:
             self._populating = True
             try:
-                for row, group in enumerate(self._row_groups):
-                    if group.release_id in checked_ids and not group.is_running:
+                for row in range(self.table.rowCount()):
+                    group = self._group_at_row(row)
+                    if (
+                        group is not None
+                        and group.release_id in checked_ids
+                        and not group.is_running
+                        and not self._read_only
+                    ):
                         item = self.table.item(row, 0)
                         if item is not None:
                             item.setCheckState(Qt.CheckState.Checked)
@@ -393,28 +436,45 @@ class KernelCleanupDialog(QDialog):
                 self._populating = False
 
     def set_read_only_mode(self, read_only: bool, note: str = "") -> None:
-        self._read_only = read_only
+        self._read_only = bool(read_only)
         self._read_only_note = note.strip()
-        self._repopulate_preserving_selection(allow_selection=not read_only)
+        self._repopulate_preserving_selection(allow_selection=not self._read_only)
         self._sync_warnings()
-        self._update_summary()
+        if not self._error_text and not self._loading:
+            self._update_summary()
         self._update_controls()
 
     def set_loading(self, loading: bool) -> None:
-        self._loading = loading
-        self.progress_bar.setVisible(loading)
-        if loading:
+        self._loading = bool(loading)
+        self.progress_bar.setVisible(self._loading)
+        if self._loading:
             self._error_text = ""
             self.running_kernel_label.setText(
                 tr("Querying installed Linux kernels from the DNF5 daemon…")
             )
             self.summary_label.setText("")
+        elif not self._error_text:
+            if self._inventory is not None:
+                self._update_summary()
+            else:
+                self.running_kernel_label.setText("")
+                self.summary_label.setText("")
         self._update_controls()
 
     def set_load_error(self, title: str, detail: str) -> None:
         self._loading = False
+        self._inventory = None
+        self._row_groups = []
+        self._populating = True
+        try:
+            self.table.clearSelection()
+            self.table.setRowCount(0)
+        finally:
+            self._populating = False
         self.progress_bar.hide()
-        self._error_text = f"{title}: {detail}" if detail else title
+        self._error_text = (
+            f"{title}: {detail}" if title and detail else (title or detail)
+        )
         self.running_kernel_label.setText(title)
         self.summary_label.setText(detail)
         self._sync_warnings()
@@ -432,11 +492,14 @@ class KernelCleanupDialog(QDialog):
 
     def selected_groups(self) -> tuple[KernelReleaseGroup, ...]:
         selected: list[KernelReleaseGroup] = []
-        for row, group in enumerate(self._row_groups):
+        for row in range(self.table.rowCount()):
+            group = self._group_at_row(row)
             item = self.table.item(row, 0)
             if (
-                item is not None
+                group is not None
+                and item is not None
                 and not group.is_running
+                and item.data(Qt.ItemDataRole.CheckStateRole) is not None
                 and item.checkState() == Qt.CheckState.Checked
             ):
                 selected.append(group)
@@ -449,16 +512,19 @@ class KernelCleanupDialog(QDialog):
         return tuple(nevras)
 
     def _populate_table(self, inventory: InstalledKernelsInventory) -> None:
-        settings = get_app_settings()
-        palette = get_delegate_palette(settings.value("theme", "auto", type=str))
+        palette = get_delegate_palette(_current_theme_choice())
+        sorting_enabled = self.table.isSortingEnabled()
         self._populating = True
+        self.table.setSortingEnabled(False)
         try:
             self._row_groups = list(inventory.groups)
+            self.table.clearSelection()
             self.table.clearContents()
             self.table.setRowCount(len(inventory.groups))
             for row, group in enumerate(inventory.groups):
                 check_item = QTableWidgetItem()
-                check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                check_item.setData(Qt.ItemDataRole.UserRole, group)
+                check_item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
                 if group.is_running:
                     check_item.setFlags(Qt.ItemFlag.ItemIsSelectable)
                     check_item.setToolTip(
@@ -504,7 +570,7 @@ class KernelCleanupDialog(QDialog):
                 )
                 size_item = QTableWidgetItem(format_byte_size(group.total_size_bytes))
                 size_item.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 )
 
                 self.table.setItem(row, 0, check_item)
@@ -514,14 +580,21 @@ class KernelCleanupDialog(QDialog):
                 self.table.setItem(row, 4, installed_item)
                 self.table.setItem(row, 5, size_item)
         finally:
+            self.table.setSortingEnabled(sorting_enabled)
             self._populating = False
         self._row_fitter.fit()
 
-    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._populating or item.column() != 0:
+    def _on_table_item_changed(self, item: QTableWidgetItem | None) -> None:
+        if self._populating or item is None or item.column() != 0:
             return
-        row = item.row()
-        if 0 <= row < len(self._row_groups) and self._row_groups[row].is_running:
+        group = self._group_at_row(item.row())
+        if group is not None and group.is_running:
+            self._populating = True
+            try:
+                item.setData(Qt.ItemDataRole.CheckStateRole, None)
+            finally:
+                self._populating = False
+        elif self._read_only:
             self._populating = True
             try:
                 item.setCheckState(Qt.CheckState.Unchecked)
@@ -531,7 +604,7 @@ class KernelCleanupDialog(QDialog):
         self._update_controls()
 
     def _on_select_older_clicked(self) -> None:
-        if self._inventory is None or self._read_only:
+        if self._inventory is None or self._read_only or self._loading:
             return
         older_ids = {
             group.release_id
@@ -541,9 +614,10 @@ class KernelCleanupDialog(QDialog):
         }
         self._populating = True
         try:
-            for row, group in enumerate(self._row_groups):
+            for row in range(self.table.rowCount()):
+                group = self._group_at_row(row)
                 item = self.table.item(row, 0)
-                if item is None or group.is_running:
+                if item is None or group is None or group.is_running:
                     continue
                 item.setCheckState(
                     Qt.CheckState.Checked
@@ -556,10 +630,13 @@ class KernelCleanupDialog(QDialog):
         self._update_controls()
 
     def _on_clear_selection_clicked(self) -> None:
+        if self._loading:
+            return
         self._populating = True
         try:
-            for row, group in enumerate(self._row_groups):
-                if group.is_running:
+            for row in range(self.table.rowCount()):
+                group = self._group_at_row(row)
+                if group is None or group.is_running:
                     continue
                 item = self.table.item(row, 0)
                 if item is not None:
@@ -570,9 +647,12 @@ class KernelCleanupDialog(QDialog):
         self._update_controls()
 
     def _on_remove_clicked(self) -> None:
-        nevras = self.selected_nevras()
-        if not nevras or self._read_only:
+        if self._loading or self._read_only:
             return
+        nevras = self.selected_nevras()
+        if not nevras:
+            return
+        self.btn_remove.setEnabled(False)
         self.remove_kernels_requested.emit(nevras)
         self.accept()
 
@@ -676,13 +756,31 @@ class KernelCleanupDialog(QDialog):
         self.table.setHorizontalHeaderLabels([tr(text) for text in COLUMN_HEADERS])
         self.btn_close.setText(tr("Close"))
         self.btn_remove.setText(tr("Queue Kernel Removal…"))
-        if self._inventory is not None:
+        if self._loading:
+            self.running_kernel_label.setText(
+                tr("Querying installed Linux kernels from the DNF5 daemon…")
+            )
+        elif self._inventory is not None and not self._error_text:
             self._repopulate_preserving_selection(allow_selection=not self._read_only)
             self._update_summary()
             self._sync_warnings()
+        else:
+            self._sync_warnings()
         self._update_controls()
 
-    def changeEvent(self, event) -> None:
+    def changeEvent(self, event: QEvent | None) -> None:
+        if event is None:
+            return
         super().changeEvent(event)
-        if event.type() == QEvent.Type.FontChange and hasattr(self, "table"):
-            self._row_fitter.fit()
+        if event.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            if hasattr(self, "table"):
+                self._row_fitter.fit()
+        elif event.type() == QEvent.Type.LanguageChange:
+            self.retranslate()
+
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "KernelCleanupDialog",
+)
