@@ -77,6 +77,8 @@ class _Dnf5OfflineHost(Protocol):
         legacy_arguments: tuple[Any, ...] = (),
     ) -> None: ...
 
+    def get_offline_status(self) -> OfflineTransactionStatus: ...
+
     def _set_offline_finish_action_in_session(
         self, session_path: str, action: str
     ) -> None: ...
@@ -186,7 +188,7 @@ class _Dnf5DaemonOfflineMixin:
 
     def offline_transaction_pending(self: _Dnf5OfflineHost) -> bool:
         """Report whether an offline transaction is already queued for boot."""
-        return self.get_offline_status().pending  # type: ignore[attr-defined]
+        return self.get_offline_status().pending
 
     def schedule_offline_transaction(self: _Dnf5OfflineHost) -> None:
         """Schedule an already pre-staged (``download-complete``) update for boot."""
@@ -258,3 +260,6 @@ class _Dnf5DaemonOfflineMixin:
             load_system_repo=False,
             load_available_repos=False,
         )
+
+
+__all__ = ("_Dnf5DaemonOfflineMixin",)

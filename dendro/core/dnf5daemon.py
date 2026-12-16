@@ -12,6 +12,7 @@ from :mod:`dendro.core.dnf5daemon_types`, :mod:`dendro.core.dnf5daemon_transport
 from __future__ import annotations
 
 import logging
+import math
 import os
 import secrets
 import threading
@@ -19,6 +20,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Final
 
@@ -68,6 +70,7 @@ from dendro.core.dnf5daemon_transport import (
     _unwrap_dbus_value,
 )
 from dendro.core.dnf5daemon_types import (
+    _NON_INSTALLONLY_KERNEL_NAMES,
     ADVISORY_INTERFACE,
     AUTOMATIC_KEY_IMPORT_PREFERENCE,
     BASE_INTERFACE,
@@ -184,20 +187,31 @@ def _is_protected_transaction_item(item: TransactionItem, protected: set[str]) -
                 entry.startswith(f"{vr_arch}+") for entry in protected
             ):
                 return True
+        elif any(
+            entry.startswith((f"{name_cf}-{vr}.", f"{name_cf}-{vr}+"))
+            for entry in protected
+        ):
+            return True
         # When protected includes explicit running-kernel specs (e.g.
         # "kernel-core-6.12.1-300.fc44.x86_64"), removing a DIFFERENT older
         # installonly kernel version keeps the running kernel intact and must
-        # not raise a false protected-system-removal alert.
-        if name_cf.startswith("kernel") and any(
-            entry.startswith(f"{name_cf}-")
-            and entry[len(name_cf) + 1 : len(name_cf) + 2].isdigit()
-            for entry in protected
+        # not raise a false protected-system-removal alert. Never bypass
+        # unversioned protection for non-installonly kernel companion packages.
+        if (
+            name_cf.startswith("kernel")
+            and name_cf not in _NON_INSTALLONLY_KERNEL_NAMES
+            and any(
+                entry.startswith(f"{name_cf}-")
+                and (
+                    first_ver_char := entry[len(name_cf) + 1 : len(name_cf) + 2]
+                ).isascii()
+                and first_ver_char.isdigit()
+                for entry in protected
+            )
         ):
             return False
     return name_cf in protected
 
-
-LOGGER = logging.getLogger(__name__)
 
 # dnf5daemon-server 5.2.17-5.4.3 enforces MAX_SESSIONS = 3 globally across all
 # D-Bus senders (raised to 10 in 5.4.4.0). Capping live-daemon concurrency at 3
@@ -211,6 +225,40 @@ _SESSION_LIMIT_RETRY_DELAYS: Final[tuple[float, ...]] = (0.25, 0.5, 1.0)
 _SESSION_LIMIT_ERROR_MARKER: Final[str] = (
     "maximal number of simultaneously opened sessions"
 )
+
+
+def _normalise_retry_delays(
+    delays: Sequence[float] | None,
+) -> tuple[float, ...]:
+    """Validate retry delays used when ``open_session`` hits ``MAX_SESSIONS``."""
+    if delays is None:
+        return _SESSION_LIMIT_RETRY_DELAYS
+    if isinstance(delays, (str, bytes, bytearray)):
+        raise TypeError("session_limit_retry_delays must be a sequence of numbers.")
+    normalised: list[float] = []
+    for delay in delays:
+        if isinstance(delay, bool):
+            raise TypeError("session_limit_retry_delays entries must not be boolean.")
+        value = float(delay)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                "session_limit_retry_delays entries must be finite and non-negative."
+            )
+        normalised.append(value)
+    return tuple(normalised)
+
+
+def _is_valid_session_path(value: object) -> bool:
+    """Return True when ``value`` is a child D-Bus object path under ``ROOT_PATH``."""
+    prefix = ROOT_PATH + "/"
+    return (
+        isinstance(value, str)
+        and value.startswith(prefix)
+        and len(value) > len(prefix)
+        and not value.endswith("/")
+        and "//" not in value
+        and "\x00" not in value
+    )
 
 
 class _SessionPermit:
@@ -280,7 +328,7 @@ class Dnf5DaemonClient(
         self._subscriptions: dict[str, list[object]] = {}
         self._progress: dict[str, _PlanProgress] = {}
         self._key_responders: dict[str, _RepositoryKeyResponder] = {}
-        self._declined_keys: list[str] = []
+        self._declined_keys: dict[str, list[str]] = {}
         self._lock = threading.RLock()
         if session_semaphore is not None:
             self._session_semaphore = session_semaphore
@@ -292,10 +340,8 @@ class Dnf5DaemonClient(
             self._session_semaphore = threading.BoundedSemaphore(
                 MAX_CONCURRENT_DAEMON_SESSIONS
             )
-        self._session_limit_retry_delays = (
-            _SESSION_LIMIT_RETRY_DELAYS
-            if session_limit_retry_delays is None
-            else tuple(float(delay) for delay in session_limit_retry_delays)
+        self._session_limit_retry_delays = _normalise_retry_delays(
+            session_limit_retry_delays
         )
         self._session_permits: dict[str, deque[_SessionPermit]] = {}
         self._permit_finalizer = weakref.finalize(
@@ -353,19 +399,22 @@ class Dnf5DaemonClient(
             self._plans.clear()
             self._subscriptions.clear()
             self._progress.clear()
-        for responder in key_responders:
-            try:
-                responder.stop()
-            except Exception:
-                LOGGER.debug(
-                    "Ignoring key-responder shutdown error while closing client.",
-                    exc_info=True,
-                )
-        if transport is not None:
-            close_fn = getattr(transport, "close", None)
-            if callable(close_fn):
-                close_fn()
-        _release_remaining_permits(self._session_permits, self._lock)
+            self._declined_keys.clear()
+        try:
+            for responder in key_responders:
+                try:
+                    responder.stop()
+                except Exception:
+                    LOGGER.debug(
+                        "Ignoring key-responder shutdown error while closing client.",
+                        exc_info=True,
+                    )
+            if transport is not None:
+                close_fn = getattr(transport, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        finally:
+            _release_remaining_permits(self._session_permits, self._lock)
 
     def _clean_cache(
         self,
@@ -447,8 +496,6 @@ class Dnf5DaemonClient(
         )
         request.validate()
         install_specs = self._prepare_install_specs(request.installs)
-        with self._lock:
-            self._declined_keys.clear()
         session_path, key_responder = self._open_session_answering_key_prompts(
             load_system_repo=True,
             load_available_repos=True,
@@ -551,9 +598,14 @@ class Dnf5DaemonClient(
                     "DNF5 daemon returned an invalid plan",
                     "Goal.resolve returned a boolean instead of a numeric result code.",
                 )
+            if isinstance(result, float):
+                raise Dnf5DaemonCallError(
+                    "DNF5 daemon returned an invalid plan",
+                    "Goal.resolve returned a floating-point instead of an integer result code.",
+                )
             try:
                 result_code = int(result)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise Dnf5DaemonCallError(
                     "DNF5 daemon returned an invalid plan",
                     "Goal.resolve returned a non-numeric result code.",
@@ -598,7 +650,8 @@ class Dnf5DaemonClient(
                 request=request,
                 items=items,
                 resolver_result=result_code,
-                warnings=warnings + self.take_declined_key_notices(),
+                warnings=warnings
+                + self.take_declined_key_notices(session_path=session_path),
                 critical_removals=critical_removals,
             )
             with self._lock:
@@ -606,12 +659,21 @@ class Dnf5DaemonClient(
                 if key_responder is not None:
                     self._key_responders[plan.token] = key_responder
             return plan
-        except Exception as operation_error:
+        except BaseException as operation_error:
             if key_responder is not None:
-                key_responder.stop()
+                with suppress(Exception):
+                    key_responder.stop()
             try:
                 self._close_session_path(session_path)
             except Exception as cleanup_error:
+                if not isinstance(operation_error, Exception):
+                    LOGGER.debug(
+                        "Failed to close daemon session %s while unwinding %s.",
+                        session_path,
+                        type(operation_error).__name__,
+                        exc_info=True,
+                    )
+                    raise operation_error from None
                 cleanup_detail = (
                     cleanup_error.detail
                     if isinstance(cleanup_error, Dnf5DaemonError)
@@ -742,6 +804,14 @@ class Dnf5DaemonClient(
         }
         if releasever:
             session_config["releasever"] = releasever
+        if isinstance(
+            optional_metadata_types, (str, bytes, bytearray)
+        ) or not isinstance(optional_metadata_types, Sequence):
+            raise Dnf5DaemonValidationError(
+                "Invalid session configuration",
+                "optional_metadata_types must be a sequence of strings, not "
+                f"{type(optional_metadata_types).__name__}.",
+            )
         normalized_metadata_types = tuple(
             item.strip() for item in optional_metadata_types if str(item).strip()
         )
@@ -776,11 +846,7 @@ class Dnf5DaemonClient(
                     if delay > 0:
                         time.sleep(delay)
 
-            if (
-                len(response) != 1
-                or not isinstance(response[0], str)
-                or not response[0].startswith(ROOT_PATH + "/")
-            ):
+            if len(response) != 1 or not _is_valid_session_path(response[0]):
                 raise Dnf5DaemonCallError(
                     "DNF5 daemon returned an invalid session",
                     "SessionManager.open_session did not return a valid session object path.",
@@ -788,8 +854,9 @@ class Dnf5DaemonClient(
             session_path = response[0]
             with self._lock:
                 self._session_permits.setdefault(session_path, deque()).append(permit)
+                self._declined_keys.pop(session_path, None)
             return session_path
-        except Exception:
+        except BaseException:
             permit.release()
             raise
 
@@ -808,24 +875,33 @@ class Dnf5DaemonClient(
             optional_metadata_types=optional_metadata_types,
             releasever=releasever,
         )
-        operation_error: Exception | None = None
+        operation_error: BaseException | None = None
         try:
             return operation(session_path)
-        except Exception as exc:
+        except BaseException as exc:
             operation_error = exc
             raise
         finally:
             if key_responder is not None:
-                key_responder.stop()
+                with suppress(Exception):
+                    key_responder.stop()
             try:
                 self._close_session_path(session_path)
             except Exception as close_error:
                 if operation_error is None:
                     raise
-                raise Dnf5DaemonCallError(
-                    "DNF5 daemon cleanup failed",
-                    f"{operation_error}; additionally, closing the daemon session failed: {close_error}",
-                ) from close_error
+                if not isinstance(operation_error, Exception):
+                    LOGGER.debug(
+                        "Failed to close daemon session %s while unwinding %s.",
+                        session_path,
+                        type(operation_error).__name__,
+                        exc_info=True,
+                    )
+                else:
+                    raise Dnf5DaemonCallError(
+                        "DNF5 daemon cleanup failed",
+                        f"{operation_error}; additionally, closing the daemon session failed: {close_error}",
+                    ) from close_error
 
     def _transaction_problems(
         self, session_path: str
@@ -888,7 +964,8 @@ class Dnf5DaemonClient(
             self._plans.pop(plan.token, None)
             key_responder = self._key_responders.pop(plan.token, None)
         if key_responder is not None:
-            key_responder.stop()
+            with suppress(Exception):
+                key_responder.stop()
         self._close_session_path(plan.session_path)
 
     def _release_session_permit(self, session_path: str) -> None:
