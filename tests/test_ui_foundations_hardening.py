@@ -486,6 +486,44 @@ def test_i18n_cancel_pending_sweep_blocks_stale_callback(
     assert called == []
 
 
+def test_i18n_retranslate_skips_closing_windows_and_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred sweeps must skip closing top-level windows and their children."""
+    _require_qt_widgets()
+    import dendro.ui.i18n as ui_i18n
+
+    manager = ui_i18n.LocaleManager()
+    called: list[str] = []
+
+    closing_window = SimpleNamespace(
+        _is_closing=True, retranslate=lambda: called.append("closing_window")
+    )
+    closing_child = SimpleNamespace(
+        window=lambda: closing_window,
+        retranslate=lambda: called.append("closing_child"),
+    )
+    live_window = SimpleNamespace(
+        _is_closing=False, retranslate=lambda: called.append("live_window")
+    )
+    live_child = SimpleNamespace(
+        window=lambda: live_window,
+        retranslate=lambda: called.append("live_child"),
+    )
+
+    monkeypatch.setattr(
+        manager,
+        "live_widgets",
+        lambda: [closing_window, closing_child, live_window, live_child],
+    )
+    manager.retranslate_all()
+    assert called == ["live_window", "live_child"]
+
+    ui_i18n._manager._sweep_queued = True
+    ui_i18n.cancel_pending_sweep()
+    assert ui_i18n._manager._sweep_queued is False
+
+
 def test_motion_interrupted_fade_out_cannot_hide_widget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

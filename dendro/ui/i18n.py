@@ -24,7 +24,9 @@ than by an earlier registration, so there is no registration to forget.
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import weakref
 from typing import Any
 
 from PyQt6.QtCore import QLocale, QObject, QTimer
@@ -45,6 +47,25 @@ from dendro.core.worker_lifecycle import is_deleted_qobject_error, is_qobject_al
 def _app_is_closing(app: Any) -> bool:
     closing_down = getattr(app, "closingDown", None)
     return bool(closing_down()) if callable(closing_down) else False
+
+
+def _widget_is_closing(widget: Any) -> bool:
+    """Return True when ``widget`` or its top-level window is shutting down."""
+    if getattr(widget, "_is_closing", False):
+        return True
+    window_fn = getattr(widget, "window", None)
+    if callable(window_fn):
+        top_level = window_fn()
+        if (
+            top_level is not None
+            and top_level is not widget
+            and (
+                not is_qobject_alive(top_level)
+                or getattr(top_level, "_is_closing", False)
+            )
+        ):
+            return True
+    return False
 
 
 def _note_failure(widget: QWidget, error: BaseException) -> None:
@@ -70,6 +91,7 @@ class LocaleManager:
         self._busy = set()
         self._sweep_queued = False
         self._sweep_timer: QTimer | None = None
+        self._about_to_quit_app_ref: weakref.ref[object] | None = None
         self.last_failure = None
 
     @property
@@ -131,6 +153,15 @@ class LocaleManager:
             return
         self._sweep_queued = True
         parent = app if isinstance(app, QObject) else None
+        if parent is not None and is_qobject_alive(parent):
+            current_ref = self._about_to_quit_app_ref
+            if current_ref is None or current_ref() is not parent:
+                about_to_quit = getattr(parent, "aboutToQuit", None)
+                connect = getattr(about_to_quit, "connect", None)
+                if callable(connect):
+                    connect(self.cancel_pending_sweep)
+                    with contextlib.suppress(TypeError):
+                        self._about_to_quit_app_ref = weakref.ref(parent)
         timer = self._sweep_timer
         if not isinstance(timer, QTimer) or not is_qobject_alive(timer):
             timer = QTimer(parent)
@@ -178,6 +209,8 @@ class LocaleManager:
             self._busy.add(id(widget))
             hook: Any = None
             try:
+                if _widget_is_closing(widget):
+                    continue
                 # ``getattr`` is inside the guard on purpose: on a wrapper whose
                 # C++ object is gone, even looking the attribute up raises
                 # RuntimeError, and that happens before ``callable`` is reached.
@@ -235,6 +268,12 @@ def install(locale: str) -> None:
     _manager.apply(locale)
 
 
+def cancel_pending_sweep() -> None:
+    """Stop any queued deferred locale retranslation sweep."""
+
+    _manager.cancel_pending_sweep()
+
+
 def active_locale() -> str:
     """Return the locale currently in use."""
 
@@ -250,6 +289,7 @@ def plural_boundary(locale: str) -> int:
 __all__ = (
     "LocaleManager",
     "active_locale",
+    "cancel_pending_sweep",
     "install",
     "plural_boundary",
 )

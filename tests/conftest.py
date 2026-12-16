@@ -87,6 +87,10 @@ def _restore_active_locale() -> Iterator[None]:
     try:
         yield
     finally:
+        ui_mod = sys.modules.get("dendro.ui.i18n")
+        cancel_fn = getattr(ui_mod, "cancel_pending_sweep", None)
+        if callable(cancel_fn):
+            cancel_fn()
         current_mod = sys.modules.get("dendro.core.i18n")
         if (
             current_mod is not None

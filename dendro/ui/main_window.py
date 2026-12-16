@@ -143,7 +143,12 @@ from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.groups_dialog import CompsGroupsDialog
 from dendro.ui.header import HeaderBar
 from dendro.ui.host_dialogs import HostModeBanner, LocalRpmInstallDialog, _field_name
-from dendro.ui.i18n import install as install_locale
+from dendro.ui.i18n import (
+    cancel_pending_sweep as cancel_pending_locale_sweep,
+)
+from dendro.ui.i18n import (
+    install as install_locale,
+)
 from dendro.ui.icons import resolve_application_icon
 from dendro.ui.inspector_panel import PackageInspectorPanel
 from dendro.ui.kernel_cleanup_dialog import KernelCleanupDialog
@@ -1179,6 +1184,8 @@ class MainWindow(
 
     def retranslate(self) -> None:
         """Refresh window-owned text and status columns on live locale switches."""
+        if getattr(self, "_is_closing", False):
+            return
         self._refresh_window_title()
         if hasattr(self, "status_bar"):
             self.status_bar.setAccessibleName(tr("Status bar"))
@@ -1323,6 +1330,21 @@ class MainWindow(
             timer = getattr(self, timer_attr, None)
             if isinstance(timer, QTimer) and is_qobject_alive(timer):
                 timer.stop()
+
+        app_instance: Any = QApplication.instance()
+        top_levels = (
+            app_instance.topLevelWidgets()
+            if isinstance(app_instance, QApplication)
+            else []
+        )
+        if not any(
+            isinstance(candidate, MainWindow)
+            and candidate is not self
+            and is_qobject_alive(candidate)
+            and not getattr(candidate, "_is_closing", False)
+            for candidate in top_levels
+        ):
+            cancel_pending_locale_sweep()
 
         network_monitor = getattr(self, "_network_monitor", None)
         if network_monitor is not None:

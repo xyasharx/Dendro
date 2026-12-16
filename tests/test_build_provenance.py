@@ -209,7 +209,9 @@ def test_run_git_ignores_caller_git_dir_override_and_preserves_global_config(
     import subprocess
 
     git_bin = shutil.which("git")
-    assert git_bin is not None
+    assert git_bin is not None, (
+        "git executable is required (declare BuildRequires: git-core in RPM specs)"
+    )
 
     def _init_repo(name: str) -> tuple[object, str]:
         repo = tmp_path / name
