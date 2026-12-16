@@ -7,7 +7,7 @@ import html
 from collections.abc import Callable
 from datetime import date
 
-from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -44,6 +44,7 @@ from dendro.core.release_upgrade_readiness import (
     ReadinessSeverity,
     ReleaseUpgradeReadinessReport,
 )
+from dendro.core.settings import get_app_settings
 from dendro.ui.design_tokens import (
     COMPACT_CARD_MARGINS,
     DIALOG_MARGINS,
@@ -52,7 +53,16 @@ from dendro.ui.design_tokens import (
 )
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
+from dendro.ui.styles import get_resolved_theme_key
+from dendro.ui.theme_coordinator import _read_theme_setting
+from dendro.ui.theme_palettes import THEMES_CONFIG
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+
+def _current_theme_choice() -> str:
+    """Return the persisted theme choice without tripping INI list coercion."""
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
 
 
 def _set_dynamic_tone(widget: QWidget, property_name: str, tone: str) -> None:
@@ -80,9 +90,11 @@ class SystemReleaseUpgradeDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("SystemReleaseUpgradeDialog")
+        self.setModal(True)
         self.setWindowTitle(tr("Fedora System Release Upgrade"))
-        self.setMinimumSize(560, 520)
         fit_size_to_available_geometry(self, 640, 600)
+        self.setMinimumSize(min(560, self.width()), min(520, self.height()))
 
         self._current_release = current_release
         self._today_provider = today_provider or date.today
@@ -94,6 +106,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._readiness_report: ReleaseUpgradeReadinessReport | None = None
         self._readiness_pending = False
         self._readiness_target = ""
+        self._resolve_accepted = False
 
         self._init_ui()
         apply_labelled_fonts(self)
@@ -102,6 +115,22 @@ class SystemReleaseUpgradeDialog(QDialog):
             self.set_discovery_result(initial_discovery)
         else:
             self.set_discovery_loading()
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        event_type = a0.type()
+        if event_type == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+        elif (
+            event_type in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange)
+            and self._readiness_report is not None
+            and hasattr(self, "readiness_details_label")
+        ):
+            self.readiness_details_label.setText(
+                self._format_readiness_report_html(self._readiness_report)
+            )
 
     def current_step(self) -> int:
         """Return the active 0-based wizard page index."""
@@ -277,9 +306,21 @@ class SystemReleaseUpgradeDialog(QDialog):
                 return target
         return None
 
+    def _on_refresh_releases_clicked(self) -> None:
+        if self._discovery_pending:
+            return
+        self.refresh_releases_requested.emit()
+
     def _on_target_row_changed(self, row: int) -> None:
-        if 0 <= row < len(self._targets):
-            target = self._targets[row]
+        target: FedoraTargetRelease | None = None
+        if row >= 0:
+            item = self.target_list.item(row)
+            stored = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+            if isinstance(stored, FedoraTargetRelease):
+                target = stored
+            elif row < len(self._targets):
+                target = self._targets[row]
+        if target is not None:
             self._user_selected_target = True
             with QSignalBlocker(self.target_input):
                 self.target_input.setText(target.releasever)
@@ -310,11 +351,18 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._validated_releasever = "" if error else normalized
         self._validation_warning = warning
 
-        # Invalidate readiness when the target changes.
-        if (
+        # Invalidate completed or in-flight readiness checks when the target changes.
+        active_target = normalized or ""
+        report_stale = (
             self._readiness_report is not None
-            and self._readiness_report.target_releasever != (normalized or "")
-        ):
+            and self._readiness_report.target_releasever != active_target
+        )
+        pending_stale = (
+            self._readiness_pending
+            and bool(self._readiness_target)
+            and self._readiness_target != active_target
+        )
+        if report_stale or pending_stale:
             self._readiness_report = None
             self._readiness_target = ""
             self._readiness_pending = False
@@ -368,6 +416,8 @@ class SystemReleaseUpgradeDialog(QDialog):
             self.resolve_button.setEnabled(False)
 
     def _go_to_step(self, step_index: int) -> None:
+        if step_index not in (0, 1):
+            return
         if step_index == 1 and not self._validated_releasever:
             return
         self.pages.setCurrentIndex(step_index)
@@ -409,15 +459,31 @@ class SystemReleaseUpgradeDialog(QDialog):
                 )
             self._maybe_request_readiness(target)
             self.resolve_button.setDefault(True)
-            self.distrosync_radio.setFocus(Qt.FocusReason.TabFocusReason)
+            focus_radio = (
+                self.upgrade_radio
+                if self.upgrade_radio.isChecked()
+                else self.distrosync_radio
+            )
+            focus_radio.setFocus(Qt.FocusReason.TabFocusReason)
         else:
             self.next_button.setDefault(True)
             self.target_list.setFocus(Qt.FocusReason.TabFocusReason)
 
     def _on_resolve_clicked(self) -> None:
+        if self._resolve_accepted:
+            return
         if not self._validated_releasever:
             self._go_to_step(0)
             return
+        report = self._readiness_report
+        if (
+            report is not None
+            and report.has_blockers
+            and report.target_releasever == self._validated_releasever
+        ):
+            return
+        self._resolve_accepted = True
+        self.resolve_button.setEnabled(False)
         self.accept()
 
     def _init_ui(self) -> None:
@@ -472,7 +538,9 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.refresh_btn.setToolTip(
             tr("Reload available Fedora releases from upstream")
         )
-        self.refresh_btn.clicked.connect(self.refresh_releases_requested.emit)
+        self.refresh_btn.setAutoDefault(False)
+        self.refresh_btn.setDefault(False)
+        self.refresh_btn.clicked.connect(self._on_refresh_releases_clicked)
         current_header_row.addWidget(self.refresh_btn)
         current_layout.addLayout(current_header_row)
 
@@ -566,8 +634,8 @@ class SystemReleaseUpgradeDialog(QDialog):
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             if (viewport := scroll.viewport()) is not None:
                 viewport.setAutoFillBackground(False)
-            page.setAutoFillBackground(False)
             scroll.setWidget(page)
+            page.setAutoFillBackground(False)
             return scroll
 
         # Page 0: Target release selection
@@ -600,6 +668,7 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.target_input.setAccessibleName(tr("Target Fedora release version"))
         self.target_input.setPlaceholderText(tr("e.g. 43 or rawhide"))
         self.target_input.textEdited.connect(self._on_target_input_edited)
+        manual_label.setBuddy(self.target_input)
         manual_row.addWidget(self.target_input, stretch=1)
         page1_layout.addLayout(manual_row)
 
@@ -745,10 +814,10 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.readiness_details_label = QLabel()
         self.readiness_details_label.setObjectName("SystemUpgradeNoticeText")
         self.readiness_details_label.setTextFormat(Qt.TextFormat.RichText)
+        self.readiness_details_label.setOpenExternalLinks(False)
         self.readiness_details_label.setWordWrap(True)
         self.readiness_details_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.LinksAccessibleByMouse
         )
         self.readiness_details_label.setVisible(False)
         readiness_layout.addWidget(self.readiness_details_label)
@@ -823,17 +892,24 @@ class SystemReleaseUpgradeDialog(QDialog):
         self._go_to_step(1)
 
     def _request_readiness_refresh(self) -> None:
-        target = (
-            self._validated_releasever or self.target_input.text().strip()
-        ).strip()
-        if not target:
-            self.set_readiness_error(
-                tr("Select a target release first"),
-                tr(
-                    "Choose a valid Fedora target release before running readiness checks."
-                ),
-            )
+        if self._readiness_pending:
             return
+        target = self._validated_releasever.strip()
+        if not target:
+            normalized, error, _warning = validate_target_releasever(
+                self.target_input.text(), self._current_release
+            )
+            if error or not normalized:
+                self.set_readiness_error(
+                    tr("Select a target release first"),
+                    error
+                    or tr(
+                        "Choose a valid Fedora target release before running readiness checks."
+                    ),
+                )
+                return
+            target = normalized
+        self._readiness_report = None
         self._readiness_target = target
         self._readiness_pending = True
         self.readiness_refresh_btn.setEnabled(False)
@@ -867,7 +943,13 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.readiness_details_label.setVisible(False)
         self.readiness_details_label.clear()
 
-    def set_readiness_error(self, title: str, detail: str) -> None:
+    def set_readiness_error(self, title: str, detail: str, *, target: str = "") -> None:
+        if (
+            target
+            and self._validated_releasever
+            and target != self._validated_releasever
+        ):
+            return
         self._readiness_pending = False
         self.readiness_refresh_btn.setEnabled(True)
         self.readiness_status_label.setText(title)
@@ -875,6 +957,12 @@ class SystemReleaseUpgradeDialog(QDialog):
         self.readiness_details_label.setVisible(bool(detail))
 
     def set_readiness_report(self, report: ReleaseUpgradeReadinessReport) -> None:
+        if (
+            self._validated_releasever
+            and report.target_releasever
+            and report.target_releasever != self._validated_releasever
+        ):
+            return
         self._readiness_pending = False
         self._readiness_report = report
         self._readiness_target = report.target_releasever
@@ -906,6 +994,10 @@ class SystemReleaseUpgradeDialog(QDialog):
     def _format_readiness_report_html(
         self, report: ReleaseUpgradeReadinessReport
     ) -> str:
+        palette = THEMES_CONFIG[
+            get_resolved_theme_key(_current_theme_choice(), allow_blocking=False)
+        ]
+        muted_color = html.escape(palette["text_secondary"], quote=True)
         severity_label = {
             ReadinessSeverity.BLOCKER: tr("BLOCKER"),
             ReadinessSeverity.WARNING: tr("WARNING"),
@@ -914,16 +1006,21 @@ class SystemReleaseUpgradeDialog(QDialog):
             ReadinessSeverity.UNAVAILABLE: tr("UNAVAILABLE"),
         }
         severity_color = {
-            ReadinessSeverity.BLOCKER: "#b42318",
-            ReadinessSeverity.WARNING: "#b54708",
-            ReadinessSeverity.INFO: "#175cd3",
-            ReadinessSeverity.OK: "#027a48",
-            ReadinessSeverity.UNAVAILABLE: "#475467",
+            ReadinessSeverity.BLOCKER: palette["badge_fg_missing"],
+            ReadinessSeverity.WARNING: palette["badge_fg_queued_in"],
+            ReadinessSeverity.INFO: palette["badge_fg_update"],
+            ReadinessSeverity.OK: palette["badge_fg_installed"],
+            ReadinessSeverity.UNAVAILABLE: palette["text_secondary"],
         }
         parts: list[str] = []
         for finding in report.findings:
-            label = severity_label.get(finding.severity, finding.severity.value.upper())
-            color = severity_color.get(finding.severity, "#475467")
+            label = html.escape(
+                severity_label.get(finding.severity, finding.severity.value.upper())
+            )
+            color = html.escape(
+                severity_color.get(finding.severity, palette["text_secondary"]),
+                quote=True,
+            )
             title = html.escape(finding.title)
             detail = html.escape(finding.detail)
             guidance = html.escape(finding.guidance)
@@ -948,7 +1045,7 @@ class SystemReleaseUpgradeDialog(QDialog):
                     else ""
                 )
                 + (
-                    f" <span style='color:#475467;'>({html.escape(r.url_hint)})</span>"
+                    f" <span style='color:{muted_color};'>({html.escape(r.url_hint)})</span>"
                     if r.url_hint
                     else ""
                 )
@@ -956,7 +1053,10 @@ class SystemReleaseUpgradeDialog(QDialog):
                 for r in enabled_third_party[:12]
             )
             if len(enabled_third_party) > 12:
-                repo_items += f"<li>{html.escape(tr('… and {count} more')).format(count=len(enabled_third_party) - 12)}</li>"
+                more_text = tr("… and {count} more").format(
+                    count=len(enabled_third_party) - 12
+                )
+                repo_items += f"<li>{html.escape(more_text)}</li>"
             parts.append(
                 "<p style='margin:6px 0 2px 0;'><b>"
                 + html.escape(tr("Enabled third-party repositories:"))

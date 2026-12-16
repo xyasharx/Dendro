@@ -9,9 +9,18 @@ from __future__ import annotations
 
 import html
 import sys
+from typing import Any
 
-from PyQt6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QSettings,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QCloseEvent, QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,6 +45,7 @@ from dendro.core.i18n import (
     iter_shipped_locales,
     tr,
 )
+from dendro.core.models import _read_bool_setting
 from dendro.core.network_updates import (
     BACKGROUND_CHECK_INTERVAL_OPTIONS,
     BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE,
@@ -54,7 +64,31 @@ from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import resolve_application_icon, theme_icon
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import THEME_DISPLAY_OPTIONS, get_resolved_theme_key
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
+
+__all__ = (
+    "THEME_DISPLAY_OPTIONS",
+    "DendroSettingsDialog",
+)
+
+
+def _read_string_setting(settings: Any, key: str, default: str) -> str:
+    """Read a non-empty string preference safely from ``QSettings`` or a stub."""
+    try:
+        raw = settings.value(key, default, type=str)
+    except (TypeError, ValueError):
+        return default
+    if isinstance(raw, str):
+        return raw.strip() or default
+    return default
+
+
+def _set_optional_icon(button: QPushButton, icon: QIcon) -> None:
+    """Attach a theme icon only when resolved to avoid blank icon slots."""
+    if not icon.isNull():
+        button.setIcon(icon)
+
 
 #: Message ids for the Preferences page captions.
 #:
@@ -135,11 +169,14 @@ class DendroSettingsDialog(QDialog):
         parent: QWidget | None = None,
         *,
         host_environment: HostEnvironment | None = None,
-    ):
+    ) -> None:
         super().__init__(parent)
+        self.setObjectName("DendroSettingsDialog")
+        self.setModal(True)
         self.setWindowTitle(tr("Preferences & About Dendro"))
         self.settings = get_app_settings(QSettings)
         self._host_environment = host_environment or detect_host_environment()
+        self._followup_requested = False
         #: (widget, setter name, message id) for every translatable widget built
         #: in ``_init_ui``. Retranslation rewrites text in place from this list
         #: rather than rebuilding the page tree, which is both cheaper and much
@@ -165,7 +202,7 @@ class DendroSettingsDialog(QDialog):
         apply_labelled_fonts(self)
         self._size_to_content()
 
-    def _init_ui(self):
+    def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(*DIALOG_MARGINS)
         main_layout.setSpacing(SPACE_MD)
@@ -175,7 +212,6 @@ class DendroSettingsDialog(QDialog):
         # rather than falling back to Qt's native frame.
         self.tabs.setObjectName("SettingsTabs")
         self.tabs.setAccessibleName(tr("Settings sections"))
-        self._apply_tab_font()
 
         # Tab 1: Preferences
         tab_prefs = QWidget()
@@ -192,6 +228,7 @@ class DendroSettingsDialog(QDialog):
         theme_layout.setSpacing(6)
 
         self._theme_title = QLabel()
+        self._theme_title.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(self._theme_title, "setText", "Application appearance")
         self._theme_title.setObjectName("SectionHeadingLabel")
         self.theme_selector = QComboBox()
@@ -203,7 +240,12 @@ class DendroSettingsDialog(QDialog):
             self.theme_selector.addItem(tr(theme_label), theme_key)
             self._combo_messages.append((self.theme_selector, theme_key, theme_label))
 
-        saved_theme = self.settings.value("theme", "auto", type=str)
+        raw_theme = _read_theme_setting(self.settings)
+        saved_theme = (
+            raw_theme.strip()
+            if isinstance(raw_theme, str) and raw_theme.strip()
+            else "auto"
+        )
         selected_index = self.theme_selector.findData(saved_theme)
         if selected_index < 0:
             # Show the effective choice for a legacy palette key without
@@ -215,6 +257,7 @@ class DendroSettingsDialog(QDialog):
         self.theme_selector.currentIndexChanged.connect(self._on_theme_changed)
 
         theme_desc = QLabel()
+        theme_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             theme_desc,
             "setText",
@@ -237,6 +280,7 @@ class DendroSettingsDialog(QDialog):
         language_layout.setSpacing(6)
 
         self._language_title = QLabel()
+        self._language_title.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(self._language_title, "setText", "Application language")
         self._language_title.setObjectName("SectionHeadingLabel")
         self.language_selector = QComboBox()
@@ -256,12 +300,13 @@ class DendroSettingsDialog(QDialog):
         self.language_selector.addItem(tr("English"), "en")
         self._combo_messages.append((self.language_selector, "en", "English"))
 
-        saved_language = self.settings.value("language", SYSTEM_LOCALE, type=str)
+        saved_language = _read_string_setting(self.settings, "language", SYSTEM_LOCALE)
         language_index = self.language_selector.findData(saved_language)
         self.language_selector.setCurrentIndex(max(language_index, 0))
         self.language_selector.currentIndexChanged.connect(self._on_language_changed)
 
         self.language_desc = QLabel()
+        self.language_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             self.language_desc,
             "setText",
@@ -291,11 +336,13 @@ class DendroSettingsDialog(QDialog):
         )
         self.chk_show_epoch.setObjectName("SettingsCardCheckbox")
         self.chk_show_epoch.setChecked(
-            self.settings.value("show_epoch", False, type=bool)
+            _read_bool_setting(self.settings, "show_epoch", False)
         )
         self.chk_show_epoch.toggled.connect(self._on_epoch_toggled)
 
         epoch_desc = QLabel()
+        epoch_desc.setTextFormat(Qt.TextFormat.RichText)
+        epoch_desc.setOpenExternalLinks(False)
         self._translatable_text(
             epoch_desc,
             "setText",
@@ -324,11 +371,12 @@ class DendroSettingsDialog(QDialog):
         )
         self.chk_auto_import_keys.setObjectName("SettingsCardCheckbox")
         self.chk_auto_import_keys.setChecked(
-            self.settings.value(AUTOMATIC_KEY_IMPORT_PREFERENCE, False, type=bool)
+            _read_bool_setting(self.settings, AUTOMATIC_KEY_IMPORT_PREFERENCE, False)
         )
         self.chk_auto_import_keys.toggled.connect(self._on_auto_import_keys_toggled)
 
         key_desc = QLabel()
+        key_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             key_desc,
             "setText",
@@ -353,6 +401,7 @@ class DendroSettingsDialog(QDialog):
         updates_layout.setSpacing(6)
 
         self._updates_title = QLabel()
+        self._updates_title.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             self._updates_title, "setText", "Scheduled background update checks"
         )
@@ -387,7 +436,7 @@ class DendroSettingsDialog(QDialog):
         )
         self.chk_skip_metered.setObjectName("SettingsCardCheckbox")
         self.chk_skip_metered.setChecked(
-            self.settings.value(SKIP_METERED_UPDATES_PREFERENCE, True, type=bool)
+            _read_bool_setting(self.settings, SKIP_METERED_UPDATES_PREFERENCE, True)
         )
         self.chk_skip_metered.toggled.connect(self._on_skip_metered_toggled)
 
@@ -399,18 +448,20 @@ class DendroSettingsDialog(QDialog):
         )
         self.chk_tray_notifications.setObjectName("SettingsCardCheckbox")
         self.chk_tray_notifications.setChecked(
-            self.settings.value(
-                BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, True, type=bool
+            _read_bool_setting(
+                self.settings, BACKGROUND_TRAY_NOTIFICATIONS_PREFERENCE, True
             )
         )
         self.chk_tray_notifications.toggled.connect(self._on_tray_notifications_toggled)
 
         self._updates_network_status_label = QLabel()
         self._updates_network_status_label.setObjectName("SubtleHelpLabel")
+        self._updates_network_status_label.setTextFormat(Qt.TextFormat.PlainText)
         self._updates_network_status_label.setWordWrap(True)
         self._refresh_network_status_hint()
 
         updates_desc = QLabel()
+        updates_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             updates_desc,
             "setText",
@@ -441,6 +492,7 @@ class DendroSettingsDialog(QDialog):
         tray_layout.setSpacing(6)
 
         self._tray_behavior_title = QLabel()
+        self._tray_behavior_title.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             self._tray_behavior_title, "setText", "System tray behavior"
         )
@@ -454,11 +506,12 @@ class DendroSettingsDialog(QDialog):
         )
         self.chk_close_to_tray.setObjectName("SettingsCardCheckbox")
         self.chk_close_to_tray.setChecked(
-            self.settings.value(CLOSE_TO_TRAY_PREFERENCE, False, type=bool)
+            _read_bool_setting(self.settings, CLOSE_TO_TRAY_PREFERENCE, False)
         )
         self.chk_close_to_tray.toggled.connect(self._on_close_to_tray_toggled)
 
         close_to_tray_desc = QLabel()
+        close_to_tray_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             close_to_tray_desc,
             "setText",
@@ -481,6 +534,7 @@ class DendroSettingsDialog(QDialog):
         manifest_layout.setSpacing(6)
 
         self._manifest_title = QLabel()
+        self._manifest_title.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             self._manifest_title, "setText", "System backup and reproducible manifest"
         )
@@ -489,8 +543,8 @@ class DendroSettingsDialog(QDialog):
         self.btn_export_manifest = QPushButton()
         self._translatable_text(self.btn_export_manifest, "setText", "System Manifest…")
         self.btn_export_manifest.setObjectName("HeaderToolBtn")
-        self.btn_export_manifest.setIcon(
-            theme_icon("document-save-as", "document-export")
+        _set_optional_icon(
+            self.btn_export_manifest, theme_icon("document-save-as", "document-export")
         )
         self.btn_export_manifest.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_export_manifest.clicked.connect(self._on_export_manifest_clicked)
@@ -500,8 +554,9 @@ class DendroSettingsDialog(QDialog):
             self.btn_manage_versionlocks, "setText", "Manage Versionlocks…"
         )
         self.btn_manage_versionlocks.setObjectName("HeaderToolBtn")
-        self.btn_manage_versionlocks.setIcon(
-            theme_icon("changes-prevent", "system-lock-screen")
+        _set_optional_icon(
+            self.btn_manage_versionlocks,
+            theme_icon("changes-prevent", "system-lock-screen"),
         )
         self.btn_manage_versionlocks.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_manage_versionlocks.clicked.connect(
@@ -515,13 +570,14 @@ class DendroSettingsDialog(QDialog):
             "Scan Config Drift (.rpmnew / .rpmsave)…",
         )
         self.btn_scan_config_drift.setObjectName("HeaderToolBtn")
-        self.btn_scan_config_drift.setIcon(
-            theme_icon("document-properties", "edit-find")
+        _set_optional_icon(
+            self.btn_scan_config_drift, theme_icon("document-properties", "edit-find")
         )
         self.btn_scan_config_drift.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_scan_config_drift.clicked.connect(self._on_scan_config_drift_clicked)
 
         manifest_desc = QLabel()
+        manifest_desc.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             manifest_desc,
             "setText",
@@ -567,9 +623,6 @@ class DendroSettingsDialog(QDialog):
         h_layout.setContentsMargins(*CARD_MARGINS)
         h_layout.setSpacing(SPACE_MD)
 
-        icon_lbl = QLabel()
-        icon_lbl.setObjectName("AboutApplicationIcon")
-
         # dendro/main.py has already resolved Dendro's icon from the installed theme
         # or from its bundled fallback. Reuse it here so this header also works
         # when the desktop theme does not register Dendro's icon name.
@@ -579,9 +632,10 @@ class DendroSettingsDialog(QDialog):
 
         logo_pixmap = app_icon.pixmap(48, 48)
         if not logo_pixmap.isNull():
+            icon_lbl = QLabel()
+            icon_lbl.setObjectName("AboutApplicationIcon")
             icon_lbl.setPixmap(logo_pixmap)
-
-        h_layout.addWidget(icon_lbl)
+            h_layout.addWidget(icon_lbl)
 
         title_vbox = QVBoxLayout()
         # Nothing here is invented: a launcher that never set an application
@@ -595,7 +649,10 @@ class DendroSettingsDialog(QDialog):
             else "<b>Dendro</b>"
         )
         title_lbl.setObjectName("SettingsAboutTitle")
+        title_lbl.setTextFormat(Qt.TextFormat.RichText)
+        title_lbl.setOpenExternalLinks(False)
         subtitle_lbl = QLabel()
+        subtitle_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             subtitle_lbl,
             "setText",
@@ -616,37 +673,32 @@ class DendroSettingsDialog(QDialog):
         grid.setVerticalSpacing(8)
         grid.setColumnStretch(1, 1)
 
-        def about_caption(message: str, grid: QGridLayout, row: int, column: int):
+        def about_caption(
+            message: str, grid: QGridLayout, row: int, column: int
+        ) -> None:
             """One bold metadata caption, registered for retranslation."""
 
             caption = QLabel()
             caption.setObjectName("AboutFieldName")
+            caption.setTextFormat(Qt.TextFormat.PlainText)
             self._translatable_text(caption, "setText", message)
             grid.addWidget(caption, row, column)
 
-        def field_name(caption_text: str) -> QLabel:
-            """Bold caption for one metadata row.
-
-            The emphasis is an object name rather than inline ``<b>`` markup so
-            the label carries a plain word. Translators are also handed a word
-            instead of a tag, and the extraction tool can see the ``tr`` call at
-            the point where the caption is written.
-            """
-
-            caption = QLabel(caption_text)
-            caption.setObjectName("AboutFieldName")
-            return caption
-
         about_caption("License:", grid, 0, 0)
-        grid.addWidget(
-            QLabel("GNU General Public License v3.0 or later (GPL-3.0-or-later)"), 0, 1
+        license_lbl = QLabel(
+            "GNU General Public License v3.0 or later (GPL-3.0-or-later)"
         )
+        license_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        grid.addWidget(license_lbl, 0, 1)
 
         about_caption("Runtime:", grid, 1, 0)
-        grid.addWidget(QLabel(f"Python {sys.version.split()[0]} | PyQt6"), 1, 1)
+        runtime_lbl = QLabel(f"Python {sys.version.split()[0]} | PyQt6")
+        runtime_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        grid.addWidget(runtime_lbl, 1, 1)
 
         about_caption("Backend Bindings:", grid, 2, 0)
         bindings_lbl = QLabel()
+        bindings_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._translatable_text(
             bindings_lbl, "setText", "Native librpm (C) & DNF5 D-Bus daemon"
         )
@@ -664,7 +716,10 @@ class DendroSettingsDialog(QDialog):
         grid.addWidget(host_mode_label, 3, 1)
 
         about_caption("Author:", grid, 4, 0)
-        grid.addWidget(QLabel("Yashar &lt;yashar@duck.com&gt;"), 4, 1)
+        author_lbl = QLabel("Yashar &lt;yashar@duck.com&gt;")
+        author_lbl.setTextFormat(Qt.TextFormat.RichText)
+        author_lbl.setOpenExternalLinks(False)
+        grid.addWidget(author_lbl, 4, 1)
 
         about_layout.addWidget(about_card)
 
@@ -672,12 +727,14 @@ class DendroSettingsDialog(QDialog):
         links_box = QHBoxLayout()
         self._btn_github = QPushButton()
         self._translatable_text(self._btn_github, "setText", "GitHub Repository")
-        self._btn_github.setIcon(theme_icon("applications-internet", "web-browser"))
+        _set_optional_icon(
+            self._btn_github, theme_icon("applications-internet", "web-browser")
+        )
         self._btn_github.clicked.connect(self._open_github_repository)
 
         self._btn_issues = QPushButton()
         self._translatable_text(self._btn_issues, "setText", "Issue Tracker")
-        self._btn_issues.setIcon(theme_icon("help-browser", "system-help"))
+        _set_optional_icon(self._btn_issues, theme_icon("help-browser", "system-help"))
         self._btn_issues.clicked.connect(self._open_issue_tracker)
 
         links_box.addWidget(self._btn_github)
@@ -725,7 +782,9 @@ class DendroSettingsDialog(QDialog):
         self.setTabOrder(self.chk_skip_metered, self.chk_tray_notifications)
         self.setTabOrder(self.chk_tray_notifications, self.chk_close_to_tray)
         self.setTabOrder(self.chk_close_to_tray, self.btn_export_manifest)
-        self.setTabOrder(self.btn_export_manifest, self._btn_github)
+        self.setTabOrder(self.btn_export_manifest, self.btn_manage_versionlocks)
+        self.setTabOrder(self.btn_manage_versionlocks, self.btn_scan_config_drift)
+        self.setTabOrder(self.btn_scan_config_drift, self._btn_github)
         self.setTabOrder(self._btn_github, self._btn_issues)
         self.setTabOrder(self._btn_issues, self._btn_close)
 
@@ -744,18 +803,29 @@ class DendroSettingsDialog(QDialog):
         )
         self.tabs.setMinimumWidth(max(bar_width + 24, min(content_width, 520)))
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() in (
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() in (
             QEvent.Type.FontChange,
             QEvent.Type.StyleChange,
         ) and hasattr(self, "tabs"):
-            if event.type() == QEvent.Type.FontChange:
+            if a0.type() == QEvent.Type.FontChange:
                 apply_labelled_fonts(self)
             self._apply_tab_font()
             self.tabs.sync_tab_bar_geometry(relayout=True)
             self._sync_tab_minimum_width()
             self._refit_timer.start()
+
+    def done(self, r: int) -> None:
+        self._refit_timer.stop()
+        super().done(r)
+
+    def closeEvent(self, a0: QCloseEvent | None) -> None:
+        self._refit_timer.stop()
+        if a0 is not None:
+            super().closeEvent(a0)
 
     def _resize_if_alive(self) -> None:
         """Re-fit the dialog, unless it has been closed in the meantime."""
@@ -788,6 +858,7 @@ class DendroSettingsDialog(QDialog):
         height = max(hint.height(), content_h + chrome_h, 400)
 
         fit_size_to_available_geometry(self, width, height)
+        self.setMinimumSize(min(520, self.width()), min(360, self.height()))
 
     def _open_github_repository(self) -> None:
         """Open Dendro's repository through the shared feedback gateway."""
@@ -807,6 +878,8 @@ class DendroSettingsDialog(QDialog):
 
     def _on_theme_changed(self, index: int) -> None:
         """Persist and apply a deliberate system/light/dark appearance choice."""
+        if index < 0:
+            return
         theme_key = self.theme_selector.itemData(index)
         if theme_key not in {"auto", "dark", "light"}:
             return
@@ -837,6 +910,8 @@ class DendroSettingsDialog(QDialog):
         """
 
         for widget, setter, message in self._translatable:
+            if _sip_isdeleted(widget):
+                continue
             try:
                 getattr(widget, setter)(tr(message))
             except RuntimeError:
@@ -845,12 +920,16 @@ class DendroSettingsDialog(QDialog):
                 continue
 
         for combo, item_data, message in self._combo_messages:
+            if _sip_isdeleted(combo):
+                continue
             index = combo.findData(item_data)
             if index >= 0:
-                combo.setItemText(index, tr(message))
+                with QSignalBlocker(combo):
+                    combo.setItemText(index, tr(message))
 
-        if getattr(self, "_host_mode_label", None) is not None:
-            self._host_mode_label.setText(self._host_environment.display_label())
+        host_label = getattr(self, "_host_mode_label", None)
+        if host_label is not None and not _sip_isdeleted(host_label):
+            host_label.setText(self._host_environment.display_label())
 
         self._refresh_network_status_hint()
         self.tabs.setAccessibleName(tr("Settings sections"))
@@ -859,9 +938,14 @@ class DendroSettingsDialog(QDialog):
         self.update_interval_selector.setAccessibleName(
             tr("Scheduled background update checks")
         )
-        self.tabs.setTabText(self.tabs.indexOf(self._prefs_page), tr("Preferences"))
-        self.tabs.setTabText(self.tabs.indexOf(self._about_page), tr("About && Legal"))
+        prefs_index = self.tabs.indexOf(self._prefs_page)
+        if prefs_index >= 0:
+            self.tabs.setTabText(prefs_index, tr("Preferences"))
+        about_index = self.tabs.indexOf(self._about_page)
+        if about_index >= 0:
+            self.tabs.setTabText(about_index, tr("About && Legal"))
         self.setWindowTitle(tr("Preferences & About Dendro"))
+        self.tabs.sync_tab_bar_geometry(relayout=True)
         self._sync_tab_minimum_width()
         # Resize only once the text has settled, and never from inside the
         # signal that started the change: resizing a window while its own
@@ -879,7 +963,8 @@ class DendroSettingsDialog(QDialog):
         the resolved locale, so a user following the system keeps following it if
         they later change their desktop language.
         """
-
+        if index < 0:
+            return
         language_key = self.language_selector.itemData(index)
         if not isinstance(language_key, str) or not language_key:
             return
@@ -891,11 +976,12 @@ class DendroSettingsDialog(QDialog):
         # an English dialog.
         self.retranslate()
 
-    def _on_epoch_toggled(self, checked: bool):
-        self.settings.setValue("show_epoch", checked)
-        self.epoch_display_toggled.emit(checked)
+    def _on_epoch_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        self.settings.setValue("show_epoch", enabled)
+        self.epoch_display_toggled.emit(enabled)
 
-    def _on_auto_import_keys_toggled(self, checked: bool):
+    def _on_auto_import_keys_toggled(self, checked: bool) -> None:
         self.settings.setValue(AUTOMATIC_KEY_IMPORT_PREFERENCE, bool(checked))
 
     def _refresh_network_status_hint(self) -> None:
@@ -911,6 +997,8 @@ class DendroSettingsDialog(QDialog):
         )
 
     def _on_update_interval_changed(self, index: int) -> None:
+        if index < 0:
+            return
         hours = self.update_interval_selector.itemData(index)
         if isinstance(hours, bool) or hours is None:
             return
@@ -935,13 +1023,22 @@ class DendroSettingsDialog(QDialog):
         self.close_to_tray_toggled.emit(enabled)
 
     def _on_export_manifest_clicked(self) -> None:
+        if self._followup_requested:
+            return
+        self._followup_requested = True
         self.accept()
         self.export_manifest_requested.emit()
 
     def _on_manage_versionlocks_clicked(self) -> None:
+        if self._followup_requested:
+            return
+        self._followup_requested = True
         self.accept()
         self.manage_versionlocks_requested.emit()
 
     def _on_scan_config_drift_clicked(self) -> None:
+        if self._followup_requested:
+            return
+        self._followup_requested = True
         self.accept()
         self.scan_config_drift_requested.emit()

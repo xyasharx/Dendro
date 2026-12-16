@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from PyQt6.QtCore import QObject, Qt, QThreadPool, pyqtSignal
-from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -56,6 +60,40 @@ from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
+_VALID_EXPORT_FORMATS = frozenset({"json", "toml", "kickstart", "ks"})
+
+__all__ = (
+    "ManifestCompareSignals",
+    "ManifestCompareWorker",
+    "SystemManifestDialog",
+)
+
+
+def _set_optional_icon(button: QPushButton, icon: QIcon) -> None:
+    """Attach a theme icon only when resolved to avoid blank icon slots."""
+    if not icon.isNull():
+        button.setIcon(icon)
+
+
+def _write_text_atomically(path: str, content: str) -> None:
+    """Write UTF-8 text via a sibling temporary file and atomic replace."""
+    target = Path(path)
+    parent = target.parent
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(parent) or ".",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        os.replace(tmp_name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
 
 class ManifestCompareSignals(QObject):
     loaded = pyqtSignal(object)
@@ -95,6 +133,8 @@ class ManifestCompareWorker(ShutdownSafeRunnable):
             return
         try:
             manifest = load_manifest_file(self._manifest_path)
+            if self._is_cancelled.is_set():
+                return
             comparison = compare_manifest_to_system(
                 manifest,
                 installed_packages=self._installed_packages,
@@ -102,6 +142,8 @@ class ManifestCompareWorker(ShutdownSafeRunnable):
                 current_flatpak_app_ids=self._current_flatpak_app_ids,
                 current_flatpak_remote_names=self._current_flatpak_remote_names,
             )
+            if self._is_cancelled.is_set():
+                return
             if self._check_availability and comparison.missing_package_names:
                 comparison = enrich_manifest_comparison_with_availability(
                     comparison,
@@ -162,23 +204,24 @@ class SystemManifestDialog(QDialog):
         self._loading_live_sources = initial_manifest is None
         self._active_worker: SystemManifestWorker | None = None
         self._active_compare_worker: ManifestCompareWorker | None = None
+        self._manifest_serial = 0
+        self._compare_serial = 0
+        self._closing = False
         self._comparison: ManifestComparison | None = None
         self._showing_comparison = False
 
         self.setObjectName("SystemManifestDialog")
         self.setWindowTitle(tr("System Manifest"))
+        self.setModal(True)
         fit_size_to_available_geometry(self, 860, 680)
-        self.setMinimumSize(560, 440)
+        self.setMinimumSize(min(560, self.width()), min(440, self.height()))
 
         self._init_ui()
         apply_labelled_fonts(self)
         self._refresh_preview()
 
         if self._loading_live_sources:
-            self.import_btn.setEnabled(False)
-            self.import_btn.setToolTip(
-                tr("Wait for current system state to finish loading before comparing.")
-            )
+            self._sync_import_button_state()
             self._start_background_collection()
 
     def _init_ui(self) -> None:
@@ -188,6 +231,7 @@ class SystemManifestDialog(QDialog):
 
         self.title_label = QLabel(tr("System Manifest"))
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.title_label.setWordWrap(True)
         layout.addWidget(self.title_label)
 
@@ -198,6 +242,7 @@ class SystemManifestDialog(QDialog):
             )
         )
         self.subtitle_label.setObjectName("SubtleHelpLabel")
+        self.subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self.subtitle_label.setWordWrap(True)
         layout.addWidget(self.subtitle_label)
 
@@ -213,6 +258,7 @@ class SystemManifestDialog(QDialog):
 
         self.format_label = QLabel(tr("Export format:"))
         self.format_label.setObjectName("SectionHeadingLabel")
+        self.format_label.setTextFormat(Qt.TextFormat.PlainText)
         format_row.addWidget(self.format_label)
 
         self.format_selector = QComboBox()
@@ -221,9 +267,8 @@ class SystemManifestDialog(QDialog):
         self.format_selector.addItem(tr("JSON (.json)"), "json")
         self.format_selector.addItem(tr("TOML (.toml)"), "toml")
         self.format_selector.addItem(tr("Fedora Kickstart (.ks)"), "kickstart")
-        self.format_selector.currentIndexChanged.connect(
-            self._on_export_controls_changed
-        )
+        self.format_selector.currentIndexChanged.connect(self._on_format_index_changed)
+        self.format_label.setBuddy(self.format_selector)
         format_row.addWidget(self.format_selector, stretch=1)
         controls_layout.addLayout(format_row)
 
@@ -262,6 +307,7 @@ class SystemManifestDialog(QDialog):
 
         self.summary_label = QLabel()
         self.summary_label.setObjectName("SubtleHelpLabel")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
 
@@ -275,6 +321,7 @@ class SystemManifestDialog(QDialog):
 
         self.feedback_label = QLabel()
         self.feedback_label.setObjectName("SubtleHelpLabel")
+        self.feedback_label.setTextFormat(Qt.TextFormat.PlainText)
         self.feedback_label.setWordWrap(True)
         self.feedback_label.setVisible(False)
         layout.addWidget(self.feedback_label)
@@ -282,23 +329,27 @@ class SystemManifestDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(SPACE_SM)
         self.import_btn = QPushButton(tr("Import & Compare…"))
-        self.import_btn.setIcon(theme_icon("document-open", "folder-open"))
+        _set_optional_icon(self.import_btn, theme_icon("document-open", "folder-open"))
         self.import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.import_btn.clicked.connect(self._import_manifest)
 
         self.copy_btn = QPushButton(tr("Copy to Clipboard"))
-        self.copy_btn.setIcon(theme_icon("edit-copy"))
+        _set_optional_icon(self.copy_btn, theme_icon("edit-copy"))
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.copy_btn.clicked.connect(self._copy_to_clipboard)
 
         self.save_btn = QPushButton(tr("Save Manifest…"))
         self.save_btn.setObjectName("ApplyButton")
-        self.save_btn.setIcon(theme_icon("document-save-as", "document-save"))
+        _set_optional_icon(
+            self.save_btn, theme_icon("document-save-as", "document-save")
+        )
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.clicked.connect(self._save_to_file)
 
         self.build_plan_btn = QPushButton(tr("Build Install Plan…"))
-        self.build_plan_btn.setIcon(theme_icon("system-software-install", "list-add"))
+        _set_optional_icon(
+            self.build_plan_btn, theme_icon("system-software-install", "list-add")
+        )
         self.build_plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.build_plan_btn.clicked.connect(self._request_install_plan)
         self.build_plan_btn.setVisible(False)
@@ -322,8 +373,17 @@ class SystemManifestDialog(QDialog):
         buttons.addWidget(self.close_btn)
         layout.addLayout(buttons)
 
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            self.preview_edit.setFont(scaled_fixed_font())
+            apply_labelled_fonts(self)
+
     def current_format(self) -> str:
-        return str(self.format_selector.currentData() or "json")
+        raw = str(self.format_selector.currentData() or "json").strip().casefold()
+        return raw if raw in _VALID_EXPORT_FORMATS else "json"
 
     def current_options(self) -> ManifestExportOptions:
         return ManifestExportOptions(
@@ -333,13 +393,32 @@ class SystemManifestDialog(QDialog):
             include_flatpaks=self.chk_flatpaks.isChecked(),
         )
 
+    def _sync_import_button_state(self) -> None:
+        if self._loading_live_sources:
+            self.import_btn.setEnabled(False)
+            self.import_btn.setToolTip(
+                tr("Wait for current system state to finish loading before comparing.")
+            )
+            return
+        self.import_btn.setEnabled(self._active_compare_worker is None)
+        self.import_btn.setToolTip("")
+
+    def _on_format_index_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        self._on_export_controls_changed()
+
     def _on_export_controls_changed(self) -> None:
         if self._showing_comparison:
             self._showing_comparison = False
-            self.export_view_btn.setVisible(self._comparison is not None)
+        self.export_view_btn.setVisible(False)
         self._refresh_preview()
 
     def _start_background_collection(self) -> None:
+        if self._closing:
+            return
+        self._manifest_serial += 1
+        serial = self._manifest_serial
         worker = SystemManifestWorker(
             packages=self._packages,
             rpmostree_status=self._rpmostree_status,
@@ -347,10 +426,18 @@ class SystemManifestDialog(QDialog):
         )
         self._active_worker = worker
         connect_scoped_signal(
-            self._worker_scope, worker.signals.loaded, self._on_manifest_loaded
+            self._worker_scope,
+            worker.signals.loaded,
+            self._on_manifest_loaded,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.failed, self._on_manifest_failed
+            self._worker_scope,
+            worker.signals.failed,
+            self._on_manifest_failed,
+            serial,
+            worker=worker,
         )
         try:
             start_scoped_worker(
@@ -359,15 +446,20 @@ class SystemManifestDialog(QDialog):
         except Exception as error:
             self._loading_live_sources = False
             self._active_worker = None
-            self.feedback_label.setText(
-                tr("Could not query host repositories or Flatpaks: {detail}").format(
-                    detail=f"{type(error).__name__}: {error}"
+            if not self._closing and not _sip_isdeleted(self):
+                self._sync_import_button_state()
+                self.feedback_label.setText(
+                    tr(
+                        "Could not query host repositories or Flatpaks: {detail}"
+                    ).format(detail=f"{type(error).__name__}: {error}")
                 )
-            )
-            self.feedback_label.setVisible(True)
-            self._refresh_preview()
+                self.feedback_label.setVisible(True)
+                self._refresh_preview()
 
     def _shutdown_workers(self) -> None:
+        self._closing = True
+        self._manifest_serial += 1
+        self._compare_serial += 1
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:
@@ -386,29 +478,35 @@ class SystemManifestDialog(QDialog):
 
     def closeEvent(self, event: QCloseEvent | None) -> None:
         self._shutdown_workers()
-        super().closeEvent(event)
+        if event is not None:
+            super().closeEvent(event)
 
-    def _on_manifest_loaded(self, manifest: object) -> None:
-        if _sip_isdeleted(self) or not isinstance(manifest, SystemManifest):
+    def _on_manifest_loaded(self, serial: int, manifest: object) -> None:
+        if (
+            self._closing
+            or serial != self._manifest_serial
+            or _sip_isdeleted(self)
+            or not isinstance(manifest, SystemManifest)
+        ):
             return
         self._active_worker = None
         self._loading_live_sources = False
         self._manifest = manifest
-        has_atomic = manifest.rpm_ostree is not None
-        if has_atomic:
+        if manifest.rpm_ostree is not None:
+            was_visible = not self.chk_rpm_ostree.isHidden()
             self.chk_rpm_ostree.setVisible(True)
-            self.chk_rpm_ostree.setChecked(True)
-        self.import_btn.setEnabled(True)
-        self.import_btn.setToolTip("")
+            if not was_visible:
+                with QSignalBlocker(self.chk_rpm_ostree):
+                    self.chk_rpm_ostree.setChecked(True)
+        self._sync_import_button_state()
         self._refresh_preview()
 
-    def _on_manifest_failed(self, detail: str) -> None:
-        if _sip_isdeleted(self):
+    def _on_manifest_failed(self, serial: int, detail: str) -> None:
+        if self._closing or serial != self._manifest_serial or _sip_isdeleted(self):
             return
         self._active_worker = None
         self._loading_live_sources = False
-        self.import_btn.setEnabled(True)
-        self.import_btn.setToolTip("")
+        self._sync_import_button_state()
         self.feedback_label.setText(
             tr("Background manifest query failed: {detail}").format(detail=detail)
         )
@@ -417,10 +515,16 @@ class SystemManifestDialog(QDialog):
 
     def _show_export_preview(self) -> None:
         self._showing_comparison = False
-        self.export_view_btn.setVisible(self._comparison is not None)
+        self.export_view_btn.setVisible(False)
         self._refresh_preview()
 
     def _import_manifest(self) -> None:
+        if (
+            self._closing
+            or self._loading_live_sources
+            or self._active_compare_worker is not None
+        ):
+            return
         path, _selected_filter = QFileDialog.getOpenFileName(
             self,
             tr("Import System Manifest"),
@@ -429,14 +533,21 @@ class SystemManifestDialog(QDialog):
                 "Dendro Manifest (*.json *.toml);;JSON Manifest (*.json);;TOML Manifest (*.toml);;All Files (*)"
             ),
         )
-        if not path:
+        if (
+            not path
+            or self._closing
+            or _sip_isdeleted(self)
+            or self._loading_live_sources
+            or self._active_compare_worker is not None
+        ):
             return
         self.feedback_label.setText(tr("Comparing manifest with this system…"))
         self.feedback_label.setVisible(True)
-        self.import_btn.setEnabled(False)
         self.build_plan_btn.setEnabled(False)
         self.build_plan_btn.setVisible(False)
 
+        self._compare_serial += 1
+        serial = self._compare_serial
         current_manifest = self._manifest
         worker = ManifestCompareWorker(
             manifest_path=path,
@@ -454,11 +565,20 @@ class SystemManifestDialog(QDialog):
             ),
         )
         self._active_compare_worker = worker
+        self._sync_import_button_state()
         connect_scoped_signal(
-            self._worker_scope, worker.signals.loaded, self._on_comparison_loaded
+            self._worker_scope,
+            worker.signals.loaded,
+            self._on_comparison_loaded,
+            serial,
+            worker=worker,
         )
         connect_scoped_signal(
-            self._worker_scope, worker.signals.failed, self._on_comparison_failed
+            self._worker_scope,
+            worker.signals.failed,
+            self._on_comparison_failed,
+            serial,
+            worker=worker,
         )
         try:
             start_scoped_worker(
@@ -466,19 +586,26 @@ class SystemManifestDialog(QDialog):
             )
         except Exception as error:
             self._active_compare_worker = None
-            self.import_btn.setEnabled(True)
-            self.feedback_label.setText(
-                tr("Could not start manifest comparison: {detail}").format(
-                    detail=f"{type(error).__name__}: {error}"
+            if not self._closing and not _sip_isdeleted(self):
+                self._sync_import_button_state()
+                self._refresh_preview()
+                self.feedback_label.setText(
+                    tr("Could not start manifest comparison: {detail}").format(
+                        detail=f"{type(error).__name__}: {error}"
+                    )
                 )
-            )
-            self.feedback_label.setVisible(True)
+                self.feedback_label.setVisible(True)
 
-    def _on_comparison_loaded(self, comparison: object) -> None:
-        if _sip_isdeleted(self) or not isinstance(comparison, ManifestComparison):
+    def _on_comparison_loaded(self, serial: int, comparison: object) -> None:
+        if (
+            self._closing
+            or serial != self._compare_serial
+            or _sip_isdeleted(self)
+            or not isinstance(comparison, ManifestComparison)
+        ):
             return
         self._active_compare_worker = None
-        self.import_btn.setEnabled(True)
+        self._sync_import_button_state()
         self._comparison = comparison
         self._showing_comparison = True
         self.export_view_btn.setVisible(True)
@@ -498,11 +625,13 @@ class SystemManifestDialog(QDialog):
             )
             self.feedback_label.setVisible(True)
 
-    def _on_comparison_failed(self, detail: str) -> None:
-        if _sip_isdeleted(self):
+    def _on_comparison_failed(self, serial: int, detail: str) -> None:
+        if self._closing or serial != self._compare_serial or _sip_isdeleted(self):
             return
         self._active_compare_worker = None
-        self.import_btn.setEnabled(True)
+        self._sync_import_button_state()
+        if self._showing_comparison and self._comparison is not None:
+            self._refresh_preview()
         self.feedback_label.setText(
             tr("Could not import manifest: {detail}").format(detail=detail)
         )
@@ -510,7 +639,11 @@ class SystemManifestDialog(QDialog):
 
     def _request_install_plan(self) -> None:
         comparison = self._comparison
-        if comparison is None:
+        if (
+            self._closing
+            or self._active_compare_worker is not None
+            or comparison is None
+        ):
             return
         if comparison.availability_checked:
             specs = list(comparison.available_missing_package_names)
@@ -521,7 +654,10 @@ class SystemManifestDialog(QDialog):
         specs = [str(spec).strip() for spec in specs if str(spec).strip()]
         if not specs:
             return
-        if not self._host_environment.supports_dnf5_daemon_mutations:
+        if (
+            not self._host_environment.supports_dnf5_daemon_mutations
+            or self._host_environment.is_atomic_ostree
+        ):
             QMessageBox.information(
                 self,
                 tr("DNF5 Unavailable"),
@@ -540,8 +676,15 @@ class SystemManifestDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        if (
+            reply != QMessageBox.StandardButton.Yes
+            or self._closing
+            or _sip_isdeleted(self)
+            or self._active_compare_worker is not None
+            or self._comparison is not comparison
+        ):
             return
+        self.build_plan_btn.setEnabled(False)
         self.install_plan_requested.emit(specs)
         self.accept()
 
@@ -596,12 +739,22 @@ class SystemManifestDialog(QDialog):
         if comparison.missing_package_names:
             lines.append("")
             lines.append(tr("Missing packages:"))
+            available_names = (
+                frozenset(comparison.available_missing_package_names)
+                if comparison.availability_checked
+                else frozenset()
+            )
+            unavailable_names = (
+                frozenset(comparison.unavailable_package_names)
+                if comparison.availability_checked
+                else frozenset()
+            )
             for name in comparison.missing_package_names:
                 suffix = ""
                 if comparison.availability_checked:
-                    if name in comparison.available_missing_package_names:
+                    if name in available_names:
                         suffix = " " + tr("[available]")
-                    elif name in comparison.unavailable_package_names:
+                    elif name in unavailable_names:
                         suffix = " " + tr("[unavailable]")
                 lines.append(f"  - {name}{suffix}")
         lines.append("")
@@ -708,7 +861,10 @@ class SystemManifestDialog(QDialog):
                 and not self._host_environment.is_atomic_ostree
             )
             self.build_plan_btn.setVisible(can_build)
-            self.build_plan_btn.setEnabled(can_build)
+            self.build_plan_btn.setEnabled(
+                can_build and self._active_compare_worker is None
+            )
+            self.export_view_btn.setVisible(True)
             return
 
         opts = self.current_options()
@@ -742,73 +898,62 @@ class SystemManifestDialog(QDialog):
         if self._loading_live_sources:
             summary += " — " + tr("Loading repositories & Flatpaks…")
         self.summary_label.setText(summary)
-        self.export_view_btn.setVisible(self._comparison is not None)
+        self.export_view_btn.setVisible(False)
         self.build_plan_btn.setVisible(False)
         self.build_plan_btn.setEnabled(False)
 
     def _copy_to_clipboard(self) -> None:
         clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(self.preview_edit.toPlainText())
+        if clipboard is None:
+            return
+        clipboard.setText(self.preview_edit.toPlainText())
         self.feedback_label.setText(tr("Copied to clipboard."))
         self.feedback_label.setVisible(True)
 
     def _save_to_file(self) -> None:
-        if self._showing_comparison and self._comparison is not None:
-            # Save comparison report as text.
-            path, _selected_filter = QFileDialog.getSaveFileName(
-                self,
-                tr("Save Manifest Comparison"),
-                "dendro-manifest-comparison.txt",
-                tr("Text File (*.txt);;All Files (*)"),
-            )
-            if not path:
-                return
-            try:
-                with open(path, "w", encoding="utf-8") as handle:
-                    handle.write(self.preview_edit.toPlainText())
-            except OSError as error:
+        if self._closing:
+            return
+        is_comparison = self._showing_comparison and self._comparison is not None
+        content = self.preview_edit.toPlainText()
+        if is_comparison:
+            dialog_title = tr("Save Manifest Comparison")
+            suggested_name = "dendro-manifest-comparison.txt"
+            file_filter = tr("Text File (*.txt);;All Files (*)")
+            error_title = tr("Unable to Save Comparison")
+            saved_template = tr("Saved comparison to {path}.")
+        else:
+            fmt = self.current_format()
+            if fmt == "toml":
+                file_filter = tr("TOML Manifest (*.toml);;All Files (*)")
+            elif fmt in {"kickstart", "ks"}:
+                file_filter = tr("Kickstart File (*.ks);;All Files (*)")
+            else:
+                file_filter = tr("JSON Manifest (*.json);;All Files (*)")
+            dialog_title = tr("Save System Manifest")
+            suggested_name = default_manifest_filename(fmt)
+            error_title = tr("Unable to Save Manifest")
+            saved_template = tr("Saved manifest to {path}.")
+
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self,
+            dialog_title,
+            suggested_name,
+            file_filter,
+        )
+        if not path or self._closing or _sip_isdeleted(self):
+            return
+        try:
+            _write_text_atomically(path, content)
+        except OSError as error:
+            if not self._closing and not _sip_isdeleted(self):
                 QMessageBox.critical(
                     self,
-                    tr("Unable to Save Comparison"),
+                    error_title,
                     tr("Could not write '{path}': {detail}").format(
                         path=path, detail=error.strerror or str(error)
                     ),
                 )
-                return
-            self.feedback_label.setText(
-                tr("Saved comparison to {path}.").format(path=path)
-            )
+            return
+        if not self._closing and not _sip_isdeleted(self):
+            self.feedback_label.setText(saved_template.format(path=path))
             self.feedback_label.setVisible(True)
-            return
-
-        fmt = self.current_format()
-        if fmt == "toml":
-            file_filter = tr("TOML Manifest (*.toml);;All Files (*)")
-        elif fmt in {"kickstart", "ks"}:
-            file_filter = tr("Kickstart File (*.ks);;All Files (*)")
-        else:
-            file_filter = tr("JSON Manifest (*.json);;All Files (*)")
-        suggested_name = default_manifest_filename(fmt)
-        path, _selected_filter = QFileDialog.getSaveFileName(
-            self,
-            tr("Save System Manifest"),
-            suggested_name,
-            file_filter,
-        )
-        if not path:
-            return
-        try:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(self.preview_edit.toPlainText())
-        except OSError as error:
-            QMessageBox.critical(
-                self,
-                tr("Unable to Save Manifest"),
-                tr("Could not write '{path}': {detail}").format(
-                    path=path, detail=error.strerror or str(error)
-                ),
-            )
-            return
-        self.feedback_label.setText(tr("Saved manifest to {path}.").format(path=path))
-        self.feedback_label.setVisible(True)

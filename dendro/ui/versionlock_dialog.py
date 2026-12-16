@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Final, cast
+import contextlib
+from typing import Final
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -31,11 +32,13 @@ from dendro.core.versionlock import (
     VersionlockRule,
     VersionlockSnapshot,
 )
+from dendro.core.worker_lifecycle import is_qobject_alive
 from dendro.ui.design_tokens import CARD_MARGINS, DIALOG_MARGINS, SPACE_MD, SPACE_SM
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import theme_icon
 from dendro.ui.styles import get_delegate_palette
 from dendro.ui.table_rows import WholeRowFitter
+from dendro.ui.theme_coordinator import _read_theme_setting
 from dendro.ui.window_placement import fit_size_to_available_geometry
 
 COLUMN_HEADERS: Final[tuple[str, ...]] = (
@@ -45,6 +48,32 @@ COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Comment",
     "Status",
 )
+
+__all__ = (
+    "COLUMN_HEADERS",
+    "VersionlockDialog",
+)
+
+
+def _current_theme_choice() -> str:
+    """Return the persisted theme choice without tripping INI list coercion."""
+    raw = _read_theme_setting(get_app_settings())
+    return raw.strip() if isinstance(raw, str) and raw.strip() else "auto"
+
+
+def _set_dynamic_property(widget: QWidget, name: str, value: str) -> None:
+    """Update a dynamic Qt property and repolish only when it changes."""
+    if widget.property(name) == value:
+        return
+    widget.setProperty(name, value)
+    if (st := widget.style()) is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+
+
+def _sanitized_field(line_edit: QLineEdit) -> str:
+    """Return trimmed single-field text with embedded NUL bytes stripped."""
+    return line_edit.text().replace("\x00", "").strip()
 
 
 class VersionlockDialog(QDialog):
@@ -65,18 +94,19 @@ class VersionlockDialog(QDialog):
         host_environment: HostEnvironment | None = None,
         helper_installed: bool = True,
     ) -> None:
-        super().__init__(cast(Any, parent))
+        super().__init__(parent)
         self.setObjectName("VersionlockDialog")
         self.setModal(False)
         self._snapshot = VersionlockSnapshot()
         self._host_environment = host_environment or detect_host_environment()
-        self._helper_installed = helper_installed
+        self._helper_installed = bool(helper_installed)
         self._busy = False
-        self._theme = str(get_app_settings().value("theme", "auto", type=str) or "auto")
+        self._showing_busy_status = False
+        self._theme = _current_theme_choice()
         self._init_ui()
         apply_labelled_fonts(self)
-        self.setMinimumSize(640, 440)
         fit_size_to_available_geometry(self, 860, 620)
+        self.setMinimumSize(min(640, self.width()), min(440, self.height()))
         self.retranslate()
         self._sync_action_states()
 
@@ -89,18 +119,23 @@ class VersionlockDialog(QDialog):
         header_row.setSpacing(SPACE_SM)
         self.title_label = QLabel()
         self.title_label.setObjectName("DialogTitleLabel")
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.btn_refresh = QPushButton()
         self.btn_refresh.setObjectName("HeaderToolBtn")
         refresh_icon = theme_icon("view-refresh")
         if not refresh_icon.isNull():
             self.btn_refresh.setIcon(refresh_icon)
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh.clicked.connect(self.refresh_requested.emit)
+        self.btn_refresh.setAutoDefault(False)
+        self.btn_refresh.setDefault(False)
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
 
         self.btn_filter_locked = QPushButton()
         self.btn_filter_locked.setObjectName("HeaderToolBtn")
         self.btn_filter_locked.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_filter_locked.clicked.connect(self.filter_locked_requested.emit)
+        self.btn_filter_locked.setAutoDefault(False)
+        self.btn_filter_locked.setDefault(False)
+        self.btn_filter_locked.clicked.connect(self._on_filter_locked_clicked)
 
         header_row.addWidget(self.title_label, stretch=1)
         header_row.addWidget(self.btn_filter_locked)
@@ -109,6 +144,7 @@ class VersionlockDialog(QDialog):
 
         self.summary_label = QLabel()
         self.summary_label.setObjectName("SubtleHelpLabel")
+        self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
 
@@ -121,6 +157,7 @@ class VersionlockDialog(QDialog):
 
         self.status_label = QLabel()
         self.status_label.setObjectName("RepoOperationStatus")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
@@ -154,6 +191,7 @@ class VersionlockDialog(QDialog):
 
         self.form_title_label = QLabel()
         self.form_title_label.setObjectName("SectionHeadingLabel")
+        self.form_title_label.setTextFormat(Qt.TextFormat.PlainText)
         form_layout.addWidget(self.form_title_label)
 
         fields_row = QHBoxLayout()
@@ -199,16 +237,21 @@ class VersionlockDialog(QDialog):
         self.btn_delete_rule = QPushButton()
         self.btn_delete_rule.setObjectName("HeaderDangerBtn")
         self.btn_delete_rule.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_delete_rule.setAutoDefault(False)
+        self.btn_delete_rule.setDefault(False)
         self.btn_delete_rule.clicked.connect(self._on_delete_selected)
 
         self.btn_clear_all = QPushButton()
         self.btn_clear_all.setObjectName("HeaderDangerBtn")
         self.btn_clear_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_all.setAutoDefault(False)
+        self.btn_clear_all.setDefault(False)
         self.btn_clear_all.clicked.connect(self._on_clear_all_clicked)
 
         self.btn_close = QPushButton()
         self.btn_close.setObjectName("HeaderToolBtn")
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setDefault(True)
         self.btn_close.clicked.connect(self.close)
 
         footer.addWidget(self.btn_inspect_pkg)
@@ -244,16 +287,28 @@ class VersionlockDialog(QDialog):
         self.btn_clear_all.setText(tr("Clear All Locks"))
         self.btn_close.setText(tr("Close"))
         self._refresh_summary()
+        if self._snapshot.rules:
+            self._populate_table()
+        self._sync_action_states()
+
+    def changeEvent(self, a0: QEvent | None) -> None:
+        if a0 is None:
+            return
+        super().changeEvent(a0)
+        if a0.type() == QEvent.Type.FontChange:
+            apply_labelled_fonts(self)
+            self._row_fitter.fit()
 
     def set_theme(self, theme_choice: str) -> None:
-        self._theme = theme_choice
+        normalized = str(theme_choice or "").strip() or "auto"
+        self._theme = normalized
         self._populate_table()
 
     def set_host_environment(
         self, environment: HostEnvironment, *, helper_installed: bool = True
     ) -> None:
         self._host_environment = environment
-        self._helper_installed = helper_installed
+        self._helper_installed = bool(helper_installed)
         self._refresh_summary()
         self._sync_action_states()
 
@@ -265,22 +320,25 @@ class VersionlockDialog(QDialog):
         self._sync_action_states()
 
     def set_busy(self, busy: bool, message: str = "") -> None:
-        self._busy = busy
-        self.progress_bar.setVisible(busy)
-        if message:
+        self._busy = bool(busy)
+        self.progress_bar.setVisible(self._busy)
+        if message.strip():
             self.set_operation_status(message, tone="")
+            self._showing_busy_status = self._busy
+        elif not self._busy and self._showing_busy_status:
+            self.set_operation_status("", tone="")
         self._sync_action_states()
 
     def set_operation_status(self, text: str, *, tone: str = "") -> None:
-        if not text:
+        self._showing_busy_status = False
+        cleaned = text.strip()
+        if not cleaned:
             self.status_label.clear()
+            _set_dynamic_property(self.status_label, "statusTone", "")
             self.status_label.hide()
             return
-        self.status_label.setText(text)
-        self.status_label.setProperty("statusTone", tone)
-        if (st := self.status_label.style()) is not None:
-            st.unpolish(self.status_label)
-            st.polish(self.status_label)
+        self.status_label.setText(cleaned)
+        _set_dynamic_property(self.status_label, "statusTone", tone)
         self.status_label.show()
 
     def set_snapshot(self, snapshot: VersionlockSnapshot) -> None:
@@ -350,33 +408,80 @@ class VersionlockDialog(QDialog):
     def _populate_table(self) -> None:
         pal = get_delegate_palette(self._theme)
         rules = self._snapshot.rules
-        self.table.setRowCount(len(rules))
-        for row, rule in enumerate(rules):
-            name_item = QTableWidgetItem(rule.name or tr("(missing)"))
-            name_item.setData(Qt.ItemDataRole.UserRole, rule)
-            kind_item = QTableWidgetItem(self._rule_type_label(rule))
-            cond_item = QTableWidgetItem(rule.summary_text())
-            comment_item = QTableWidgetItem(rule.comment or "—")
-            status_text = (
-                tr("Valid")
-                if rule.is_valid
-                else tr("Invalid: {errors}").format(errors="; ".join(rule.errors))
-            )
-            status_item = QTableWidgetItem(status_text)
+        previous = self._selected_rule()
+        previous_key = (previous.name, previous.index) if previous is not None else None
+        restore_row = -1
+        selection_model = self.table.selectionModel()
+        was_sorting = self.table.isSortingEnabled()
+        with (
+            QSignalBlocker(self.table),
+            QSignalBlocker(selection_model)
+            if selection_model is not None
+            else contextlib.nullcontext(),
+        ):
+            self.table.setSortingEnabled(False)
+            try:
+                self.table.clearSelection()
+                self.table.clearContents()
+                self.table.setRowCount(len(rules))
+                for row, rule in enumerate(rules):
+                    name_item = QTableWidgetItem(rule.name or tr("(missing)"))
+                    name_item.setData(Qt.ItemDataRole.UserRole, rule)
+                    kind_item = QTableWidgetItem(self._rule_type_label(rule))
+                    cond_item = QTableWidgetItem(rule.summary_text())
+                    comment_item = QTableWidgetItem(rule.comment or "—")
+                    status_text = (
+                        tr("Valid")
+                        if rule.is_valid
+                        else tr("Invalid: {errors}").format(
+                            errors="; ".join(rule.errors)
+                        )
+                    )
+                    status_item = QTableWidgetItem(status_text)
 
-            if not rule.is_valid:
-                status_item.setForeground(pal["badge_fg_missing"])
-                kind_item.setForeground(pal["badge_fg_missing"])
-            elif rule.rule_kind == "exclude":
-                kind_item.setForeground(pal["badge_fg_queued_rm"])
+                    if not rule.is_valid:
+                        status_item.setForeground(pal["badge_fg_missing"])
+                        kind_item.setForeground(pal["badge_fg_missing"])
+                    elif rule.rule_kind == "exclude":
+                        kind_item.setForeground(pal["badge_fg_queued_rm"])
+                    else:
+                        kind_item.setForeground(pal["badge_fg_queued_in"])
+
+                    self.table.setItem(row, 0, name_item)
+                    self.table.setItem(row, 1, kind_item)
+                    self.table.setItem(row, 2, cond_item)
+                    self.table.setItem(row, 3, comment_item)
+                    self.table.setItem(row, 4, status_item)
+                    if (
+                        previous_key is not None
+                        and (
+                            rule.name,
+                            rule.index,
+                        )
+                        == previous_key
+                    ):
+                        restore_row = row
+            finally:
+                self.table.setSortingEnabled(was_sorting)
+            if previous_key is not None and was_sorting:
+                restore_row = -1
+                for row in range(self.table.rowCount()):
+                    item = self.table.item(row, 0)
+                    stored = (
+                        item.data(Qt.ItemDataRole.UserRole)
+                        if item is not None
+                        else None
+                    )
+                    if (
+                        isinstance(stored, VersionlockRule)
+                        and (stored.name, stored.index) == previous_key
+                    ):
+                        restore_row = row
+                        break
+            if restore_row >= 0:
+                self.table.selectRow(restore_row)
             else:
-                kind_item.setForeground(pal["badge_fg_queued_in"])
-
-            self.table.setItem(row, 0, name_item)
-            self.table.setItem(row, 1, kind_item)
-            self.table.setItem(row, 2, cond_item)
-            self.table.setItem(row, 3, comment_item)
-            self.table.setItem(row, 4, status_item)
+                self.table.setCurrentCell(-1, -1)
         self._row_fitter.fit()
 
     def _selected_rule(self) -> VersionlockRule | None:
@@ -389,10 +494,19 @@ class VersionlockDialog(QDialog):
         rule = item.data(Qt.ItemDataRole.UserRole)
         return rule if isinstance(rule, VersionlockRule) else None
 
+    @staticmethod
+    def _is_inspectable_rule(rule: VersionlockRule | None) -> bool:
+        return (
+            rule is not None
+            and bool(rule.name)
+            and "*" not in rule.name
+            and "?" not in rule.name
+        )
+
     def _sync_action_states(self) -> None:
         allowed, reason = self._mutations_allowed()
         has_inputs = bool(
-            self.name_input.text().strip() and self.evr_input.text().strip()
+            _sanitized_field(self.name_input) and _sanitized_field(self.evr_input)
         )
         selected = self._selected_rule()
         has_rules = bool(self._snapshot.rules)
@@ -404,12 +518,7 @@ class VersionlockDialog(QDialog):
         self.btn_exclude_ver.setEnabled(can_mutate and has_inputs)
         self.btn_delete_rule.setEnabled(can_mutate and selected is not None)
         self.btn_clear_all.setEnabled(can_mutate and has_rules)
-        self.btn_inspect_pkg.setEnabled(
-            selected is not None
-            and bool(selected.name)
-            and "*" not in selected.name
-            and "?" not in selected.name
-        )
+        self.btn_inspect_pkg.setEnabled(self._is_inspectable_rule(selected))
 
         tip = reason if not allowed else ""
         self.btn_add_lock.setToolTip(tip)
@@ -417,29 +526,59 @@ class VersionlockDialog(QDialog):
         self.btn_delete_rule.setToolTip(tip)
         self.btn_clear_all.setToolTip(tip)
 
+    def _on_refresh_clicked(self) -> None:
+        if self._busy:
+            return
+        self.refresh_requested.emit()
+
+    def _on_filter_locked_clicked(self) -> None:
+        if self._busy or not self._snapshot.rules:
+            return
+        self.filter_locked_requested.emit()
+
     def _on_add_clicked(self) -> None:
+        allowed, _reason = self._mutations_allowed()
+        if self._busy or not allowed:
+            return
+        name = _sanitized_field(self.name_input)
+        evr = _sanitized_field(self.evr_input)
+        if not name or not evr:
+            return
         self.add_rule_requested.emit(
-            self.name_input.text().strip(),
-            self.evr_input.text().strip(),
-            self.arch_input.text().strip(),
-            self.comment_input.text().strip(),
+            name,
+            evr,
+            _sanitized_field(self.arch_input),
+            _sanitized_field(self.comment_input),
         )
 
     def _on_exclude_clicked(self) -> None:
+        allowed, _reason = self._mutations_allowed()
+        if self._busy or not allowed:
+            return
+        name = _sanitized_field(self.name_input)
+        evr = _sanitized_field(self.evr_input)
+        if not name or not evr:
+            return
         self.exclude_rule_requested.emit(
-            self.name_input.text().strip(),
-            self.evr_input.text().strip(),
-            self.arch_input.text().strip(),
-            self.comment_input.text().strip(),
+            name,
+            evr,
+            _sanitized_field(self.arch_input),
+            _sanitized_field(self.comment_input),
         )
 
     def _on_delete_selected(self) -> None:
+        allowed, _reason = self._mutations_allowed()
+        if self._busy or not allowed:
+            return
         rule = self._selected_rule()
         if rule is None:
             return
         self.delete_rule_requested.emit(rule.name, rule.index)
 
     def _on_clear_all_clicked(self) -> None:
+        allowed, _reason = self._mutations_allowed()
+        if self._busy or not allowed or not self._snapshot.rules:
+            return
         reply = QMessageBox.question(
             self,
             tr("Clear All Versionlocks"),
@@ -450,20 +589,19 @@ class VersionlockDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.clear_all_requested.emit()
+        if reply != QMessageBox.StandardButton.Yes or not is_qobject_alive(self):
+            return
+        still_allowed, _reason = self._mutations_allowed()
+        if self._busy or not still_allowed or not self._snapshot.rules:
+            return
+        self.clear_all_requested.emit()
 
     def _on_inspect_selected(self) -> None:
         rule = self._selected_rule()
-        if rule is not None and rule.name:
+        if rule is not None and self._is_inspectable_rule(rule):
             self.inspect_package_requested.emit(rule.name)
 
-    def _on_row_double_clicked(self, item: QTableWidgetItem) -> None:
-        rule = self._selected_rule()
-        if (
-            rule is not None
-            and rule.name
-            and "*" not in rule.name
-            and "?" not in rule.name
-        ):
-            self.inspect_package_requested.emit(rule.name)
+    def _on_row_double_clicked(self, item: QTableWidgetItem | None) -> None:
+        if item is None:
+            return
+        self._on_inspect_selected()
