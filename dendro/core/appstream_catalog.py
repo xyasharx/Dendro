@@ -48,6 +48,105 @@ _APPSTREAM_XML_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     *_ZSTD_ERROR_TYPES,
 )
 
+_GI_APPSTREAM_MISSING_NAMES: Final[frozenset[str]] = frozenset(
+    {"gi", "gi.repository", "gi.repository.AppStream", "AppStream"}
+)
+_LOCAL_ICON_KINDS: Final[frozenset[str]] = frozenset({"stock", "cached", "local"})
+_CATALOG_SUBDIR_NAMES: Final[frozenset[str]] = frozenset({"xml", "xmls", "yaml"})
+
+
+@dataclass(frozen=True, slots=True)
+class AppStreamIcon:
+    """Normalized local AppStream 1.0 icon descriptor (remote URLs are omitted).
+
+    For ``kind == "stock"``, ``value`` is a FreeDesktop icon theme name.
+    For ``kind in {"cached", "local"}``, ``value`` is an absolute filesystem
+    path (existence is verified lazily when resolving/decoding icons).
+    """
+
+    kind: str
+    value: str
+    width: int = 0
+    height: int = 0
+    scale: int = 1
+
+
+def _safe_icon_segment(raw: object) -> str:
+    """Return a single safe filename/origin segment, or ``""`` if unsafe."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or len(cleaned) > 255
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 0x7F for ch in cleaned)
+    ):
+        return ""
+    return cleaned
+
+
+def _parse_icon_int(raw: object, *, default: int = 0, maximum: int = 16384) -> int:
+    """Parse a bounded non-negative icon width/height/scale field."""
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return max(default, min(raw, maximum))
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return max(default, min(int(stripped), maximum))
+    return default
+
+
+def _catalog_root_for_file(file_path: str) -> str:
+    """Return the AppStream catalog root containing sibling ``icons/``, or ``""``."""
+    if not file_path:
+        return ""
+    parent = os.path.dirname(os.path.abspath(file_path))
+    if os.path.basename(parent).lower() in _CATALOG_SUBDIR_NAMES:
+        return os.path.dirname(parent)
+    return parent
+
+
+def _cached_icon_paths(
+    catalog_root: str,
+    origin: str,
+    filename: str,
+    width: int,
+    height: int,
+    scale: int,
+) -> tuple[str, ...]:
+    """Expand an AppStream ``cached`` icon filename inside the same catalog root."""
+    if not catalog_root:
+        return ()
+    safe_origin = _safe_icon_segment(origin)
+    safe_name = _safe_icon_segment(filename)
+    if not safe_origin or not safe_name:
+        return ()
+    origin_dir = os.path.join(catalog_root, "icons", safe_origin)
+    if width > 0 and height > 0:
+        size_dir = f"{width}x{height}@{scale}" if scale > 1 else f"{width}x{height}"
+        return (os.path.join(origin_dir, size_dir, safe_name),)
+    return (
+        os.path.join(origin_dir, "64x64", safe_name),
+        os.path.join(origin_dir, safe_name),
+    )
+
+
+def _dedupe_icons(icons: Iterable[AppStreamIcon]) -> tuple[AppStreamIcon, ...]:
+    seen: set[tuple[str, str]] = set()
+    ordered: list[AppStreamIcon] = []
+    for icon in icons:
+        key = (icon.kind, icon.value)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(icon)
+    return tuple(ordered)
+
 
 @dataclass(frozen=True, slots=True)
 class AppStreamComponent:
@@ -76,6 +175,7 @@ class AppStreamComponent:
     catalog_origin: str = ""
     catalog_architecture: str = ""
     from_installed_metainfo: bool = False
+    icons: tuple[AppStreamIcon, ...] = ()
 
 
 def _build_component(
@@ -93,6 +193,7 @@ def _build_component(
     catalog_origin: str = "",
     catalog_architecture: str = "",
     from_installed_metainfo: bool = False,
+    icons: tuple[AppStreamIcon, ...] = (),
 ) -> AppStreamComponent:
     return AppStreamComponent(
         component_id=component_id,
@@ -118,6 +219,7 @@ def _build_component(
         catalog_origin=catalog_origin,
         catalog_architecture=catalog_architecture,
         from_installed_metainfo=from_installed_metainfo or bool(metainfo_filename),
+        icons=icons,
     )
 
 
@@ -274,7 +376,7 @@ class AppStreamCatalog:
         if load_catalog:
             self._load_catalog()
 
-    _CACHE_VERSION: Final[int] = 3
+    _CACHE_VERSION: Final[int] = 4
     _IGNORED_COMPONENT_CHILDREN: Final[frozenset[str]] = frozenset(
         {
             "agreement",
@@ -285,7 +387,6 @@ class AppStreamCatalog:
             "developer",
             "developer_name",
             "extends",
-            "icon",
             "keywords",
             "kudos",
             "languages",
@@ -317,6 +418,12 @@ class AppStreamCatalog:
         with cls._lock:
             if cls._instance is None:
                 cls._instance = cls()
+            return cls._instance
+
+    @classmethod
+    def peek_instance(cls) -> AppStreamCatalog | None:
+        """Return the loaded singleton without triggering a catalog load."""
+        with cls._lock:
             return cls._instance
 
     @classmethod
@@ -391,14 +498,37 @@ class AppStreamCatalog:
         self._gi_delegated_dirs.clear()
 
     def _load_via_gi_appstream(self) -> bool:
-        """Load OS catalogs and MetaInfo via ``gi.repository.AppStream``."""
+        """Load OS catalogs and MetaInfo via ``gi.repository.AppStream``.
+
+        Returns ``False`` only when PyGObject or the ``AppStream-1.0`` typelib
+        is unavailable (or pool loading fails at runtime). Broken transitive
+        imports propagate rather than silently falling back.
+        """
         try:
             import gi
+        except ModuleNotFoundError as exc:
+            if exc.name == "gi":
+                return False
+            raise
 
+        try:
             gi.require_version("AppStream", "1.0")
-            from gi.repository import AppStream
-        except Exception:
+        except ValueError:
             return False
+
+        try:
+            from gi.repository import AppStream
+        except ModuleNotFoundError as exc:
+            if exc.name in _GI_APPSTREAM_MISSING_NAMES:
+                return False
+            raise
+        except ImportError as exc:
+            if (
+                getattr(exc, "name", None) in _GI_APPSTREAM_MISSING_NAMES
+                and "typelib" in str(exc).lower()
+            ):
+                return False
+            raise
 
         try:
             pool = AppStream.Pool()
@@ -591,6 +721,39 @@ class AppStreamCatalog:
             from_metainfo = item.get("from_installed_metainfo", False)
             if not isinstance(from_metainfo, bool):
                 return False
+            raw_icons = item.get("icons", ())
+            if not isinstance(raw_icons, (list, tuple)):
+                return False
+            parsed_icons: list[AppStreamIcon] = []
+            for raw_icon in raw_icons:
+                if (
+                    not isinstance(raw_icon, (list, tuple))
+                    or len(raw_icon) != 5
+                    or not isinstance(raw_icon[0], str)
+                    or raw_icon[0] not in _LOCAL_ICON_KINDS
+                    or not isinstance(raw_icon[1], str)
+                    or not raw_icon[1]
+                    or "\x00" in raw_icon[1]
+                    or isinstance(raw_icon[2], bool)
+                    or not isinstance(raw_icon[2], int)
+                    or raw_icon[2] < 0
+                    or isinstance(raw_icon[3], bool)
+                    or not isinstance(raw_icon[3], int)
+                    or raw_icon[3] < 0
+                    or isinstance(raw_icon[4], bool)
+                    or not isinstance(raw_icon[4], int)
+                    or raw_icon[4] < 1
+                ):
+                    return False
+                parsed_icons.append(
+                    AppStreamIcon(
+                        kind=raw_icon[0],
+                        value=raw_icon[1],
+                        width=raw_icon[2],
+                        height=raw_icon[3],
+                        scale=raw_icon[4],
+                    )
+                )
             parsed.append(
                 _build_component(
                     component_id=str_vals["component_id"],
@@ -606,6 +769,7 @@ class AppStreamCatalog:
                     catalog_origin=str_vals["catalog_origin"],
                     catalog_architecture=str_vals["catalog_architecture"],
                     from_installed_metainfo=from_metainfo,
+                    icons=tuple(parsed_icons),
                 )
             )
         for component in parsed:
@@ -656,6 +820,11 @@ class AppStreamCatalog:
             value = getattr(comp, key)
             if value:
                 record[key] = list(value)
+        if comp.icons:
+            record["icons"] = [
+                [icon.kind, icon.value, icon.width, icon.height, icon.scale]
+                for icon in comp.icons
+            ]
         return record
 
     def _scan_catalog_dirs(self, catalog_dirs: Sequence[str]) -> None:
@@ -684,6 +853,7 @@ class AppStreamCatalog:
                 appstream_mod, cpt
             )
             provided = self._gi_provided_values(appstream_mod, cpt)
+            icons = self._gi_icon_values(appstream_mod, cpt)
             get_origin = getattr(cpt, "get_origin", None)
             try:
                 origin = str(get_origin() or "").strip() if callable(get_origin) else ""
@@ -715,6 +885,7 @@ class AppStreamCatalog:
                 provided=provided,
                 catalog_origin=origin,
                 from_installed_metainfo=is_metainfo,
+                icons=icons,
             )
             self._register_component(record)
         except Exception:
@@ -778,6 +949,63 @@ class AppStreamCatalog:
                 buckets.setdefault(field_name, []).extend(prov.get_items() or ())
         return {key: _unique_clean_strings(values) for key, values in buckets.items()}
 
+    @staticmethod
+    def _gi_icon_values(appstream_mod: Any, cpt: Any) -> tuple[AppStreamIcon, ...]:
+        get_icons = getattr(cpt, "get_icons", None)
+        if not callable(get_icons):
+            return ()
+        icon_kind_enum = getattr(appstream_mod, "IconKind", None)
+        stock_kind = getattr(icon_kind_enum, "STOCK", None)
+        cached_kind = getattr(icon_kind_enum, "CACHED", None)
+        local_kind = getattr(icon_kind_enum, "LOCAL", None)
+        kind_to_string = getattr(appstream_mod, "icon_kind_to_string", None)
+        collected: list[AppStreamIcon] = []
+        for raw_icon in get_icons() or ():
+            kind_val = raw_icon.get_kind()
+            if stock_kind is not None and kind_val == stock_kind:
+                kind = "stock"
+            elif cached_kind is not None and kind_val == cached_kind:
+                kind = "cached"
+            elif local_kind is not None and kind_val == local_kind:
+                kind = "local"
+            else:
+                kind_str = (
+                    str(kind_to_string(kind_val) or "")
+                    if callable(kind_to_string)
+                    else str(getattr(kind_val, "value_nick", "") or "")
+                )
+                kind = kind_str.strip().lower()
+            if kind not in _LOCAL_ICON_KINDS:
+                # Remote icon URLs are intentionally omitted (strictly offline-safe).
+                continue
+            if kind == "stock":
+                value = str(raw_icon.get_name() or "").strip()
+            else:
+                # AsPool refines cached and local icons to absolute filenames.
+                value = str(raw_icon.get_filename() or "").strip()
+                if not value or not os.path.isabs(value):
+                    continue
+            if not value or "\x00" in value:
+                continue
+            get_scale = getattr(raw_icon, "get_scale", None)
+            collected.append(
+                AppStreamIcon(
+                    kind=kind,
+                    value=value,
+                    width=_parse_icon_int(raw_icon.get_width()),
+                    height=_parse_icon_int(raw_icon.get_height()),
+                    scale=max(
+                        1,
+                        _parse_icon_int(
+                            get_scale() if callable(get_scale) else 1,
+                            default=1,
+                            maximum=8,
+                        ),
+                    ),
+                )
+            )
+        return _dedupe_icons(collected)
+
     def _parse_appstream_file(
         self, file_path: str, *, metainfo_filename: str = ""
     ) -> None:
@@ -809,6 +1037,9 @@ class AppStreamCatalog:
                     if not is_single_metainfo
                     else ""
                 )
+                catalog_root = (
+                    _catalog_root_for_file(file_path) if not is_single_metainfo else ""
+                )
                 element_stack: list[str] = [root_tag]
                 for event, element in context:
                     tag = _local_name(element.tag)
@@ -834,6 +1065,7 @@ class AppStreamCatalog:
                         else "",
                         catalog_origin=origin,
                         catalog_architecture=architecture,
+                        catalog_root=catalog_root,
                     )
                     element.clear()
                     if not is_single_metainfo:
@@ -864,6 +1096,7 @@ class AppStreamCatalog:
             return
         origin = header.get("Origin")
         architecture = header.get("Architecture")
+        catalog_root = _catalog_root_for_file(file_path)
         for doc in documents[1:]:
             self._index_yaml_component(
                 doc,
@@ -871,6 +1104,7 @@ class AppStreamCatalog:
                 catalog_architecture=architecture.strip()
                 if isinstance(architecture, str)
                 else "",
+                catalog_root=catalog_root,
             )
 
     def _index_xml_component(
@@ -880,6 +1114,7 @@ class AppStreamCatalog:
         metainfo_filename: str = "",
         catalog_origin: str = "",
         catalog_architecture: str = "",
+        catalog_root: str = "",
     ) -> None:
         raw_type = (component.get("type") or "").strip().lower()
         component_type = self._canonical_type(raw_type)
@@ -932,6 +1167,9 @@ class AppStreamCatalog:
             if (child.get("type") or "").strip().lower() == "service"
         )
         provided = self._xml_provided_values(_first_child(component, "provides"))
+        icons = self._xml_icon_values(
+            component, catalog_root=catalog_root, catalog_origin=catalog_origin
+        )
         record = _build_component(
             component_id=component_id,
             component_type=component_type,
@@ -945,8 +1183,50 @@ class AppStreamCatalog:
             metainfo_filename=metainfo_filename,
             catalog_origin=catalog_origin,
             catalog_architecture=catalog_architecture,
+            icons=icons,
         )
         self._register_component(record, merge=merge_kind)
+
+    @staticmethod
+    def _xml_icon_values(
+        component: Any, *, catalog_root: str = "", catalog_origin: str = ""
+    ) -> tuple[AppStreamIcon, ...]:
+        collected: list[AppStreamIcon] = []
+        for child in _children(component, "icon"):
+            kind = (child.get("type") or "").strip().lower()
+            raw_text = (child.text or "").strip()
+            if kind not in _LOCAL_ICON_KINDS or not raw_text or "\x00" in raw_text:
+                continue
+            width = _parse_icon_int(child.get("width"))
+            height = _parse_icon_int(child.get("height"))
+            scale = max(1, _parse_icon_int(child.get("scale"), default=1, maximum=8))
+            if kind == "stock":
+                collected.append(AppStreamIcon(kind="stock", value=raw_text))
+            elif kind == "local":
+                if os.path.isabs(raw_text):
+                    collected.append(
+                        AppStreamIcon(
+                            kind="local",
+                            value=raw_text,
+                            width=width,
+                            height=height,
+                            scale=scale,
+                        )
+                    )
+            else:
+                collected.extend(
+                    AppStreamIcon(
+                        kind="cached",
+                        value=path,
+                        width=width,
+                        height=height,
+                        scale=scale,
+                    )
+                    for path in _cached_icon_paths(
+                        catalog_root, catalog_origin, raw_text, width, height, scale
+                    )
+                )
+        return _dedupe_icons(collected)
 
     @staticmethod
     def _xml_provided_values(
@@ -998,6 +1278,7 @@ class AppStreamCatalog:
         *,
         catalog_origin: str = "",
         catalog_architecture: str = "",
+        catalog_root: str = "",
     ) -> None:
         raw_type = str(doc.get("Type") or "").strip().lower()
         component_type = self._canonical_type(raw_type)
@@ -1071,6 +1352,9 @@ class AppStreamCatalog:
                 launchable_services = _unique_clean_strings((raw_services,))
 
         provided = self._yaml_provided_values(doc.get("Provides"))
+        icons = self._yaml_icon_values(
+            doc.get("Icon"), catalog_root=catalog_root, catalog_origin=catalog_origin
+        )
         record = _build_component(
             component_id=component_id,
             component_type=component_type,
@@ -1083,8 +1367,72 @@ class AppStreamCatalog:
             provided=provided,
             catalog_origin=catalog_origin,
             catalog_architecture=catalog_architecture,
+            icons=icons,
         )
         self._register_component(record, merge=merge_kind)
+
+    @staticmethod
+    def _yaml_icon_values(
+        raw_icon: Any, *, catalog_root: str = "", catalog_origin: str = ""
+    ) -> tuple[AppStreamIcon, ...]:
+        if not isinstance(raw_icon, Mapping):
+            return ()
+        collected: list[AppStreamIcon] = []
+        raw_stock = raw_icon.get("stock")
+        if isinstance(raw_stock, str) and raw_stock.strip() and "\x00" not in raw_stock:
+            collected.append(AppStreamIcon(kind="stock", value=raw_stock.strip()))
+        elif isinstance(raw_stock, Sequence) and not isinstance(
+            raw_stock, (bytes, bytearray)
+        ):
+            collected.extend(
+                AppStreamIcon(kind="stock", value=item.strip())
+                for item in raw_stock
+                if isinstance(item, str) and item.strip() and "\x00" not in item
+            )
+
+        for kind in ("cached", "local"):
+            entries = raw_icon.get(kind)
+            if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+                continue
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                raw_name = entry.get("name")
+                if not isinstance(raw_name, str):
+                    continue
+                cleaned = raw_name.strip()
+                if not cleaned or "\x00" in cleaned:
+                    continue
+                width = _parse_icon_int(entry.get("width"))
+                height = _parse_icon_int(entry.get("height"))
+                scale = max(
+                    1, _parse_icon_int(entry.get("scale"), default=1, maximum=8)
+                )
+                if kind == "local":
+                    if os.path.isabs(cleaned):
+                        collected.append(
+                            AppStreamIcon(
+                                kind="local",
+                                value=cleaned,
+                                width=width,
+                                height=height,
+                                scale=scale,
+                            )
+                        )
+                else:
+                    collected.extend(
+                        AppStreamIcon(
+                            kind="cached",
+                            value=path,
+                            width=width,
+                            height=height,
+                            scale=scale,
+                        )
+                        for path in _cached_icon_paths(
+                            catalog_root, catalog_origin, cleaned, width, height, scale
+                        )
+                    )
+        return _dedupe_icons(collected)
 
     @staticmethod
     def _yaml_provided_values(raw_provides: Any) -> dict[str, tuple[str, ...]]:
@@ -1422,4 +1770,5 @@ class AppStreamCatalog:
 __all__ = (
     "AppStreamCatalog",
     "AppStreamComponent",
+    "AppStreamIcon",
 )

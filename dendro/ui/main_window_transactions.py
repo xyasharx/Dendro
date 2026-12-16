@@ -649,6 +649,11 @@ class MainWindowTransactionsMixin(MainWindowDialogsMixin):
         _mw_hook("FedoraCompsCatalog", FedoraCompsCatalog).reset_instance()
         if include_desktop:
             _mw_hook("SystemDesktopIndex", SystemDesktopIndex).reset_instance()
+        provider = getattr(self, "icon_provider", None)
+        if provider is not None:
+            invalidate_fn = getattr(provider, "invalidate_catalog", None)
+            if callable(invalidate_fn):
+                invalidate_fn()
 
     def _on_transaction_finished(self, success: bool, detail: str) -> None:
         transaction_kind = self._pending_transaction_kind

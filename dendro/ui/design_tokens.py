@@ -82,6 +82,7 @@ TOOLBAR_FOCUS_H_PADDING: Final[int] = 5
 ICON_SIZE_BUTTON: Final[int] = 16  # Icons inside buttons, menus, and inputs
 ICON_SIZE_TOOLBAR: Final[int] = 16  # Header bar action and icon buttons
 ICON_SIZE_HEADER_GLYPH: Final[int] = 20  # Leading icon beside dialog titles
+ICON_SIZE_LIST_ROW: Final[int] = 20  # Package/app icons inside table & tree rows
 ICON_SIZE_HERO: Final[int] = 36  # Package / About hero cards
 SPLITTER_HANDLE_PX: Final[int] = 4  # Accessible grab handle width/height
 
@@ -102,6 +103,7 @@ __all__ = (
     "ICON_SIZE_BUTTON",
     "ICON_SIZE_HEADER_GLYPH",
     "ICON_SIZE_HERO",
+    "ICON_SIZE_LIST_ROW",
     "ICON_SIZE_TOOLBAR",
     "RADIUS_LG",
     "RADIUS_MD",

@@ -464,6 +464,9 @@ class LocalRpmInspectionResult:
     installed_version: str = ""
     capabilities: PackageCapabilities | None = None
     signature_report: RpmSignatureReport | None = None
+    desktop_entry_ids: tuple[str, ...] = ()
+    metainfo_files: tuple[str, ...] = ()
+    icon_names: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -545,6 +548,8 @@ class PackageInfo:
     queued_target_repo: str = ""
 
     # Hierarchy and file collections
+    desktop_entry_ids: tuple[str, ...] = ()
+    metainfo_files: tuple[str, ...] = ()
     has_dependencies: bool = True
     dependencies_loaded: bool = False
     dependencies: list[DependencyNode] = field(default_factory=list)

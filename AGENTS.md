@@ -91,6 +91,7 @@ change.
 │   │   ├── package_anatomy.py     # FHS physical file anatomy, ELF/script probes & MIME helpers
 │   │   ├── package_classifier.py  # Two-phase taxonomy & removal guidance engine
 │   │   ├── package_filter_model.py# Proxy filtering & natural RPM version sorting
+│   │   ├── package_icons.py       # Offline RPM/DNF/Flatpak/AppImage icon resolution & cache
 │   │   ├── package_metadata.py    # Compatibility facade for Comps/AppStream, anatomy & codecs
 │   │   ├── package_subcategories.py # Desktop/CLI leaf subcategory & safety helpers
 │   │   ├── package_taxonomy_policies.py # Declarative overrides, core sets & role specs
@@ -152,6 +153,7 @@ change.
 │       ├── manifest_export_dialog.py # System manifest export/import-compare dialog (preview-only, plan handoff)
 │       ├── motion.py              # Reduced-motion-aware opacity micro-transitions for UI state changes
 │       ├── offline_banner.py      # Inline org.rpm.dnf.v0.Offline lifecycle & reboot UI
+│       ├── package_icons.py       # Async Qt 6 package icon provider & thread-safe decode
 │       ├── offline_diagnostics_dialog.py # Offline-transaction status, recovery guidance & prior-attempt logs dialog
 │       ├── qss_controls.py        # QSS templates & SVG helpers for inputs, buttons, tabs & menus
 │       ├── qss_views.py           # QSS templates for trees, tables, banners, drawer & inspector
@@ -306,7 +308,7 @@ change.
   - **Concentric Corner Radii:** Container/card radii (`RADIUS_LG = 14`) nest inner controls (`RADIUS_MD = 9`, `RADIUS_SM = 5`, `RADIUS_PILL = 999`) cleanly without visual pinching.
   - **Control Heights & Splitters:** Standard form/dialog controls (`QPushButton`, `QLineEdit`, `QComboBox`, `QSpinBox`, including `#RepoAddressInput`/`#RepoFilterInput`) use `36px` (`CONTROL_MIN_CONTENT_HEIGHT = 26`, `CONTROL_V_PADDING = 4`, `1px` border) while `#HeaderContainer` toolbar controls use `34px` (`TOOLBAR_MIN_CONTENT_HEIGHT = 26`, `TOOLBAR_V_PADDING = 3`, keeping `HeaderBar.heightForWidth(1280) <= 58`); `QSplitter::handle` uses `SPLITTER_HANDLE_PX = 4`.
   - **Typography & Label Registration:** Never call `.setFont()` ad-hoc or embed `font-size` in QSS. Register styled `QLabel` `objectName`s in `dendro/ui/fonts.py::_LABEL_STYLES` so `apply_labelled_fonts()` scales every title, subtitle, error notice, and status badge on startup and `FontChange`.
-  - **Icons, Focus, Dialog Placement & Tables:** Resolve theme icons through `dendro/ui/icons.py::theme_icon` using canonical size tokens (`ICON_SIZE_BUTTON = 16`, `ICON_SIZE_TOOLBAR = 16`, `ICON_SIZE_HEADER_GLYPH = 20`, `ICON_SIZE_HERO = 36`); every styled interactive control must carry an explicit `:focus` rule in QSS; every dialog uses `fit_size_to_available_geometry()`; and fixed-row tables use `WholeRowFitter` with `setShowGrid(False)`.
+  - **Icons, Focus, Dialog Placement & Tables:** Resolve theme icons through `dendro/ui/icons.py::theme_icon` using canonical size tokens (`ICON_SIZE_BUTTON = 16`, `ICON_SIZE_TOOLBAR = 16`, `ICON_SIZE_HEADER_GLYPH = 20`, `ICON_SIZE_LIST_ROW = 20`, `ICON_SIZE_HERO = 36`); every styled interactive control must carry an explicit `:focus` rule in QSS; every dialog uses `fit_size_to_available_geometry()`; and fixed-row tables use `WholeRowFitter` with `setShowGrid(False)`.
 - **Do not chase a screenshot: measure.** Every defect above was invisible in the source and obvious in a `grab()` plus a widget lookup. Compare heights, sample pixels, and count straddling rows; "looks right" is not evidence, and a stylesheet rule that no widget matches looks exactly like a rule that works.
 - **Build provenance (`dendro/core/build_provenance.py`, `setup.py`):**
   - `python3 -m dendro --version` (or `dendro/main.py --version`) must work cleanly without heavy runtime dependencies by reading `pyproject.toml` and `dendro/core/_build_info.py`.

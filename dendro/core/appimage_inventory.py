@@ -114,6 +114,8 @@ class AppImageEntry:
     custom_update_url: str = ""
     last_release_tag: str = ""
     updates_enabled: bool = True
+    icon_ref: str = ""
+    payload_offset: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,6 +788,8 @@ def scan_appimage_inventory(
                     updates_enabled=(
                         am_record.updates_enabled if am_record is not None else True
                     ),
+                    icon_ref=(desktop_info.icon if desktop_info is not None else ""),
+                    payload_offset=elf_meta.payload_offset,
                 )
             )
 

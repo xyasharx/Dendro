@@ -117,6 +117,7 @@ class AppImageElfMetadata:
     update_spec: AppImageUpdateSpec | None
     signed_elf: bool
     size_bytes: int
+    payload_offset: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -617,31 +618,41 @@ def _extract_cstr(blob: bytes, offset: int) -> str:
     return blob[offset:end].decode("utf-8", errors="replace")
 
 
-def _detect_payload_fs(fd: int, payload_offset: int, file_size: int) -> str:
+def _detect_payload_fs_and_offset(
+    fd: int, payload_offset: int, file_size: int
+) -> tuple[str, int]:
     if payload_offset <= 0 or payload_offset >= file_size:
-        return "Unknown"
+        return "Unknown", 0
     # Read up to 4 KiB + 8 bytes so a payload padded to the next 4 KiB page
     # boundary is still visible in a single bounded read.
     window = _pread_exact_bounded(
         fd, payload_offset, min(4096 + 8, file_size - payload_offset)
     )
     if not window:
-        return "Unknown"
+        return "Unknown", 0
     head = window[:64]
-    if b"hsqs" in head or b"sqsh" in head:
-        return "SquashFS"
-    if b"DWARFS" in head:
-        return "DwarFS"
+    for magic in (b"hsqs", b"sqsh"):
+        pos = head.find(magic)
+        if pos != -1:
+            return "SquashFS", payload_offset + pos
+    dwarfs_pos = head.find(b"DWARFS")
+    if dwarfs_pos != -1:
+        return "DwarFS", payload_offset + dwarfs_pos
     # Check common runtime alignment boundaries (512B sector, 4 KiB page).
     for align in (512, 4096):
         rel = (align - (payload_offset % align)) % align
         if 0 < rel < len(window):
             aligned = window[rel : rel + 8]
             if aligned.startswith((b"hsqs", b"sqsh")):
-                return "SquashFS"
+                return "SquashFS", payload_offset + rel
             if aligned.startswith(b"DWARFS"):
-                return "DwarFS"
-    return "Unknown"
+                return "DwarFS", payload_offset + rel
+    return "Unknown", 0
+
+
+def _detect_payload_fs(fd: int, payload_offset: int, file_size: int) -> str:
+    fs_name, _offset = _detect_payload_fs_and_offset(fd, payload_offset, file_size)
+    return fs_name
 
 
 def inspect_appimage_elf(path: Path) -> AppImageElfMetadata:
@@ -822,6 +833,7 @@ def _inspect_appimage_elf_with_stat(
                         signed_elf = True
 
         payload_fs = "Unknown"
+        detected_payload_offset = 0
         if appimage_type == "Type 1":
             iso_sig = _pread_exact_bounded(fd, _TYPE1_ISO_MAGIC_OFFSET, 5)
             if iso_sig == b"CD001":
@@ -836,7 +848,9 @@ def _inspect_appimage_elf_with_stat(
                 if "|" in candidate:
                     raw_update_info = sanitize_metadata_text(candidate, max_length=512)
         elif elf_end > 0:
-            payload_fs = _detect_payload_fs(fd, elf_end, file_size)
+            payload_fs, detected_payload_offset = _detect_payload_fs_and_offset(
+                fd, elf_end, file_size
+            )
 
         is_appimage = appimage_type in {"Type 1", "Type 2"} or payload_fs in {
             "SquashFS",
@@ -855,6 +869,7 @@ def _inspect_appimage_elf_with_stat(
                 update_spec=update_spec,
                 signed_elf=signed_elf,
                 size_bytes=file_size,
+                payload_offset=detected_payload_offset,
             ),
             st,
         )
@@ -992,7 +1007,7 @@ def _parse_desktop_entry_fields(desktop_file: Path) -> DesktopIntegrationInfo | 
             fields.get("X-AppImage-Version", ""),
             max_length=48,
         ),
-        icon=sanitize_metadata_text(fields.get("Icon", ""), max_length=120),
+        icon=sanitize_metadata_text(fields.get("Icon", ""), max_length=512),
         exec_line=sanitize_metadata_text(fields.get("Exec", ""), max_length=1024),
         update_url=sanitize_metadata_text(
             fields.get("X-AppImage-UpdateURL", ""), max_length=512

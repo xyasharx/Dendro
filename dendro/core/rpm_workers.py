@@ -366,6 +366,12 @@ def _build_classified_package_info(
         is_protected=_is_package_protected(
             name, version, release, arch, protected_pkgs
         ),
+        desktop_entry_ids=tuple(sorted(anatomy.provided_desktop_ids))
+        if anatomy.provided_desktop_ids
+        else (),
+        metainfo_files=tuple(sorted(anatomy.provided_metainfo_files))
+        if anatomy.provided_metainfo_files
+        else (),
         has_dependencies=has_real_deps,
         dependencies_loaded=(not has_real_deps),
         provides=list(provides),

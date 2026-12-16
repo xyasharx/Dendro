@@ -38,16 +38,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from dendro.core.backend import PackageState
+from dendro.core.backend import PackageInfo, PackageState
 from dendro.core.daemon_locale import severity_message
 from dendro.core.i18n import tr
 from dendro.core.models import CustomUserRoles, DependencyTreeModel
+from dendro.ui.design_tokens import ICON_SIZE_LIST_ROW
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
     TITLE_PT_DELTA,
     scaled_fixed_font,
     scaled_font,
 )
+from dendro.ui.package_icons import PackageIconProvider
 from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
 
 # Dependency rows have no installed size. The tree shows this placeholder so
@@ -567,8 +569,14 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
             self.fm_badge.height() + 10,
         )
 
-    def __init__(self, parent: QObject | None = None):
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        *,
+        icon_provider: PackageIconProvider | None = None,
+    ):
         super().__init__(cast(Any, parent))
+        self._icon_provider: PackageIconProvider | None = icon_provider
 
         self.refresh_fonts()
 
@@ -615,6 +623,10 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
 
         self._is_high_contrast = False
         self.set_theme("auto")
+
+    def set_icon_provider(self, provider: PackageIconProvider | None) -> None:
+        """Attach or replace the shared async package icon provider."""
+        self._icon_provider = provider
 
     def set_theme(self, theme_choice: str):
         """Applies dynamic color palette according to the active theme."""
@@ -1076,6 +1088,21 @@ class PackageTreeItemDelegate(QStyledItemDelegate):
         fm = self.fm_base if is_dep else self.fm_bold
 
         text_x = rect.left() + 6
+        if not is_dep and self._icon_provider is not None and rect.width() >= 64:
+            pkg_info = index.data(CustomUserRoles.PackageInfoRole)
+            if isinstance(pkg_info, PackageInfo):
+                dev = painter.device()
+                dpr = float(dev.devicePixelRatioF()) if dev is not None else 1.0
+                row_icon = self._icon_provider.package_icon(
+                    pkg_info, size_px=ICON_SIZE_LIST_ROW, dpr=dpr
+                )
+                if not row_icon.isNull():
+                    icon_y = rect.top() + (rect.height() - ICON_SIZE_LIST_ROW) // 2
+                    icon_rect = QRect(
+                        text_x, icon_y, ICON_SIZE_LIST_ROW, ICON_SIZE_LIST_ROW
+                    )
+                    row_icon.paint(painter, icon_rect)
+                    text_x += ICON_SIZE_LIST_ROW + 8
         total_avail = max(0, rect.right() - 6 - text_x)
         if tags and total_avail - reserved_tag_w >= 48:
             name_avail = total_avail - reserved_tag_w - 4

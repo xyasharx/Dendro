@@ -22,7 +22,15 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Final
 
-from PyQt6.QtCore import QEvent, QRunnable, QSignalBlocker, Qt, QThreadPool, pyqtSlot
+from PyQt6.QtCore import (
+    QEvent,
+    QRunnable,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QThreadPool,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QCloseEvent, QFont, QResizeEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -82,6 +90,7 @@ from dendro.core.flatpak_uninstall import (
     run_flatpak_user_action,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.package_icons import build_flatpak_icon_request
 from dendro.core.worker_lifecycle import (
     WorkerScope,
     connect_scoped_signal,
@@ -91,6 +100,7 @@ from dendro.core.worker_lifecycle import (
 from dendro.ui.design_tokens import (
     DIALOG_MARGINS,
     ICON_SIZE_HEADER_GLYPH,
+    ICON_SIZE_LIST_ROW,
     SPACE_MD,
     SPACE_SM,
 )
@@ -103,6 +113,7 @@ from dendro.ui.flatpak_permissions_widget import FlatpakPermissionsWidget
 from dendro.ui.flatpak_remotes_widget import FlatpakRemotesWidget
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
+from dendro.ui.package_icons import provider_for_parent
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import (
     WholeRowFitter,
@@ -167,6 +178,7 @@ _UNUSED_PREVIEW_HEADERS: Final[tuple[str, ...]] = (
 _SIZE_COLUMN = COLUMN_HEADERS.index("Installed size")
 _APP_ID_COLUMN = COLUMN_HEADERS.index("Application ID")
 _NAME_COLUMN = COLUMN_HEADERS.index("Name")
+_ICON_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 
 class _SizeItem(QTableWidgetItem):
@@ -529,6 +541,13 @@ class FlatpakInventoryDialog(QDialog):
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
         # The main window owns the shared gate that serializes host operations.
         self.host_operation_gate = getattr(parent, "host_operation_gate", None)
+        self.icon_provider, self._owns_icon_provider = provider_for_parent(parent, self)
+        connect_scoped_signal(
+            self._worker_scope,
+            self.icon_provider.icons_ready,
+            self._on_icons_ready,
+            worker=None,
+        )
         self._init_ui()
         apply_labelled_fonts(self)
         self._update_controls()
@@ -717,6 +736,7 @@ class FlatpakInventoryDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.table.setIconSize(QSize(ICON_SIZE_LIST_ROW, ICON_SIZE_LIST_ROW))
         configure_eliding_table(self.table)
         self.table.setMinimumHeight(340)
         if (vh := self.table.verticalHeader()) is not None:
@@ -739,6 +759,7 @@ class FlatpakInventoryDialog(QDialog):
             on_action_failed=self.finish_external_failed_if_current,
             thread_pool=self._thread_pool,
             worker_scope=self._worker_scope,
+            icon_provider=self.icon_provider,
         )
 
         # Tab 2: Permissions
@@ -811,6 +832,10 @@ class FlatpakInventoryDialog(QDialog):
         scope = getattr(self, "_worker_scope", None)
         if scope is not None:
             scope.shutdown(wait=True, timeout_ms=2000)
+        if getattr(self, "_owns_icon_provider", False):
+            provider = getattr(self, "icon_provider", None)
+            if provider is not None and is_qobject_alive(provider):
+                provider.shutdown(wait=True, timeout_ms=2000)
 
     def done(self, r: int) -> None:
         if not self._can_close_now():
@@ -1461,6 +1486,32 @@ class FlatpakInventoryDialog(QDialog):
             row_fitter=self._row_fitter,
         )
 
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        if (
+            self._closing
+            or not is_qobject_alive(self)
+            or not isinstance(ready_keys, frozenset)
+            or not ready_keys
+            or not is_qobject_alive(self.icon_provider)
+        ):
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        for row in range(self.table.rowCount()):
+            name_item = self.table.item(row, _NAME_COLUMN)
+            if name_item is None or name_item.data(_ICON_KEY_ROLE) not in ready_keys:
+                continue
+            col0 = self.table.item(row, 0)
+            entry = col0.data(Qt.ItemDataRole.UserRole) if col0 is not None else None
+            if not isinstance(entry, FlatpakEntry):
+                continue
+            req = build_flatpak_icon_request(entry)
+            row_icon = self.icon_provider.request_icon(
+                req, size_px=ICON_SIZE_LIST_ROW, dpr=dpr, enqueue=False
+            )
+            if not row_icon.isNull():
+                name_item.setIcon(row_icon)
+
     def _fill_table(self, entries: tuple[FlatpakEntry, ...]) -> None:
         previous = self.selected_entry()
         previous_key = (
@@ -1525,6 +1576,16 @@ class FlatpakInventoryDialog(QDialog):
                             item.setData(Qt.ItemDataRole.UserRole, entry)
                             if is_masked and not mask_icon.isNull():
                                 item.setIcon(mask_icon)
+                        elif column == _NAME_COLUMN:
+                            req = build_flatpak_icon_request(entry)
+                            item.setData(_ICON_KEY_ROLE, req.cache_key)
+                            row_icon = self.icon_provider.request_icon(
+                                req,
+                                size_px=ICON_SIZE_LIST_ROW,
+                                dpr=max(1.0, float(self.devicePixelRatioF())),
+                            )
+                            if not row_icon.isNull():
+                                item.setIcon(row_icon)
                         self.table.setItem(row, column, item)
             finally:
                 self.table.setSortingEnabled(was_sorting)

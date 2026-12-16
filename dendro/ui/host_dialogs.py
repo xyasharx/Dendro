@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 from typing import Final
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QDialog,
     QFrame,
@@ -19,11 +21,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from dendro.core.appstream_catalog import AppStreamCatalog
 from dendro.core.backend import LocalRpmInspectionResult, RpmSignatureState
+from dendro.core.desktop_entries import SystemDesktopIndex
 from dendro.core.host_environment import HostEnvironment
 from dendro.core.host_support import format_guidance_text, native_workflow_guidance
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.package_icons import PackageIconRequest, build_local_rpm_icon_request
 from dendro.core.taxonomy import category_label, classification_evidence_label
+from dendro.core.worker_lifecycle import is_qobject_alive
 from dendro.ui.design_tokens import (
     CARD_MARGINS,
     DIALOG_MARGINS,
@@ -34,6 +40,11 @@ from dendro.ui.design_tokens import (
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import apply_labelled_fonts, scaled_fixed_font
 from dendro.ui.icons import theme_icon
+from dendro.ui.package_icons import (
+    PackageIconProvider,
+    apply_icon_to_label,
+    synchronous_fallback_icon,
+)
 from dendro.ui.window_placement import fit_size_to_available_geometry
 from dendro.ui.window_presentation import format_byte_size as _format_byte_size
 
@@ -75,6 +86,7 @@ class LocalRpmInstallDialog(QDialog):
         parent: QWidget | None = None,
         *,
         host_environment: HostEnvironment | None = None,
+        icon_provider: PackageIconProvider | None = None,
     ) -> None:
         super().__init__(parent)
         self.setModal(True)
@@ -84,9 +96,25 @@ class LocalRpmInstallDialog(QDialog):
             if host_environment is not None
             else HostEnvironment.traditional()
         )
+        shared_provider = (
+            icon_provider
+            if icon_provider is not None
+            else getattr(parent, "icon_provider", None)
+        )
+        self._icon_provider: PackageIconProvider | None = (
+            shared_provider
+            if isinstance(shared_provider, PackageIconProvider)
+            and is_qobject_alive(shared_provider)
+            and not shared_provider.is_shut_down
+            else None
+        )
+        self._icon_request: PackageIconRequest | None = None
+        self._closing = False
         self._refresh_window_title()
         fit_size_to_available_geometry(self, 640, 470)
         self._init_ui()
+        if self._icon_provider is not None:
+            self._icon_provider.icons_ready.connect(self._on_icons_ready)
         apply_labelled_fonts(self)
 
     def _refresh_window_title(self) -> None:
@@ -119,11 +147,13 @@ class LocalRpmInstallDialog(QDialog):
         card_layout.setContentsMargins(*CARD_MARGINS)
         card_layout.setSpacing(SPACE_SM)
 
-        icon = theme_icon("package-x-generic", "application-x-rpm")
-        if not icon.isNull():
-            pkg_icon = QLabel()
-            pkg_icon.setPixmap(icon.pixmap(ICON_SIZE_HERO, ICON_SIZE_HERO))
-            card_layout.addWidget(pkg_icon)
+        self.pkg_icon_label = QLabel()
+        self.pkg_icon_label.setObjectName("LocalRpmPkgIcon")
+        self.pkg_icon_label.setFixedSize(ICON_SIZE_HERO, ICON_SIZE_HERO)
+        self.pkg_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pkg_icon_label.setVisible(False)
+        card_layout.addWidget(self.pkg_icon_label)
+        self._refresh_pkg_icon()
 
         title_layout = QVBoxLayout()
         esc_name = html.escape(self.inspection_result.name, quote=True)
@@ -307,6 +337,53 @@ class LocalRpmInstallDialog(QDialog):
         self.setTabOrder(self.req_box, btn_cancel)
         self.setTabOrder(btn_cancel, self.btn_install)
 
+    def _refresh_pkg_icon(self) -> None:
+        if self._closing or not hasattr(self, "pkg_icon_label"):
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        if self._icon_request is None:
+            self._icon_request = build_local_rpm_icon_request(
+                self.inspection_result,
+                appstream=AppStreamCatalog.peek_instance(),
+                desktop_index=SystemDesktopIndex.peek_instance(),
+                preferred_px=max(64, round(ICON_SIZE_HERO * dpr)),
+            )
+        if self._icon_provider is not None and is_qobject_alive(self._icon_provider):
+            icon = self._icon_provider.request_icon(
+                self._icon_request, size_px=ICON_SIZE_HERO, dpr=dpr
+            )
+        else:
+            icon = synchronous_fallback_icon(self._icon_request)
+        apply_icon_to_label(self.pkg_icon_label, icon, ICON_SIZE_HERO)
+
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        if self._closing or not is_qobject_alive(self) or self._icon_request is None:
+            return
+        if (
+            isinstance(ready_keys, frozenset)
+            and self._icon_request.cache_key in ready_keys
+        ):
+            self._refresh_pkg_icon()
+
+    def _disconnect_icon_provider(self) -> None:
+        self._closing = True
+        provider = self._icon_provider
+        self._icon_provider = None
+        if provider is not None and is_qobject_alive(provider):
+            with contextlib.suppress(TypeError, RuntimeError):
+                provider.icons_ready.disconnect(self._on_icons_ready)
+
+    def done(self, r: int) -> None:
+        self._disconnect_icon_provider()
+        super().done(r)
+
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        self._disconnect_icon_provider()
+        if event is None:
+            return
+        super().closeEvent(event)
+
     def changeEvent(self, event: QEvent | None) -> None:
         if event is None:
             return
@@ -317,6 +394,8 @@ class LocalRpmInstallDialog(QDialog):
                 self.req_box.setFont(scaled_fixed_font())
         elif event.type() == QEvent.Type.LanguageChange:
             self._refresh_window_title()
+        elif event.type() == QEvent.Type.DevicePixelRatioChange:
+            self._refresh_pkg_icon()
 
     def _on_install_clicked(self) -> None:
         file_path = self.inspection_result.file_path
