@@ -956,11 +956,7 @@ class HeaderBar(QWidget):
         ):
             self._drag_press_pos = None
             top_window = self.window()
-            handle = (
-                top_window.windowHandle()
-                if top_window is not None and top_window.isWindow()
-                else None
-            )
+            handle = top_window.windowHandle() if top_window is not None else None
             if handle is not None and handle.startSystemMove():
                 if os.environ.get("DENDRO_DEBUG"):
                     _debug_log("Header empty-area drag: startSystemMove()")
@@ -982,21 +978,19 @@ class HeaderBar(QWidget):
             and self._is_draggable_background(event.position().toPoint())
         ):
             top_window = self.window()
-            if (
-                top_window is not None
-                and top_window.isWindow()
-                and not top_window.isFullScreen()
-            ):
-                if top_window.isMaximized():
-                    if os.environ.get("DENDRO_DEBUG"):
-                        _debug_log("Header double-click: showNormal()")
-                    top_window.showNormal()
-                else:
-                    if os.environ.get("DENDRO_DEBUG"):
-                        _debug_log("Header double-click: showMaximized()")
-                    top_window.showMaximized()
-                event.accept()
-                return
+            if top_window is not None:
+                is_fullscreen = getattr(top_window, "isFullScreen", None)
+                if not (callable(is_fullscreen) and is_fullscreen()):
+                    if top_window.isMaximized():
+                        if os.environ.get("DENDRO_DEBUG"):
+                            _debug_log("Header double-click: showNormal()")
+                        top_window.showNormal()
+                    else:
+                        if os.environ.get("DENDRO_DEBUG"):
+                            _debug_log("Header double-click: showMaximized()")
+                        top_window.showMaximized()
+                    event.accept()
+                    return
         super().mouseDoubleClickEvent(event)
 
     def changeEvent(self, event) -> None:
