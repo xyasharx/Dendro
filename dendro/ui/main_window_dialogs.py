@@ -135,6 +135,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
         current_history_info_worker: DnfHistoryInfoWorker | None
         current_recent_changes_worker: RecentChangesWorker | None
         current_advisories_worker: SecurityAdvisoryWorker | None
+        _advisories_request_serial: int
         _active_repo_dialog: RepoManagerDialog | None
         _repo_dialog_op_kind: str
         _offline_status: OfflineTransactionStatus | None
@@ -1720,6 +1721,8 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             self._show_transaction_error(tr("Security advisories unavailable"), detail)
             return
         _cancel_tracked_worker(self, "current_advisories_worker")
+        request_serial = getattr(self, "_advisories_request_serial", 0) + 1
+        self._advisories_request_serial = request_serial
         self.status_bar.showMessage(tr("Reading security advisories..."))
         worker_cls = _mw_hook("SecurityAdvisoryWorker", SecurityAdvisoryWorker)
         worker: Any = None
@@ -1735,6 +1738,7 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                     MainWindowDialogsMixin._on_scoped_advisories_loaded,
                 ),
                 worker,
+                request_serial,
                 worker=worker,
             )
             connect_scoped_signal(
@@ -1746,10 +1750,13 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
                     MainWindowDialogsMixin._on_scoped_advisories_failed,
                 ),
                 worker,
+                request_serial,
                 worker=worker,
             )
             start_scoped_worker(self, self.thread_pool, worker, raise_on_error=True)
         except Exception as error:
+            if request_serial == getattr(self, "_advisories_request_serial", 0):
+                self._advisories_request_serial = request_serial + 1
             if (
                 worker is not None
                 and getattr(self, "current_advisories_worker", None) is worker
@@ -1761,21 +1768,30 @@ class MainWindowDialogsMixin(MainWindowMaintenanceDialogsMixin):
             )
 
     def _on_scoped_advisories_loaded(
-        self, worker: SecurityAdvisoryWorker, advisories: object
+        self,
+        worker: SecurityAdvisoryWorker,
+        request_serial: int,
+        advisories: object,
     ) -> None:
-        if worker is not getattr(self, "current_advisories_worker", None):
+        if request_serial != getattr(self, "_advisories_request_serial", 0):
             return
-        self.current_advisories_worker = None
+        if getattr(self, "current_advisories_worker", None) is worker:
+            self.current_advisories_worker = None
         if getattr(self, "_is_closing", False):
             return
         self._on_advisories_loaded(advisories)
 
     def _on_scoped_advisories_failed(
-        self, worker: SecurityAdvisoryWorker, title: str, detail: str
+        self,
+        worker: SecurityAdvisoryWorker,
+        request_serial: int,
+        title: str,
+        detail: str,
     ) -> None:
-        if worker is not getattr(self, "current_advisories_worker", None):
+        if request_serial != getattr(self, "_advisories_request_serial", 0):
             return
-        self.current_advisories_worker = None
+        if getattr(self, "current_advisories_worker", None) is worker:
+            self.current_advisories_worker = None
         if getattr(self, "_is_closing", False):
             return
         self._on_advisories_failed(title, detail)

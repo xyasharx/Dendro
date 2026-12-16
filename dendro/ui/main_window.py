@@ -300,6 +300,7 @@ class MainWindow(
         self.current_history_info_worker: DnfHistoryInfoWorker | None = None
         self.current_recent_changes_worker: RecentChangesWorker | None = None
         self.current_advisories_worker: SecurityAdvisoryWorker | None = None
+        self._advisories_request_serial = 0
         self.current_kernels_worker: InstalledKernelsQueryWorker | None = None
         self._active_kernel_dialog: KernelCleanupDialog | None = None
         self.current_versionlock_worker: VersionlockQueryWorker | None = None

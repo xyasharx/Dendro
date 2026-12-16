@@ -569,6 +569,7 @@ def test_qt_plan_ready_deletes_dialog_handles_closing_and_empty_plan(
         TransactionPlan,
         TransactionRequest,
     )
+    from dendro.ui import main_window as mw_mod
     from dendro.ui import main_window_transactions as tx_mod
     from dendro.ui.main_window_transactions import MainWindowTransactionsMixin
 
@@ -653,7 +654,7 @@ def test_qt_plan_ready_deletes_dialog_handles_closing_and_empty_plan(
         def deleteLater(self) -> None:
             deleted_dialogs.append(self)
 
-    monkeypatch.setattr(tx_mod, "TransactionPlanReviewDialog", _AcceptDialog)
+    monkeypatch.setattr(mw_mod, "TransactionPlanReviewDialog", _AcceptDialog)
     MainWindowTransactionsMixin._on_dnf_plan_ready(_make_win(closing=True), plan)
     assert len(deleted_dialogs) == 1
     assert discarded == [True, True]
@@ -673,6 +674,7 @@ def test_qt_orphan_snapshot_and_stale_dialog_guards(
 ) -> None:
     QtCore, _QtGui, QtWidgets, sip, _app = qt_env
     from dendro.core.host_environment import HostEnvironment
+    from dendro.ui import main_window as mw_mod
     from dendro.ui import main_window_transactions as tx_mod
     from dendro.ui.main_window import MainWindow
     from dendro.ui.main_window_transactions import MainWindowTransactionsMixin
@@ -703,7 +705,7 @@ def test_qt_orphan_snapshot_and_stale_dialog_guards(
     )
 
     monkeypatch.setattr(
-        tx_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
+        mw_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
     )
 
     def _mutate_during_prompt(*_a: Any, **_k: Any) -> Any:
@@ -744,7 +746,7 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
     _QtCore, _QtGui, QtWidgets, sip, _app = qt_env
     from dendro.core.dnf5daemon import RepositoryKeyPrompt
     from dendro.core.host_environment import HostEnvironment
-    from dendro.ui import main_window_dialogs as dlg_mod
+    from dendro.ui import main_window as mw_mod
     from dendro.ui import main_window_maintenance_dialogs as maint_mod
     from dendro.ui.main_window_dialogs import MainWindowDialogsMixin
     from dendro.ui.main_window_maintenance_dialogs import (
@@ -778,10 +780,10 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
         def show(self) -> None:
             self.shown = True
 
-    monkeypatch.setattr(maint_mod, "VersionlockDialog", _FakeVLDialog)
+    monkeypatch.setattr(mw_mod, "VersionlockDialog", _FakeVLDialog)
     monkeypatch.setattr(maint_mod, "is_versionlock_helper_installed", lambda: True)
     monkeypatch.setattr(
-        maint_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
+        mw_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
     )
 
     class _MaintHost(MainWindowMaintenanceDialogsMixin):
@@ -847,13 +849,13 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
         def deleteLater(self) -> None:
             key_deleted.append(True)
 
-    monkeypatch.setattr(dlg_mod, "RepositoryKeyImportDialog", _KeyDialog)
+    monkeypatch.setattr(mw_mod, "RepositoryKeyImportDialog", _KeyDialog)
     prompt = RepositoryKeyPrompt(
         session_path="/s", key_id="1", fingerprint="AA", key_url="https://example.test"
     )
     worker_built: list[bool] = []
     monkeypatch.setattr(
-        dlg_mod, "LocalRpmInspectionWorker", lambda _p: worker_built.append(True)
+        mw_mod, "LocalRpmInspectionWorker", lambda _p: worker_built.append(True)
     )
     repo_worker = _CancellableWorker()
     repo_dlg = object()
@@ -868,9 +870,9 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
             )
             adv_workers.append(self)
 
-    monkeypatch.setattr(dlg_mod, "SecurityAdvisoryWorker", _AdvWorker)
+    monkeypatch.setattr(mw_mod, "SecurityAdvisoryWorker", _AdvWorker)
     monkeypatch.setattr(
-        dlg_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
+        mw_mod, "_window_host_environment", lambda _w: HostEnvironment.traditional()
     )
 
     loaded_advisories: list[object] = []
@@ -892,6 +894,7 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
             self.transaction_controller: Any = SimpleNamespace(is_busy=False)
             self._local_rpm_inspection_request_serial = 0
             self.current_local_rpm_inspection_worker: Any = None
+            self._is_closing = False
 
         def _on_advisories_loaded(self, advisories: object) -> None:
             loaded_advisories.append(advisories)
@@ -922,3 +925,8 @@ def test_qt_dialog_mixin_lifecycle_and_validation(
     assert loaded_advisories == []
     adv_workers[1].signals.security_advisories_loaded.emit(["fresh"])
     assert loaded_advisories == [["fresh"]]
+    adv_workers[1].signals.security_advisories_loaded.emit([])
+    assert loaded_advisories == [["fresh"], []]
+    dh._is_closing = True
+    adv_workers[1].signals.security_advisories_loaded.emit(["after-close"])
+    assert loaded_advisories == [["fresh"], []]
