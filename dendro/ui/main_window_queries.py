@@ -1387,9 +1387,8 @@ class MainWindowQueriesMixin:
         self.header.search_input.setText(clean)
         self.header.debounce_timer.stop()
         self._on_search_query_changed(clean)
-        environment = _window_host_environment(self)
         if should_trigger_remote_search_on_enter(clean) and (
-            environment.supports_dnf_cli_queries or environment.is_flatpak
+            _window_host_environment(self).supports_dnf_cli_queries
         ):
             self._on_remote_search_requested(clean)
 

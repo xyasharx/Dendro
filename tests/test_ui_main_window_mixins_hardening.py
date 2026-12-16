@@ -579,6 +579,7 @@ def test_context_menu_ownership_and_stale_index_after_reload(
     host.host_environment = HostEnvironment.traditional()
     host.tree_model = DependencyTreeModel()
     host.proxy_model = PackageFilterProxyModel()
+    host.proxy_model.set_category_filter("all")
     host.proxy_model.setSourceModel(host.tree_model)
     host.tree_view = track(QtWidgets.QTreeView(host))
     host.tree_view.setModel(host.proxy_model)
