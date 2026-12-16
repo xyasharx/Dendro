@@ -474,9 +474,10 @@ jobs:
           echo '==> RPM file list'
           rpm -qlv -p "$topdir"/RPMS/noarch/*.rpm
 
-          # Install rpmlint only after rpmbuild finishes so its dependencies cannot
-          # satisfy undeclared BuildRequires during the build or %check.
-          dnf install -y --setopt=install_weak_deps=False rpmlint > /tmp/dnf-rpmlint.log 2>&1
+          # Install rpmlint (and glibc-langpack-en, which rpmlint's internal
+          # rpmspec/sh invocation expects) only after rpmbuild finishes so their
+          # dependencies cannot satisfy undeclared BuildRequires during the build.
+          dnf install -y --setopt=install_weak_deps=False glibc-langpack-en rpmlint > /tmp/dnf-rpmlint.log 2>&1
           lint_install_status=$?
           if [ $lint_install_status -ne 0 ]; then
             cat /tmp/dnf-rpmlint.log
