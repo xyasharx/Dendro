@@ -15,12 +15,32 @@ from dendro.ui.fonts import scaled_fixed_font
 from dendro.ui.styles import get_delegate_palette
 
 # Precompiled regular expressions for changelog auto-linking
-CHANGELOG_CVE_PATTERN: Final[re.Pattern] = re.compile(
+CHANGELOG_CVE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(CVE-\d{4}-\d{4,7})\b", re.IGNORECASE
 )
-CHANGELOG_BUGZILLA_PATTERN: Final[re.Pattern] = re.compile(
+CHANGELOG_BUGZILLA_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(?:RHBZ|bug)\s*#?(\d{5,8})\b", re.IGNORECASE
 )
+_CSS_FONT_UNSAFE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x1f\x7f;{}<>\"'\\]"
+)
+
+
+def _error_document_html(heading: str, detail: str, theme: str) -> str:
+    """Render an escaped error placeholder for inspector HTML text browsers."""
+    pal = get_delegate_palette(theme)
+    escaped_heading = html.escape(heading or "", quote=True)
+    escaped_detail = html.escape(str(detail or ""), quote=True).replace("\n", "<br>")
+    return (
+        f"<p style='color: {pal['badge_fg_missing'].name()}; font-weight: bold;'>"
+        f"{escaped_heading}</p>"
+        f"<p style='color: {pal['text_dim'].name()};'>{escaped_detail}</p>"
+    )
+
+
+def _sanitized_css_font_family(family: str) -> str:
+    """Strip characters that could break out of a single-quoted CSS font-family."""
+    return _CSS_FONT_UNSAFE_PATTERN.sub("", family or "").strip()
 
 
 def placeholder_document_html(message: str, colour: QColor) -> str:
@@ -33,9 +53,10 @@ def placeholder_document_html(message: str, colour: QColor) -> str:
     the application font, so leaving the size unset is what lets the note
     follow the user's font setting.
     """
+    escaped_message = html.escape(message or "", quote=False)
     return (
         "<div style='text-align:center; margin-top:72px;'>"
-        f"<p style='color:{colour.name()};'>{message}</p>"
+        f"<p style='color:{colour.name()};'>{escaped_message}</p>"
         "</div>"
     )
 
@@ -116,12 +137,13 @@ def verification_summary(
 def scriptlets_html(scripts: Any, theme: str) -> str:
     """Render RPM maintainer scriptlets HTML for the inspector Scripts tab."""
     pal = get_delegate_palette(theme)
+    empty_html = (
+        f"<p style='color: {pal['text_dim'].name()};'>"
+        + html.escape(tr("No maintainer scriptlets defined in this RPM."))
+        + "</p>"
+    )
     if not scripts or not getattr(scripts, "has_any", False):
-        return (
-            f"<p style='color: {pal['text_dim'].name()};'>"
-            + html.escape(tr("No maintainer scriptlets defined in this RPM."))
-            + "</p>"
-        )
+        return empty_html
 
     blocks: list[str] = []
     sections = [
@@ -144,31 +166,27 @@ def scriptlets_html(scripts: Any, theme: str) -> str:
         ),
         (tr("Verify Script (%verifyscript)"), getattr(scripts, "verify", "")),
     ]
+    border_subtle = pal["border_subtle"].name()
+    accent = pal["accent"].name()
+    text_main = pal["text_main"].name()
     for title, code in sections:
         if code:
             esc_title = html.escape(title, quote=True)
             esc_code = html.escape(str(code), quote=True)
             blocks.append(
                 f"""
-                <div style="margin-bottom: 12px; border-bottom: 1px solid {pal["border_subtle"].name()}; padding-bottom: 8px;">
-                    <div style="color: {pal["accent"].name()}; font-weight: bold; margin-bottom: 4px;">{esc_title}</div>
-                    <pre style="white-space: pre-wrap; color: {pal["text_main"].name()}; margin: 0px;">{esc_code}</pre>
+                <div style="margin-bottom: 12px; border-bottom: 1px solid {border_subtle}; padding-bottom: 8px;">
+                    <div style="color: {accent}; font-weight: bold; margin-bottom: 4px;">{esc_title}</div>
+                    <pre style="white-space: pre-wrap; color: {text_main}; margin: 0px;">{esc_code}</pre>
                 </div>
                 """
             )
-    return "".join(blocks)
+    return "".join(blocks) if blocks else empty_html
 
 
 def scriptlets_error_html(detail: str, theme: str) -> str:
     """Render an error placeholder when RPM scriptlets fail to load."""
-    pal = get_delegate_palette(theme)
-    escaped_detail = html.escape(detail).replace("\n", "<br>")
-    return (
-        f"<p style='color: {pal['badge_fg_missing'].name()}; font-weight: bold;'>"
-        + html.escape(tr("Could not load RPM scriptlets."))
-        + "</p>"
-        f"<p style='color: {pal['text_dim'].name()};'>{escaped_detail}</p>"
-    )
+    return _error_document_html(tr("Could not load RPM scriptlets."), detail, theme)
 
 
 def changelog_html(entries: list[PackageChangelogEntry], theme: str) -> str:
@@ -178,6 +196,7 @@ def changelog_html(entries: list[PackageChangelogEntry], theme: str) -> str:
     text_dim = pal["text_dim"].name()
     accent = pal["accent"].name()
     badge_author = pal["badge_fg_queued_in"].name()
+    badge_missing = pal["badge_fg_missing"].name()
     divider = pal["border_subtle"].name()
 
     if not entries:
@@ -186,21 +205,30 @@ def changelog_html(entries: list[PackageChangelogEntry], theme: str) -> str:
             QColor(text_dim),
         )
 
-    mono_family = html.escape(scaled_fixed_font().family(), quote=True)
+    mono_family = _sanitized_css_font_family(scaled_fixed_font().family())
+    font_css = f"'{mono_family}', monospace" if mono_family else "monospace"
+
+    def _replace_cve(match: re.Match[str]) -> str:
+        raw_cve = match.group(1)
+        return (
+            f'<a href="https://access.redhat.com/security/cve/{raw_cve.upper()}" '
+            f'style="color: {badge_missing}; font-weight: bold; text-decoration: none;">'
+            f"{raw_cve}</a>"
+        )
+
     html_blocks: list[str] = []
     for entry in entries[:40]:
+        date_str = str(getattr(entry, "date_str", "") or "")
+        author = str(getattr(entry, "author", "") or "")
         header_text = (
-            f"{entry.date_str} — {entry.author}"
-            if entry.date_str and entry.date_str not in entry.author
-            else entry.author
+            f"{date_str} — {author}"
+            if date_str and date_str not in author
+            else (author or date_str)
         )
         esc_header = html.escape(header_text, quote=True)
-        body = html.escape(entry.text, quote=True)
+        body = html.escape(str(getattr(entry, "text", "") or ""), quote=True)
 
-        body = CHANGELOG_CVE_PATTERN.sub(
-            rf'<a href="https://access.redhat.com/security/cve/\1" style="color: {pal["badge_fg_missing"].name()}; font-weight: bold; text-decoration: none;">\1</a>',
-            body,
-        )
+        body = CHANGELOG_CVE_PATTERN.sub(_replace_cve, body)
         body = CHANGELOG_BUGZILLA_PATTERN.sub(
             rf'<a href="https://bugzilla.redhat.com/show_bug.cgi?id=\1" style="color: {accent}; text-decoration: none;">RHBZ#\1</a>',
             body,
@@ -210,7 +238,7 @@ def changelog_html(entries: list[PackageChangelogEntry], theme: str) -> str:
             f"""
             <div style="margin-bottom: 12px; border-bottom: 1px solid {divider}; padding-bottom: 8px;">
                 <div style="color: {badge_author}; font-weight: bold;">{esc_header}</div>
-                <pre style="margin-top: 4px; white-space: pre-wrap; color: {text_main}; font-family: '{mono_family}', monospace;">{body}</pre>
+                <pre style="margin-top: 4px; white-space: pre-wrap; color: {text_main}; font-family: {font_css};">{body}</pre>
             </div>
             """
         )
@@ -219,13 +247,8 @@ def changelog_html(entries: list[PackageChangelogEntry], theme: str) -> str:
 
 def changelog_error_html(detail: str, theme: str) -> str:
     """Render an error placeholder when RPM changelog lookup fails."""
-    pal = get_delegate_palette(theme)
-    escaped_detail = html.escape(detail).replace("\n", "<br>")
-    return (
-        f"<p style='color: {pal['badge_fg_missing'].name()}; font-weight: bold;'>"
-        + html.escape(tr("Could not load the package changelog."))
-        + "</p>"
-        f"<p style='color: {pal['text_dim'].name()};'>{escaped_detail}</p>"
+    return _error_document_html(
+        tr("Could not load the package changelog."), detail, theme
     )
 
 
