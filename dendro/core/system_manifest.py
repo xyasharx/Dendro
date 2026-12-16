@@ -9,34 +9,49 @@ portable, sanitized snapshot for backup, clean reinstalls, or bug reports.
 Security invariants:
 - Strictly read-only across DNF5 daemon, ``rpm-ostreed``, and Flatpak CLI;
   never parses host files directly with elevated privileges or triggers Polkit.
-- Control characters and newlines are stripped from all untrusted repository
-  metadata, URLs, and package fields before TOML or Kickstart rendering so
-  crafted metadata cannot inject extra Kickstart directives or TOML keys.
+- ANSI escapes, control characters, Unicode line separators, bidi overrides,
+  and surrogates are stripped or escaped across all untrusted repository
+  metadata, URLs, and package fields before JSON, TOML, or Kickstart rendering
+  so crafted metadata cannot inject extra Kickstart directives or TOML keys,
+  and embedded URL credentials are never emitted.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import re
 import shlex
 import threading
-from collections.abc import Callable, Sequence
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
 
+from dendro.core.backend_parsers import (
+    RPM_DATABASE_PSEUDO_PACKAGE_NAMES,
+    RPM_PACKAGE_NAME_PATTERN,
+)
 from dendro.core.dnf5daemon import Dnf5DaemonClient, Dnf5DaemonError, DnfRepository
+from dendro.core.flatpak_common import (
+    APP_ID_PATTERN,
+    BRANCH_PATTERN,
+    MAX_APP_ID_LENGTH,
+    strip_ansi_escapes,
+)
 from dendro.core.flatpak_inventory import (
     FlatpakEntry,
     FlatpakInventoryError,
     load_flatpak_inventory,
 )
 from dendro.core.flatpak_remotes import (
+    REMOTE_NAME_PATTERN,
     FlatpakRemote,
     load_flatpak_remotes,
 )
@@ -46,13 +61,40 @@ from dendro.core.host_environment import (
     sanitize_display_text,
 )
 from dendro.core.i18n import tr
-from dendro.core.package_types import PackageInfo
-from dendro.core.repository_addition import detect_fedora_releasever
+from dendro.core.package_types import PackageInfo, PackageState
+from dendro.core.repository_addition import COPR_HOST, detect_fedora_releasever
 from dendro.core.rpmostree_status import RpmOstreeHostStatus
-from dendro.core.worker_lifecycle import ShutdownSafeRunnable
+from dendro.core.worker_lifecycle import ShutdownSafeRunnable, is_deleted_qobject_error
+
+LOGGER = logging.getLogger(__name__)
 
 MANIFEST_SCHEMA_VERSION: Final[int] = 1
-COPR_HOST: Final[str] = "copr.fedorainfracloud.org"
+COPR_DOWNLOAD_HOST: Final[str] = "download.copr.fedorainfracloud.org"
+_COPR_HOSTS: Final[frozenset[str]] = frozenset({COPR_HOST, COPR_DOWNLOAD_HOST})
+_ALLOWED_MANIFEST_URL_SCHEMES: Final[frozenset[str]] = frozenset({"https", "http"})
+
+MAX_PACKAGE_NAME_LENGTH: Final[int] = 160
+MAX_ARCH_LENGTH: Final[int] = 32
+MAX_PACKAGE_SPEC_LENGTH: Final[int] = MAX_PACKAGE_NAME_LENGTH + 1 + MAX_ARCH_LENGTH
+MAX_EVR_LENGTH: Final[int] = 96
+MAX_REPO_ID_LENGTH: Final[int] = 160
+MAX_URL_LENGTH: Final[int] = 2048
+MAX_FLATPAK_REMOTE_LENGTH: Final[int] = 120
+MAX_FLATPAK_BRANCH_LENGTH: Final[int] = 64
+MAX_OSTREE_ITEM_LENGTH: Final[int] = 200
+MAX_COPR_SLUG_LENGTH: Final[int] = 160
+MAX_FILENAME_HOST_LENGTH: Final[int] = 63
+
+INSTALLED_MANIFEST_PACKAGE_STATES: Final[frozenset[PackageState]] = frozenset(
+    {
+        PackageState.INSTALLED,
+        PackageState.QUEUED_REMOVE,
+        PackageState.QUEUED_UPGRADE,
+        PackageState.QUEUED_REINSTALL,
+        PackageState.QUEUED_DOWNGRADE,
+        PackageState.QUEUED_DISTRO_SYNC,
+    }
+)
 
 _STOCK_FEDORA_BASE_REPOS: Final[frozenset[str]] = frozenset(
     {
@@ -79,9 +121,83 @@ _STOCK_FEDORA_REPO_IDS: Final[frozenset[str]] = frozenset(
     for suffix in _STOCK_REPO_SUFFIXES
 )
 
-_TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
-_KS_REPO_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:@-]+$")
-_KS_PACKAGE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._+@-]+$")
+_COPR_HUB_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z", re.ASCII
+)
+_COPR_OWNER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^@?[A-Za-z0-9][A-Za-z0-9._-]*\Z", re.ASCII
+)
+_COPR_PROJECT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._:-]*\Z", re.ASCII
+)
+_COPR_SLUG_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?/)?"
+    r"@?[A-Za-z0-9][A-Za-z0-9._-]*/"
+    r"[A-Za-z0-9][A-Za-z0-9._:-]*\Z",
+    re.ASCII,
+)
+_TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+\Z", re.ASCII)
+_KS_REPO_ID_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^[A-Za-z0-9_][A-Za-z0-9._:@-]{{0,{MAX_REPO_ID_LENGTH - 1}}}\Z", re.ASCII
+)
+_KS_PACKAGE_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^(?=.{{1,{MAX_PACKAGE_NAME_LENGTH}}}\Z){RPM_PACKAGE_NAME_PATTERN.pattern}\Z",
+    re.ASCII,
+)
+_KS_OSTREE_SPEC_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^[A-Za-z0-9][A-Za-z0-9._+~:-]{{0,{MAX_OSTREE_ITEM_LENGTH - 1}}}\Z", re.ASCII
+)
+_SAFE_MANIFEST_HOST_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+_TOML_ESCAPES: Final[dict[str, str]] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+__all__ = (
+    "COPR_DOWNLOAD_HOST",
+    "COPR_HOST",
+    "INSTALLED_MANIFEST_PACKAGE_STATES",
+    "MANIFEST_SCHEMA_VERSION",
+    "MAX_APP_ID_LENGTH",
+    "MAX_ARCH_LENGTH",
+    "MAX_COPR_SLUG_LENGTH",
+    "MAX_EVR_LENGTH",
+    "MAX_FLATPAK_BRANCH_LENGTH",
+    "MAX_FLATPAK_REMOTE_LENGTH",
+    "MAX_OSTREE_ITEM_LENGTH",
+    "MAX_PACKAGE_NAME_LENGTH",
+    "MAX_PACKAGE_SPEC_LENGTH",
+    "MAX_REPO_ID_LENGTH",
+    "MAX_URL_LENGTH",
+    "ManifestExportOptions",
+    "ManifestFlatpakApp",
+    "ManifestFlatpakRemote",
+    "ManifestPackageEntry",
+    "ManifestRepoEntry",
+    "ManifestRpmOstreeState",
+    "SystemManifest",
+    "SystemManifestSignals",
+    "SystemManifestWorker",
+    "build_rpm_ostree_manifest_state",
+    "build_user_installed_entries",
+    "classify_manifest_repository",
+    "clean_manifest_text",
+    "clean_manifest_url",
+    "collect_system_manifest",
+    "default_manifest_filename",
+    "extract_copr_slug",
+    "is_stock_fedora_repo_id",
+    "manifest_to_dict",
+    "render_manifest",
+    "render_manifest_json",
+    "render_manifest_kickstart",
+    "render_manifest_toml",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,64 +289,203 @@ class SystemManifest:
     notes: tuple[str, ...] = ()
 
 
-def _clean_text(value: str, *, max_length: int = 512) -> str:
-    return sanitize_display_text(value, max_length=max_length).strip()
-
-
-def _clean_single_url(url: str) -> str:
-    cleaned = _clean_text(url, max_length=2048)
-    if not cleaned or any(ch.isspace() for ch in cleaned):
+def clean_manifest_text(value: str, *, max_length: int = 512) -> str:
+    """Strip ANSI escapes, control/bidi/surrogate chars, and bound single-line length."""
+    if not isinstance(value, str):
         return ""
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.casefold() not in {"http", "https", "ftp", "file"}:
+    return sanitize_display_text(
+        strip_ansi_escapes(value), max_length=max_length
+    ).strip()
+
+
+def _has_forbidden_url_char(value: str) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or 0x7F <= code <= 0x9F or ch == "\\":
+            return True
+        if unicodedata.category(ch) in {"Cf", "Cs", "Zl", "Zp"}:
+            return True
+    return False
+
+
+def clean_manifest_url(
+    url: str,
+    *,
+    allowed_schemes: frozenset[str] = _ALLOWED_MANIFEST_URL_SCHEMES,
+) -> str:
+    """Return ``url`` if it is a safe, credential-free HTTP(S) URL, else ``""``."""
+    if not isinstance(url, str) or _has_forbidden_url_char(url):
+        return ""
+    cleaned = url.strip(" \t")
+    if (
+        not cleaned
+        or len(cleaned) > MAX_URL_LENGTH
+        or cleaned.startswith("-")
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.casefold() not in allowed_schemes or not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        return ""
+    if port is not None and not 1 <= port <= 65535:
         return ""
     return cleaned
 
 
+def _clean_sorted_unique(items: Iterable[str], *, max_length: int) -> tuple[str, ...]:
+    unique = {
+        cleaned
+        for raw in items
+        if (cleaned := clean_manifest_text(raw, max_length=max_length))
+    }
+    return tuple(sorted(unique, key=str.casefold))
+
+
+def _normalize_copr_owner(raw_owner: str) -> str:
+    owner = raw_owner.strip()
+    if owner.startswith("group_"):
+        group_name = owner[len("group_") :]
+        if not group_name:
+            return ""
+        owner = f"@{group_name}"
+    if owner in {".", "..", "@.", "@.."} or not _COPR_OWNER_RE.fullmatch(owner):
+        return ""
+    return owner
+
+
+def _format_copr_slug(owner: str, project: str, *, hub: str = "") -> str:
+    norm_owner = _normalize_copr_owner(owner)
+    norm_project = project.strip()
+    if (
+        not norm_owner
+        or norm_project in {"", ".", ".."}
+        or not _COPR_PROJECT_RE.fullmatch(norm_project)
+    ):
+        return ""
+    norm_hub = hub.strip()
+    if norm_hub and norm_hub.casefold() != COPR_HOST:
+        if ".." in norm_hub or not _COPR_HUB_RE.fullmatch(norm_hub):
+            return ""
+        slug = f"{norm_hub}/{norm_owner}/{norm_project}"
+    else:
+        slug = f"{norm_owner}/{norm_project}"
+    if len(slug) > MAX_COPR_SLUG_LENGTH:
+        return ""
+    return slug
+
+
+def _is_valid_copr_slug(slug: str) -> bool:
+    if (
+        not isinstance(slug, str)
+        or not slug
+        or len(slug) > MAX_COPR_SLUG_LENGTH
+        or not _COPR_SLUG_RE.fullmatch(slug)
+    ):
+        return False
+    return not any(segment in {".", "..", "@.", "@.."} for segment in slug.split("/"))
+
+
+def _url_hostname(url: str) -> str:
+    cleaned = clean_manifest_url(url)
+    if not cleaned:
+        return ""
+    try:
+        return (urlsplit(cleaned).hostname or "").casefold()
+    except ValueError:
+        return ""
+
+
+def _normalize_flatpak_scope(raw_scope: str) -> str:
+    cleaned = clean_manifest_text(raw_scope, max_length=16).casefold()
+    return "user" if cleaned == "user" else "system"
+
+
 def is_stock_fedora_repo_id(repo_id: str) -> bool:
     """Return True for built-in Fedora distribution repositories."""
+    if not isinstance(repo_id, str):
+        return False
     return repo_id.strip().casefold() in _STOCK_FEDORA_REPO_IDS
 
 
 def extract_copr_slug(repo: DnfRepository) -> str:
-    """Extract ``owner/project`` or ``@group/project`` from a COPR repo."""
+    """Extract ``owner/project`` (or ``@group/project`` / ``hub/owner/project``)."""
     repo_id = repo.identifier.strip()
-    if repo_id.startswith("copr:"):
+    if repo_id.casefold().startswith("copr:"):
         parts = repo_id.split(":")
         # Typical format: copr:copr.fedorainfracloud.org:<owner>:<project>
+        # Project directories may contain colons per dnf5-copr(8).
         if len(parts) >= 4:
-            owner = parts[2]
-            project = ":".join(parts[3:])
-            if owner.startswith("group_"):
-                owner = f"@{owner[len('group_') :]}"
-            if owner and project:
-                return _clean_text(f"{owner}/{project}", max_length=160)
+            slug = _format_copr_slug(parts[2], ":".join(parts[3:]), hub=parts[1])
+            if slug:
+                return slug
 
     for candidate in (repo.baseurl, *repo.baseurls, *repo.urls):
-        parsed = urlsplit(candidate)
-        if parsed.netloc.casefold() != COPR_HOST:
+        cleaned = clean_manifest_url(candidate)
+        if not cleaned:
+            continue
+        try:
+            parsed = urlsplit(cleaned)
+        except ValueError:
+            continue
+        if (parsed.hostname or "").casefold() not in _COPR_HOSTS:
             continue
         segments = [seg for seg in parsed.path.split("/") if seg]
         if len(segments) >= 3 and segments[0] == "results":
-            owner, project = segments[1], segments[2]
-            if owner.startswith("@") or not owner.startswith("group_"):
-                return _clean_text(f"{owner}/{project}", max_length=160)
-            return _clean_text(f"@{owner[len('group_') :]}/{project}", max_length=160)
+            slug = _format_copr_slug(segments[1], segments[2])
+            if slug:
+                return slug
+        if len(segments) >= 4 and segments[0] == "coprs" and segments[1] == "g":
+            group = segments[2]
+            if group and not group.startswith("@"):
+                group = f"@{group}"
+            slug = _format_copr_slug(group, segments[3])
+            if slug:
+                return slug
+        if len(segments) >= 3 and segments[0] == "coprs" and segments[1] != "g":
+            slug = _format_copr_slug(segments[1], segments[2])
+            if slug:
+                return slug
     return ""
 
 
 def classify_manifest_repository(repo: DnfRepository) -> ManifestRepoEntry:
     """Convert a ``DnfRepository`` into a sanitized ``ManifestRepoEntry``."""
-    repo_id = _clean_text(repo.identifier, max_length=160)
-    repo_name = _clean_text(repo.name, max_length=240) or repo_id
+    repo_id = clean_manifest_text(repo.identifier, max_length=MAX_REPO_ID_LENGTH)
+    repo_name = clean_manifest_text(repo.name, max_length=240) or repo_id
     copr_slug = extract_copr_slug(repo)
-    is_copr = (
-        repo_id.startswith("copr:")
-        or bool(copr_slug)
-        or any(
-            urlsplit(url).netloc.casefold() == COPR_HOST
-            for url in (repo.baseurl, *repo.baseurls, *repo.urls)
+
+    clean_baseurls = tuple(
+        url for item in repo.baseurls if (url := clean_manifest_url(item))
+    )
+    clean_primary_candidate = clean_manifest_url(repo.baseurl)
+    clean_metalink = clean_manifest_url(repo.metalink)
+    clean_mirrorlist = clean_manifest_url(repo.mirrorlist)
+    clean_extra_urls = tuple(
+        url for item in repo.urls if (url := clean_manifest_url(item))
+    )
+    clean_urls = tuple(
+        dict.fromkeys(
+            url
+            for url in (
+                *clean_baseurls,
+                clean_primary_candidate,
+                clean_metalink,
+                clean_mirrorlist,
+                *clean_extra_urls,
+            )
+            if url
         )
+    )
+    is_copr = (
+        repo_id.casefold().startswith("copr:")
+        or bool(copr_slug)
+        or any(_url_hostname(url) in _COPR_HOSTS for url in clean_urls)
     )
     if is_copr:
         kind = "copr"
@@ -239,32 +494,11 @@ def classify_manifest_repository(repo: DnfRepository) -> ManifestRepoEntry:
     else:
         kind = "third_party"
 
-    clean_baseurls = tuple(
-        url for url in (_clean_single_url(item) for item in repo.baseurls) if url
-    )
-    clean_metalink = _clean_single_url(repo.metalink)
-    clean_mirrorlist = _clean_single_url(repo.mirrorlist)
-    clean_urls = tuple(
-        dict.fromkeys(
-            url
-            for url in (
-                _clean_single_url(item)
-                for item in (
-                    *clean_baseurls,
-                    repo.baseurl,
-                    clean_metalink,
-                    clean_mirrorlist,
-                    *repo.urls,
-                )
-            )
-            if url
-        )
-    )
     primary_baseurl = (
         clean_baseurls[0]
         if clean_baseurls
         else (
-            _clean_single_url(repo.baseurl)
+            clean_primary_candidate
             if not clean_metalink and not clean_mirrorlist
             else ""
         )
@@ -280,7 +514,7 @@ def classify_manifest_repository(repo: DnfRepository) -> ManifestRepoEntry:
         metalink=clean_metalink,
         mirrorlist=clean_mirrorlist,
         urls=clean_urls,
-        repo_file=_clean_text(repo.repo_file, max_length=260),
+        repo_file=clean_manifest_text(repo.repo_file, max_length=260),
     )
 
 
@@ -290,25 +524,17 @@ def build_user_installed_entries(
     """Collect deduplicated explicit user-installed RPM entries."""
     deduped: dict[tuple[str, str], ManifestPackageEntry] = {}
     for pkg in packages:
-        is_explicit = bool(
-            getattr(pkg, "is_user_installed", False)
-            or getattr(pkg, "user_installed", False)
-        )
-        if not is_explicit:
+        if (
+            not pkg.is_user_installed
+            or pkg.state not in INSTALLED_MANIFEST_PACKAGE_STATES
+        ):
             continue
-        name = _clean_text(pkg.name, max_length=160)
-        if not name or name.casefold() == "gpg-pubkey":
+        name = clean_manifest_text(pkg.name, max_length=MAX_PACKAGE_NAME_LENGTH)
+        if not name or name.casefold() in RPM_DATABASE_PSEUDO_PACKAGE_NAMES:
             continue
-        arch = _clean_text(pkg.arch, max_length=32)
-        raw_evr = getattr(pkg, "evr", "") or pkg.full_version
-        epoch = _clean_text(getattr(pkg, "epoch", ""), max_length=16)
-        if epoch and epoch not in {"0", "(none)"} and ":" not in raw_evr and raw_evr:
-            raw_evr = f"{epoch}:{raw_evr}"
-        evr = _clean_text(raw_evr, max_length=96)
-        from_repo = _clean_text(
-            getattr(pkg, "repository", "") or getattr(pkg, "from_repo", ""),
-            max_length=128,
-        )
+        arch = clean_manifest_text(pkg.arch, max_length=MAX_ARCH_LENGTH)
+        evr = clean_manifest_text(pkg.evr, max_length=MAX_EVR_LENGTH)
+        from_repo = clean_manifest_text(pkg.repository, max_length=128)
         key = (name.casefold(), arch.casefold())
         if key not in deduped:
             deduped[key] = ManifestPackageEntry(
@@ -317,9 +543,7 @@ def build_user_installed_entries(
                 evr=evr,
                 from_repo=from_repo,
             )
-    return tuple(
-        deduped[key] for key in sorted(deduped, key=lambda item: (item[0], item[1]))
-    )
+    return tuple(deduped[key] for key in sorted(deduped))
 
 
 def build_rpm_ostree_manifest_state(
@@ -329,45 +553,31 @@ def build_rpm_ostree_manifest_state(
     if status is None:
         return None
     booted = status.booted
-    layered = tuple(
-        sorted(
-            {
-                _clean_text(pkg, max_length=200)
-                for pkg in (
-                    set(booted.requested_packages) | set(booted.layered_packages)
-                )
-                if _clean_text(pkg, max_length=200)
-            },
-            key=str.casefold,
-        )
-    )
-    local_pkgs = tuple(
-        sorted(
-            {
-                _clean_text(pkg, max_length=200)
-                for pkg in booted.requested_local_packages
-                if _clean_text(pkg, max_length=200)
-            },
-            key=str.casefold,
-        )
-    )
-    overridden = tuple(
-        sorted(
-            {
-                _clean_text(pkg, max_length=200)
-                for pkg in booted.overridden_packages
-                if _clean_text(pkg, max_length=200)
-            },
-            key=str.casefold,
-        )
-    )
     return ManifestRpmOstreeState(
-        booted_version=_clean_text(booted.display_version, max_length=120),
-        origin=_clean_text(booted.origin, max_length=240),
-        layered_packages=layered,
-        requested_local_packages=local_pkgs,
-        overridden_packages=overridden,
+        booted_version=clean_manifest_text(booted.display_version, max_length=120),
+        origin=clean_manifest_text(booted.origin, max_length=240),
+        layered_packages=_clean_sorted_unique(
+            (*booted.requested_packages, *booted.layered_packages),
+            max_length=MAX_OSTREE_ITEM_LENGTH,
+        ),
+        requested_local_packages=_clean_sorted_unique(
+            booted.requested_local_packages,
+            max_length=MAX_OSTREE_ITEM_LENGTH,
+        ),
+        overridden_packages=_clean_sorted_unique(
+            booted.overridden_packages,
+            max_length=MAX_OSTREE_ITEM_LENGTH,
+        ),
     )
+
+
+def _close_quietly(client: object, *, resource: str) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            LOGGER.debug("Failed to close %s", resource, exc_info=True)
 
 
 def collect_system_manifest(
@@ -383,115 +593,157 @@ def collect_system_manifest(
     flatpak_inventory_loader: Callable[[], Any] = load_flatpak_inventory,
     releasever_override: str | None = None,
     generated_at: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> SystemManifest:
     """Assemble a complete ``SystemManifest`` using read-only host interfaces."""
     env = environment or detect_host_environment()
     notes: list[str] = []
 
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
     resolved_repos: tuple[DnfRepository, ...] = ()
-    if repositories is not None:
-        resolved_repos = tuple(repositories)
-    elif env.supports_dnf5_daemon_queries:
-        client: Dnf5DaemonClient | None = None
-        try:
-            client = dnf_client_factory()
-            resolved_repos = client.list_repositories()
-        except Dnf5DaemonError as exc:
+    if not _is_cancelled():
+        if repositories is not None:
+            resolved_repos = tuple(repositories)
+        elif env.supports_dnf5_daemon_queries:
+            client: Dnf5DaemonClient | None = None
+            try:
+                client = dnf_client_factory()
+                resolved_repos = client.list_repositories()
+            except Dnf5DaemonError as exc:
+                notes.append(
+                    tr("Could not query DNF5 repositories: {detail}").format(
+                        detail=clean_manifest_text(
+                            exc.detail or exc.title, max_length=220
+                        )
+                    )
+                )
+            finally:
+                if client is not None:
+                    _close_quietly(client, resource="manifest DNF5 client")
+        else:
             notes.append(
-                tr("Could not query DNF5 repositories: {detail}").format(
-                    detail=_clean_text(exc.detail or exc.title, max_length=220)
+                tr(
+                    "Active DNF5 repository list is unavailable in this host environment."
                 )
             )
-        finally:
-            if client is not None and hasattr(client, "close"):
-                client.close()
-    else:
-        notes.append(
-            tr("Active DNF5 repository list is unavailable in this host environment.")
-        )
 
-    third_party_repos: list[ManifestRepoEntry] = []
-    stock_repo_ids: list[str] = []
+    third_party_by_id: dict[str, ManifestRepoEntry] = {}
+    stock_by_id: dict[str, str] = {}
     for raw_repo in resolved_repos:
         entry = classify_manifest_repository(raw_repo)
-        if not entry.enabled:
+        if not entry.enabled or not entry.id:
             continue
+        id_key = entry.id.casefold()
         if entry.kind == "stock":
-            stock_repo_ids.append(entry.id)
+            stock_by_id.setdefault(id_key, entry.id)
         else:
-            third_party_repos.append(entry)
+            third_party_by_id.setdefault(id_key, entry)
 
-    third_party_repos.sort(key=lambda item: (item.kind != "copr", item.id.casefold()))
-    stock_repo_ids.sort(key=str.casefold)
+    third_party_repos = sorted(
+        third_party_by_id.values(),
+        key=lambda item: (item.kind != "copr", item.id.casefold()),
+    )
+    stock_repo_ids = sorted(stock_by_id.values(), key=str.casefold)
 
     remotes_map: dict[tuple[str, str], ManifestFlatpakRemote] = {}
     apps_map: dict[tuple[str, str, str], ManifestFlatpakApp] = {}
-    if env.supports_flatpak_management:
-        try:
-            loaded_remotes = flatpak_remotes_loader(("system", "user"))
-        except FlatpakInventoryError as exc:
-            notes.append(
-                tr("Flatpak remotes note: {detail}").format(
-                    detail=_clean_text(exc.detail, max_length=200),
+    if not _is_cancelled():
+        if env.supports_flatpak_management:
+            try:
+                loaded_remotes = flatpak_remotes_loader(("system", "user"))
+            except FlatpakInventoryError as exc:
+                notes.append(
+                    tr("Flatpak remotes note: {detail}").format(
+                        detail=clean_manifest_text(
+                            exc.detail or str(exc), max_length=200
+                        ),
+                    )
                 )
-            )
-            loaded_remotes = ()
-        for remote in loaded_remotes:
-            r_name = _clean_text(remote.name, max_length=120)
-            if not r_name:
-                continue
-            scope = _clean_text(
-                getattr(remote, "installation", "") or "system", max_length=16
-            )
-            remotes_map[(scope, r_name.casefold())] = ManifestFlatpakRemote(
-                name=r_name,
-                title=_clean_text(remote.title, max_length=200),
-                url=_clean_single_url(remote.url),
-                scope=scope,
-                disabled=not bool(getattr(remote, "enabled", True)),
-            )
-        try:
-            inventory = flatpak_inventory_loader()
-            entries: Sequence[FlatpakEntry] = getattr(inventory, "entries", ())
-            for app in entries:
-                if getattr(app, "kind", "app") != "app":
+                loaded_remotes = ()
+            for remote in loaded_remotes:
+                r_name = clean_manifest_text(
+                    remote.name, max_length=MAX_FLATPAK_REMOTE_LENGTH
+                )
+                if not r_name:
                     continue
-                app_id = _clean_text(app.application_id, max_length=200)
-                if not app_id:
-                    continue
-                inst = _clean_text(app.installation or "system", max_length=16)
-                branch = _clean_text(app.branch, max_length=64)
-                apps_map[(inst, app_id.casefold(), branch)] = ManifestFlatpakApp(
-                    application_id=app_id,
-                    name=_clean_text(app.name, max_length=200),
-                    branch=branch,
-                    origin=_clean_text(app.origin, max_length=120),
-                    installation=inst,
+                scope = _normalize_flatpak_scope(remote.installation)
+                remotes_map[(scope, r_name.casefold())] = ManifestFlatpakRemote(
+                    name=r_name,
+                    title=clean_manifest_text(remote.title, max_length=200),
+                    url=clean_manifest_url(remote.url),
+                    scope=scope,
+                    disabled=not bool(remote.enabled),
                 )
-        except FlatpakInventoryError as exc:
+
+            if not _is_cancelled():
+                try:
+                    inventory = flatpak_inventory_loader()
+                except FlatpakInventoryError as exc:
+                    notes.append(
+                        tr("Flatpak applications unavailable: {detail}").format(
+                            detail=clean_manifest_text(
+                                exc.detail or str(exc), max_length=200
+                            )
+                        )
+                    )
+                    entries: Sequence[FlatpakEntry] = ()
+                else:
+                    entries = (
+                        getattr(inventory, "entries", ())
+                        if inventory is not None
+                        else ()
+                    )
+                for app in entries:
+                    if getattr(app, "kind", "app") != "app":
+                        continue
+                    app_id = clean_manifest_text(
+                        app.application_id, max_length=MAX_APP_ID_LENGTH
+                    )
+                    if not app_id:
+                        continue
+                    inst = _normalize_flatpak_scope(app.installation)
+                    branch = clean_manifest_text(
+                        app.branch, max_length=MAX_FLATPAK_BRANCH_LENGTH
+                    )
+                    apps_map[(inst, app_id.casefold(), branch)] = ManifestFlatpakApp(
+                        application_id=app_id,
+                        name=clean_manifest_text(app.name, max_length=200),
+                        branch=branch,
+                        origin=clean_manifest_text(
+                            app.origin, max_length=MAX_FLATPAK_REMOTE_LENGTH
+                        ),
+                        installation=inst,
+                    )
+        else:
             notes.append(
-                tr("Flatpak applications unavailable: {detail}").format(
-                    detail=_clean_text(exc.detail, max_length=200)
+                tr(
+                    "Flatpak apps and remotes cannot be queried from inside a Flatpak sandbox."
                 )
             )
-    else:
-        notes.append(
-            tr(
-                "Flatpak apps and remotes cannot be queried from inside a Flatpak sandbox."
-            )
-        )
 
     app_version = ""
     if QCoreApplication.instance() is not None:
-        app_version = _clean_text(QCoreApplication.applicationVersion(), max_length=40)
+        app_version = clean_manifest_text(
+            QCoreApplication.applicationVersion(), max_length=40
+        )
 
-    releasever = (
-        _clean_text(releasever_override, max_length=32)
-        if releasever_override is not None
-        else detect_fedora_releasever()
+    if releasever_override is not None:
+        releasever = clean_manifest_text(releasever_override, max_length=32)
+    elif _is_cancelled():
+        releasever = ""
+    else:
+        releasever = clean_manifest_text(detect_fedora_releasever(), max_length=32)
+    host_os = clean_manifest_text(env.os_pretty_name, max_length=160) or "Fedora Linux"
+    cleaned_timestamp = (
+        clean_manifest_text(generated_at, max_length=64)
+        if generated_at is not None
+        else ""
     )
-    host_os = _clean_text(env.os_pretty_name, max_length=160) or "Fedora Linux"
-    timestamp = generated_at or datetime.now(UTC).replace(microsecond=0).isoformat()
+    timestamp = (
+        cleaned_timestamp or datetime.now(UTC).replace(microsecond=0).isoformat()
+    )
 
     return SystemManifest(
         schema_version=MANIFEST_SCHEMA_VERSION,
@@ -499,15 +751,31 @@ def collect_system_manifest(
         dendro_version=app_version,
         host_os=host_os,
         releasever=releasever,
-        architecture=_clean_text(platform.machine(), max_length=32),
+        architecture=clean_manifest_text(
+            platform.machine(), max_length=MAX_ARCH_LENGTH
+        ),
         environment_kind=env.kind.value,
-        user_installed_packages=build_user_installed_entries(packages),
-        third_party_repos=tuple(third_party_repos),
-        stock_repo_ids=tuple(stock_repo_ids),
-        rpm_ostree=build_rpm_ostree_manifest_state(rpmostree_status),
-        flatpak_remotes=tuple(remotes_map[key] for key in sorted(remotes_map)),
-        flatpak_apps=tuple(apps_map[key] for key in sorted(apps_map)),
-        notes=tuple(dict.fromkeys(note for note in notes if note)),
+        user_installed_packages=(
+            () if _is_cancelled() else build_user_installed_entries(packages)
+        ),
+        third_party_repos=() if _is_cancelled() else tuple(third_party_repos),
+        stock_repo_ids=() if _is_cancelled() else tuple(stock_repo_ids),
+        rpm_ostree=(
+            None
+            if _is_cancelled()
+            else build_rpm_ostree_manifest_state(rpmostree_status)
+        ),
+        flatpak_remotes=(
+            ()
+            if _is_cancelled()
+            else tuple(remotes_map[key] for key in sorted(remotes_map))
+        ),
+        flatpak_apps=(
+            () if _is_cancelled() else tuple(apps_map[key] for key in sorted(apps_map))
+        ),
+        notes=()
+        if _is_cancelled()
+        else tuple(dict.fromkeys(note for note in notes if note)),
     )
 
 
@@ -548,7 +816,9 @@ def manifest_to_dict(
                 else []
             ),
             "user_installed": (
-                [pkg.name for pkg in manifest.user_installed_packages]
+                list(
+                    dict.fromkeys(pkg.name for pkg in manifest.user_installed_packages)
+                )
                 if opts.include_user_rpms
                 else []
             ),
@@ -609,25 +879,36 @@ def render_manifest_json(
     manifest: SystemManifest,
     options: ManifestExportOptions | None = None,
 ) -> str:
-    """Serialize ``manifest`` as formatted UTF-8 JSON."""
+    """Serialize ``manifest`` as formatted UTF-8 RFC 8259 JSON."""
     data = manifest_to_dict(manifest, options)
-    return f"{json.dumps(data, indent=2, ensure_ascii=False)}\n"
+    return f"{json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)}\n"
+
+
+def _toml_comment(text: str) -> str:
+    # TOML 1.0/1.1 forbids control chars other than tab (U+0000..U+0008,
+    # U+000A..U+001F, U+007F) and non-scalar surrogates inside comments.
+    return f"# {clean_manifest_text(text, max_length=500)}"
 
 
 def _toml_str(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\b", "\\b")
-        .replace("\f", "\\f")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    sanitized = "".join(
-        ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in escaped
-    )
-    return f'"{sanitized}"'
+    # Emit TOML 1.0 basic strings (compatible with Python's tomllib and TOML 1.1):
+    # avoid TOML 1.1-only \e / \xHH escapes, escape C0 controls + DEL as \u00XX,
+    # and replace unpaired UTF-16 surrogates (invalid Unicode scalar values).
+    parts: list[str] = ['"']
+    for ch in value:
+        mapped = _TOML_ESCAPES.get(ch)
+        if mapped is not None:
+            parts.append(mapped)
+            continue
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            parts.append(f"\\u{code:04x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            parts.append("\ufffd")
+        else:
+            parts.append(ch)
+    parts.append('"')
+    return "".join(parts)
 
 
 def _toml_key(key: str) -> str:
@@ -646,7 +927,7 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         if not value:
             return "[]"
-        if all(not isinstance(item, dict) for item in value):
+        if all(not isinstance(item, Mapping) for item in value):
             items = ", ".join(_toml_value(item) for item in value)
             return f"[{items}]"
     raise TypeError(f"Unsupported inline TOML value: {type(value).__name__}")
@@ -655,30 +936,34 @@ def _toml_value(value: Any) -> str:
 def _emit_toml_table(
     lines: list[str],
     header: str,
-    mapping: dict[str, Any],
+    mapping: Mapping[str, Any],
+    *,
+    emit_header: bool = True,
 ) -> None:
     scalars: list[tuple[str, Any]] = []
-    sub_tables: list[tuple[str, dict[str, Any]]] = []
-    array_tables: list[tuple[str, list[dict[str, Any]]]] = []
+    sub_tables: list[tuple[str, Mapping[str, Any]]] = []
+    array_tables: list[tuple[str, list[Mapping[str, Any]]]] = []
 
     for key, val in mapping.items():
-        if isinstance(val, dict):
+        if isinstance(val, Mapping):
             sub_tables.append((key, val))
-        elif isinstance(val, list) and val and all(isinstance(el, dict) for el in val):
-            array_tables.append((key, val))
-        elif isinstance(val, list) and not val:
-            scalars.append((key, val))
+        elif (
+            isinstance(val, (list, tuple))
+            and val
+            and all(isinstance(el, Mapping) for el in val)
+        ):
+            array_tables.append((key, list(val)))
         else:
             scalars.append((key, val))
 
-    if header:
+    if header and emit_header:
         if lines and lines[-1] != "":
             lines.append("")
         lines.append(f"[{header}]")
 
     for key, val in scalars:
         if (
-            isinstance(val, list)
+            isinstance(val, (list, tuple))
             and len(val) > 5
             and all(isinstance(x, str) for x in val)
         ):
@@ -700,7 +985,7 @@ def _emit_toml_table(
             if lines and lines[-1] != "":
                 lines.append("")
             lines.append(f"[[{arr_header}]]")
-            _emit_toml_table(lines, "", item)
+            _emit_toml_table(lines, arr_header, item, emit_header=False)
 
 
 def render_manifest_toml(
@@ -711,31 +996,37 @@ def render_manifest_toml(
     data = manifest_to_dict(manifest, options)
     lines: list[str] = [
         "# Dendro Reproducible System Manifest (TOML)",
-        f"# Generated at {manifest.generated_at} on {manifest.host_os}",
+        _toml_comment(f"Generated at {manifest.generated_at} on {manifest.host_os}"),
     ]
     _emit_toml_table(lines, "", data)
     return "\n".join(lines).rstrip() + "\n"
 
 
 def _ks_comment(text: str) -> str:
-    cleaned = _clean_text(text, max_length=500).replace("\n", " ").replace("\r", " ")
-    return f"# {cleaned}"
+    return f"# {clean_manifest_text(text, max_length=500)}"
 
 
-def _ks_repo_line(repo: ManifestRepoEntry) -> str | None:
-    if not _KS_REPO_ID_RE.fullmatch(repo.id):
+def _ks_repo_line(repo: ManifestRepoEntry) -> tuple[str, str] | None:
+    if not isinstance(repo.id, str):
         return None
-    if repo.baseurl:
-        source_flag = f"--baseurl={shlex.quote(repo.baseurl)}"
-    elif repo.metalink:
-        source_flag = f"--metalink={shlex.quote(repo.metalink)}"
-    elif repo.mirrorlist:
-        source_flag = f"--mirrorlist={shlex.quote(repo.mirrorlist)}"
-    elif repo.urls:
-        source_flag = f"--baseurl={shlex.quote(repo.urls[0])}"
+    repo_id = repo.id.strip()
+    if not _KS_REPO_ID_RE.fullmatch(repo_id):
+        return None
+    source_flag = ""
+    if baseurl := clean_manifest_url(repo.baseurl):
+        source_flag = f"--baseurl={shlex.quote(baseurl)}"
+    elif metalink := clean_manifest_url(repo.metalink):
+        source_flag = f"--metalink={shlex.quote(metalink)}"
+    elif mirrorlist := clean_manifest_url(repo.mirrorlist):
+        source_flag = f"--mirrorlist={shlex.quote(mirrorlist)}"
     else:
+        for candidate in repo.urls:
+            if clean_url := clean_manifest_url(candidate):
+                source_flag = f"--baseurl={shlex.quote(clean_url)}"
+                break
+    if not source_flag:
         return None
-    return f"repo --name={shlex.quote(repo.id)} {source_flag}"
+    return repo_id.casefold(), f"repo --name={shlex.quote(repo_id)} {source_flag}"
 
 
 def render_manifest_kickstart(
@@ -758,19 +1049,28 @@ def render_manifest_kickstart(
     if opts.include_third_party_repos:
         lines.append(_ks_comment("Active third-party and COPR repositories"))
         copr_slugs = sorted(
-            {repo.copr_slug for repo in manifest.third_party_repos if repo.copr_slug}
+            {
+                repo.copr_slug.strip()
+                for repo in manifest.third_party_repos
+                if isinstance(repo.copr_slug, str)
+                and _is_valid_copr_slug(repo.copr_slug.strip())
+            }
         )
         lines.extend(
             f"# COPR enable command: dnf5 copr enable -y {shlex.quote(slug)}"
             for slug in copr_slugs
         )
-        emitted_repo = False
+        seen_repo_ids: set[str] = set()
         for repo in manifest.third_party_repos:
-            line = _ks_repo_line(repo)
-            if line:
-                lines.append(line)
-                emitted_repo = True
-        if not emitted_repo:
+            rendered_repo = _ks_repo_line(repo)
+            if rendered_repo is None:
+                continue
+            repo_key, line = rendered_repo
+            if repo_key in seen_repo_ids:
+                continue
+            seen_repo_ids.add(repo_key)
+            lines.append(line)
+        if not seen_repo_ids:
             lines.append(
                 _ks_comment("No active third-party or COPR repositories configured.")
             )
@@ -786,14 +1086,25 @@ def render_manifest_kickstart(
             lines.append(
                 _ks_comment(f"Container/OSTree origin: {manifest.rpm_ostree.origin}")
             )
-        if manifest.rpm_ostree.layered_packages:
-            layered_quoted = " ".join(
-                shlex.quote(pkg) for pkg in manifest.rpm_ostree.layered_packages
-            )
+        safe_layered = [
+            spec
+            for raw in manifest.rpm_ostree.layered_packages
+            if isinstance(raw, str)
+            and _KS_OSTREE_SPEC_RE.fullmatch(spec := raw.strip())
+        ]
+        if safe_layered:
+            layered_quoted = " ".join(shlex.quote(pkg) for pkg in safe_layered)
             lines.append(f"# rpm-ostree install {layered_quoted}")
-        else:
+        elif not manifest.rpm_ostree.layered_packages:
             lines.append(
                 _ks_comment("No layered RPM packages on booted Atomic deployment.")
+            )
+        if manifest.rpm_ostree.requested_local_packages:
+            lines.append(
+                _ks_comment(
+                    "Local layered RPM packages: "
+                    + ", ".join(manifest.rpm_ostree.requested_local_packages)
+                )
             )
         if manifest.rpm_ostree.overridden_packages:
             lines.append(
@@ -811,9 +1122,9 @@ def render_manifest_kickstart(
             {
                 pkg.name
                 for pkg in manifest.user_installed_packages
-                if _KS_PACKAGE_RE.fullmatch(pkg.name)
-                and not pkg.name.startswith("-")
-                and pkg.name != "%end"
+                if isinstance(pkg.name, str)
+                and _KS_PACKAGE_RE.fullmatch(pkg.name)
+                and pkg.name.casefold() not in RPM_DATABASE_PSEUDO_PACKAGE_NAMES
             },
             key=str.casefold,
         )
@@ -823,28 +1134,51 @@ def render_manifest_kickstart(
 
     if opts.include_flatpaks:
         lines.append(_ks_comment("Flatpak remotes & applications (run post-install)"))
-        if manifest.flatpak_remotes or manifest.flatpak_apps:
+        flatpak_lines: list[str] = []
+        for remote in manifest.flatpak_remotes:
+            if remote.disabled:
+                continue
+            remote_name = remote.name.strip() if isinstance(remote.name, str) else ""
+            remote_url = clean_manifest_url(remote.url)
+            if not REMOTE_NAME_PATTERN.fullmatch(remote_name) or not remote_url:
+                continue
+            scope_flag = (
+                "--user"
+                if _normalize_flatpak_scope(remote.scope) == "user"
+                else "--system"
+            )
+            flatpak_lines.append(
+                f"# flatpak remote-add {scope_flag} --if-not-exists "
+                f"{shlex.quote(remote_name)} {shlex.quote(remote_url)}"
+            )
+        for app in manifest.flatpak_apps:
+            app_id = (
+                app.application_id.strip()
+                if isinstance(app.application_id, str)
+                else ""
+            )
+            if not APP_ID_PATTERN.fullmatch(app_id):
+                continue
+            raw_origin = app.origin.strip() if isinstance(app.origin, str) else ""
+            origin = raw_origin or "flathub"
+            if not REMOTE_NAME_PATTERN.fullmatch(origin):
+                continue
+            branch = app.branch.strip() if isinstance(app.branch, str) else ""
+            if branch and not BRANCH_PATTERN.fullmatch(branch):
+                continue
+            scope_flag = (
+                "--user"
+                if _normalize_flatpak_scope(app.installation) == "user"
+                else "--system"
+            )
+            ref = f"{app_id}//{branch}" if branch else app_id
+            flatpak_lines.append(
+                f"# flatpak install {scope_flag} -y --noninteractive "
+                f"{shlex.quote(origin)} {shlex.quote(ref)}"
+            )
+        if flatpak_lines:
             lines.append("# %post --erroronfail")
-            for remote in manifest.flatpak_remotes:
-                if remote.disabled or not remote.url:
-                    continue
-                scope_flag = "--user" if remote.scope == "user" else "--system"
-                lines.append(
-                    f"# flatpak remote-add {scope_flag} --if-not-exists "
-                    f"{shlex.quote(remote.name)} {shlex.quote(remote.url)}"
-                )
-            for app in manifest.flatpak_apps:
-                scope_flag = "--user" if app.installation == "user" else "--system"
-                ref = (
-                    f"{app.application_id}//{app.branch}"
-                    if app.branch
-                    else app.application_id
-                )
-                origin = app.origin or "flathub"
-                lines.append(
-                    f"# flatpak install {scope_flag} -y --noninteractive "
-                    f"{shlex.quote(origin)} {shlex.quote(ref)}"
-                )
+            lines.extend(flatpak_lines)
             lines.append("# %end")
         else:
             lines.append(_ks_comment("No Flatpak applications or remotes recorded."))
@@ -872,6 +1206,17 @@ def render_manifest(
     if fmt in {"kickstart", "ks"}:
         return render_manifest_kickstart(manifest, options)
     raise ValueError(f"Unsupported manifest export format: {export_format}")
+
+
+def _safe_emit(signal: Any, *args: Any) -> bool:
+    """Emit ``signal`` and return ``False`` if its receiver ``QObject`` was deleted."""
+    try:
+        signal.emit(*args)
+    except RuntimeError as error:
+        if is_deleted_qobject_error(error):
+            return False
+        raise
+    return True
 
 
 class SystemManifestSignals(QObject):
@@ -908,9 +1253,9 @@ class SystemManifestWorker(ShutdownSafeRunnable):
         self.setAutoDelete(True)
 
     def cancel(self) -> None:
+        """Request cooperative cancellation before or between collection stages."""
         self._is_cancelled.set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._is_cancelled.is_set():
             return
@@ -922,20 +1267,18 @@ class SystemManifestWorker(ShutdownSafeRunnable):
                 dnf_client_factory=self._dnf_client_factory,
                 flatpak_remotes_loader=self._flatpak_remotes_loader,
                 flatpak_inventory_loader=self._flatpak_inventory_loader,
+                cancel_event=self._is_cancelled,
             )
         except Exception as exc:
             if not self._is_cancelled.is_set():
-                self.signals.failed.emit(
-                    sanitize_display_text(
-                        f"{type(exc).__name__}: {exc}", max_length=240
-                    )
+                detail = clean_manifest_text(str(exc), max_length=200)
+                message = (
+                    f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
                 )
+                _safe_emit(self.signals.failed, message)
         else:
             if not self._is_cancelled.is_set():
-                self.signals.loaded.emit(manifest)
-
-
-_SAFE_MANIFEST_HOST_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+                _safe_emit(self.signals.loaded, manifest)
 
 
 def default_manifest_filename(export_format: str) -> str:
@@ -946,5 +1289,8 @@ def default_manifest_filename(export_format: str) -> str:
     )
     stamp = datetime.now(UTC).strftime("%Y-%m-%d")
     host = os.uname().nodename.strip() or "fedora"
-    safe_host = _SAFE_MANIFEST_HOST_RE.sub("-", host).strip("-") or "fedora"
+    safe_host = (
+        _SAFE_MANIFEST_HOST_RE.sub("-", host).strip(".-")[:MAX_FILENAME_HOST_LENGTH]
+        or "fedora"
+    )
     return f"dendro-manifest-{safe_host}-{stamp}.{extension}"

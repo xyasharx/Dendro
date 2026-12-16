@@ -12,36 +12,116 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import stat
 import threading
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from typing import Any, Final
 
+from dendro.core.backend_parsers import (
+    RPM_DATABASE_PSEUDO_PACKAGE_NAMES,
+    RPM_PACKAGE_NAME_PATTERN,
+)
+from dendro.core.dnf5daemon import Dnf5DaemonClient
 from dendro.core.dnf5daemon_types import Dnf5DaemonError
-from dendro.core.host_environment import sanitize_display_text
 from dendro.core.i18n import tr
-from dendro.core.package_types import PackageInfo, PackageState
+from dendro.core.package_types import PackageInfo
 from dendro.core.system_manifest import (
+    INSTALLED_MANIFEST_PACKAGE_STATES,
     MANIFEST_SCHEMA_VERSION,
+    MAX_APP_ID_LENGTH,
+    MAX_ARCH_LENGTH,
+    MAX_COPR_SLUG_LENGTH,
+    MAX_EVR_LENGTH,
+    MAX_FLATPAK_BRANCH_LENGTH,
+    MAX_FLATPAK_REMOTE_LENGTH,
+    MAX_OSTREE_ITEM_LENGTH,
+    MAX_PACKAGE_NAME_LENGTH,
+    MAX_PACKAGE_SPEC_LENGTH,
+    MAX_REPO_ID_LENGTH,
+    MAX_URL_LENGTH,
     ManifestFlatpakApp,
     ManifestFlatpakRemote,
     ManifestPackageEntry,
     ManifestRepoEntry,
     ManifestRpmOstreeState,
     SystemManifest,
-    _clean_single_url,
-    _clean_text,
+    clean_manifest_text,
+    clean_manifest_url,
 )
 
-if TYPE_CHECKING:
-    from dendro.core.dnf5daemon import Dnf5DaemonClient
-
-
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
-_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
-
 LOGGER = logging.getLogger(__name__)
+
+SUPPORTED_SCHEMA_VERSIONS: Final[frozenset[int]] = frozenset({1})
+MAX_MANIFEST_BYTES: Final[int] = 8 * 1024 * 1024
+MAX_MANIFEST_ITEMS_PER_SECTION: Final[int] = 100_000
+
+_VALID_REPO_KINDS: Final[frozenset[str]] = frozenset({"copr", "third_party", "stock"})
+_RPM_ARCH_FIELD_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^[A-Za-z0-9_]{{1,{MAX_ARCH_LENGTH}}}\Z", re.ASCII
+)
+_UNSET: Final[object] = object()
+
+# Canonical RPM architecture suffixes from upstream rpmrc.in so dotted package
+# names (for example ``python3.11`` or ``compat-openssl1.1``) are never split.
+_KNOWN_RPM_ARCHES: Final[frozenset[str]] = frozenset(
+    {
+        "noarch",
+        "src",
+        "nosrc",
+        "x86_64",
+        "x86_64_v2",
+        "x86_64_v3",
+        "x86_64_v4",
+        "amd64",
+        "em64t",
+        "i686",
+        "i586",
+        "i486",
+        "i386",
+        "athlon",
+        "geode",
+        "pentium3",
+        "pentium4",
+        "ia64",
+        "aarch64",
+        "armv7hl",
+        "armv7hnl",
+        "armv6hl",
+        "armv5tel",
+        "ppc64le",
+        "ppc64",
+        "ppc",
+        "s390x",
+        "s390",
+        "riscv64",
+        "riscv32",
+        "loongarch64",
+        "mips",
+        "mipsel",
+        "mips64",
+        "mips64el",
+        "sparc",
+        "sparc64",
+    }
+)
+
+__all__ = (
+    "MAX_MANIFEST_BYTES",
+    "MAX_MANIFEST_ITEMS_PER_SECTION",
+    "SUPPORTED_SCHEMA_VERSIONS",
+    "ManifestComparison",
+    "ManifestImportError",
+    "check_manifest_package_availability",
+    "compare_manifest_to_system",
+    "enrich_manifest_comparison_with_availability",
+    "load_manifest_file",
+    "parse_manifest_document",
+)
 
 
 class ManifestImportError(ValueError):
@@ -63,15 +143,33 @@ def _as_list(value: Any, *, field: str) -> list[Any]:
         raise ManifestImportError(
             tr("Manifest field '{field}' must be a list.").format(field=field)
         )
+    if len(value) > MAX_MANIFEST_ITEMS_PER_SECTION:
+        raise ManifestImportError(tr("Manifest file is too large to import safely."))
     return value
 
 
 def _clean_optional_text(value: Any, *, max_length: int = 512) -> str:
-    if value is None:
-        return ""
     if not isinstance(value, str):
-        value = str(value)
-    return _clean_text(value, max_length=max_length)
+        return ""
+    return clean_manifest_text(value, max_length=max_length)
+
+
+def _clean_strict_identifier(value: Any, *, max_length: int) -> str:
+    """Return stripped ASCII-safe ``str`` without truncating with ellipsis, or ``""``."""
+    if not isinstance(value, str):
+        return ""
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        return ""
+    stripped = value.strip(" \t")
+    if not stripped or len(stripped) > max_length:
+        return ""
+    return stripped
+
+
+def _clean_timestamp(value: Any) -> str:
+    if isinstance(value, (datetime, date)):
+        return clean_manifest_text(value.isoformat(), max_length=64)
+    return _clean_optional_text(value, max_length=64)
 
 
 def _clean_bool(value: Any, *, default: bool = False) -> bool:
@@ -80,21 +178,53 @@ def _clean_bool(value: Any, *, default: bool = False) -> bool:
     return default
 
 
+def _normalize_scope(value: Any) -> str:
+    cleaned = _clean_optional_text(value, max_length=16).casefold()
+    return "user" if cleaned == "user" else "system"
+
+
+def _clean_url_field(value: Any) -> str:
+    if not isinstance(value, str) or len(value.strip(" \t")) > MAX_URL_LENGTH:
+        return ""
+    return clean_manifest_url(value)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Unsupported JSON constant: {token}")
+
+
 def _parse_package_entry(value: Any) -> ManifestPackageEntry | None:
     if isinstance(value, str):
-        name = _clean_optional_text(value, max_length=160)
-        if not name:
+        name = _clean_strict_identifier(value, max_length=MAX_PACKAGE_NAME_LENGTH)
+        if (
+            not name
+            or RPM_PACKAGE_NAME_PATTERN.fullmatch(name) is None
+            or name.casefold() in RPM_DATABASE_PSEUDO_PACKAGE_NAMES
+        ):
             return None
         return ManifestPackageEntry(name=name)
     if not isinstance(value, Mapping):
         return None
-    name = _clean_optional_text(value.get("name"), max_length=160)
-    if not name:
+    name = _clean_strict_identifier(
+        value.get("name"), max_length=MAX_PACKAGE_NAME_LENGTH
+    )
+    if (
+        not name
+        or RPM_PACKAGE_NAME_PATTERN.fullmatch(name) is None
+        or name.casefold() in RPM_DATABASE_PSEUDO_PACKAGE_NAMES
+    ):
         return None
+    raw_arch = value.get("arch")
+    if raw_arch is None or raw_arch == "":
+        arch = ""
+    else:
+        arch = _clean_strict_identifier(raw_arch, max_length=MAX_ARCH_LENGTH)
+        if not arch or _RPM_ARCH_FIELD_RE.fullmatch(arch) is None:
+            return None
     return ManifestPackageEntry(
         name=name,
-        arch=_clean_optional_text(value.get("arch"), max_length=32),
-        evr=_clean_optional_text(value.get("evr"), max_length=96),
+        arch=arch,
+        evr=_clean_optional_text(value.get("evr"), max_length=MAX_EVR_LENGTH),
         from_repo=_clean_optional_text(value.get("from_repo"), max_length=128),
     )
 
@@ -102,34 +232,32 @@ def _parse_package_entry(value: Any) -> ManifestPackageEntry | None:
 def _parse_repo_entry(value: Any) -> ManifestRepoEntry | None:
     if not isinstance(value, Mapping):
         return None
-    repo_id = _clean_optional_text(value.get("id"), max_length=160)
+    repo_id = _clean_optional_text(value.get("id"), max_length=MAX_REPO_ID_LENGTH)
     if not repo_id:
         return None
     raw_urls = _as_list(value.get("urls"), field="rpm.third_party_repos[].urls")
     clean_urls = tuple(
-        url
-        for url in (
-            _clean_single_url(str(item)) for item in raw_urls if item is not None
-        )
-        if url
+        dict.fromkeys(url for item in raw_urls if (url := _clean_url_field(item)))
     )
-    baseurl = _clean_single_url(
-        _clean_optional_text(value.get("baseurl"), max_length=2048)
-    )
-    metalink = _clean_single_url(
-        _clean_optional_text(value.get("metalink"), max_length=2048)
-    )
-    mirrorlist = _clean_single_url(
-        _clean_optional_text(value.get("mirrorlist"), max_length=2048)
-    )
+    baseurl = _clean_url_field(value.get("baseurl"))
+    metalink = _clean_url_field(value.get("metalink"))
+    mirrorlist = _clean_url_field(value.get("mirrorlist"))
     if not baseurl and not metalink and not mirrorlist and clean_urls:
         baseurl = clean_urls[0]
+    copr_slug = _clean_optional_text(
+        value.get("copr_slug"), max_length=MAX_COPR_SLUG_LENGTH
+    )
+    raw_kind = _clean_optional_text(value.get("kind"), max_length=32).casefold()
+    if raw_kind in _VALID_REPO_KINDS:
+        kind = raw_kind
+    else:
+        kind = "copr" if copr_slug else "third_party"
     return ManifestRepoEntry(
         id=repo_id,
         name=_clean_optional_text(value.get("name"), max_length=240) or repo_id,
         enabled=_clean_bool(value.get("enabled"), default=True),
-        kind=_clean_optional_text(value.get("kind"), max_length=32) or "third_party",
-        copr_slug=_clean_optional_text(value.get("copr_slug"), max_length=160),
+        kind=kind,
+        copr_slug=copr_slug,
         baseurl=baseurl,
         metalink=metalink,
         mirrorlist=mirrorlist,
@@ -141,14 +269,14 @@ def _parse_repo_entry(value: Any) -> ManifestRepoEntry | None:
 def _parse_flatpak_remote(value: Any) -> ManifestFlatpakRemote | None:
     if not isinstance(value, Mapping):
         return None
-    name = _clean_optional_text(value.get("name"), max_length=120)
+    name = _clean_optional_text(value.get("name"), max_length=MAX_FLATPAK_REMOTE_LENGTH)
     if not name:
         return None
     return ManifestFlatpakRemote(
         name=name,
         title=_clean_optional_text(value.get("title"), max_length=200),
-        url=_clean_single_url(_clean_optional_text(value.get("url"), max_length=2048)),
-        scope=_clean_optional_text(value.get("scope"), max_length=16) or "system",
+        url=_clean_url_field(value.get("url")),
+        scope=_normalize_scope(value.get("scope")),
         disabled=_clean_bool(value.get("disabled"), default=False),
     )
 
@@ -156,33 +284,38 @@ def _parse_flatpak_remote(value: Any) -> ManifestFlatpakRemote | None:
 def _parse_flatpak_app(value: Any) -> ManifestFlatpakApp | None:
     if not isinstance(value, Mapping):
         return None
-    app_id = _clean_optional_text(value.get("application_id"), max_length=200)
+    app_id = _clean_optional_text(
+        value.get("application_id"), max_length=MAX_APP_ID_LENGTH
+    )
     if not app_id:
         return None
     return ManifestFlatpakApp(
         application_id=app_id,
         name=_clean_optional_text(value.get("name"), max_length=200),
-        branch=_clean_optional_text(value.get("branch"), max_length=64),
-        origin=_clean_optional_text(value.get("origin"), max_length=120),
-        installation=_clean_optional_text(value.get("installation"), max_length=16)
-        or "system",
+        branch=_clean_optional_text(
+            value.get("branch"), max_length=MAX_FLATPAK_BRANCH_LENGTH
+        ),
+        origin=_clean_optional_text(
+            value.get("origin"), max_length=MAX_FLATPAK_REMOTE_LENGTH
+        ),
+        installation=_normalize_scope(value.get("installation")),
     )
 
 
-def _parse_rpm_ostree(value: Any) -> ManifestRpmOstreeState | None:
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        return None
-
+def _parse_rpm_ostree(value: Mapping[str, Any]) -> ManifestRpmOstreeState:
     def _str_list(key: str) -> tuple[str, ...]:
         items = _as_list(value.get(key), field=f"rpm_ostree.{key}")
-        cleaned = [
-            text
-            for text in (_clean_optional_text(item, max_length=200) for item in items)
-            if text
-        ]
-        return tuple(dict.fromkeys(cleaned))
+        return tuple(
+            dict.fromkeys(
+                cleaned
+                for item in items
+                if (
+                    cleaned := _clean_optional_text(
+                        item, max_length=MAX_OSTREE_ITEM_LENGTH
+                    )
+                )
+            )
+        )
 
     return ManifestRpmOstreeState(
         booted_version=_clean_optional_text(
@@ -193,6 +326,21 @@ def _parse_rpm_ostree(value: Any) -> ManifestRpmOstreeState | None:
         requested_local_packages=_str_list("requested_local_packages"),
         overridden_packages=_str_list("overridden_packages"),
     )
+
+
+def _check_manifest_text_size(text: str) -> None:
+    if len(text) > MAX_MANIFEST_BYTES:
+        raise ManifestImportError(tr("Manifest file is too large to import safely."))
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ManifestImportError(
+            tr("Could not parse manifest document ({detail}).").format(
+                detail="invalid UTF-8 character"
+            )
+        ) from exc
+    if len(encoded) > MAX_MANIFEST_BYTES:
+        raise ManifestImportError(tr("Manifest file is too large to import safely."))
 
 
 def parse_manifest_document(
@@ -206,33 +354,40 @@ def parse_manifest_document(
     Unknown fields are ignored for forward compatibility. Invalid structures
     raise ``ManifestImportError`` with a user-safe message.
     """
-    if len(text.encode("utf-8", errors="replace")) > _MAX_MANIFEST_BYTES:
-        raise ManifestImportError(tr("Manifest file is too large to import safely."))
+    if not isinstance(text, str):
+        raise ManifestImportError(
+            tr("Could not parse manifest document ({detail}).").format(
+                detail="expected text"
+            )
+        )
+    _check_manifest_text_size(text)
 
-    fmt = format_hint.strip().casefold()
+    fmt = format_hint.strip().casefold() if isinstance(format_hint, str) else ""
+    if fmt and fmt not in {"json", "toml"}:
+        raise ManifestImportError(
+            tr("Could not parse manifest document ({detail}).").format(
+                detail=f"unsupported format: {clean_manifest_text(fmt, max_length=32)}"
+            )
+        )
     if not fmt:
-        lowered = source_name.strip().casefold()
-        if lowered.endswith(".toml"):
+        lowered_name = source_name.strip().casefold()
+        if lowered_name.endswith(".toml"):
             fmt = "toml"
-        elif lowered.endswith(".json"):
+        elif lowered_name.endswith(".json"):
             fmt = "json"
-        else:
-            fmt = ""
 
-    data: Any = None
+    data: Any = _UNSET
     parse_errors: list[str] = []
     if fmt in {"", "json"}:
         try:
-            data = json.loads(text)
-        except Exception as exc:
+            data = json.loads(text, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             parse_errors.append(f"JSON: {type(exc).__name__}")
-            data = None
-    if data is None and fmt in {"", "toml"}:
+    if data is _UNSET and fmt in {"", "toml"}:
         try:
             data = tomllib.loads(text)
-        except Exception as exc:
+        except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
             parse_errors.append(f"TOML: {type(exc).__name__}")
-            data = None
 
     if not isinstance(data, Mapping):
         lowered = text.lstrip().casefold()
@@ -251,21 +406,29 @@ def parse_manifest_document(
     raw_version = data.get("schema_version", 1)
     if isinstance(raw_version, bool) or not isinstance(raw_version, int):
         raise ManifestImportError(tr("Manifest schema_version must be an integer."))
-    if raw_version not in _SUPPORTED_SCHEMA_VERSIONS:
+    if raw_version not in SUPPORTED_SCHEMA_VERSIONS:
         raise ManifestImportError(
             tr(
                 "Unsupported manifest schema version {version}. This Dendro build supports version {supported}."
             ).format(version=raw_version, supported=MANIFEST_SCHEMA_VERSION)
         )
 
-    host = _as_mapping(data.get("host") or {}, field="host")
-    rpm = _as_mapping(data.get("rpm") or {}, field="rpm")
+    raw_host = data.get("host")
+    host = {} if raw_host is None else _as_mapping(raw_host, field="host")
+    raw_rpm = data.get("rpm")
+    rpm = {} if raw_rpm is None else _as_mapping(raw_rpm, field="rpm")
 
     third_party_repos: list[ManifestRepoEntry] = []
+    seen_repo_ids: set[str] = set()
     for item in _as_list(rpm.get("third_party_repos"), field="rpm.third_party_repos"):
         repo_entry = _parse_repo_entry(item)
-        if repo_entry is not None:
-            third_party_repos.append(repo_entry)
+        if repo_entry is None:
+            continue
+        repo_key = repo_entry.id.casefold()
+        if repo_key in seen_repo_ids:
+            continue
+        seen_repo_ids.add(repo_key)
+        third_party_repos.append(repo_entry)
 
     packages: list[ManifestPackageEntry] = []
     seen_package_keys: set[tuple[str, str]] = set()
@@ -276,8 +439,8 @@ def parse_manifest_document(
             pkg_entry = _parse_package_entry(item)
             if pkg_entry is None:
                 continue
-            key = (pkg_entry.name.casefold(), pkg_entry.arch.casefold())
             name_key = pkg_entry.name.casefold()
+            key = (name_key, pkg_entry.arch.casefold())
             if key in seen_package_keys:
                 continue
             # A name-only entry is redundant when detailed entries already exist
@@ -288,80 +451,154 @@ def parse_manifest_document(
             seen_package_names.add(name_key)
             packages.append(pkg_entry)
 
-    stock_repo_ids = tuple(
-        repo_id
-        for repo_id in (
-            _clean_optional_text(item, max_length=160)
-            for item in _as_list(
-                rpm.get("stock_enabled_repos"), field="rpm.stock_enabled_repos"
-            )
-        )
-        if repo_id
+    stock_by_key: dict[str, str] = {}
+    for item in _as_list(
+        rpm.get("stock_enabled_repos"), field="rpm.stock_enabled_repos"
+    ):
+        repo_id = _clean_optional_text(item, max_length=MAX_REPO_ID_LENGTH)
+        if repo_id:
+            stock_by_key.setdefault(repo_id.casefold(), repo_id)
+
+    raw_flatpak = data.get("flatpak")
+    flatpak_map = (
+        {} if raw_flatpak is None else _as_mapping(raw_flatpak, field="flatpak")
     )
 
-    flatpak = data.get("flatpak")
-    flatpak_map = (
-        _as_mapping(flatpak, field="flatpak") if isinstance(flatpak, Mapping) else {}
-    )
     remotes: list[ManifestFlatpakRemote] = []
+    seen_remotes: set[tuple[str, str]] = set()
     for item in _as_list(flatpak_map.get("remotes"), field="flatpak.remotes"):
         remote_entry = _parse_flatpak_remote(item)
-        if remote_entry is not None:
-            remotes.append(remote_entry)
+        if remote_entry is None:
+            continue
+        remote_key = (remote_entry.scope.casefold(), remote_entry.name.casefold())
+        if remote_key in seen_remotes:
+            continue
+        seen_remotes.add(remote_key)
+        remotes.append(remote_entry)
+
     apps: list[ManifestFlatpakApp] = []
+    seen_apps: set[tuple[str, str, str]] = set()
     for item in _as_list(flatpak_map.get("apps"), field="flatpak.apps"):
         app_entry = _parse_flatpak_app(item)
-        if app_entry is not None:
-            apps.append(app_entry)
+        if app_entry is None:
+            continue
+        app_key = (
+            app_entry.installation.casefold(),
+            app_entry.application_id.casefold(),
+            app_entry.branch,
+        )
+        if app_key in seen_apps:
+            continue
+        seen_apps.add(app_key)
+        apps.append(app_entry)
+
+    raw_ostree = data.get("rpm_ostree")
+    rpm_ostree = (
+        None
+        if raw_ostree is None
+        else _parse_rpm_ostree(_as_mapping(raw_ostree, field="rpm_ostree"))
+    )
 
     notes_raw = data.get("notes")
-    notes: list[str] = []
-    if notes_raw is not None:
-        for item in _as_list(notes_raw, field="notes"):
-            text_note = _clean_optional_text(item, max_length=240)
-            if text_note:
-                notes.append(text_note)
+    notes = tuple(
+        dict.fromkeys(
+            text_note
+            for item in _as_list(notes_raw, field="notes")
+            if (text_note := _clean_optional_text(item, max_length=240))
+        )
+    )
 
     return SystemManifest(
         schema_version=raw_version,
-        generated_at=_clean_optional_text(data.get("generated_at"), max_length=64),
+        generated_at=_clean_timestamp(data.get("generated_at")),
         dendro_version=_clean_optional_text(host.get("dendro_version"), max_length=40),
         host_os=_clean_optional_text(host.get("os"), max_length=160),
         releasever=_clean_optional_text(host.get("releasever"), max_length=32),
-        architecture=_clean_optional_text(host.get("architecture"), max_length=32),
+        architecture=_clean_optional_text(
+            host.get("architecture"), max_length=MAX_ARCH_LENGTH
+        ),
         environment_kind=_clean_optional_text(host.get("environment"), max_length=32),
         user_installed_packages=tuple(packages),
         third_party_repos=tuple(third_party_repos),
-        stock_repo_ids=stock_repo_ids,
-        rpm_ostree=_parse_rpm_ostree(data.get("rpm_ostree")),
+        stock_repo_ids=tuple(stock_by_key.values()),
+        rpm_ostree=rpm_ostree,
         flatpak_remotes=tuple(remotes),
         flatpak_apps=tuple(apps),
-        notes=tuple(dict.fromkeys(notes)),
+        notes=notes,
     )
 
 
-def load_manifest_file(path: str) -> SystemManifest:
-    """Load and parse a manifest from a local file path."""
-    cleaned_path = os.path.expanduser(str(path or "").strip())
-    if not cleaned_path:
-        raise ManifestImportError(tr("No manifest file was selected."))
+def _read_manifest_bytes(file_path: str, max_bytes: int) -> bytes:
+    """Open ``file_path`` non-blockingly, verify regular file via fstat, and read bounded bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        size = os.path.getsize(cleaned_path)
+        fd = os.open(file_path, flags)
     except OSError as exc:
         raise ManifestImportError(
             tr("Could not read manifest file: {detail}").format(
-                detail=sanitize_display_text(str(exc), max_length=220)
+                detail=clean_manifest_text(str(exc), max_length=220)
             )
         ) from exc
-    if size > _MAX_MANIFEST_BYTES:
-        raise ManifestImportError(tr("Manifest file is too large to import safely."))
+
+    fd_owned = True
     try:
-        with open(cleaned_path, encoding="utf-8") as handle:
-            text = handle.read()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ManifestImportError(
+                tr("Could not read manifest file: {detail}").format(
+                    detail="not a regular file"
+                )
+            )
+        if st.st_size > max_bytes:
+            raise ManifestImportError(
+                tr("Manifest file is too large to import safely.")
+            )
+        handle = os.fdopen(fd, "rb")
+        fd_owned = False
+        with handle:
+            raw = handle.read(max_bytes + 1)
     except OSError as exc:
         raise ManifestImportError(
             tr("Could not read manifest file: {detail}").format(
-                detail=sanitize_display_text(str(exc), max_length=220)
+                detail=clean_manifest_text(str(exc), max_length=220)
+            )
+        ) from exc
+    finally:
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
+
+    if len(raw) > max_bytes:
+        raise ManifestImportError(tr("Manifest file is too large to import safely."))
+    return raw
+
+
+def load_manifest_file(path: str | os.PathLike[str]) -> SystemManifest:
+    """Load and parse a manifest from a local regular file path."""
+    if not isinstance(path, (str, os.PathLike)):
+        raise ManifestImportError(tr("No manifest file was selected."))
+    raw_path = os.fspath(path)
+    if not isinstance(raw_path, str):
+        raise ManifestImportError(
+            tr("Could not read manifest file: {detail}").format(detail="invalid path")
+        )
+    stripped_path = raw_path.strip()
+    if not stripped_path:
+        raise ManifestImportError(tr("No manifest file was selected."))
+    if "\x00" in stripped_path:
+        raise ManifestImportError(
+            tr("Could not read manifest file: {detail}").format(
+                detail="path contains a NUL byte"
+            )
+        )
+    cleaned_path = os.path.expanduser(stripped_path)
+    raw_bytes = _read_manifest_bytes(cleaned_path, MAX_MANIFEST_BYTES)
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManifestImportError(
+            tr("Could not read manifest file: {detail}").format(
+                detail="file is not valid UTF-8"
             )
         ) from exc
     return parse_manifest_document(text, source_name=os.path.basename(cleaned_path))
@@ -388,52 +625,38 @@ class ManifestComparison:
     notes: tuple[str, ...] = ()
 
 
-def _manifest_package_key(pkg: ManifestPackageEntry) -> tuple[str, str]:
-    return (pkg.name.casefold(), pkg.arch.casefold())
-
-
-_INSTALLED_COMPARE_STATES = frozenset(
-    {
-        PackageState.INSTALLED,
-        PackageState.QUEUED_REMOVE,
-        PackageState.QUEUED_UPGRADE,
-        PackageState.QUEUED_REINSTALL,
-        PackageState.QUEUED_DOWNGRADE,
-        PackageState.QUEUED_DISTRO_SYNC,
-    }
-)
-
-
 def _installed_name_keys(
     packages: Sequence[PackageInfo],
 ) -> tuple[set[str], set[tuple[str, str]]]:
     names: set[str] = set()
     name_arches: set[tuple[str, str]] = set()
     for pkg in packages:
-        state = getattr(pkg, "state", None)
-        if state not in _INSTALLED_COMPARE_STATES:
+        if pkg.state not in INSTALLED_MANIFEST_PACKAGE_STATES:
             continue
-        name = _clean_text(
-            str(getattr(pkg, "name", "") or ""), max_length=160
+        name = clean_manifest_text(
+            pkg.name, max_length=MAX_PACKAGE_NAME_LENGTH
         ).casefold()
         if not name:
             continue
-        arch = _clean_text(
-            str(getattr(pkg, "arch", "") or ""), max_length=32
-        ).casefold()
+        arch = clean_manifest_text(pkg.arch, max_length=MAX_ARCH_LENGTH).casefold()
         names.add(name)
         if arch:
             name_arches.add((name, arch))
     return names, name_arches
 
 
-def _manifest_install_spec(pkg: ManifestPackageEntry) -> str:
+def _manifest_install_spec(name: str, arch: str) -> str:
     """Return a conservative DNF install spec for a manifest package entry."""
-    name = pkg.name.strip()
-    arch = pkg.arch.strip()
-    if name and arch:
-        return f"{name}.{arch}"
-    return name
+    return f"{name}.{arch}" if name and arch else name
+
+
+def _clean_casefold_set(values: Sequence[str], *, max_length: int) -> set[str]:
+    return {
+        cleaned.casefold()
+        for value in values
+        if isinstance(value, str)
+        and (cleaned := clean_manifest_text(value, max_length=max_length))
+    }
 
 
 def compare_manifest_to_system(
@@ -449,61 +672,96 @@ def compare_manifest_to_system(
 
     installed_pkg_names: list[str] = []
     missing_pkg_specs: list[str] = []
+    seen_installed: set[tuple[str, str]] = set()
     seen_missing: set[tuple[str, str]] = set()
     for pkg in manifest.user_installed_packages:
-        key = _manifest_package_key(pkg)
-        if pkg.arch:
-            is_installed = key in installed_name_arches
-        else:
-            is_installed = pkg.name.casefold() in installed_names
+        name = pkg.name.strip()
+        if not name:
+            continue
+        arch = pkg.arch.strip()
+        key = (name.casefold(), arch.casefold())
+        spec = _manifest_install_spec(name, arch)
+        is_installed = (
+            key in installed_name_arches if arch else key[0] in installed_names
+        )
         if is_installed:
-            installed_pkg_names.append(_manifest_install_spec(pkg))
-        else:
-            if key not in seen_missing:
-                seen_missing.add(key)
-                missing_pkg_specs.append(_manifest_install_spec(pkg))
+            if key not in seen_installed:
+                seen_installed.add(key)
+                installed_pkg_names.append(spec)
+        elif key not in seen_missing:
+            seen_missing.add(key)
+            missing_pkg_specs.append(spec)
 
     current_repo_ids: set[str] = set()
     for repo in current_repositories:
-        if isinstance(repo, ManifestRepoEntry):
-            repo_id = repo.id
-        else:
-            repo_id = getattr(repo, "identifier", "") or ""
-        cleaned = _clean_text(str(repo_id), max_length=160).casefold()
+        if getattr(repo, "enabled", True) is False:
+            continue
+        raw_repo_id = (
+            repo.id
+            if isinstance(repo, ManifestRepoEntry)
+            else getattr(repo, "identifier", "")
+        )
+        if not isinstance(raw_repo_id, str):
+            continue
+        cleaned = clean_manifest_text(raw_repo_id, max_length=MAX_REPO_ID_LENGTH)
         if cleaned:
-            current_repo_ids.add(cleaned)
+            current_repo_ids.add(cleaned.casefold())
 
     present_repos: list[str] = []
     missing_repos: list[ManifestRepoEntry] = []
+    seen_repo_keys: set[str] = set()
     for repo in manifest.third_party_repos:
-        if repo.id.casefold() in current_repo_ids:
-            present_repos.append(repo.id)
+        repo_id = repo.id.strip()
+        if not repo_id:
+            continue
+        repo_key = repo_id.casefold()
+        if repo_key in seen_repo_keys:
+            continue
+        seen_repo_keys.add(repo_key)
+        if repo_key in current_repo_ids:
+            present_repos.append(repo_id)
         else:
             missing_repos.append(repo)
 
-    current_flatpak_ids = {
-        _clean_text(str(value), max_length=200).casefold()
-        for value in current_flatpak_app_ids
-        if _clean_text(str(value), max_length=200)
-    }
+    current_flatpak_ids = _clean_casefold_set(
+        current_flatpak_app_ids, max_length=MAX_APP_ID_LENGTH
+    )
     present_flatpak_apps: list[str] = []
     missing_flatpak_apps: list[ManifestFlatpakApp] = []
+    seen_app_keys: set[tuple[str, str, str]] = set()
     for app in manifest.flatpak_apps:
-        if app.application_id.casefold() in current_flatpak_ids:
-            present_flatpak_apps.append(app.application_id)
+        app_id = app.application_id.strip()
+        if not app_id:
+            continue
+        app_key = (
+            app.installation.strip().casefold(),
+            app_id.casefold(),
+            app.branch.strip(),
+        )
+        if app_key in seen_app_keys:
+            continue
+        seen_app_keys.add(app_key)
+        if app_id.casefold() in current_flatpak_ids:
+            present_flatpak_apps.append(app_id)
         else:
             missing_flatpak_apps.append(app)
 
-    current_flatpak_remotes = {
-        _clean_text(str(value), max_length=120).casefold()
-        for value in current_flatpak_remote_names
-        if _clean_text(str(value), max_length=120)
-    }
+    current_flatpak_remotes = _clean_casefold_set(
+        current_flatpak_remote_names, max_length=MAX_FLATPAK_REMOTE_LENGTH
+    )
     present_flatpak_remotes: list[str] = []
     missing_flatpak_remotes: list[ManifestFlatpakRemote] = []
+    seen_remote_keys: set[tuple[str, str]] = set()
     for remote in manifest.flatpak_remotes:
-        if remote.name.casefold() in current_flatpak_remotes:
-            present_flatpak_remotes.append(remote.name)
+        remote_name = remote.name.strip()
+        if not remote_name:
+            continue
+        remote_key = (remote.scope.strip().casefold(), remote_name.casefold())
+        if remote_key in seen_remote_keys:
+            continue
+        seen_remote_keys.add(remote_key)
+        if remote_name.casefold() in current_flatpak_remotes:
+            present_flatpak_remotes.append(remote_name)
         else:
             missing_flatpak_remotes.append(remote)
 
@@ -539,42 +797,15 @@ def compare_manifest_to_system(
     )
 
 
-_KNOWN_RPM_ARCHES = frozenset(
-    {
-        "noarch",
-        "src",
-        "x86_64",
-        "i686",
-        "i586",
-        "i386",
-        "athlon",
-        "ia64",
-        "pentium3",
-        "pentium4",
-        "aarch64",
-        "armv7hl",
-        "armv7hnl",
-        "armv6hl",
-        "armv5tel",
-        "ppc64le",
-        "ppc64",
-        "ppc",
-        "s390x",
-        "s390",
-        "riscv64",
-    }
-)
-
-
 def _split_manifest_spec(spec: str) -> tuple[str, str]:
-    """Split a manifest install spec into (name, arch).
+    """Split a manifest install spec into ``(name, arch)``.
 
     The manifest stores arch separately, but the comparison/plan uses DNF
     install specs like ``name`` or ``name.arch``. Only split when the suffix is
     a known RPM architecture to avoid mis-parsing names that contain dots
     (for example ``python3.11``).
     """
-    value = str(spec or "").strip()
+    value = spec.strip() if isinstance(spec, str) else ""
     if not value:
         return "", ""
     if "." in value:
@@ -584,9 +815,37 @@ def _split_manifest_spec(spec: str) -> tuple[str, str]:
     return value, ""
 
 
-def _manifest_name_from_spec(spec: str) -> str:
-    name, _arch = _split_manifest_spec(spec)
-    return name
+def _is_queryable_package_spec(name: str, arch: str) -> bool:
+    """Return True when ``(name, arch)`` is a safe literal RPM query spec.
+
+    ``org.rpm.dnf.v0.rpm.Rpm.list_fd`` expands shell globs (``*``, ``?``,
+    ``[...]``) via ``libdnf5::ResolveSpecSettings::expand_globs`` with no
+    D-Bus flag to disable globbing. Restricting patterns to valid RPM package
+    names prevents a single untrusted manifest entry from streaming the entire
+    available repository catalog.
+    """
+    if (
+        not name
+        or len(name) > MAX_PACKAGE_NAME_LENGTH
+        or RPM_PACKAGE_NAME_PATTERN.fullmatch(name) is None
+        or name.casefold() in RPM_DATABASE_PSEUDO_PACKAGE_NAMES
+    ):
+        return False
+    return not (
+        arch
+        and (len(arch) > MAX_ARCH_LENGTH or arch.casefold() not in _KNOWN_RPM_ARCHES)
+    )
+
+
+def _close_quietly(client: object) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            LOGGER.debug(
+                "Failed to close manifest availability DNF client", exc_info=True
+            )
 
 
 def check_manifest_package_availability(
@@ -596,41 +855,64 @@ def check_manifest_package_availability(
     cancel_event: threading.Event | None = None,
     chunk_size: int = 200,
 ) -> tuple[tuple[str, ...], tuple[str, ...], str]:
-    """Return (available_specs, unavailable_specs, error_message).
+    """Return ``(available_specs, unavailable_specs, error_message)``.
 
     The check is read-only: it only lists available packages via the DNF5
     daemon and never installs or modifies anything.
     """
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    for spec in package_specs:
-        text = _clean_text(str(spec or ""), max_length=160)
-        key = text.casefold()
-        if not text or key in seen:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+        raise TypeError("chunk_size must be an integer.")
+    step = max(1, chunk_size)
+
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    cleaned: list[tuple[str, str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+    queryable: list[str] = []
+    for raw_spec in package_specs:
+        if not isinstance(raw_spec, str):
+            continue
+        text = clean_manifest_text(raw_spec, max_length=MAX_PACKAGE_SPEC_LENGTH)
+        if not text:
+            continue
+        name, arch = _split_manifest_spec(text)
+        # Keep RPM package name case distinct to match ``icase=False`` below.
+        key = (name, arch.casefold())
+        if key in seen:
             continue
         seen.add(key)
-        cleaned.append(text)
+        is_safe = (
+            _is_queryable_package_spec(name, arch)
+            and raw_spec.strip(" \t") == text
+            and not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw_spec)
+        )
+        cleaned.append((text, name, arch.casefold(), is_safe))
+        if is_safe:
+            queryable.append(text)
+
     if not cleaned:
         return (), (), ""
+    if _is_cancelled():
+        return (), (), tr("Availability check was cancelled.")
+    if not queryable:
+        return (), tuple(item[0] for item in cleaned), ""
 
-    if client_factory is None:
-        from dendro.core.dnf5daemon import Dnf5DaemonClient
-
-        client_factory = Dnf5DaemonClient
-
+    factory = Dnf5DaemonClient if client_factory is None else client_factory
     client: Any = None
     available_names: set[str] = set()
-    available_name_arches: set[str] = set()
+    available_name_arches: set[tuple[str, str]] = set()
     try:
-        client = client_factory()
-        for start in range(0, len(cleaned), max(1, chunk_size)):
-            if cancel_event is not None and cancel_event.is_set():
+        client = factory()
+        for start in range(0, len(queryable), step):
+            if _is_cancelled():
                 return (), (), tr("Availability check was cancelled.")
-            chunk = tuple(cleaned[start : start + max(1, chunk_size)])
+            chunk = tuple(queryable[start : start + step])
             records = client.list_packages_fd(
                 scope="available",
                 patterns=chunk,
                 package_attrs=("name", "arch"),
+                latest_limit=1,
                 with_src=False,
                 with_nevra=True,
                 with_provides=False,
@@ -641,48 +923,48 @@ def check_manifest_package_availability(
                 load_available_repos=True,
                 cancel_event=cancel_event,
             )
+            if _is_cancelled():
+                return (), (), tr("Availability check was cancelled.")
             for record in records:
-                name = _clean_text(
-                    str(record.get("name") or ""), max_length=160
-                ).casefold()
-                arch = _clean_text(
-                    str(record.get("arch") or ""), max_length=32
-                ).casefold()
+                if not isinstance(record, Mapping):
+                    continue
+                raw_name = record.get("name")
+                raw_arch = record.get("arch")
+                if not isinstance(raw_name, str):
+                    continue
+                name = clean_manifest_text(raw_name, max_length=MAX_PACKAGE_NAME_LENGTH)
                 if not name:
                     continue
+                arch = (
+                    clean_manifest_text(raw_arch, max_length=MAX_ARCH_LENGTH).casefold()
+                    if isinstance(raw_arch, str)
+                    else ""
+                )
                 available_names.add(name)
                 if arch:
-                    available_name_arches.add(f"{name}.{arch}")
+                    available_name_arches.add((name, arch))
     except Dnf5DaemonError as exc:
-        detail = exc.detail or exc.title
-        return (), (), sanitize_display_text(str(detail), max_length=240)
-    except Exception as exc:
-        return (
-            (),
-            (),
-            sanitize_display_text(f"{type(exc).__name__}: {exc}", max_length=240),
-        )
+        detail = clean_manifest_text(exc.detail or exc.title, max_length=240)
+        return (), (), detail or type(exc).__name__
+    except OSError as exc:
+        detail = clean_manifest_text(str(exc), max_length=200)
+        message = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        return (), (), message
     finally:
-        close = getattr(client, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                LOGGER.debug(
-                    "Failed to close manifest availability DNF client", exc_info=True
-                )
+        if client is not None:
+            _close_quietly(client)
 
     available_specs: list[str] = []
     unavailable_specs: list[str] = []
-    for spec in cleaned:
-        name, arch = _split_manifest_spec(spec)
-        name_key = name.casefold()
-        arch_key = arch.casefold()
-        if arch_key:
-            is_available = f"{name_key}.{arch_key}" in available_name_arches
-        else:
-            is_available = name_key in available_names
-        if is_available:
+    for spec, name, arch_key, is_safe in cleaned:
+        if not is_safe:
+            unavailable_specs.append(spec)
+        elif arch_key:
+            if (name, arch_key) in available_name_arches:
+                available_specs.append(spec)
+            else:
+                unavailable_specs.append(spec)
+        elif name in available_names:
             available_specs.append(spec)
         else:
             unavailable_specs.append(spec)
@@ -697,22 +979,12 @@ def enrich_manifest_comparison_with_availability(
 ) -> ManifestComparison:
     """Return a comparison enriched with DNF availability for missing packages."""
     if not comparison.missing_package_names:
-        return ManifestComparison(
-            manifest=comparison.manifest,
-            installed_package_names=comparison.installed_package_names,
-            missing_package_names=comparison.missing_package_names,
-            missing_package_install_specs=comparison.missing_package_install_specs,
-            present_repo_ids=comparison.present_repo_ids,
-            missing_repos=comparison.missing_repos,
-            present_flatpak_apps=comparison.present_flatpak_apps,
-            missing_flatpak_apps=comparison.missing_flatpak_apps,
-            present_flatpak_remotes=comparison.present_flatpak_remotes,
-            missing_flatpak_remotes=comparison.missing_flatpak_remotes,
+        return replace(
+            comparison,
             available_missing_package_names=(),
             unavailable_package_names=(),
             availability_checked=True,
             availability_error="",
-            notes=comparison.notes,
         )
 
     available, unavailable, error = check_manifest_package_availability(
@@ -720,24 +992,20 @@ def enrich_manifest_comparison_with_availability(
         client_factory=client_factory,
         cancel_event=cancel_event,
     )
-    checked = not bool(error)
     if cancel_event is not None and cancel_event.is_set() and not error:
         error = tr("Availability check was cancelled.")
-        checked = False
-    return ManifestComparison(
-        manifest=comparison.manifest,
-        installed_package_names=comparison.installed_package_names,
-        missing_package_names=comparison.missing_package_names,
-        missing_package_install_specs=comparison.missing_package_install_specs,
-        present_repo_ids=comparison.present_repo_ids,
-        missing_repos=comparison.missing_repos,
-        present_flatpak_apps=comparison.present_flatpak_apps,
-        missing_flatpak_apps=comparison.missing_flatpak_apps,
-        present_flatpak_remotes=comparison.present_flatpak_remotes,
-        missing_flatpak_remotes=comparison.missing_flatpak_remotes,
+    if error:
+        return replace(
+            comparison,
+            available_missing_package_names=(),
+            unavailable_package_names=(),
+            availability_checked=False,
+            availability_error=error,
+        )
+    return replace(
+        comparison,
         available_missing_package_names=available,
         unavailable_package_names=unavailable,
-        availability_checked=checked,
-        availability_error=error,
-        notes=comparison.notes,
+        availability_checked=True,
+        availability_error="",
     )
