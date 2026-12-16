@@ -27,7 +27,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from PyQt6.QtCore import (
     QObject,
@@ -38,12 +38,6 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtDBus import (
-    QDBusConnection,
-    QDBusMessage,
-    QDBusPendingCallWatcher,
-    QDBusPendingReply,
-)
 from PyQt6.QtGui import QColor, QGuiApplication, QIcon, QPalette
 from PyQt6.QtWidgets import QApplication
 
@@ -51,13 +45,21 @@ from dendro.core.worker_lifecycle import (
     ShutdownSafeRunnable,
     WeakBoundSlot,
     connect_scoped_signal,
+    is_deleted_qobject_error,
     is_qobject_alive,
     start_scoped_worker,
 )
 from dendro.ui.styles import (
-    HAS_QTDBUS,
+    HAS_QTDBUS as _STYLES_HAS_QTDBUS,
+)
+from dendro.ui.styles import (
+    PORTAL_APPEARANCE_NAMESPACE,
+    PORTAL_PATH,
+    PORTAL_SERVICE,
     PORTAL_SETTINGS_TIMEOUT_MS,
+    PORTAL_UNKNOWN_METHOD_ERROR,
     THEMES_CONFIG,
+    _debug_log,
     _is_gnome_session,
     _query_gsettings_dark_mode,
     _set_gsettings_dark_mode_cache,
@@ -75,12 +77,89 @@ from dendro.ui.styles import (
     portal_contrast_to_bool,
     portal_reduced_motion_to_bool,
 )
+from dendro.ui.styles import (
+    PORTAL_SETTINGS_INTERFACE as PORTAL_INTERFACE,
+)
 from dendro.ui.window_presentation import select_matching_icon_theme
 
 if TYPE_CHECKING:
     from dendro.ui.delegates import DendroTreeView, PackageTreeItemDelegate
     from dendro.ui.inspector_panel import PackageInspectorPanel
     from dendro.ui.sidebar import CategorySidebar
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+QDBusConnection: Any
+QDBusMessage: Any
+QDBusPendingCallWatcher: Any
+QDBusPendingReply: Any
+try:
+    from PyQt6.QtDBus import (
+        QDBusConnection as _QDBusConnection,
+    )
+    from PyQt6.QtDBus import (
+        QDBusMessage as _QDBusMessage,
+    )
+    from PyQt6.QtDBus import (
+        QDBusPendingCallWatcher as _QDBusPendingCallWatcher,
+    )
+    from PyQt6.QtDBus import (
+        QDBusPendingReply as _QDBusPendingReply,
+    )
+
+    QDBusConnection = _QDBusConnection
+    QDBusMessage = _QDBusMessage
+    QDBusPendingCallWatcher = _QDBusPendingCallWatcher
+    QDBusPendingReply = _QDBusPendingReply
+    _HAS_LOCAL_QTDBUS = True
+except ModuleNotFoundError as exc:
+    # QtDBus is optional. Treat only a missing PyQt6 package or missing
+    # QtDBus submodule as unavailable; a broken install must fail loudly.
+    if exc.name in ("PyQt6", "PyQt6.QtDBus"):
+        QDBusConnection = None
+        QDBusMessage = None
+        QDBusPendingCallWatcher = None
+        QDBusPendingReply = None
+        _HAS_LOCAL_QTDBUS = False
+    else:
+        raise
+
+HAS_QTDBUS: bool = bool(_STYLES_HAS_QTDBUS and _HAS_LOCAL_QTDBUS)
+
+
+def _dbus_slot(arg_type: Any) -> Callable[[_F], _F]:
+    """Apply ``@pyqtSlot(arg_type)`` when QtDBus is installed, else no-op."""
+    if arg_type is not None:
+        slot: Callable[[_F], _F] = pyqtSlot(arg_type)
+        return slot
+    return lambda fn: fn
+
+
+def _qtdbus_ready() -> bool:
+    """Return True when QtDBus is enabled and its core symbols are bound."""
+    return bool(
+        HAS_QTDBUS
+        and QDBusConnection is not None
+        and QDBusMessage is not None
+        and QDBusPendingCallWatcher is not None
+        and QDBusPendingReply is not None
+    )
+
+
+def _dispose_portal_watcher(watcher: object) -> None:
+    """Disconnect a private D-Bus watcher and schedule deferred deletion."""
+    if not is_qobject_alive(watcher):
+        return
+    finished = getattr(watcher, "finished", None)
+    disconnect_fn = getattr(finished, "disconnect", None)
+    if callable(disconnect_fn):
+        with contextlib.suppress(RuntimeError, TypeError):
+            disconnect_fn()
+    delete_later = getattr(watcher, "deleteLater", None)
+    if callable(delete_later):
+        with contextlib.suppress(RuntimeError, TypeError):
+            delete_later()
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -92,9 +171,13 @@ THEME_CHOICES = frozenset({"auto", "dark", "light"})
 #: it is resolved against the desktop before anything is drawn.
 RESOLVED_THEME_KEYS = frozenset({"dark", "light", "dark_hc", "light_hc"})
 
-PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
-PORTAL_PATH = "/org/freedesktop/portal/desktop"
-PORTAL_INTERFACE = "org.freedesktop.portal.Settings"
+
+def _read_theme_setting(settings: QSettings) -> object:
+    """Read the persisted ``theme`` value defensively from ``QSettings``."""
+    try:
+        return settings.value("theme", "auto", type=str)
+    except (TypeError, ValueError):
+        return None
 
 
 def resolve_theme_choice(candidate: object, settings: QSettings) -> str:
@@ -190,7 +273,6 @@ class _AsyncGsettingsDarkModeWorker(ShutdownSafeRunnable):
     def cancel(self) -> None:
         self._is_cancelled.set()
 
-    @pyqtSlot()
     def run(self) -> None:
         if self._is_cancelled.is_set():
             return
@@ -203,7 +285,11 @@ class _AsyncGsettingsDarkModeWorker(ShutdownSafeRunnable):
             LOGGER.debug("Async gsettings dark-mode fallback failed.", exc_info=True)
             result = None
         if not self._is_cancelled.is_set():
-            self.signals.resolved.emit(self._serial, result)
+            try:
+                self.signals.resolved.emit(self._serial, result)
+            except RuntimeError as exc:
+                if not is_deleted_qobject_error(exc):
+                    raise
 
 
 class ThemeCoordinator:
@@ -230,7 +316,7 @@ class ThemeCoordinator:
 
         self.settings = settings
         self.current_theme = resolve_theme_choice(
-            settings.value("theme", "auto", type=str), settings
+            _read_theme_setting(settings), settings
         )
         self._theme_state = ThemeState(
             choice=self.current_theme,
@@ -241,11 +327,13 @@ class ThemeCoordinator:
             native_override=None,
         )
         self._portal_watchers: set[object] = set()
+        self._portal_sync_serial: int = 0
         self._gsettings_theme_worker: _AsyncGsettingsDarkModeWorker | None = None
         self._gsettings_request_serial: int = 0
         self._theme_debounce_timer: QTimer | None = None
         self._portal_signal_connected: bool = False
-        self._style_hint_connections: list[tuple[object, object]] = []
+        self._theme_shutdown: bool = False
+        self._style_hint_connections: list[tuple[Any, ...]] = []
 
     def _init_theming(self):
         # Resolve initial theme and motion preferences without blocking D-Bus or
@@ -266,31 +354,36 @@ class ThemeCoordinator:
         style_conns = getattr(self, "_style_hint_connections", None)
         if app and hasattr(app, "styleHints"):
             style_hints: Any = app.styleHints()
-            color_scheme_sig: Any = getattr(style_hints, "colorSchemeChanged", None)
-            if callable(getattr(color_scheme_sig, "connect", None)):
-                conn = color_scheme_sig.connect(self._on_system_color_scheme_changed)
-                if isinstance(style_conns, list) and conn is not None:
-                    style_conns.append((color_scheme_sig, conn))
-            accessibility_fn = getattr(style_hints, "accessibility", None)
-            if callable(accessibility_fn):
-                accessibility: Any = accessibility_fn()
-                contrast_sig: Any = getattr(
-                    accessibility, "contrastPreferenceChanged", None
-                )
-                if callable(getattr(contrast_sig, "connect", None)):
-                    conn = contrast_sig.connect(self._on_system_contrast_changed)
+            if style_hints is not None:
+                color_scheme_sig: Any = getattr(style_hints, "colorSchemeChanged", None)
+                if callable(getattr(color_scheme_sig, "connect", None)):
+                    slot = self._on_system_color_scheme_changed
+                    conn = color_scheme_sig.connect(slot)
                     if isinstance(style_conns, list) and conn is not None:
-                        style_conns.append((contrast_sig, conn))
-                motion_sig: Any = getattr(
-                    accessibility, "motionPreferenceChanged", None
+                        style_conns.append((color_scheme_sig, conn, slot))
+                accessibility_fn = getattr(style_hints, "accessibility", None)
+                accessibility: Any = (
+                    accessibility_fn() if callable(accessibility_fn) else None
                 )
-                motion_handler = getattr(self, "_on_system_motion_changed", None)
-                if callable(getattr(motion_sig, "connect", None)) and callable(
-                    motion_handler
-                ):
-                    conn = motion_sig.connect(motion_handler)
-                    if isinstance(style_conns, list) and conn is not None:
-                        style_conns.append((motion_sig, conn))
+                if accessibility is not None:
+                    contrast_sig: Any = getattr(
+                        accessibility, "contrastPreferenceChanged", None
+                    )
+                    if callable(getattr(contrast_sig, "connect", None)):
+                        contrast_slot = self._on_system_contrast_changed
+                        conn = contrast_sig.connect(contrast_slot)
+                        if isinstance(style_conns, list) and conn is not None:
+                            style_conns.append((contrast_sig, conn, contrast_slot))
+                    motion_sig: Any = getattr(
+                        accessibility, "motionPreferenceChanged", None
+                    )
+                    motion_handler = getattr(self, "_on_system_motion_changed", None)
+                    if callable(getattr(motion_sig, "connect", None)) and callable(
+                        motion_handler
+                    ):
+                        conn = motion_sig.connect(motion_handler)
+                        if isinstance(style_conns, list) and conn is not None:
+                            style_conns.append((motion_sig, conn, motion_handler))
 
         # 2. Direct FreeDesktop Portal D-Bus SettingChanged event subscription.
         # This is the primary live-update path on desktops where Qt does not
@@ -304,6 +397,15 @@ class ThemeCoordinator:
 
     def _start_async_portal_sync(self) -> None:
         """Query FreeDesktop portal appearance settings asynchronously at startup."""
+        if getattr(self, "_theme_shutdown", False):
+            return
+        self._portal_sync_serial = getattr(self, "_portal_sync_serial", 0) + 1
+        watchers = getattr(self, "_portal_watchers", None)
+        if isinstance(watchers, set) and watchers:
+            for watcher in list(watchers):
+                _dispose_portal_watcher(watcher)
+            watchers.clear()
+
         app: Any = QGuiApplication.instance()
         style_hints = app.styleHints() if app and hasattr(app, "styleHints") else None
 
@@ -318,7 +420,7 @@ class ThemeCoordinator:
                 needs_color_scheme = False
 
         bus_ready = False
-        if HAS_QTDBUS:
+        if _qtdbus_ready():
             try:
                 bus: Any = QDBusConnection.sessionBus()
                 bus_ready = bool(
@@ -354,6 +456,8 @@ class ThemeCoordinator:
 
     def _maybe_start_async_gsettings_fallback(self) -> None:
         """Run the gated ``gsettings`` dark-mode check off-thread when portal fails."""
+        if getattr(self, "_theme_shutdown", False):
+            return
         if getattr(self, "current_theme", "auto") != "auto":
             return
         state = getattr(self, "_theme_state", None)
@@ -370,16 +474,22 @@ class ThemeCoordinator:
         self._gsettings_request_serial = serial
         worker = _AsyncGsettingsDarkModeWorker(serial)
         self._gsettings_theme_worker = worker
-        connect_scoped_signal(
-            self,
-            worker.signals.resolved,
-            self._on_async_gsettings_dark_mode_result,
-            worker=worker,
-        )
-        pool = getattr(self, "thread_pool", None)
-        if pool is None or not callable(getattr(pool, "start", None)):
-            pool = QThreadPool.globalInstance()
-        start_scoped_worker(self, pool, worker, raise_on_error=True)
+        try:
+            connect_scoped_signal(
+                self,
+                worker.signals.resolved,
+                self._on_async_gsettings_dark_mode_result,
+                worker=worker,
+            )
+            pool = getattr(self, "thread_pool", None)
+            if pool is None or not callable(getattr(pool, "start", None)):
+                pool = QThreadPool.globalInstance()
+            start_scoped_worker(self, pool, worker, raise_on_error=True)
+        except Exception:
+            worker.cancel()
+            if getattr(self, "_gsettings_theme_worker", None) is worker:
+                self._gsettings_theme_worker = None
+            raise
 
     @pyqtSlot(int, object)
     def _on_async_gsettings_dark_mode_result(
@@ -389,6 +499,8 @@ class ThemeCoordinator:
         if serial != getattr(self, "_gsettings_request_serial", 0):
             return
         self._gsettings_theme_worker = None
+        if getattr(self, "_theme_shutdown", False):
+            return
         if not isinstance(is_dark, bool):
             return
         if getattr(self, "current_theme", "auto") != "auto":
@@ -409,6 +521,14 @@ class ThemeCoordinator:
 
     def _query_portal_setting_async(self, key: str, method: str = "ReadOne") -> None:
         """Dispatch a non-blocking ``ReadOne``/``Read`` call for one portal key."""
+        if getattr(self, "_theme_shutdown", False):
+            return
+        if not _qtdbus_ready():
+            if key == "color-scheme":
+                self._trigger_gsettings_fallback_if_available()
+            return
+        watcher: Any = None
+        watchers = getattr(self, "_portal_watchers", None)
         try:
             bus: Any = QDBusConnection.sessionBus()
             if not bus.isConnected():
@@ -426,11 +546,14 @@ class ThemeCoordinator:
                 PORTAL_INTERFACE,
                 method,
             )
-            message.setArguments(["org.freedesktop.appearance", key])
+            message.setArguments([PORTAL_APPEARANCE_NAMESPACE, key])
             pending = async_call(message, timeout=PORTAL_SETTINGS_TIMEOUT_MS)
             parent = self if isinstance(self, QObject) else None
             watcher = QDBusPendingCallWatcher(pending, parent)
-            watchers = getattr(self, "_portal_watchers", None)
+            serial = getattr(self, "_portal_sync_serial", 0)
+            set_prop = getattr(watcher, "setProperty", None)
+            if callable(set_prop):
+                set_prop("portal_serial", serial)
             if isinstance(watchers, set):
                 watchers.add(watcher)
             if isinstance(self, QObject):
@@ -449,13 +572,17 @@ class ThemeCoordinator:
                     )
                 )
         except (RuntimeError, TypeError):
+            if watcher is not None:
+                if isinstance(watchers, set):
+                    watchers.discard(watcher)
+                _dispose_portal_watcher(watcher)
             LOGGER.debug(
                 "Could not start async portal query for %r.", key, exc_info=True
             )
             if key == "color-scheme":
                 self._trigger_gsettings_fallback_if_available()
 
-    @pyqtSlot(QDBusPendingCallWatcher)
+    @_dbus_slot(QDBusPendingCallWatcher)
     def _on_async_portal_watcher_finished(
         self, watcher: QDBusPendingCallWatcher
     ) -> None:
@@ -470,23 +597,34 @@ class ThemeCoordinator:
         watchers = getattr(self, "_portal_watchers", None)
         if isinstance(watchers, set):
             watchers.discard(watcher)
+        prop_fn = getattr(watcher, "property", None)
         try:
-            reply_msg = QDBusPendingReply(watcher).reply()
+            watcher_serial = prop_fn("portal_serial") if callable(prop_fn) else None
+        except (RuntimeError, TypeError):
+            watcher_serial = None
+        expected_serial = getattr(self, "_portal_sync_serial", 0)
+        stale = getattr(self, "_theme_shutdown", False) or (
+            watcher_serial is not None and watcher_serial != expected_serial
+        )
+        reply_msg = None
+        try:
+            if not stale and QDBusPendingReply is not None:
+                reply_msg = QDBusPendingReply(watcher).reply()
         except (RuntimeError, TypeError):
             reply_msg = None
         finally:
-            delete_later = getattr(watcher, "deleteLater", None)
-            if callable(delete_later):
-                delete_later()
+            _dispose_portal_watcher(watcher)
 
-        if reply_msg is None:
+        if stale:
+            return
+        if reply_msg is None or QDBusMessage is None:
             if key == "color-scheme":
                 self._trigger_gsettings_fallback_if_available()
             return
         if reply_msg.type() == QDBusMessage.MessageType.ErrorMessage:
             if (
                 method == "ReadOne"
-                and reply_msg.errorName() == "org.freedesktop.DBus.Error.UnknownMethod"
+                and reply_msg.errorName() == PORTAL_UNKNOWN_METHOD_ERROR
             ):
                 self._query_portal_setting_async(key, method="Read")
                 return
@@ -557,7 +695,13 @@ class ThemeCoordinator:
 
     def _subscribe_to_portal_color_scheme_changes(self) -> None:
         """Subscribe to the portal with a typed Qt slot, not a plain callable."""
-        from dendro.ui.styles import _debug_log
+        if (
+            getattr(self, "_theme_shutdown", False)
+            or getattr(self, "_portal_signal_connected", False)
+            or not HAS_QTDBUS
+            or QDBusConnection is None
+        ):
+            return
 
         try:
             bus: Any = QDBusConnection.sessionBus()
@@ -571,9 +715,9 @@ class ThemeCoordinator:
             # Passing a regular Python bound method raises TypeError, leaving
             # Qt's less reliable colorSchemeChanged signal as the only path.
             connected = bus.connect(
-                "org.freedesktop.portal.Desktop",
-                "/org/freedesktop/portal/desktop",
-                "org.freedesktop.portal.Settings",
+                PORTAL_SERVICE,
+                PORTAL_PATH,
+                PORTAL_INTERFACE,
                 "SettingChanged",
                 self._on_portal_settings_message,
             )
@@ -595,12 +739,14 @@ class ThemeCoordinator:
                 "Could not subscribe to portal color-scheme changes.", exc_info=True
             )
 
-    @pyqtSlot(QDBusMessage)
+    @_dbus_slot(QDBusMessage)
     def _on_portal_settings_message(self, message: QDBusMessage) -> None:
         """Forward one correctly addressed Settings signal to the theme handler."""
+        if getattr(self, "_theme_shutdown", False):
+            return
         if (
-            message.path() != "/org/freedesktop/portal/desktop"
-            or message.interface() != "org.freedesktop.portal.Settings"
+            message.path() != PORTAL_PATH
+            or message.interface() != PORTAL_INTERFACE
             or message.member() != "SettingChanged"
         ):
             return
@@ -618,10 +764,11 @@ class ThemeCoordinator:
 
     def _on_portal_setting_changed(self, namespace: str, key: str, value: object):
         """Queue one update from the exact new portal value, when available."""
-        if namespace != "org.freedesktop.appearance":
+        if (
+            getattr(self, "_theme_shutdown", False)
+            or namespace != PORTAL_APPEARANCE_NAMESPACE
+        ):
             return
-
-        from dendro.ui.styles import _debug_log
 
         if key == "color-scheme":
             theme_key = portal_color_scheme_to_theme_key(value)
@@ -676,6 +823,8 @@ class ThemeCoordinator:
                     sync_motion(reduced_motion=rm)
 
     def _schedule_theme_debounce(self) -> None:
+        if getattr(self, "_theme_shutdown", False):
+            return
         if isinstance(self, QObject):
             timer = getattr(self, "_theme_debounce_timer", None)
             if not isinstance(timer, QTimer) or not is_qobject_alive(timer):
@@ -693,6 +842,8 @@ class ThemeCoordinator:
 
     def _shutdown_theme_coordinator(self) -> None:
         """Stop timers, cancel async theme probes, and drop D-Bus/style hooks."""
+        self._theme_shutdown = True
+        self._portal_sync_serial = getattr(self, "_portal_sync_serial", 0) + 1
         timer = getattr(self, "_theme_debounce_timer", None)
         if isinstance(timer, QTimer) and is_qobject_alive(timer):
             timer.stop()
@@ -706,33 +857,37 @@ class ThemeCoordinator:
         watchers = getattr(self, "_portal_watchers", None)
         if isinstance(watchers, set):
             for watcher in list(watchers):
-                if is_qobject_alive(watcher):
-                    delete_later = getattr(watcher, "deleteLater", None)
-                    if callable(delete_later):
-                        delete_later()
+                _dispose_portal_watcher(watcher)
             watchers.clear()
         if getattr(self, "_portal_signal_connected", False):
             self._portal_signal_connected = False
-            try:
-                bus: Any = QDBusConnection.sessionBus()
-                if bus.isConnected():
-                    bus.disconnect(
-                        "org.freedesktop.portal.Desktop",
-                        "/org/freedesktop/portal/desktop",
-                        "org.freedesktop.portal.Settings",
-                        "SettingChanged",
-                        self._on_portal_settings_message,
-                    )
-            except (RuntimeError, TypeError):
-                pass
+            if HAS_QTDBUS and QDBusConnection is not None:
+                try:
+                    bus: Any = QDBusConnection.sessionBus()
+                    if bus.isConnected():
+                        bus.disconnect(
+                            PORTAL_SERVICE,
+                            PORTAL_PATH,
+                            PORTAL_INTERFACE,
+                            "SettingChanged",
+                            self._on_portal_settings_message,
+                        )
+                except (RuntimeError, TypeError):
+                    pass
         conns = getattr(self, "_style_hint_connections", None)
         if isinstance(conns, list):
-            for signal, conn in list(conns):
+            for entry in list(conns):
+                signal = entry[0]
+                conn = entry[1]
+                slot = entry[2] if len(entry) >= 3 else None
                 try:
                     QObject.disconnect(conn)
                 except (RuntimeError, TypeError):
-                    with contextlib.suppress(RuntimeError, TypeError):
-                        signal.disconnect()
+                    # Never call bare signal.disconnect() on global styleHints
+                    # signals, as that disconnects unrelated listeners.
+                    if slot is not None:
+                        with contextlib.suppress(RuntimeError, TypeError):
+                            signal.disconnect(slot)
             conns.clear()
 
     def _queue_contrast_theme_update(self, theme_key: str | None = None) -> None:
@@ -767,11 +922,11 @@ class ThemeCoordinator:
 
     def _apply_queued_system_theme(self) -> None:
         """Coalesce portal and Qt notifications into one stylesheet update."""
-        self._theme_state.queued = False
-        theme_key = self._theme_state.pending_key
-        self._theme_state.pending_key = None
+        queued, theme_key = self._theme_state.take_queued()
         force_contrast = self._theme_state.force_contrast
         self._theme_state.force_contrast = False
+        if not queued or getattr(self, "_theme_shutdown", False):
+            return
         if (
             self.current_theme == "auto" or force_contrast
         ) and not self._theme_state.applying:
@@ -822,10 +977,9 @@ class ThemeCoordinator:
             )
 
     def _apply_theme(self, theme_choice: str, *, resolved_key: str | None = None):
-        if self._theme_state.applying:
+        if not self._theme_state.begin_apply():
             return
 
-        self._theme_state.applying = True
         try:
             if theme_choice in THEME_CHOICES:
                 self.current_theme = theme_choice
@@ -926,13 +1080,14 @@ class ThemeCoordinator:
             sidebar_vp = self.sidebar.viewport()
             if sidebar_vp is not None:
                 sidebar_vp.update()
-            self.settings.setValue("theme", theme_choice)
+            if theme_choice in THEME_CHOICES:
+                self.settings.setValue("theme", theme_choice)
         finally:
-            self._theme_state.applying = False
+            self._theme_state.end_apply()
 
     def _set_theme_choice(self, theme_choice: str) -> None:
         """Apply one supported persistent appearance preference."""
-        if theme_choice not in {"auto", "dark", "light"}:
+        if theme_choice not in THEME_CHOICES:
             return
         cancel_fallback = getattr(self, "_cancel_async_gsettings_fallback", None)
         if callable(cancel_fallback):
@@ -965,8 +1120,8 @@ class ThemeCoordinator:
 
     def _on_system_motion_changed(self, *args) -> None:
         """Update tree animation when Qt reports a motion-preference change."""
-        from dendro.ui.styles import _debug_log
-
+        if getattr(self, "_theme_shutdown", False):
+            return
         _set_portal_reduced_motion_cache(None)
         pref = args[0] if args else None
         _debug_log(f"Qt motionPreferenceChanged signal received: {pref}")
@@ -989,8 +1144,8 @@ class ThemeCoordinator:
 
     def _on_system_contrast_changed(self, *args) -> None:
         """Queue a theme refresh when the system high-contrast preference flips."""
-        from dendro.ui.styles import _debug_log
-
+        if getattr(self, "_theme_shutdown", False):
+            return
         state = getattr(self, "_theme_state", None)
         if state is not None and state.applying:
             return
@@ -1001,8 +1156,8 @@ class ThemeCoordinator:
 
     def _on_system_color_scheme_changed(self, *args):
         """Queue an automatic-theme refresh after Qt applies its new palette."""
-        from dendro.ui.styles import _debug_log
-
+        if getattr(self, "_theme_shutdown", False):
+            return
         scheme = args[0] if args else Qt.ColorScheme.Unknown
         state = getattr(self, "_theme_state", None)
         if getattr(self, "current_theme", "auto") != "auto":
@@ -1033,3 +1188,16 @@ class ThemeCoordinator:
             refresh = getattr(self, "_start_async_portal_sync", None)
             if callable(refresh):
                 refresh()
+
+
+__all__ = (
+    "HAS_QTDBUS",
+    "PORTAL_INTERFACE",
+    "PORTAL_PATH",
+    "PORTAL_SERVICE",
+    "RESOLVED_THEME_KEYS",
+    "THEME_CHOICES",
+    "ThemeCoordinator",
+    "ThemeState",
+    "resolve_theme_choice",
+)

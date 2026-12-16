@@ -448,7 +448,7 @@ def test_gnome_explicit_preference_resolves_when_qt_has_no_scheme(
     try:
         assert styles.is_system_dark_mode() is expected
         assert commands == [
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]
+            ["/usr/bin/gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]
         ]
     finally:
         styles._set_gsettings_dark_mode_cache(None)

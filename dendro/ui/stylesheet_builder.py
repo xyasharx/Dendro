@@ -8,8 +8,13 @@ blocks for banners, trees, inspector cards, tables, and overlays live in
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
+import tempfile
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Final
 
 from dendro.ui.qss_controls import (
     QssThemeTokens,
@@ -23,6 +28,12 @@ from dendro.ui.qss_views import (
 
 # Dynamic QSS Stylesheet Builder (Elevated Modern Desktop Theme)
 # =============================================================================
+
+_ASSET_NAME_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z0-9-]+\Z", re.ASCII)
+_HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(
+    r"\A#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\Z",
+    re.ASCII,
+)
 
 _CHECK_MARKER_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" '
@@ -55,31 +66,53 @@ _BRANCH_OPEN_MARKER_SVG = (
 
 
 def _control_assets_dir() -> Path | None:
+    """Return a writable cache directory for generated SVG control markers."""
     xdg_cache = (os.environ.get("XDG_CACHE_HOME") or "").strip()
-    cache_root = (
-        Path(xdg_cache)
-        if xdg_cache and os.path.isabs(xdg_cache)
-        else Path.home() / ".cache"
-    )
-    base = cache_root / "dendro" / "control-assets"
     try:
+        cache_root = (
+            Path(xdg_cache)
+            if xdg_cache and os.path.isabs(xdg_cache)
+            else Path.home() / ".cache"
+        )
+        base = cache_root / "dendro" / "control-assets"
         base.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
     return base
 
 
 def _write_svg_asset(base: Path, name: str, template: str, stroke_colour: str) -> str:
-    target = base / f"{name}-{stroke_colour.lstrip('#')}.svg"
-    if not target.exists():
-        temporary = target.with_suffix(".tmp")
-        try:
-            temporary.write_text(
-                template.format(stroke=stroke_colour), encoding="utf-8"
-            )
-            temporary.replace(target)
-        except OSError:
-            return ""
+    """Atomically materialize one validated SVG marker file and return its path."""
+    if not _ASSET_NAME_RE.match(name) or not _HEX_COLOR_RE.match(stroke_colour):
+        return ""
+    normalised_colour = stroke_colour.lower()
+    target = base / f"{name}-{normalised_colour[1:]}.svg"
+    try:
+        if target.is_file() and target.stat().st_size > 0:
+            return target.as_posix()
+    except OSError:
+        return ""
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=base,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(template.format(stroke=normalised_colour))
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError:
+        return ""
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
     return target.as_posix()
 
 
@@ -88,10 +121,12 @@ def _control_assets(
     muted_colour: str,
     on_input_colour: str,
     accent_colour: str,
+    *,
+    base: Path | None = None,
 ) -> tuple[str, str, str, str, str]:
     """Return marker paths ``(check, muted_check, radio, muted_radio, chevron)``."""
-    base = _control_assets_dir()
-    if base is None:
+    target_dir = base if base is not None else _control_assets_dir()
+    if target_dir is None:
         return "", "", "", "", ""
     written: list[str] = []
     for name, template, stroke_colour in (
@@ -101,24 +136,27 @@ def _control_assets(
         ("radio-muted", _DOT_MARKER_SVG, muted_colour),
         ("chevron", _CHEVRON_MARKER_SVG, on_input_colour),
     ):
-        asset_path = _write_svg_asset(base, name, template, stroke_colour)
-        if asset_path:
-            written.append(asset_path)
-    if len(written) != 5:
-        return "", "", "", "", ""
+        asset_path = _write_svg_asset(target_dir, name, template, stroke_colour)
+        if not asset_path:
+            return "", "", "", "", ""
+        written.append(asset_path)
     return (written[0], written[1], written[2], written[3], written[4])
 
 
-def _tree_branch_assets(accent_colour: str) -> tuple[str, str]:
+def _tree_branch_assets(
+    accent_colour: str,
+    *,
+    base: Path | None = None,
+) -> tuple[str, str]:
     """Return marker paths ``(branch_closed, branch_open)`` for tree disclosures."""
-    base = _control_assets_dir()
-    if base is None:
+    target_dir = base if base is not None else _control_assets_dir()
+    if target_dir is None:
         return "", ""
     closed = _write_svg_asset(
-        base, "branch-closed", _BRANCH_CLOSED_MARKER_SVG, accent_colour
+        target_dir, "branch-closed", _BRANCH_CLOSED_MARKER_SVG, accent_colour
     )
     opened = _write_svg_asset(
-        base, "branch-open", _BRANCH_OPEN_MARKER_SVG, accent_colour
+        target_dir, "branch-open", _BRANCH_OPEN_MARKER_SVG, accent_colour
     )
     if not closed or not opened:
         return "", ""
@@ -126,22 +164,35 @@ def _tree_branch_assets(accent_colour: str) -> tuple[str, str]:
 
 
 def _marker(path: str) -> str:
-    """Return a complete ``image:`` declaration, or nothing at all."""
-    return f"    image: url({path});\n" if path else ""
+    """Return a quoted ``image:`` QSS declaration, or nothing at all."""
+    if not path or "\n" in path or "\r" in path or "\0" in path:
+        return ""
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    return f'    image: url("{escaped}");\n'
 
 
-def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
+def _build_qss_tokens(c: Mapping[str, str]) -> QssThemeTokens:
     is_hc = "High-Contrast" in c.get("name", "")
     is_dark = c.get("is_dark") == "true"
-    check_svg, check_muted_svg, radio_svg, radio_muted_svg, chevron_svg = (
-        _control_assets(
-            c["accent_text"], c["text_dim"], c["text_secondary"], c["accent"]
+    assets_dir = _control_assets_dir()
+    if assets_dir is not None:
+        check_svg, check_muted_svg, radio_svg, radio_muted_svg, chevron_svg = (
+            _control_assets(
+                c["accent_text"],
+                c["text_dim"],
+                c["text_secondary"],
+                c["accent"],
+                base=assets_dir,
+            )
         )
-    )
-    branch_closed_svg, branch_open_svg = _tree_branch_assets(c["accent"])
+        branch_closed_svg, branch_open_svg = _tree_branch_assets(
+            c["accent"], base=assets_dir
+        )
+    else:
+        check_svg = check_muted_svg = radio_svg = radio_muted_svg = chevron_svg = ""
+        branch_closed_svg = branch_open_svg = ""
     return {
         "is_hc": is_hc,
-        "is_dark": is_dark,
         "btn_border": (
             f"1px solid {c['border_strong']}" if is_hc else f"1px solid {c['border']}"
         ),
@@ -163,9 +214,9 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
             f"1px solid {c['text_dim']}" if is_hc else f"1px solid {c['accent']}"
         ),
         "combo_sep": f"1px solid {c['border_strong']}" if is_hc else "none",
-        "card_border": f"1px solid {c['border']}"
-        if is_hc
-        else f"1px solid {c['border_subtle']}",
+        "card_border": (
+            f"1px solid {c['border']}" if is_hc else f"1px solid {c['border_subtle']}"
+        ),
         "card_focus_rest_border": (
             f"1px solid {c['border']}" if is_hc else f"2px solid {c['border_subtle']}"
         ),
@@ -203,8 +254,8 @@ def _build_qss_tokens(c: dict[str, str]) -> QssThemeTokens:
     }
 
 
-def build_stylesheet(c: dict[str, str]) -> str:
-    """Generates the polished application-wide Qt stylesheet."""
+def build_stylesheet(c: Mapping[str, str]) -> str:
+    """Generate the polished application-wide Qt stylesheet."""
     tokens = _build_qss_tokens(c)
     return "".join(
         (

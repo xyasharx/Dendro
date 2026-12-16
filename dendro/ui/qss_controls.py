@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TypedDict
 
 from dendro.ui.design_tokens import (
@@ -31,7 +32,6 @@ class QssThemeTokens(TypedDict):
     """Precomputed border, surface, and marker declarations shared across QSS builders."""
 
     is_hc: bool
-    is_dark: bool
     btn_border: str
     btn_hover_border: str
     btn_bg: str
@@ -70,7 +70,7 @@ class QssThemeTokens(TypedDict):
     branch_open_image: str
 
 
-def build_global_header_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+def build_global_header_qss(c: Mapping[str, str], t: QssThemeTokens) -> str:
     """Emit global base rules, action buttons, and top header bar QSS."""
     return f"""
 /* Global Reset & Base Typography
@@ -655,7 +655,7 @@ QPushButton#UpdatesIndicatorBtn[queued="true"]:disabled {{
 """
 
 
-def build_form_controls_qss(c: dict[str, str], t: QssThemeTokens) -> str:
+def build_form_controls_qss(c: Mapping[str, str], t: QssThemeTokens) -> str:
     """Emit form inputs, checkboxes, dropdowns, and dialog/inspector buttons QSS."""
     return f"""
 /* Progress Bar */
@@ -1179,3 +1179,10 @@ QPushButton#FilterExampleChip:hover:focus {{
     padding: {CONTROL_FOCUS_V_PADDING}px 9px;
 }}
 """
+
+
+__all__ = (
+    "QssThemeTokens",
+    "build_form_controls_qss",
+    "build_global_header_qss",
+)
