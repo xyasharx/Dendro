@@ -6,7 +6,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 
 from dendro.core.dnf5daemon_transport import _unwrap_dbus_value
 from dendro.core.dnf5daemon_types import (
@@ -37,10 +38,12 @@ from dendro.core.dnf5daemon_types import (
     TransactionRequest,
     _as_text,
     _require_sequence,
+    _size_attribute,
 )
 from dendro.core.host_environment import sanitize_display_text
+from dendro.core.package_types import _normalise_rpm_epoch
 
-_HISTORY_ACTION_KEYS: tuple[tuple[str, str], ...] = (
+_HISTORY_ACTION_KEYS: Final[tuple[tuple[str, str], ...]] = (
     ("installed", "Install"),
     ("removed", "Remove"),
     ("upgraded", "Upgrade"),
@@ -48,13 +51,25 @@ _HISTORY_ACTION_KEYS: tuple[tuple[str, str], ...] = (
     ("reinstalled", "Reinstall"),
 )
 
-_HISTORY_PACKAGE_ACTION_ORDER: dict[str, int] = {
-    "upgrade": 0,
-    "install": 1,
-    "downgrade": 2,
-    "reinstall": 3,
-    "remove": 4,
-}
+_HISTORY_PACKAGE_ACTION_ORDER: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "upgrade": 0,
+        "install": 1,
+        "downgrade": 2,
+        "reinstall": 3,
+        "remove": 4,
+    }
+)
+
+
+def _unwrap_or_call_error(value: Any, *, title: str, source: str) -> Any:
+    try:
+        return _unwrap_dbus_value(value)
+    except ValueError as exc:
+        raise Dnf5DaemonCallError(
+            title,
+            f"{source} returned a deeply nested or invalid D-Bus value: {exc}",
+        ) from exc
 
 
 def _key_import_prompt(arguments: tuple[Any, ...]) -> RepositoryKeyPrompt:
@@ -70,11 +85,12 @@ def _key_import_prompt(arguments: tuple[Any, ...]) -> RepositoryKeyPrompt:
     raw_user_ids = arguments[2]
     if isinstance(raw_user_ids, str):
         user_ids: tuple[str, ...] = (raw_user_ids,) if raw_user_ids else ()
+    elif isinstance(raw_user_ids, (bytes, bytearray, Mapping)) or not isinstance(
+        raw_user_ids, Sequence
+    ):
+        user_ids = ()
     else:
-        try:
-            user_ids = tuple(str(value) for value in raw_user_ids if value)
-        except TypeError:
-            user_ids = ()
+        user_ids = tuple(str(value) for value in raw_user_ids if value)
     return RepositoryKeyPrompt(
         session_path=session_path,
         key_id=str(arguments[1] or ""),
@@ -114,7 +130,12 @@ def _parse_transaction_item(raw: Any) -> TransactionItem:
             "A transaction item has a missing object type, action, or reason.",
         )
     attribute_data = {
-        str(key): _unwrap_dbus_value(value) for key, value in attributes.items()
+        str(key): _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid data",
+            source="Goal.resolve",
+        )
+        for key, value in attributes.items()
     }
     if object_type.strip().casefold() == "skipped":
         normalized_action = action.strip() or "Skipped"
@@ -134,7 +155,12 @@ def _parse_transaction_item(raw: Any) -> TransactionItem:
         normalized_action = action
         normalized_reason = reason
     package_data = {
-        str(key): _unwrap_dbus_value(value) for key, value in package.items()
+        str(key): _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid data",
+            source="Goal.resolve",
+        )
+        for key, value in package.items()
     }
     identity = next(
         (
@@ -296,9 +322,7 @@ def _parse_package_records(
                 f"Rpm.list returned a non-map item for {label}.",
             )
         name = _as_text(raw.get("name", "")).strip()
-        epoch = _as_text(raw.get("epoch", "")).strip()
-        if epoch in {"", "(none)"}:
-            epoch = "0"
+        epoch = _normalise_rpm_epoch(raw.get("epoch"))
         version = _as_text(raw.get("version", "")).strip()
         release = _as_text(raw.get("release", "")).strip()
         arch = _as_text(raw.get("arch", "")).strip()
@@ -308,14 +332,14 @@ def _parse_package_records(
                 f"An {label} item is missing its name, version, release, or architecture.",
             )
         raw_size = raw.get("install_size", raw.get("download_size", 0))
-        if isinstance(raw_size, bool):
+        if isinstance(raw_size, (bool, float)):
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid package data",
                 f"An {label} item has an invalid package size.",
             )
         try:
             size_bytes = int(raw_size or 0)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid package data",
                 f"An {label} item has an invalid package size.",
@@ -325,22 +349,8 @@ def _parse_package_records(
                 "DNF5 daemon returned invalid package data",
                 f"An {label} item has a negative package size.",
             )
-        raw_download = raw.get("download_size", 0)
-        if isinstance(raw_download, bool):
-            download_size_bytes = 0
-        else:
-            try:
-                download_size_bytes = max(0, int(raw_download or 0))
-            except (TypeError, ValueError):
-                download_size_bytes = 0
-        raw_build = raw.get("buildtime", 0)
-        if isinstance(raw_build, bool):
-            build_time = 0
-        else:
-            try:
-                build_time = max(0, int(raw_build or 0))
-            except (TypeError, ValueError):
-                build_time = 0
+        download_size_bytes = _size_attribute(raw.get("download_size", 0))
+        build_time = _size_attribute(raw.get("buildtime", 0))
         records.append(
             DnfPackageRecord(
                 name=name,
@@ -368,45 +378,65 @@ def _parse_fd_package_json_line(line: str) -> dict[str, Any]:
     """Decode one NDJSON package record emitted by ``Rpm.list_fd``."""
     try:
         payload = json.loads(line)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"Invalid package JSON line from DNF5 daemon: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError("DNF5 daemon package stream item is not a JSON object.")
     return payload
 
 
-def _parse_int_field(raw_value: Any, *, field_name: str, minimum: int = 0) -> int:
-    if isinstance(raw_value, bool) or raw_value is None:
+def _parse_int_field(
+    raw_value: Any,
+    *,
+    field_name: str,
+    minimum: int = 0,
+    title: str = "DNF5 daemon returned invalid history data",
+    source: str = "History.list",
+) -> int:
+    if isinstance(raw_value, (bool, float)) or raw_value is None:
         raise Dnf5DaemonCallError(
-            "DNF5 daemon returned invalid history data",
-            f"History.list returned an invalid {field_name}.",
+            title,
+            f"{source} returned an invalid {field_name}.",
         )
     try:
         parsed = int(raw_value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise Dnf5DaemonCallError(
-            "DNF5 daemon returned invalid history data",
-            f"History.list returned a non-integer {field_name}.",
+            title,
+            f"{source} returned a non-integer {field_name}.",
         ) from exc
     if parsed < minimum:
         raise Dnf5DaemonCallError(
-            "DNF5 daemon returned invalid history data",
-            f"History.list returned an out-of-range {field_name}.",
+            title,
+            f"{source} returned an out-of-range {field_name}.",
         )
     return parsed
 
 
-def _assemble_optional_evr(raw_pkg: Mapping[str, Any]) -> str:
-    evr = _as_text(_unwrap_dbus_value(raw_pkg.get("evr", ""))).strip()
+def _assemble_optional_evr(
+    raw_pkg: Mapping[str, Any],
+    *,
+    title: str = "DNF5 daemon returned invalid history data",
+    source: str = "History.list",
+) -> str:
+    evr = _as_text(
+        _unwrap_or_call_error(raw_pkg.get("evr", ""), title=title, source=source)
+    ).strip()
     if evr:
         return evr
-    version = _as_text(_unwrap_dbus_value(raw_pkg.get("version", ""))).strip()
+    version = _as_text(
+        _unwrap_or_call_error(raw_pkg.get("version", ""), title=title, source=source)
+    ).strip()
     if not version:
         return ""
-    release = _as_text(_unwrap_dbus_value(raw_pkg.get("release", ""))).strip()
-    epoch = _as_text(_unwrap_dbus_value(raw_pkg.get("epoch", ""))).strip()
+    release = _as_text(
+        _unwrap_or_call_error(raw_pkg.get("release", ""), title=title, source=source)
+    ).strip()
+    epoch = _normalise_rpm_epoch(
+        _unwrap_or_call_error(raw_pkg.get("epoch", ""), title=title, source=source)
+    )
     vr = f"{version}-{release}" if release else version
-    if epoch and epoch not in {"0", "(none)"}:
+    if epoch != "0":
         return f"{epoch}:{vr}"
     return vr
 
@@ -425,23 +455,28 @@ def _parse_history_package_change(
             "DNF5 daemon returned invalid history data",
             f"History.list returned a non-map package item in {bucket_name}.",
         )
-    name = _as_text(_unwrap_dbus_value(raw_pkg.get("name", ""))).strip()
+
+    def _unwrap(value: Any) -> Any:
+        return _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid history data",
+            source="History.list",
+        )
+
+    name = _as_text(_unwrap(raw_pkg.get("name", ""))).strip()
     if not name:
         return None
-    arch = _as_text(_unwrap_dbus_value(raw_pkg.get("arch", ""))).strip()
+    arch = _as_text(_unwrap(raw_pkg.get("arch", ""))).strip()
     evr = _assemble_optional_evr(raw_pkg)
-    original_evr = _as_text(_unwrap_dbus_value(raw_pkg.get("original_evr", ""))).strip()
+    original_evr = _as_text(_unwrap(raw_pkg.get("original_evr", ""))).strip()
     repo_id = sanitize_display_text(
         _as_text(
-            _unwrap_dbus_value(raw_pkg.get("repo_id", raw_pkg.get("repository", "")))
+            _unwrap(raw_pkg.get("repo_id", raw_pkg.get("repository", "")))
         ).strip(),
         max_length=256,
     )
-    action = (
-        _as_text(_unwrap_dbus_value(raw_pkg.get("action", ""))).strip()
-        or default_action
-    )
-    reason = _as_text(_unwrap_dbus_value(raw_pkg.get("reason", ""))).strip()
+    action = _as_text(_unwrap(raw_pkg.get("action", ""))).strip() or default_action
+    reason = _as_text(_unwrap(raw_pkg.get("reason", ""))).strip()
     return HistoryPackageChange(
         name=name,
         arch=arch,
@@ -477,27 +512,35 @@ def _parse_history_transactions(
         end_time = _parse_int_field(
             raw.get("end", start_time), field_name="end timestamp", minimum=0
         )
+
+        def _unwrap_hist(value: Any) -> Any:
+            return _unwrap_or_call_error(
+                value,
+                title="DNF5 daemon returned invalid history data",
+                source="History.list",
+            )
+
         command_line = (
             sanitize_display_text(
-                _as_text(_unwrap_dbus_value(raw.get("description", ""))).strip(),
+                _as_text(_unwrap_hist(raw.get("description", ""))).strip(),
                 max_length=1024,
             )
             or "System Action"
         )
         status = sanitize_display_text(
-            _as_text(_unwrap_dbus_value(raw.get("status", ""))).strip(),
+            _as_text(_unwrap_hist(raw.get("status", ""))).strip(),
             max_length=128,
         )
-        raw_user_id = _unwrap_dbus_value(raw.get("user_id"))
+        raw_user_id = _unwrap_hist(raw.get("user_id"))
         user_id: int | None = None
         if raw_user_id is not None:
             user_id = _parse_int_field(raw_user_id, field_name="user id", minimum=0)
         releasever = sanitize_display_text(
-            _as_text(_unwrap_dbus_value(raw.get("releasever", ""))).strip(),
+            _as_text(_unwrap_hist(raw.get("releasever", ""))).strip(),
             max_length=64,
         )
         comment = sanitize_display_text(
-            _as_text(_unwrap_dbus_value(raw.get("comment", ""))).strip(),
+            _as_text(_unwrap_hist(raw.get("comment", ""))).strip(),
             max_length=512,
         )
 
@@ -512,14 +555,17 @@ def _parse_history_transactions(
             has_package_lists = True
             items = _require_sequence(bucket, f"history {key}")
             if items:
-                altered_count += len(items)
-                actions.append(label)
+                parsed_count = 0
                 for raw_pkg in items:
                     parsed_pkg = _parse_history_package_change(
                         raw_pkg, bucket_name=key, default_action=label
                     )
                     if parsed_pkg is not None:
                         packages.append(parsed_pkg)
+                        parsed_count += 1
+                if parsed_count:
+                    altered_count += parsed_count
+                    actions.append(label)
 
         if not has_package_lists and "altered" in raw:
             altered_count = _parse_int_field(
@@ -561,50 +607,66 @@ def _parse_recent_change_bucket(
 ) -> tuple[RecentPackageChange, ...]:
     items = _require_sequence(raw_items, f"recent_changes {change_type}")
     parsed: list[RecentPackageChange] = []
+
+    def _unwrap_recent(value: Any) -> Any:
+        return _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid recent changes",
+            source="History.recent_changes",
+        )
+
     for raw_item in items:
         if not isinstance(raw_item, Mapping):
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid recent changes",
                 f"History.recent_changes returned a non-map item in {change_type}.",
             )
-        name = _as_text(_unwrap_dbus_value(raw_item.get("name", ""))).strip()
+        name = _as_text(_unwrap_recent(raw_item.get("name", ""))).strip()
         if not name:
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid recent changes",
                 f"History.recent_changes item in {change_type} is missing its package name.",
             )
-        arch = _as_text(_unwrap_dbus_value(raw_item.get("arch", ""))).strip()
-        evr = _assemble_optional_evr(raw_item)
+        arch = _as_text(_unwrap_recent(raw_item.get("arch", ""))).strip()
+        evr = _assemble_optional_evr(
+            raw_item,
+            title="DNF5 daemon returned invalid recent changes",
+            source="History.recent_changes",
+        )
         original_evr = _as_text(
-            _unwrap_dbus_value(raw_item.get("original_evr", ""))
+            _unwrap_recent(raw_item.get("original_evr", ""))
         ).strip()
         original_arch = _as_text(
-            _unwrap_dbus_value(raw_item.get("original_arch", ""))
+            _unwrap_recent(raw_item.get("original_arch", ""))
         ).strip()
         summary = sanitize_display_text(
-            _as_text(_unwrap_dbus_value(raw_item.get("summary", ""))).strip(),
+            _as_text(_unwrap_recent(raw_item.get("summary", ""))).strip(),
             max_length=512,
         )
         from_repo = sanitize_display_text(
-            _as_text(_unwrap_dbus_value(raw_item.get("from_repo_id", ""))).strip(),
+            _as_text(_unwrap_recent(raw_item.get("from_repo_id", ""))).strip(),
             max_length=256,
         )
         repo_id = from_repo or sanitize_display_text(
             _as_text(
-                _unwrap_dbus_value(
-                    raw_item.get("repo_id", raw_item.get("repository", ""))
-                )
+                _unwrap_recent(raw_item.get("repo_id", raw_item.get("repository", "")))
             ).strip(),
             max_length=256,
         )
-        reason = _as_text(_unwrap_dbus_value(raw_item.get("reason", ""))).strip()
-        raw_tx_time = _unwrap_dbus_value(raw_item.get("transaction_time"))
+        reason = _as_text(_unwrap_recent(raw_item.get("reason", ""))).strip()
+        raw_tx_time = _unwrap_recent(raw_item.get("transaction_time"))
         tx_time = (
-            _parse_int_field(raw_tx_time, field_name="transaction timestamp", minimum=0)
+            _parse_int_field(
+                raw_tx_time,
+                field_name="transaction timestamp",
+                minimum=0,
+                title="DNF5 daemon returned invalid recent changes",
+                source="History.recent_changes",
+            )
             if raw_tx_time is not None
             else 0
         )
-        raw_advisories = _unwrap_dbus_value(raw_item.get("advisories"))
+        raw_advisories = _unwrap_recent(raw_item.get("advisories"))
         advisories: tuple[str, ...] = ()
         if raw_advisories is not None:
             adv_seq = _require_sequence(
@@ -614,7 +676,7 @@ def _parse_recent_change_bucket(
                 dict.fromkeys(
                     adv_id
                     for adv_id in (
-                        _as_text(_unwrap_dbus_value(item)).strip() for item in adv_seq
+                        _as_text(_unwrap_recent(item)).strip() for item in adv_seq
                     )
                     if adv_id
                 )
@@ -668,34 +730,39 @@ def _parse_recent_changes(response: tuple[Any, ...]) -> RecentChangesSummary:
     )
 
 
-_COMPS_PACKAGE_TYPE_LABELS: dict[str, int] = {
-    "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
-    "default": COMPS_PACKAGE_TYPE_DEFAULT,
-    "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
-    "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
-}
-_COMPS_PACKAGE_TYPE_SPLIT_RE: re.Pattern[str] = re.compile(r"[,|+\s]+")
+_COMPS_PACKAGE_TYPE_LABELS: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "conditional": COMPS_PACKAGE_TYPE_CONDITIONAL,
+        "default": COMPS_PACKAGE_TYPE_DEFAULT,
+        "mandatory": COMPS_PACKAGE_TYPE_MANDATORY,
+        "optional": COMPS_PACKAGE_TYPE_OPTIONAL,
+    }
+)
+_COMPS_PACKAGE_TYPE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[,|+\s]+")
 
 
 def _parse_comps_package_type(raw_type: Any) -> int:
     """Decode ``libdnf5::comps::PackageType`` bitmasks or string tier names."""
-    if isinstance(raw_type, bool):
+    if isinstance(raw_type, (bool, float)) or raw_type is None:
         return 0
     if isinstance(raw_type, int):
-        return int(raw_type)
+        return max(0, int(raw_type))
     if isinstance(raw_type, str):
         text = raw_type.strip().lower()
         if not text:
             return 0
-        if text.isdigit():
-            return int(text)
+        if text.isascii() and text.isdigit():
+            try:
+                return int(text)
+            except ValueError:
+                return 0
         flags = 0
         for token in _COMPS_PACKAGE_TYPE_SPLIT_RE.split(text):
             flags |= _COMPS_PACKAGE_TYPE_LABELS.get(token, 0)
         return flags
     try:
-        return int(raw_type or 0)
-    except (TypeError, ValueError):
+        return max(0, int(raw_type or 0))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -707,6 +774,13 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
             "comps.Group.list did not return exactly one array.",
         )
 
+    def _unwrap_group(value: Any) -> Any:
+        return _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid group data",
+            source="comps.Group.list",
+        )
+
     groups: list[DnfCompsGroup] = []
     for raw in _require_sequence(response[0], "comps groups"):
         if not isinstance(raw, Mapping):
@@ -714,43 +788,43 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
                 "DNF5 daemon returned invalid group data",
                 "comps.Group.list returned a non-map item.",
             )
-        groupid = _as_text(_unwrap_dbus_value(raw.get("groupid", ""))).strip()
+        groupid = _as_text(_unwrap_group(raw.get("groupid", ""))).strip()
         if not groupid:
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid group data",
                 "A comps group entry is missing its groupid.",
             )
-        name = _as_text(_unwrap_dbus_value(raw.get("name", ""))).strip()
-        description = _as_text(_unwrap_dbus_value(raw.get("description", ""))).strip()
+        name = _as_text(_unwrap_group(raw.get("name", ""))).strip()
+        description = _as_text(_unwrap_group(raw.get("description", ""))).strip()
         translated_name = _as_text(
-            _unwrap_dbus_value(raw.get("translated_name", ""))
+            _unwrap_group(raw.get("translated_name", ""))
         ).strip()
         translated_description = _as_text(
-            _unwrap_dbus_value(raw.get("translated_description", ""))
+            _unwrap_group(raw.get("translated_description", ""))
         ).strip()
-        raw_order_int = _unwrap_dbus_value(raw.get("order_int", 0))
-        if isinstance(raw_order_int, bool):
+        raw_order_int = _unwrap_group(raw.get("order_int", 0))
+        if isinstance(raw_order_int, (bool, float)) or raw_order_int is None:
             order_int = 0
         else:
             try:
                 order_int = int(raw_order_int or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 order_int = 0
-        langonly = _as_text(_unwrap_dbus_value(raw.get("langonly", ""))).strip()
-        is_default = bool(_unwrap_dbus_value(raw.get("default", False)))
-        reason = _as_text(_unwrap_dbus_value(raw.get("reason", ""))).strip()
-        installed = bool(_unwrap_dbus_value(raw.get("installed", False)))
-        uservisible = bool(_unwrap_dbus_value(raw.get("uservisible", False)))
+        langonly = _as_text(_unwrap_group(raw.get("langonly", ""))).strip()
+        is_default = bool(_unwrap_group(raw.get("default", False)))
+        reason = _as_text(_unwrap_group(raw.get("reason", ""))).strip()
+        installed = bool(_unwrap_group(raw.get("installed", False)))
+        uservisible = bool(_unwrap_group(raw.get("uservisible", False)))
 
-        raw_repos = _unwrap_dbus_value(raw.get("repos", ()))
+        raw_repos = _unwrap_group(raw.get("repos", ()))
         repos: list[str] = []
         if raw_repos is not None:
             for repo_entry in _require_sequence(raw_repos, "comps group repos"):
-                repo_id = _as_text(_unwrap_dbus_value(repo_entry)).strip()
+                repo_id = _as_text(_unwrap_group(repo_entry)).strip()
                 if repo_id:
                     repos.append(repo_id)
 
-        raw_packages = _unwrap_dbus_value(raw.get("packages", ()))
+        raw_packages = _unwrap_group(raw.get("packages", ()))
         packages: list[DnfCompsPackage] = []
         if raw_packages is not None:
             for pkg_entry in _require_sequence(raw_packages, "comps group packages"):
@@ -764,15 +838,13 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
                         "DNF5 daemon returned invalid group data",
                         "A comps group package entry is not a map.",
                     )
-                pkg_name = _as_text(
-                    _unwrap_dbus_value(pkg_entry.get("name", ""))
-                ).strip()
+                pkg_name = _as_text(_unwrap_group(pkg_entry.get("name", ""))).strip()
                 if not pkg_name:
                     continue
-                raw_type = _unwrap_dbus_value(pkg_entry.get("type", 0))
+                raw_type = _unwrap_group(pkg_entry.get("type", 0))
                 package_type = _parse_comps_package_type(raw_type)
                 condition = _as_text(
-                    _unwrap_dbus_value(pkg_entry.get("condition", ""))
+                    _unwrap_group(pkg_entry.get("condition", ""))
                 ).strip()
                 packages.append(
                     DnfCompsPackage(
@@ -802,44 +874,48 @@ def _parse_comps_groups(response: tuple[Any, ...]) -> tuple[DnfCompsGroup, ...]:
     return tuple(groups)
 
 
-_OFFLINE_TEST_CODE_RE = re.compile(
+_OFFLINE_TEST_CODE_RE: Final[re.Pattern[str]] = re.compile(
     r"offline\s+rpm\s+transaction\s+test\s+failed\s+with\s+code\s+(-?\d+)\.?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 # Maps ``libdnf5::base::Transaction::TransactionRunResult`` integer values to
 # clear explanations when ``dnf5daemon-server`` throws ``ERROR_TRANSACTION``
 # without detailed RPM test problem lines (see rpm-software-management/dnf5#2416).
-_TRANSACTION_RUN_RESULT_DETAILS: dict[int, tuple[str, str]] = {
-    1: (
-        "This transaction has already been run (code 1: ERROR_RERUN).",
-        "Resolve a fresh transaction plan and try staging again.",
-    ),
-    2: (
-        "Dependency resolution problems remained in the transaction (code 2: ERROR_RESOLVE).",
-        "Discard this plan, refresh package metadata, and resolve again before staging.",
-    ),
-    3: (
-        "Failed to obtain the RPM transaction lock because another package operation is in progress (code 3: ERROR_LOCK).",
-        "Wait for other package managers or background updates to finish, then resolve and stage this transaction again.",
-    ),
-    4: (
-        "The RPM pre-transaction check failed (code 4: ERROR_CHECK).",
-        "",
-    ),
-    5: (
-        "The RPM transaction test failed (code 5: ERROR_RPM_RUN).",
-        "",
-    ),
-    6: (
-        "Package OpenPGP signature verification failed (code 6: ERROR_GPG_CHECK).",
-        "Verify that the required repository signing keys are imported and trusted, or inspect the local RPM package signature before staging again.",
-    ),
-    7: (
-        "Installed system packages changed after this transaction plan was resolved (code 7: ERROR_SYSTEM_CHANGED).",
-        "Refresh package metadata in Dendro and resolve a new transaction plan before staging again.",
-    ),
-}
+_TRANSACTION_RUN_RESULT_DETAILS: Final[Mapping[int, tuple[str, str]]] = (
+    MappingProxyType(
+        {
+            1: (
+                "This transaction has already been run (code 1: ERROR_RERUN).",
+                "Resolve a fresh transaction plan and try staging again.",
+            ),
+            2: (
+                "Dependency resolution problems remained in the transaction (code 2: ERROR_RESOLVE).",
+                "Discard this plan, refresh package metadata, and resolve again before staging.",
+            ),
+            3: (
+                "Failed to obtain the RPM transaction lock because another package operation is in progress (code 3: ERROR_LOCK).",
+                "Wait for other package managers or background updates to finish, then resolve and stage this transaction again.",
+            ),
+            4: (
+                "The RPM pre-transaction check failed (code 4: ERROR_CHECK).",
+                "",
+            ),
+            5: (
+                "The RPM transaction test failed (code 5: ERROR_RPM_RUN).",
+                "",
+            ),
+            6: (
+                "Package OpenPGP signature verification failed (code 6: ERROR_GPG_CHECK).",
+                "Verify that the required repository signing keys are imported and trusted, or inspect the local RPM package signature before staging again.",
+            ),
+            7: (
+                "Installed system packages changed after this transaction plan was resolved (code 7: ERROR_SYSTEM_CHANGED).",
+                "Refresh package metadata in Dendro and resolve a new transaction plan before staging again.",
+            ),
+        }
+    )
+)
 
 
 def _offline_rpm_diagnostic_guidance(request: TransactionRequest | None) -> str:
@@ -891,8 +967,13 @@ def _format_offline_transaction_error(
             dbus_name=error.dbus_name,
         )
 
+    code: int | None = None
     if code_match is not None:
-        code = int(code_match.group(1))
+        try:
+            code = int(code_match.group(1))
+        except ValueError:
+            code = None
+    if code is not None:
         summary, specific_guidance = _TRANSACTION_RUN_RESULT_DETAILS.get(
             code,
             (
@@ -975,7 +1056,12 @@ def _parse_offline_status(response: Sequence[Any]) -> OfflineTransactionStatus:
 
     pending = response[0]
     unwrapped = {
-        str(key): _unwrap_dbus_value(value) for key, value in response[1].items()
+        str(key): _unwrap_or_call_error(
+            value,
+            title="DNF5 daemon returned invalid offline status",
+            source="Offline.get_status",
+        )
+        for key, value in response[1].items()
     }
     raw_status = sanitize_display_text(
         _as_text(unwrapped.get("status")), max_length=120
@@ -1020,206 +1106,228 @@ def _parse_offline_action_result(method_label: str, response: Sequence[Any]) -> 
         )
 
 
-_SOLVER_RULE_TEMPLATES: dict[int, tuple[int, str]] = {
-    DNFProblemRule.RULE_DISTUPGRADE: (
-        1,
-        "{0} does not belong to a distupgrade repository",
-    ),
-    DNFProblemRule.RULE_INFARCH: (2, "{0} from {1} has inferior architecture"),
-    DNFProblemRule.RULE_UPDATE: (0, "problem with installed package"),
-    DNFProblemRule.RULE_JOB: (0, "conflicting requests"),
-    DNFProblemRule.RULE_JOB_UNSUPPORTED: (0, "unsupported request"),
-    DNFProblemRule.RULE_JOB_NOTHING_PROVIDES_DEP: (1, "nothing provides requested {0}"),
-    DNFProblemRule.RULE_JOB_UNKNOWN_PACKAGE: (1, "package {0} does not exist"),
-    DNFProblemRule.RULE_JOB_PROVIDED_BY_SYSTEM: (1, "{0} is provided by the system"),
-    DNFProblemRule.RULE_PKG: (0, "some dependency problem"),
-    DNFProblemRule.RULE_BEST_1: (
-        1,
-        "cannot install the best update candidate for package {0}",
-    ),
-    DNFProblemRule.RULE_BEST_2: (0, "cannot install the best candidate for the job"),
-    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_1: (
-        2,
-        "package {0} from {1} is filtered out by modular filtering",
-    ),
-    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_2: (
-        2,
-        "package {0} from {1} does not have a compatible architecture",
-    ),
-    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_3: (
-        2,
-        "package {0} from {1} is not installable",
-    ),
-    DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_4: (
-        2,
-        "package {0} from {1} is filtered out by exclude filtering",
-    ),
-    DNFProblemRule.RULE_PKG_NOTHING_PROVIDES_DEP: (
-        3,
-        "nothing provides {0} needed by {1} from {2}",
-    ),
-    DNFProblemRule.RULE_PKG_SAME_NAME: (
-        4,
-        "cannot install both {0} from {1} and {2} from {3}",
-    ),
-    DNFProblemRule.RULE_PKG_CONFLICTS: (
-        5,
-        "package {0} from {1} conflicts with {2} provided by {3} from {4}",
-    ),
-    DNFProblemRule.RULE_PKG_INSTALLED_CONFLICTS: (
-        4,
-        "installed package {0} conflicts with {1} provided by {2} from {3}",
-    ),
-    DNFProblemRule.RULE_PKG_OBSOLETES: (
-        5,
-        "package {0} from {1} obsoletes {2} provided by {3} from {4}",
-    ),
-    DNFProblemRule.RULE_PKG_INSTALLED_OBSOLETES: (
-        4,
-        "installed package {0} obsoletes {1} provided by {2} from {3}",
-    ),
-    DNFProblemRule.RULE_PKG_IMPLICIT_OBSOLETES: (
-        5,
-        "package {0} from {1} implicitly obsoletes {2} provided by {3} from {4}",
-    ),
-    DNFProblemRule.RULE_PKG_REQUIRES: (
-        3,
-        "package {1} from {2} requires {0}, but none of the providers can be installed",
-    ),
-    DNFProblemRule.RULE_PKG_INSTALLED_REQUIRES: (
-        2,
-        "installed package {1} requires {0}, but none of the providers can be installed",
-    ),
-    DNFProblemRule.RULE_PKG_SELF_CONFLICT: (
-        3,
-        "package {0} from {1} conflicts with {2} provided by itself",
-    ),
-    DNFProblemRule.RULE_YUMOBS: (
-        5,
-        "both package {0} from {1} and {3} from {4} obsolete {2}",
-    ),
-    DNFProblemRule.RULE_MODULE_DISTUPGRADE: (
-        1,
-        "module {0} does not belong to a distupgrade repository",
-    ),
-    DNFProblemRule.RULE_MODULE_INFARCH: (1, "module {0} has inferior architecture"),
-    DNFProblemRule.RULE_MODULE_UPDATE: (1, "problem with installed module {0}"),
-    DNFProblemRule.RULE_MODULE_JOB: (0, "conflicting requests"),
-    DNFProblemRule.RULE_MODULE_JOB_UNSUPPORTED: (0, "unsupported request"),
-    DNFProblemRule.RULE_MODULE_JOB_NOTHING_PROVIDES_DEP: (
-        1,
-        "nothing provides requested {0}",
-    ),
-    DNFProblemRule.RULE_MODULE_JOB_UNKNOWN_PACKAGE: (1, "module {0} does not exist"),
-    DNFProblemRule.RULE_MODULE_JOB_PROVIDED_BY_SYSTEM: (
-        1,
-        "{0} is provided by the system",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG: (0, "some dependency problem"),
-    DNFProblemRule.RULE_MODULE_BEST_1: (
-        1,
-        "cannot install the best update candidate for module {0}",
-    ),
-    DNFProblemRule.RULE_MODULE_BEST_2: (
-        0,
-        "cannot install the best candidate for the job",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_1: (1, "module {0} is disabled"),
-    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_2: (
-        1,
-        "module {0} does not have a compatible architecture",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_3: (
-        1,
-        "module {0} is not installable",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_4: (1, "module {0} is disabled"),
-    DNFProblemRule.RULE_MODULE_PKG_NOTHING_PROVIDES_DEP: (
-        2,
-        "nothing provides {0} needed by module {1}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_SAME_NAME: (
-        2,
-        "cannot install both modules {0} and {1}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_CONFLICTS: (
-        3,
-        "module {0} conflicts with {1} provided by {2}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_OBSOLETES: (
-        3,
-        "module {0} obsoletes {1} provided by {2}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_INSTALLED_OBSOLETES: (
-        3,
-        "installed module {0} obsoletes {1} provided by {2}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_IMPLICIT_OBSOLETES: (
-        3,
-        "module {0} implicitly obsoletes {1} provided by {2}",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_REQUIRES: (
-        2,
-        "module {1} requires {0}, but none of the providers can be installed",
-    ),
-    DNFProblemRule.RULE_MODULE_PKG_SELF_CONFLICT: (
-        2,
-        "module {1} conflicts with {0} provided by itself",
-    ),
-    DNFProblemRule.RULE_MODULE_YUMOBS: (3, "both module {0} and {2} obsolete {1}"),
-}
+_SOLVER_RULE_TEMPLATES: Final[Mapping[int, tuple[int, str]]] = MappingProxyType(
+    {
+        DNFProblemRule.RULE_DISTUPGRADE: (
+            1,
+            "{0} does not belong to a distupgrade repository",
+        ),
+        DNFProblemRule.RULE_INFARCH: (2, "{0} from {1} has inferior architecture"),
+        DNFProblemRule.RULE_UPDATE: (0, "problem with installed package"),
+        DNFProblemRule.RULE_JOB: (0, "conflicting requests"),
+        DNFProblemRule.RULE_JOB_UNSUPPORTED: (0, "unsupported request"),
+        DNFProblemRule.RULE_JOB_NOTHING_PROVIDES_DEP: (
+            1,
+            "nothing provides requested {0}",
+        ),
+        DNFProblemRule.RULE_JOB_UNKNOWN_PACKAGE: (1, "package {0} does not exist"),
+        DNFProblemRule.RULE_JOB_PROVIDED_BY_SYSTEM: (
+            1,
+            "{0} is provided by the system",
+        ),
+        DNFProblemRule.RULE_PKG: (0, "some dependency problem"),
+        DNFProblemRule.RULE_BEST_1: (
+            1,
+            "cannot install the best update candidate for package {0}",
+        ),
+        DNFProblemRule.RULE_BEST_2: (
+            0,
+            "cannot install the best candidate for the job",
+        ),
+        DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_1: (
+            2,
+            "package {0} from {1} is filtered out by modular filtering",
+        ),
+        DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_2: (
+            2,
+            "package {0} from {1} does not have a compatible architecture",
+        ),
+        DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_3: (
+            2,
+            "package {0} from {1} is not installable",
+        ),
+        DNFProblemRule.RULE_PKG_NOT_INSTALLABLE_4: (
+            2,
+            "package {0} from {1} is filtered out by exclude filtering",
+        ),
+        DNFProblemRule.RULE_PKG_NOTHING_PROVIDES_DEP: (
+            3,
+            "nothing provides {0} needed by {1} from {2}",
+        ),
+        DNFProblemRule.RULE_PKG_SAME_NAME: (
+            4,
+            "cannot install both {0} from {1} and {2} from {3}",
+        ),
+        DNFProblemRule.RULE_PKG_CONFLICTS: (
+            5,
+            "package {0} from {1} conflicts with {2} provided by {3} from {4}",
+        ),
+        DNFProblemRule.RULE_PKG_INSTALLED_CONFLICTS: (
+            4,
+            "installed package {0} conflicts with {1} provided by {2} from {3}",
+        ),
+        DNFProblemRule.RULE_PKG_OBSOLETES: (
+            5,
+            "package {0} from {1} obsoletes {2} provided by {3} from {4}",
+        ),
+        DNFProblemRule.RULE_PKG_INSTALLED_OBSOLETES: (
+            4,
+            "installed package {0} obsoletes {1} provided by {2} from {3}",
+        ),
+        DNFProblemRule.RULE_PKG_IMPLICIT_OBSOLETES: (
+            5,
+            "package {0} from {1} implicitly obsoletes {2} provided by {3} from {4}",
+        ),
+        DNFProblemRule.RULE_PKG_REQUIRES: (
+            3,
+            "package {1} from {2} requires {0}, but none of the providers can be installed",
+        ),
+        DNFProblemRule.RULE_PKG_INSTALLED_REQUIRES: (
+            2,
+            "installed package {1} requires {0}, but none of the providers can be installed",
+        ),
+        DNFProblemRule.RULE_PKG_SELF_CONFLICT: (
+            3,
+            "package {0} from {1} conflicts with {2} provided by itself",
+        ),
+        DNFProblemRule.RULE_YUMOBS: (
+            5,
+            "both package {0} from {1} and {3} from {4} obsolete {2}",
+        ),
+        DNFProblemRule.RULE_MODULE_DISTUPGRADE: (
+            1,
+            "module {0} does not belong to a distupgrade repository",
+        ),
+        DNFProblemRule.RULE_MODULE_INFARCH: (1, "module {0} has inferior architecture"),
+        DNFProblemRule.RULE_MODULE_UPDATE: (1, "problem with installed module {0}"),
+        DNFProblemRule.RULE_MODULE_JOB: (0, "conflicting requests"),
+        DNFProblemRule.RULE_MODULE_JOB_UNSUPPORTED: (0, "unsupported request"),
+        DNFProblemRule.RULE_MODULE_JOB_NOTHING_PROVIDES_DEP: (
+            1,
+            "nothing provides requested {0}",
+        ),
+        DNFProblemRule.RULE_MODULE_JOB_UNKNOWN_PACKAGE: (
+            1,
+            "module {0} does not exist",
+        ),
+        DNFProblemRule.RULE_MODULE_JOB_PROVIDED_BY_SYSTEM: (
+            1,
+            "{0} is provided by the system",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG: (0, "some dependency problem"),
+        DNFProblemRule.RULE_MODULE_BEST_1: (
+            1,
+            "cannot install the best update candidate for module {0}",
+        ),
+        DNFProblemRule.RULE_MODULE_BEST_2: (
+            0,
+            "cannot install the best candidate for the job",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_1: (1, "module {0} is disabled"),
+        DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_2: (
+            1,
+            "module {0} does not have a compatible architecture",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_3: (
+            1,
+            "module {0} is not installable",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_NOT_INSTALLABLE_4: (1, "module {0} is disabled"),
+        DNFProblemRule.RULE_MODULE_PKG_NOTHING_PROVIDES_DEP: (
+            2,
+            "nothing provides {0} needed by module {1}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_SAME_NAME: (
+            2,
+            "cannot install both modules {0} and {1}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_CONFLICTS: (
+            3,
+            "module {0} conflicts with {1} provided by {2}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_OBSOLETES: (
+            3,
+            "module {0} obsoletes {1} provided by {2}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_INSTALLED_OBSOLETES: (
+            3,
+            "installed module {0} obsoletes {1} provided by {2}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_IMPLICIT_OBSOLETES: (
+            3,
+            "module {0} implicitly obsoletes {1} provided by {2}",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_REQUIRES: (
+            2,
+            "module {1} requires {0}, but none of the providers can be installed",
+        ),
+        DNFProblemRule.RULE_MODULE_PKG_SELF_CONFLICT: (
+            2,
+            "module {1} conflicts with {0} provided by itself",
+        ),
+        DNFProblemRule.RULE_MODULE_YUMOBS: (
+            3,
+            "both module {0} and {2} obsolete {1}",
+        ),
+    }
+)
 
-_PROTECTED_RULE_PREFIXES: dict[int, str] = {
-    DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED: (
-        "The operation would result in removing the following protected packages: {}"
-    ),
-    DNFProblemRule.RULE_PKG_REMOVAL_OF_RUNNING_KERNEL: (
-        "The operation would result in removing of running kernel: {}"
-    ),
-    DNFProblemRule.RULE_PKG_BROKEN_DEPS_OF_PROTECTED: (
-        "The operation would result in broken dependencies for the following protected packages: {}"
-    ),
-}
+_PROTECTED_RULE_PREFIXES: Final[Mapping[int, str]] = MappingProxyType(
+    {
+        DNFProblemRule.RULE_PKG_REMOVAL_OF_PROTECTED: (
+            "The operation would result in removing the following protected packages: {}"
+        ),
+        DNFProblemRule.RULE_PKG_REMOVAL_OF_RUNNING_KERNEL: (
+            "The operation would result in removing of running kernel: {}"
+        ),
+        DNFProblemRule.RULE_PKG_BROKEN_DEPS_OF_PROTECTED: (
+            "The operation would result in broken dependencies for the following protected packages: {}"
+        ),
+    }
+)
 
-_GOAL_ACTION_NAMES: dict[int, str] = {
-    DNFGoalAction.INSTALL: "install",
-    DNFGoalAction.INSTALL_OR_REINSTALL: "install",
-    DNFGoalAction.INSTALL_VIA_PROVIDE: "install",
-    DNFGoalAction.INSTALL_BY_COMPS: "group install",
-    DNFGoalAction.REINSTALL: "reinstall",
-    DNFGoalAction.UPGRADE: "upgrade",
-    DNFGoalAction.UPGRADE_MINIMAL: "upgrade-minimal",
-    DNFGoalAction.UPGRADE_ALL: "upgrade",
-    DNFGoalAction.UPGRADE_ALL_MINIMAL: "upgrade-minimal",
-    DNFGoalAction.DISTRO_SYNC: "distro-sync",
-    DNFGoalAction.DISTRO_SYNC_ALL: "distro-sync",
-    DNFGoalAction.DOWNGRADE: "downgrade",
-    DNFGoalAction.REMOVE: "remove",
-    DNFGoalAction.RESOLVE: "resolve",
-    DNFGoalAction.REASON_CHANGE: "reason change",
-    DNFGoalAction.ENABLE: "module enable",
-    DNFGoalAction.DISABLE: "module disable",
-    DNFGoalAction.RESET: "module reset",
-    DNFGoalAction.REPLAY_PARSE: "replay parse",
-    DNFGoalAction.REPLAY_INSTALL: "replay install",
-    DNFGoalAction.REPLAY_REMOVE: "replay remove",
-    DNFGoalAction.REPLAY_UPGRADE: "replay upgrade",
-    DNFGoalAction.REPLAY_REINSTALL: "replay reinstall",
-    DNFGoalAction.REPLAY_REASON_CHANGE: "replay reason change",
-    DNFGoalAction.REPLAY_REASON_OVERRIDE: "replay reason override",
-    DNFGoalAction.REVERT_COMPS_UPGRADE: "revert group upgrade",
-    DNFGoalAction.INSTALL_DEBUG: "debuginfo install",
-    DNFGoalAction.MERGE: "merge",
-}
+_GOAL_ACTION_NAMES: Final[Mapping[int, str]] = MappingProxyType(
+    {
+        DNFGoalAction.INSTALL: "install",
+        DNFGoalAction.INSTALL_OR_REINSTALL: "install",
+        DNFGoalAction.INSTALL_VIA_PROVIDE: "install",
+        DNFGoalAction.INSTALL_BY_COMPS: "group install",
+        DNFGoalAction.REINSTALL: "reinstall",
+        DNFGoalAction.UPGRADE: "upgrade",
+        DNFGoalAction.UPGRADE_MINIMAL: "upgrade-minimal",
+        DNFGoalAction.UPGRADE_ALL: "upgrade",
+        DNFGoalAction.UPGRADE_ALL_MINIMAL: "upgrade-minimal",
+        DNFGoalAction.DISTRO_SYNC: "distro-sync",
+        DNFGoalAction.DISTRO_SYNC_ALL: "distro-sync",
+        DNFGoalAction.DOWNGRADE: "downgrade",
+        DNFGoalAction.REMOVE: "remove",
+        DNFGoalAction.RESOLVE: "resolve",
+        DNFGoalAction.REASON_CHANGE: "reason change",
+        DNFGoalAction.ENABLE: "module enable",
+        DNFGoalAction.DISABLE: "module disable",
+        DNFGoalAction.RESET: "module reset",
+        DNFGoalAction.REPLAY_PARSE: "replay parse",
+        DNFGoalAction.REPLAY_INSTALL: "replay install",
+        DNFGoalAction.REPLAY_REMOVE: "replay remove",
+        DNFGoalAction.REPLAY_UPGRADE: "replay upgrade",
+        DNFGoalAction.REPLAY_REINSTALL: "replay reinstall",
+        DNFGoalAction.REPLAY_REASON_CHANGE: "replay reason change",
+        DNFGoalAction.REPLAY_REASON_OVERRIDE: "replay reason override",
+        DNFGoalAction.REVERT_COMPS_UPGRADE: "revert group upgrade",
+        DNFGoalAction.INSTALL_DEBUG: "debuginfo install",
+        DNFGoalAction.MERGE: "merge",
+    }
+)
 
 
 def _format_solver_rule(rule_code: int, elements: Sequence[str]) -> str:
     """Format one ``libdnf5::ProblemRules`` rule entry with strict bounds checks."""
     clean = [sanitize_display_text(_as_text(item), max_length=256) for item in elements]
+    non_empty = [item for item in clean if item]
     if rule_code in {DNFProblemRule.RULE_UNKNOWN, DNFProblemRule.RULE_MODULE_UNKNOWN}:
-        return clean[0] if clean else "unknown solver problem"
+        return non_empty[0] if non_empty else "unknown solver problem"
     if rule_code in _PROTECTED_RULE_PREFIXES:
-        joined = ", ".join(item for item in clean if item) or "unknown package"
+        joined = ", ".join(non_empty) or "unknown package"
         return _PROTECTED_RULE_PREFIXES[rule_code].format(joined)
 
     entry = _SOLVER_RULE_TEMPLATES.get(rule_code)
@@ -1228,8 +1336,8 @@ def _format_solver_rule(rule_code: int, elements: Sequence[str]) -> str:
         if len(clean) >= expected_arity:
             return template.format(*clean[:expected_arity])
 
-    if clean:
-        return f"Solver rule {rule_code}: {', '.join(clean)}"
+    if non_empty:
+        return f"Solver rule {rule_code}: {', '.join(non_empty)}"
     return f"Solver rule {rule_code}"
 
 
@@ -1260,10 +1368,14 @@ def _format_goal_problem(
     """Format a structured ``Goal.get_transaction_problems()`` entry for display."""
     clean_spec = sanitize_display_text(spec, max_length=512)
     clean_extra = [
-        sanitize_display_text(item, max_length=256) for item in additional_data if item
+        text
+        for item in additional_data
+        if (text := sanitize_display_text(item, max_length=256))
     ]
     clean_repos = [
-        sanitize_display_text(repo, max_length=128) for repo in to_repo_ids if repo
+        text
+        for repo in to_repo_ids
+        if (text := sanitize_display_text(repo, max_length=128))
     ]
     action_name = _GOAL_ACTION_NAMES.get(action, f"action {action}")
     solver_text = _format_solver_problems(solver_problems)
@@ -1422,14 +1534,23 @@ def _parse_transaction_problems(raw_problems: Any) -> tuple[DnfTransactionProble
                 "DNF5 daemon returned invalid transaction problems",
                 "Goal.get_transaction_problems returned a non-mapping entry.",
             )
-        unwrapped = {str(key): _unwrap_dbus_value(val) for key, val in entry.items()}
+        unwrapped = {
+            str(key): _unwrap_or_call_error(
+                val,
+                title="DNF5 daemon returned invalid transaction problems",
+                source="Goal.get_transaction_problems",
+            )
+            for key, val in entry.items()
+        }
         action = unwrapped.get("action")
         problem = unwrapped.get("problem")
         if (
             isinstance(action, bool)
             or not isinstance(action, int)
+            or action < 0
             or isinstance(problem, bool)
             or not isinstance(problem, int)
+            or problem < 0
         ):
             raise Dnf5DaemonCallError(
                 "DNF5 daemon returned invalid transaction problems",
@@ -1487,3 +1608,25 @@ def _format_problem_summaries(
         if text:
             messages.append(text)
     return tuple(messages)
+
+
+__all__ = [
+    "_advisory_affected_packages",
+    "_advisory_references",
+    "_extract_repository_urls",
+    "_format_offline_transaction_error",
+    "_format_problem_summaries",
+    "_key_import_arguments",
+    "_key_import_prompt",
+    "_offline_rpm_diagnostic_guidance",
+    "_parse_advisories",
+    "_parse_comps_groups",
+    "_parse_fd_package_json_line",
+    "_parse_history_transactions",
+    "_parse_offline_action_result",
+    "_parse_offline_status",
+    "_parse_package_records",
+    "_parse_recent_changes",
+    "_parse_transaction_item",
+    "_parse_transaction_problems",
+]

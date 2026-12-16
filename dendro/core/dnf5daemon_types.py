@@ -12,6 +12,7 @@ from functools import cmp_to_key
 from types import MappingProxyType
 from typing import Any, Final
 
+from dendro.core.host_environment import sanitize_display_text
 from dendro.core.i18n import format_byte_size, format_number, tr
 from dendro.core.package_types import (
     AvailableUpdateInfo,
@@ -386,11 +387,11 @@ def _as_text(value: Any) -> str:
 
 def _size_attribute(value: Any) -> int:
     """Read one D-Bus size field, treating anything unusable as "unknown"."""
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, (bool, float)) or value is None:
         return 0
     try:
         size = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, size)
 
@@ -403,7 +404,16 @@ def _signed_size(size_bytes: int) -> str:
     return f"{sign}{format_byte_size(abs(size_bytes))}"
 
 
+def _has_control_char(value: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
 def _normalise_specs(values: Sequence[str], action: str) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise Dnf5DaemonValidationError(
+            tr("Invalid package specification"),
+            f"The {action} request must be a sequence of package specifications.",
+        )
     result: list[str] = []
     seen: set[str] = set()
     if len(values) > 10_000:
@@ -431,7 +441,7 @@ def _normalise_specs(values: Sequence[str], action: str) -> tuple[str, ...]:
                 tr("Invalid package specification"),
                 tr("A package specification exceeds 4096 characters."),
             )
-        if any(ord(character) < 32 or ord(character) == 127 for character in raw):
+        if _has_control_char(raw):
             raise Dnf5DaemonValidationError(
                 tr("Invalid package specification"),
                 tr("Package specifications cannot contain control characters."),
@@ -461,7 +471,7 @@ def _normalise_releasever(value: str) -> str:
             tr("Invalid target Fedora release"),
             tr("Target release version cannot have leading or trailing whitespace."),
         )
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+    if _has_control_char(value):
         raise Dnf5DaemonValidationError(
             tr("Invalid target Fedora release"),
             tr("Target release version cannot contain control characters."),
@@ -492,7 +502,7 @@ def _normalise_repository_id(value: str) -> str:
             tr("Invalid repository ID"),
             tr("Repository IDs must be non-empty text no longer than 255 characters."),
         )
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+    if _has_control_char(value):
         raise Dnf5DaemonValidationError(
             tr("Invalid repository ID"),
             tr("Repository IDs cannot contain control characters."),
@@ -505,7 +515,7 @@ def _looks_like_local_rpm(spec: str) -> bool:
 
 
 def _require_sequence(value: Any, label: str) -> Sequence[Any]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
         raise Dnf5DaemonCallError(
             tr("DNF5 daemon returned invalid data"),
             tr("Expected {label} to be an array.").format(label=label),
@@ -515,13 +525,12 @@ def _require_sequence(value: Any, label: str) -> Sequence[Any]:
 
 def _single_line(value: Any, *, max_length: int = 1024) -> str:
     """Flatten an external D-Bus string into one bounded, printable line."""
-    text = str(value or "")
-    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    text = "".join(character if character.isprintable() else " " for character in text)
-    text = " ".join(text.split())
-    if len(text) > max_length:
-        text = text[: max_length - 1].rstrip() + "\u2026"
-    return text
+    return sanitize_display_text(str(value or ""), max_length=max_length)
+
+
+_INBOUND_PACKAGE_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"install", "reinstall", "upgrade", "downgrade"}
+)
 
 
 def _inbound_package_names(items: Sequence[TransactionItem]) -> set[str]:
@@ -529,7 +538,8 @@ def _inbound_package_names(items: Sequence[TransactionItem]) -> set[str]:
     return {
         item.name.casefold()
         for item in items
-        if item.action.casefold() in {"install", "reinstall", "upgrade", "downgrade"}
+        if not item.is_skipped
+        and item.action.strip().casefold() in _INBOUND_PACKAGE_ACTIONS
         and item.name
     }
 
@@ -549,13 +559,15 @@ def _normalise_spec_repo_ids(
     *,
     action: str = "install",
 ) -> Mapping[str, tuple[str, ...]]:
-    if not raw:
+    if raw is None:
         return MappingProxyType({})
     if not isinstance(raw, Mapping):
         raise Dnf5DaemonValidationError(
             tr("Invalid repository selection"),
             tr("Per-package repository constraints must be a mapping."),
         )
+    if not raw:
+        return MappingProxyType({})
     spec_set = set(specs)
     normalised: dict[str, tuple[str, ...]] = {}
     for spec, repo_values in raw.items():
@@ -585,7 +597,7 @@ def _normalise_spec_repo_ids(
                 tr("Invalid repository selection"),
                 detail,
             )
-        if isinstance(repo_values, (str, bytes)) or not isinstance(
+        if isinstance(repo_values, (str, bytes, bytearray)) or not isinstance(
             repo_values, Sequence
         ):
             raise Dnf5DaemonValidationError(
@@ -738,6 +750,7 @@ class TransactionRequest:
         object.__setattr__(self, "installs", installs)
         object.__setattr__(self, "removals", removals)
         object.__setattr__(self, "upgrades", upgrades)
+        object.__setattr__(self, "upgrade_all", bool(self.upgrade_all))
         object.__setattr__(self, "reinstalls", reinstalls)
         object.__setattr__(self, "downgrades", downgrades)
         object.__setattr__(self, "distro_syncs", distro_syncs)
@@ -778,7 +791,9 @@ class TransactionRequest:
                     tr("Per-package repository constraints must be a mapping."),
                 )
             for spec, repos in raw_map.items():
-                if isinstance(repos, (str, bytes)) or not isinstance(repos, Sequence):
+                if isinstance(repos, (str, bytes, bytearray)) or not isinstance(
+                    repos, Sequence
+                ):
                     raise Dnf5DaemonValidationError(
                         tr("Invalid repository selection"),
                         tr(
@@ -789,13 +804,13 @@ class TransactionRequest:
             return result
 
         return cls(
-            tuple(installs),
-            tuple(removals),
-            tuple(upgrades),
-            upgrade_all,
-            tuple(reinstalls),
-            tuple(downgrades),
-            tuple(distro_syncs),
+            _normalise_specs(installs, "install"),
+            _normalise_specs(removals, "remove"),
+            _normalise_specs(upgrades, "upgrade"),
+            bool(upgrade_all),
+            _normalise_specs(reinstalls, "reinstall"),
+            _normalise_specs(downgrades, "downgrade"),
+            _normalise_specs(distro_syncs, "distro-sync"),
             system_upgrade_releasever,
             system_upgrade_mode,
             bool(allow_erasing),
@@ -831,10 +846,10 @@ class TransactionItem:
         version = str(self.package.get("version") or "")
         release = str(self.package.get("release") or "")
         arch = str(self.package.get("arch") or "")
-        epoch = str(self.package.get("epoch") or "")
+        epoch = _normalise_rpm_epoch(self.package.get("epoch"))
         if not version:
             return name
-        evr = f"{epoch}:" if epoch and epoch != "0" else ""
+        evr = f"{epoch}:" if epoch != "0" else ""
         evr += version
         if release:
             evr += f"-{release}"
@@ -962,14 +977,20 @@ class TransactionPlan:
             if item.is_skipped:
                 continue
             size = item.install_size_bytes
-            total += -size if item.is_removal else size
+            if item.is_removal:
+                total -= size
+            elif item.action.strip().casefold() in _INBOUND_PACKAGE_ACTIONS:
+                total += size
         return total
 
     @property
     def download_size_total_bytes(self) -> int:
         """Bytes the daemon reported it must download for the active items."""
         return sum(
-            item.download_size_bytes for item in self.items if not item.is_skipped
+            item.download_size_bytes
+            for item in self.items
+            if not item.is_skipped
+            and item.action.strip().casefold() in _INBOUND_PACKAGE_ACTIONS
         )
 
     def categorized_names(self) -> tuple[list[str], list[str], list[str]]:
@@ -1304,6 +1325,7 @@ def build_package_repo_versions(
             )
         ]
 
+    installed_sorted = sorted(installed_records, key=cmp_to_key(_compare_records_desc))
     available_sorted = sorted(available_records, key=cmp_to_key(_compare_records_desc))
 
     deduped_available: list[DnfPackageRecord] = []
@@ -1321,8 +1343,8 @@ def build_package_repo_versions(
             installed_evr[1],
             installed_evr[2],
         )
-    elif installed_records:
-        ref_evr = installed_records[0].evr_tuple
+    elif installed_sorted:
+        ref_evr = installed_sorted[0].evr_tuple
 
     downgrades = tuple(
         record
@@ -1347,7 +1369,7 @@ def build_package_repo_versions(
     return PackageRepoVersions(
         package_name=package_name,
         arch=normalized_arch,
-        installed=tuple(installed_records),
+        installed=tuple(installed_sorted),
         available=tuple(deduped_available),
         downgrades=downgrades,
         sync_target=sync_target,
@@ -1557,6 +1579,8 @@ class ReverseTransactionPreview:
 
 def _is_installonly_kernel_name(name: str) -> bool:
     normalized = name.strip().casefold()
+    if normalized in _NON_INSTALLONLY_KERNEL_NAMES:
+        return False
     return normalized == "kernel" or normalized.startswith("kernel-")
 
 
@@ -1661,6 +1685,22 @@ def build_reverse_transaction_preview(
     )
 
 
+_ADVISORY_SEVERITY_ORDER: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "critical": 0,
+        "important": 1,
+        "high": 2,
+        "moderate": 3,
+        "medium": 3,
+        "low": 4,
+        "bugfix": 6,
+        "enhancement": 6,
+        "newpackage": 6,
+        "none": 7,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class SecurityAdvisory:
     """One security advisory as the daemon reports it."""
@@ -1687,19 +1727,7 @@ class SecurityAdvisory:
     @property
     def severity_key(self) -> int:
         """Normalised severity for sorting: critical first, unknown last."""
-        order = {
-            "critical": 0,
-            "important": 1,
-            "high": 2,
-            "moderate": 3,
-            "medium": 3,
-            "low": 4,
-            "bugfix": 6,
-            "enhancement": 6,
-            "newpackage": 6,
-            "none": 7,
-        }
-        return order.get(self.severity.casefold(), 5)
+        return _ADVISORY_SEVERITY_ORDER.get(self.severity.strip().casefold(), 5)
 
 
 def _format_evr_string(epoch: str, version: str, release: str) -> str:
@@ -1809,7 +1837,7 @@ def advisory_affected_targets(
     targets: dict[str, tuple[SecurityAdvisory, tuple[str, str, str], str]] = {}
     for advisory in advisories:
         for nevra in advisory.affected_packages:
-            parsed = split_rpm_nevra(nevra)
+            parsed = split_rpm_nevra(nevra.strip())
             if parsed is None:
                 continue
             pkg_name, pkg_epoch, pkg_ver, pkg_rel, pkg_arch = parsed
@@ -2029,13 +2057,7 @@ _KERNEL_VARIANTS: Final[tuple[str, ...]] = ("debug", "rt", "lpae", "PAE", "16k")
 
 
 def _coerce_nonnegative_int(value: Any) -> int:
-    if isinstance(value, bool):
-        return 0
-    try:
-        parsed = int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, parsed)
+    return _size_attribute(value)
 
 
 def _coerce_provides(value: Any) -> tuple[str, ...]:
@@ -2048,6 +2070,8 @@ def _coerce_provides(value: Any) -> tuple[str, ...]:
             text = _as_text(entry).strip()
             if text:
                 items.append(text)
+        if isinstance(value, (set, frozenset)):
+            items.sort()
         return tuple(items)
     return ()
 
@@ -2159,7 +2183,12 @@ class InstalledKernelsInventory:
         self, keep_latest: int = 2
     ) -> tuple[KernelReleaseGroup, ...]:
         """Return older non-running, non-latest kernel groups beyond ``keep_latest``."""
-        keep = max(1, int(keep_latest))
+        if isinstance(keep_latest, bool):
+            raise TypeError("keep_latest must be an integer, not bool.")
+        try:
+            keep = max(1, int(keep_latest))
+        except OverflowError as exc:
+            raise ValueError("keep_latest is out of range.") from exc
         kept_per_lane: dict[tuple[str, str], int] = {}
         removable: list[KernelReleaseGroup] = []
         for group in self.groups:
@@ -2315,3 +2344,90 @@ def build_installed_kernels_inventory(
         groups=tuple(final_groups),
         total_size_bytes=sum(group.total_size_bytes for group in final_groups),
     )
+
+
+__all__ = [
+    "ADVISORY_INTERFACE",
+    "AUTOMATIC_KEY_IMPORT_PREFERENCE",
+    "BASE_INTERFACE",
+    "COMPS_PACKAGE_TYPE_CONDITIONAL",
+    "COMPS_PACKAGE_TYPE_DEFAULT",
+    "COMPS_PACKAGE_TYPE_MANDATORY",
+    "COMPS_PACKAGE_TYPE_OPTIONAL",
+    "DEFAULT_COMPS_GROUP_ATTRIBUTES",
+    "GOAL_INTERFACE",
+    "GROUP_INTERFACE",
+    "HISTORY_INTERFACE",
+    "KEY_IMPORTED_SIGNAL",
+    "KEY_IMPORT_REQUEST_SIGNAL",
+    "LEGACY_COMPS_GROUP_ATTRIBUTES",
+    "MINIMAL_COMPS_GROUP_ATTRIBUTES",
+    "NO_CLIENT_SIDE_TIMEOUT_MS",
+    "OFFLINE_INTERFACE",
+    "REPOSITORY_INTERFACE",
+    "ROOT_PATH",
+    "RPM_INTERFACE",
+    "SERVICE_NAME",
+    "SESSION_MANAGER_INTERFACE",
+    "SYSTEM_UPGRADE_MODES",
+    "TRANSACTION_ERROR",
+    "VALID_CACHE_CLEAN_TYPES",
+    "VALID_OFFLINE_FINISH_ACTIONS",
+    "WRITE_TO_FD_FINISHED_SIGNAL",
+    "DNFGoalAction",
+    "DNFGoalProblem",
+    "DNFProblemRule",
+    "DbusInt64",
+    "Dnf5DaemonCallError",
+    "Dnf5DaemonError",
+    "Dnf5DaemonPlanError",
+    "Dnf5DaemonResolutionError",
+    "Dnf5DaemonUnavailable",
+    "Dnf5DaemonUnsupportedError",
+    "Dnf5DaemonValidationError",
+    "DnfCompsGroup",
+    "DnfCompsPackage",
+    "DnfHistoryTransaction",
+    "DnfPackageRecord",
+    "DnfRepository",
+    "DnfSolverProblemRule",
+    "DnfTransactionProblem",
+    "HistoryPackageChange",
+    "InstalledKernelPackage",
+    "InstalledKernelsInventory",
+    "KernelReleaseGroup",
+    "OfflineTransactionPhase",
+    "OfflineTransactionStatus",
+    "PackageRepoVersions",
+    "RecentChangesSummary",
+    "RecentPackageChange",
+    "RepositoryKeyPrompt",
+    "ReverseTransactionPreview",
+    "SecurityAdvisory",
+    "TransactionExecutionResult",
+    "TransactionItem",
+    "TransactionPlan",
+    "TransactionPlanBreakdown",
+    "TransactionRequest",
+    "_as_text",
+    "_inbound_package_names",
+    "_is_effective_removal",
+    "_looks_like_local_rpm",
+    "_normalise_cache_clean_type",
+    "_normalise_offline_finish_action",
+    "_normalise_releasever",
+    "_normalise_repository_id",
+    "_normalise_specs",
+    "_normalise_transaction_comment",
+    "_require_sequence",
+    "_signed_size",
+    "_single_line",
+    "_size_attribute",
+    "advisory_affected_targets",
+    "build_available_updates_map",
+    "build_installed_kernels_inventory",
+    "build_package_repo_versions",
+    "build_reverse_transaction_preview",
+    "can_build_reverse_transaction",
+    "format_byte_size",
+]

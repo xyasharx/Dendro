@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 from jeepney.io.threading import DBusConnection
 
@@ -18,12 +18,13 @@ from dendro.core.dbus_transport import (
 from dendro.core.dnf5daemon_types import (
     SERVICE_NAME,
     Dnf5DaemonCallError,
+    Dnf5DaemonError,
     Dnf5DaemonUnavailable,
     Dnf5DaemonUnsupportedError,
     Dnf5DaemonValidationError,
 )
 
-_MAX_UNWRAP_DEPTH = DEFAULT_MAX_UNWRAP_DEPTH
+_MAX_UNWRAP_DEPTH: Final[int] = DEFAULT_MAX_UNWRAP_DEPTH
 
 
 class DbusTransport(Protocol):
@@ -50,7 +51,7 @@ class DbusTransport(Protocol):
     def unsubscribe(self, token: object) -> None: ...
 
 
-def _map_transport_error(exc: DbusTransportError) -> Exception:
+def _map_transport_error(exc: DbusTransportError) -> Dnf5DaemonError:
     if exc.kind == "unavailable":
         title = (
             "DNF5 daemon is unavailable"
