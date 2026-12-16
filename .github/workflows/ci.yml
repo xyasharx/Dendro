@@ -34,7 +34,7 @@ jobs:
     steps:
       - name: Install checkout prerequisites
         run: |
-          dnf install -y git tar
+          dnf install -y git-core tar
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Check out source
@@ -67,7 +67,6 @@ jobs:
             python3-wheel \
             rpm \
             rpm-build \
-            rpmlint \
             ruff
           # Supported Fedora releases no longer provide the Bandit RPM. This
           # disposable container installs the declared test-only security
@@ -231,20 +230,14 @@ jobs:
                   raise SystemExit(f"{label} did not retain source provenance: {output!r}")
           PY
 
-      - name: Build the RPM from an immutable checkout archive
+      - name: Validate COPR SRPM recipe
         run: |
-          # Actions runs this under `bash -e`, so a failing command aborts the
-          # script before the status can be captured or reported. That is why a
-          # failure here arrived as a bare "exit code 1" with no annotation at
-          # all for several rounds.
           set +e
 
           report() {
-            # The job log cannot be fetched, so the annotation is the only
-            # channel: put the actual error lines in it, not just an exit code.
             errors=$(grep -iE "error:|No such file|not found|FileNotFound|ERROR |Bad exit|^FAILED|^E   |passed|failed" "$1" \
               | tail -30 | tr '\n' '~')
-            echo "::error title=rpm-build-failed::$2 status=$3 $errors"
+            echo "::error title=copr-srpm-failed::$2 status=$3 $errors"
           }
 
           version="$(rpmspec -q --qf '%{VERSION}' dendro.spec 2>/tmp/rpmspec.err)"
@@ -252,7 +245,7 @@ jobs:
           if [ $status -ne 0 ] || [ -z "$version" ]; then
             cat /tmp/rpmspec.err >&2 || true
             err_msg=$(tr '\n' '~' < /tmp/rpmspec.err)
-            echo "::error title=rpm-build-failed::rpmspec status=$status version='$version' $err_msg"
+            echo "::error title=copr-srpm-failed::rpmspec status=$status version='$version' $err_msg"
             exit 1
           fi
 
@@ -278,7 +271,7 @@ jobs:
             status=$?
             if [ $status -ne 0 ] || [ ! -s "$srpm_extract/dendro-${version}.tar.gz" ]; then
               srpm_files=$(ls -la "$srpm_extract" 2>&1 | tr '\n' '~')
-              echo "::error title=rpm-build-failed::COPR SRPM extract status=$status files=$srpm_files"
+              echo "::error title=copr-srpm-failed::COPR SRPM extract status=$status files=$srpm_files"
               exit 1
             fi
           elif [ $tag_status -eq 2 ]; then
@@ -293,44 +286,206 @@ jobs:
           else
             echo "::warning title=copr-tag-check::git ls-remote for v${version} exited $tag_status; skipping .copr/Makefile download check"
           fi
-          rm -rf "$copr_out" "$srpm_extract" "$GITHUB_WORKSPACE/rpmbuild"
 
-          # Always build the RPM against an immutable archive of the checked-out
-          # commit so PR changes (not the previous release tag) are tested.
-          mkdir -p "$HOME/rpmbuild/SOURCES"
+  rpm-source:
+    name: Prepare RPM source archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Archive HEAD matching Source0 layout
+        run: |
+          set -euo pipefail
+          version="$(awk '/^Version:[[:space:]]*/ { print $2; exit }' dendro.spec)"
+          test -n "$version"
+          if [[ ! "$version" =~ ^[0-9A-Za-z._~+-]+$ ]]; then
+            echo "::error title=rpm-source-failed::Invalid spec version: $version"
+            exit 2
+          fi
+          mkdir -p rpm-src
+          cp dendro.spec rpm-src/dendro.spec
+          # Produce an immutable archive of HEAD with .gitattributes export-subst
+          # expanded, matching GitHub's Source0 tag tarball without installing git
+          # inside the clean RPM build container.
           git archive --format=tar.gz --prefix="Dendro-${version}/" HEAD \
-            > "$HOME/rpmbuild/SOURCES/dendro-${version}.tar.gz"
+            > "rpm-src/dendro-${version}.tar.gz"
+          test -s "rpm-src/dendro-${version}.tar.gz"
+          sha256sum "rpm-src/dendro-${version}.tar.gz" rpm-src/dendro.spec
+
+      - name: Upload RPM source artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-source
+          path: rpm-src/
+          if-no-files-found: error
+          retention-days: 1
+
+  rpm-build:
+    name: RPM build (Fedora ${{ matrix.fedora }})
+    needs: [rpm-source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ['44', '45']
+    container:
+      image: fedora:${{ matrix.fedora }}
+    steps:
+      - name: Download RPM source artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-source
+          path: rpm-src
+
+      - name: Build RPM in a minimal COPR-like buildroot
+        run: |
+          # Build without git, linters, or weak dependencies preinstalled and as
+          # an unprivileged user under LANG=C.UTF-8 so missing BuildRequires
+          # (such as git-core) fail here instead of after release in COPR/Mock.
+          set +e
+
+          report() {
+            # The job log may be unavailable offline, so emit bounded failure
+            # lines and any faulthandler trace directly in workflow annotations.
+            local errors frames
+            errors=$(grep -iE "error:|No such file|not found|FileNotFound|ERROR |Bad exit|^FAILED|^E   |passed|failed|^--- |^Fatal Python error|^Current thread|^Thread 0x|^  Binary file|^  File |^       [A-Za-z_]" "$1" \
+              | tail -50)
+            errors=${errors//'%'/'%25'}
+            errors=${errors//$'\r'/'%0D'}
+            errors=${errors//$'\n'/'%0A'}
+            echo "::error title=rpm-build-failed::$2 status=$3%0A$errors"
+            frames=$(sed -n '/^Fatal Python error/,/^$/p' "$1" | head -60)
+            if [ -n "$frames" ]; then
+              frames=${frames//'%'/'%25'}
+              frames=${frames//$'\r'/'%0D'}
+              frames=${frames//$'\n'/'%0A'}
+              echo "::error title=rpm-check-fault::$frames"
+            fi
+          }
+
+          dnf install -y --setopt=install_weak_deps=False \
+            'dnf5-command(builddep)' \
+            findutils \
+            redhat-rpm-config \
+            rpm-build \
+            shadow-utils \
+            util-linux-core \
+            which > /tmp/dnf-bootstrap.log 2>&1
           status=$?
-          if [ $status -ne 0 ] || [ ! -s "$HOME/rpmbuild/SOURCES/dendro-${version}.tar.gz" ]; then
-            echo "::error title=rpm-build-failed::git archive HEAD exited $status"
+          if [ $status -ne 0 ]; then
+            cat /tmp/dnf-bootstrap.log
+            report /tmp/dnf-bootstrap.log "dnf bootstrap" "$status"
             exit 1
           fi
 
-          # One full build. Phase-by-phase only when it fails, so a green run
-          # does not pay for building twice.
-          rpmbuild -ba dendro.spec > /tmp/rpmbuild.log 2>&1
+          if command -v git >/dev/null 2>&1; then
+            echo "::error title=rpm-build-failed::git was unexpectedly preinstalled before resolving BuildRequires"
+            exit 1
+          fi
+
+          id -u mockbuild >/dev/null 2>&1 || useradd -m mockbuild
+          topdir=/home/mockbuild/rpmbuild
+          install -d -o mockbuild -g mockbuild \
+            "$topdir/BUILD" "$topdir/BUILDROOT" "$topdir/RPMS" \
+            "$topdir/SOURCES" "$topdir/SPECS" "$topdir/SRPMS"
+          cp rpm-src/dendro.spec "$topdir/SPECS/dendro.spec"
+          version="$(rpmspec -q --qf '%{VERSION}' "$topdir/SPECS/dendro.spec" 2>/tmp/rpmspec.err)"
+          status=$?
+          if [ $status -ne 0 ] || [ -z "$version" ]; then
+            cat /tmp/rpmspec.err >&2 || true
+            report /tmp/rpmspec.err "rpmspec" "$status"
+            exit 1
+          fi
+          cp "rpm-src/dendro-${version}.tar.gz" "$topdir/SOURCES/dendro-${version}.tar.gz"
+          chown mockbuild:mockbuild "$topdir/SPECS/dendro.spec" "$topdir/SOURCES/dendro-${version}.tar.gz"
+
+          # Verify %bcond check 1 enables git-core by default and omits it under --without check.
+          if ! rpmspec -q --buildrequires "$topdir/SPECS/dendro.spec" | grep -qx 'git-core'; then
+            echo "::error title=rpm-build-failed::dendro.spec default BuildRequires missing git-core"
+            exit 1
+          fi
+          if rpmspec -q --without check --buildrequires "$topdir/SPECS/dendro.spec" | grep -qx 'git-core'; then
+            echo "::error title=rpm-build-failed::dendro.spec --without check unexpectedly requires git-core"
+            exit 1
+          fi
+
+          dnf builddep -y --setopt=install_weak_deps=False --spec "$topdir/SPECS/dendro.spec" > /tmp/dnf-builddep.log 2>&1
+          status=$?
+          if [ $status -ne 0 ]; then
+            cat /tmp/dnf-builddep.log
+            report /tmp/dnf-builddep.log "dnf builddep --spec" "$status"
+            exit 1
+          fi
+
+          # Resolve dynamic %generate_buildrequires (e.g. %pyproject_buildrequires)
+          # identically to Mock: rpmbuild -br exits 11 with *.buildreqs.nosrc.rpm.
+          br_status=11
+          for _ in 1 2 3; do
+            rm -f "$topdir"/SRPMS/*.buildreqs.nosrc.rpm
+            runuser -u mockbuild -- env -i \
+              HOME=/home/mockbuild USER=mockbuild LOGNAME=mockbuild \
+              PATH=/usr/bin:/bin LANG=C.UTF-8 TERM=vt100 \
+              rpmbuild -D "_topdir $topdir" -br "$topdir/SPECS/dendro.spec" > /tmp/rpmbuild-br.log 2>&1
+            br_status=$?
+            if [ $br_status -eq 0 ]; then
+              break
+            elif [ $br_status -eq 11 ]; then
+              cat /tmp/rpmbuild-br.log
+              dnf builddep -y --setopt=install_weak_deps=False --srpm "$topdir"/SRPMS/*.buildreqs.nosrc.rpm > /tmp/dnf-dynbuilddep.log 2>&1
+              dyn_status=$?
+              if [ $dyn_status -ne 0 ]; then
+                cat /tmp/dnf-dynbuilddep.log
+                report /tmp/dnf-dynbuilddep.log "dnf builddep --srpm" "$dyn_status"
+                exit 1
+              fi
+            else
+              cat /tmp/rpmbuild-br.log
+              report /tmp/rpmbuild-br.log "rpmbuild -br" "$br_status"
+              exit 1
+            fi
+          done
+          rm -f "$topdir"/SRPMS/*.buildreqs.nosrc.rpm
+          if [ $br_status -ne 0 ]; then
+            echo "::error title=rpm-build-failed::dynamic BuildRequires did not converge within 3 passes"
+            exit 1
+          fi
+
+          runuser -u mockbuild -- env -i \
+            HOME=/home/mockbuild USER=mockbuild LOGNAME=mockbuild \
+            PATH=/usr/bin:/bin LANG=C.UTF-8 TERM=vt100 \
+            rpmbuild -D "_topdir $topdir" -ba "$topdir/SPECS/dendro.spec" > /tmp/rpmbuild.log 2>&1
           status=$?
           cat /tmp/rpmbuild.log
           if [ $status -ne 0 ]; then
             report /tmp/rpmbuild.log "rpmbuild -ba" "$status"
-            for phase in "-bp" "-bc" "-bi"; do
-              rpmbuild "$phase" dendro.spec > "/tmp/rpmbuild${phase}.log" 2>&1
-              phase_status=$?
-              cat "/tmp/rpmbuild${phase}.log"
-              if [ $phase_status -ne 0 ]; then
-                report "/tmp/rpmbuild${phase}.log" "rpmbuild $phase" "$phase_status"
-                break
-              fi
-            done
             exit 1
           fi
 
           echo '==> RPM dependencies'
-          rpm -qp --requires "$HOME"/rpmbuild/RPMS/noarch/*.rpm
+          rpm -qp --requires "$topdir"/RPMS/noarch/*.rpm
           echo '==> RPM file list'
-          rpm -qlv -p "$HOME"/rpmbuild/RPMS/noarch/*.rpm
+          rpm -qlv -p "$topdir"/RPMS/noarch/*.rpm
+
+          # Install rpmlint only after rpmbuild finishes so its dependencies cannot
+          # satisfy undeclared BuildRequires during the build or %check.
+          dnf install -y --setopt=install_weak_deps=False rpmlint > /tmp/dnf-rpmlint.log 2>&1
+          lint_install_status=$?
+          if [ $lint_install_status -ne 0 ]; then
+            cat /tmp/dnf-rpmlint.log
+            report /tmp/dnf-rpmlint.log "dnf install rpmlint" "$lint_install_status"
+            exit 1
+          fi
+
           echo '==> rpmlint'
-          LC_ALL=C.UTF-8 rpmlint "$HOME"/rpmbuild/SRPMS/*.src.rpm "$HOME"/rpmbuild/RPMS/noarch/*.rpm dendro.spec > /tmp/rpmlint.log 2>&1
+          LC_ALL=C.UTF-8 rpmlint "$topdir"/SRPMS/*.src.rpm "$topdir"/RPMS/noarch/*.rpm "$topdir/SPECS/dendro.spec" > /tmp/rpmlint.log 2>&1
           lint_status=$?
           cat /tmp/rpmlint.log
           if [ $lint_status -ne 0 ]; then

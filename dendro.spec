@@ -1,6 +1,10 @@
+# Run the test suite and metadata validators by default; allow packagers to
+# bootstrap without check-only dependencies via ``--without check``.
+%bcond check 1
+
 Name:           dendro
 Version:        2.28.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
 License:        GPL-3.0-or-later
@@ -9,7 +13,6 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.
 
 BuildArch:      noarch
 
-BuildRequires:  appstream
 BuildRequires:  bash-completion
 BuildRequires:  desktop-file-utils
 BuildRequires:  pyproject-rpm-macros
@@ -19,11 +22,17 @@ BuildRequires:  python3-gobject
 BuildRequires:  python3-jeepney >= 0.9.0
 BuildRequires:  python3-pip
 BuildRequires:  python3-pyqt6-base >= 6.6.0
-BuildRequires:  python3-pytest
-BuildRequires:  python3-pytest-qt
 BuildRequires:  python3-rpm
 BuildRequires:  python3-setuptools >= 77
 BuildRequires:  python3-wheel
+%if %{with check}
+BuildRequires:  appstream
+# Depend on git-core rather than the full git metapackage (Fedora ChangeToGitCore)
+# so tests/test_build_provenance.py runs inside minimal Mock/COPR buildroots.
+BuildRequires:  git-core
+BuildRequires:  python3-pytest
+BuildRequires:  python3-pytest-qt
+%endif
 
 # The application is an unprivileged D-Bus client.  dnf5daemon-server owns
 # package-manager authority and invokes Polkit for privileged operations.
@@ -117,6 +126,7 @@ install -Dpm 0644 io.github.xyasharx.Dendro.svg \
 
 # Translation catalogs ship inside the installed dendro package under
 # %%{python3_sitelib}/dendro/locales/ via %%pyproject_save_files.
+%if %{with check}
 %check
 bash -n data/dendro.bash
 
@@ -140,10 +150,10 @@ for test_file in tests/test_*.py; do
     if [ $file_status -ne 0 ]; then
         check_failed="$check_failed $test_file"
         echo "--- $test_file exited $file_status ---"
-        # A native fault prints "Binary file ..., at <symbol>" frames; keep them,
-        # they are the only thing that names where the process died.
-        grep -E "^(FAILED|ERROR)|^E   |Traceback|Fatal Python error|Current thread|^  Binary file" \
-            "pytest-$(basename "$test_file").log" | head -30
+        # Keep both Python and native faulthandler frames ("File ..." and
+        # "Binary file ..., at <symbol>") so native crashes identify their site.
+        grep -E "^(FAILED|ERROR)|^E   |Traceback|^Fatal Python error|^Current thread|^Thread 0x|^  Binary file|^  File |^       [A-Za-z_]" \
+            "pytest-$(basename "$test_file").log" | head -50
         tail -25 "pytest-$(basename "$test_file").log"
     fi
 done
@@ -158,6 +168,7 @@ fi
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.Dendro.metainfo.xml
 %{python3} -c 'import defusedxml.ElementTree as ET; ET.parse("%{buildroot}%{_datadir}/polkit-1/actions/org.dendro.policy")'
+%endif
 
 %files -f %{pyproject_files}
 %doc README.md
@@ -180,6 +191,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Wed Dec 16 2026 Dendro maintainers <yashar@duck.com> - 2.28.0-2
+- Declare BuildRequires: git-core (per Fedora's ChangeToGitCore guideline) so tests/test_build_provenance.py runs inside minimal Mock/COPR buildroots where git is not preinstalled.
+- Gate check-only BuildRequires and %%check behind modern RPM %%bcond check 1 (enabled by default).
+- Retain Python and native faulthandler stack frames when reporting failed %%check test files.
+
 * Wed Dec 16 2026 Dendro maintainers <yashar@duck.com> - 2.28.0-1
 - Add offline HiDPI app icons and package logos across the main package tree, inspector, local RPM dialog, Flatpak inventory/remotes (viewport-lazy), and AppImage manager/metadata views, decoded asynchronously from local AppStream 1.0/DEP-11 (cache v4), .desktop, XDG icon theme, Flatpak cache, and optional non-executing unsquashfs AppImage sources with bundled category-glyph fallbacks.
 - Keep the newest remote search candidate per (name, arch, repository) and pin queued installs on concrete remote candidate rows to that candidate's NEVRA and repository.

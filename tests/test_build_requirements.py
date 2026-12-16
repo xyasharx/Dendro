@@ -63,6 +63,24 @@ def test_rpm_recommends_adwaita_wayland_decoration() -> None:
     ), "dendro.spec must declare qt6-qtwayland-adwaita-decoration"
 
 
+def test_rpm_build_requires_git_core_for_check_in_minimal_buildroots() -> None:
+    """Minimal Mock/COPR buildroots omit git unless declared in BuildRequires.
+
+    Follow Fedora's ChangeToGitCore guideline by depending on minimal git-core
+    rather than the full git metapackage, gated behind modern RPM %bcond check 1.
+    """
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    assert re.search(r"^%bcond\s+check\s+1\b", spec, re.MULTILINE), (
+        "dendro.spec must declare %bcond check 1"
+    )
+    assert re.search(r"^BuildRequires:\s*git-core\b", spec, re.MULTILINE), (
+        "dendro.spec must declare BuildRequires: git-core for %check"
+    )
+    assert not re.search(r"^BuildRequires:\s*git\s*$", spec, re.MULTILINE), (
+        "dendro.spec should depend on git-core rather than the full git metapackage"
+    )
+
+
 def test_appimage_python_matches_sip_abi_and_release_workflow() -> None:
     """Keep the AppImage CPython runtime, PyQt6-sip wheel, and release jobs aligned."""
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
