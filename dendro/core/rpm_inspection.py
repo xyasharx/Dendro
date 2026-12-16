@@ -26,6 +26,7 @@ from dendro.core.package_anatomy import (
     split_rpm_file_paths,
 )
 from dendro.core.package_classifier import DEFAULT_SYSTEM_ROOT_PILLARS
+from dendro.core.package_icons import extract_rpm_header_icon_names
 from dendro.core.package_metadata import PackagePhysicalAnatomy
 from dendro.core.package_types import (
     LocalRpmInspectionResult,
@@ -974,6 +975,13 @@ def inspect_local_rpm_file(
                 is_already_installed=is_installed,
                 installed_version=installed_ver,
                 capabilities=native_caps,
+                desktop_entry_ids=tuple(sorted(anatomy.provided_desktop_ids))
+                if anatomy.provided_desktop_ids
+                else (),
+                metainfo_files=tuple(sorted(anatomy.provided_metainfo_files))
+                if anatomy.provided_metainfo_files
+                else (),
+                icon_names=extract_rpm_header_icon_names(mapped_file_paths),
             )
 
     record_separator = "\x1e"
@@ -1209,6 +1217,13 @@ def inspect_local_rpm_file(
             "Could not check whether the local RPM is already installed: " + detail
         )
 
+    cli_anatomy = (
+        PackagePhysicalAnatomy.from_file_paths(raw_file_paths, raw_provs)
+        if raw_file_paths
+        else PackagePhysicalAnatomy.from_manifest_data(
+            raw_dirs, raw_provs, raw_basenames
+        )
+    )
     return LocalRpmInspectionResult(
         file_path=os.path.abspath(file_path),
         name=name,
@@ -1225,6 +1240,13 @@ def inspect_local_rpm_file(
         classification=classification,
         is_already_installed=is_installed,
         installed_version=inst_ver,
+        desktop_entry_ids=tuple(sorted(cli_anatomy.provided_desktop_ids))
+        if cli_anatomy.provided_desktop_ids
+        else (),
+        metainfo_files=tuple(sorted(cli_anatomy.provided_metainfo_files))
+        if cli_anatomy.provided_metainfo_files
+        else (),
+        icon_names=extract_rpm_header_icon_names(raw_file_paths),
     )
 
 

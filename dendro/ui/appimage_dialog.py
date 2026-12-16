@@ -14,7 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, QTimer, pyqtSlot
+from PyQt6.QtCore import (
+    QEvent,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    pyqtSlot,
+)
 from PyQt6.QtGui import (
     QCloseEvent,
     QDragEnterEvent,
@@ -89,6 +97,7 @@ from dendro.core.github_api import (
     validate_github_token_format,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.package_icons import PackageIconRequest, build_appimage_icon_request
 from dendro.core.worker_lifecycle import (
     WorkerScope,
     connect_scoped_signal,
@@ -98,12 +107,20 @@ from dendro.core.worker_lifecycle import (
 from dendro.ui.design_tokens import (
     DIALOG_MARGINS,
     ICON_SIZE_HEADER_GLYPH,
+    ICON_SIZE_HERO,
+    ICON_SIZE_LIST_ROW,
     SPACE_MD,
     SPACE_SM,
 )
 from dendro.ui.external_links import open_local_folder
 from dendro.ui.fonts import apply_labelled_fonts
 from dendro.ui.icons import app_icon, theme_icon
+from dendro.ui.package_icons import (
+    PackageIconProvider,
+    apply_icon_to_label,
+    provider_for_parent,
+    synchronous_fallback_icon,
+)
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.table_rows import (
     WholeRowFitter,
@@ -125,6 +142,7 @@ APPIMAGE_COLUMNS: Final[tuple[str, ...]] = (
     "Size",
 )
 _NAME_COLUMN = APPIMAGE_COLUMNS.index("Name")
+_ICON_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _VERSION_COLUMN = APPIMAGE_COLUMNS.index("Version")
 _UPDATE_COLUMN = APPIMAGE_COLUMNS.index("Update Info")
 
@@ -248,17 +266,45 @@ class _AppImageMetadataDialog(QDialog):
         self._closing = False
         # Parent owns thread_pool; avoid waiting on the shared pool on close.
         self._worker_scope = WorkerScope(self, thread_pool=None)
+        shared_provider = getattr(parent, "icon_provider", None)
+        self._icon_provider: PackageIconProvider | None = (
+            shared_provider
+            if isinstance(shared_provider, PackageIconProvider)
+            and is_qobject_alive(shared_provider)
+            and not shared_provider.is_shut_down
+            else None
+        )
+        self._icon_request: PackageIconRequest = build_appimage_icon_request(entry)
         self.metadata_changed = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*DIALOG_MARGINS)
         layout.setSpacing(SPACE_MD)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(SPACE_SM)
+        self.pkg_icon_label = QLabel()
+        self.pkg_icon_label.setObjectName("AppImageDetailIcon")
+        self.pkg_icon_label.setFixedSize(ICON_SIZE_HERO, ICON_SIZE_HERO)
+        self.pkg_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pkg_icon_label.setVisible(False)
+        title_row.addWidget(self.pkg_icon_label, alignment=Qt.AlignmentFlag.AlignTop)
+
         title = QLabel(entry.name)
         title.setObjectName("DialogTitleLabel")
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
-        layout.addWidget(title)
+        title_row.addWidget(title, stretch=1)
+        layout.addLayout(title_row)
+
+        if self._icon_provider is not None:
+            connect_scoped_signal(
+                self._worker_scope,
+                self._icon_provider.icons_ready,
+                self._on_icons_ready,
+                worker=None,
+            )
+        self._refresh_detail_icon()
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -524,6 +570,33 @@ class _AppImageMetadataDialog(QDialog):
             self.source_feedback_label.setText(tr("Copied file path to clipboard."))
             self.source_feedback_label.setVisible(True)
 
+    def _refresh_detail_icon(self) -> None:
+        if self._closing or not hasattr(self, "pkg_icon_label"):
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        provider = self._icon_provider
+        if (
+            provider is not None
+            and is_qobject_alive(provider)
+            and not provider.is_shut_down
+        ):
+            icon = provider.request_icon(
+                self._icon_request, size_px=ICON_SIZE_HERO, dpr=dpr
+            )
+        else:
+            icon = synchronous_fallback_icon(self._icon_request)
+        apply_icon_to_label(self.pkg_icon_label, icon, ICON_SIZE_HERO)
+
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        if self._closing or not is_qobject_alive(self):
+            return
+        if (
+            isinstance(ready_keys, frozenset)
+            and self._icon_request.cache_key in ready_keys
+        ):
+            self._refresh_detail_icon()
+
     def _shutdown_workers(self) -> None:
         self._closing = True
         self._worker_scope.shutdown(wait=False, timeout_ms=2000)
@@ -544,6 +617,8 @@ class _AppImageMetadataDialog(QDialog):
         super().changeEvent(a0)
         if a0.type() == QEvent.Type.FontChange:
             apply_labelled_fonts(self)
+        elif a0.type() == QEvent.Type.DevicePixelRatioChange:
+            self._refresh_detail_icon()
 
 
 class AppImageManagerDialog(QDialog):
@@ -574,6 +649,13 @@ class AppImageManagerDialog(QDialog):
         self._quota_timer.timeout.connect(self._on_quota_tick)
         self._thread_pool = QThreadPool()
         self._worker_scope = WorkerScope(self, thread_pool=self._thread_pool)
+        self.icon_provider, self._owns_icon_provider = provider_for_parent(parent, self)
+        connect_scoped_signal(
+            self._worker_scope,
+            self.icon_provider.icons_ready,
+            self._on_icons_ready,
+            worker=None,
+        )
 
         self.setAcceptDrops(True)
         self._init_ui()
@@ -871,6 +953,7 @@ class AppImageManagerDialog(QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
         self.table.setShowGrid(False)
+        self.table.setIconSize(QSize(ICON_SIZE_LIST_ROW, ICON_SIZE_LIST_ROW))
         configure_eliding_table(self.table)
         self.table.setMinimumHeight(340)
         if (v_header := self.table.verticalHeader()) is not None:
@@ -1611,6 +1694,35 @@ class AppImageManagerDialog(QDialog):
         if was_hint_visible and not self.hint_label.isVisible():
             self._row_fitter.release_cap()
 
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        if (
+            self._closing
+            or not is_qobject_alive(self)
+            or not isinstance(ready_keys, frozenset)
+            or not ready_keys
+            or not is_qobject_alive(self.icon_provider)
+        ):
+            return
+        entries_by_path = {entry.file_path: entry for entry in self._entries}
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        for row in range(self.table.rowCount()):
+            name_item = self.table.item(row, _NAME_COLUMN)
+            if name_item is None or name_item.data(_ICON_KEY_ROLE) not in ready_keys:
+                continue
+            file_path = name_item.data(Qt.ItemDataRole.UserRole)
+            entry = (
+                entries_by_path.get(file_path) if isinstance(file_path, str) else None
+            )
+            if entry is None:
+                continue
+            req = build_appimage_icon_request(entry)
+            row_icon = self.icon_provider.request_icon(
+                req, size_px=ICON_SIZE_LIST_ROW, dpr=dpr, enqueue=False
+            )
+            if not row_icon.isNull():
+                name_item.setIcon(row_icon)
+
     def _populate_table(self) -> None:
         previous = self._selected_entry()
         previous_path = previous.file_path if previous is not None else None
@@ -1631,6 +1743,15 @@ class AppImageManagerDialog(QDialog):
                     name_item = QTableWidgetItem(entry.name)
                     name_item.setData(Qt.ItemDataRole.UserRole, entry.file_path)
                     name_item.setToolTip(entry.file_path)
+                    req = build_appimage_icon_request(entry)
+                    name_item.setData(_ICON_KEY_ROLE, req.cache_key)
+                    row_icon = self.icon_provider.request_icon(
+                        req,
+                        size_px=ICON_SIZE_LIST_ROW,
+                        dpr=max(1.0, float(self.devicePixelRatioF())),
+                    )
+                    if not row_icon.isNull():
+                        name_item.setIcon(row_icon)
 
                     ver_text = entry.version
                     if check is not None and check.status == "update_available":
@@ -2560,6 +2681,10 @@ class AppImageManagerDialog(QDialog):
             except Exception:
                 _logger.debug("AppImage shutdown cancel callback raised", exc_info=True)
         self._worker_scope.shutdown(wait=True, timeout_ms=2000)
+        if getattr(self, "_owns_icon_provider", False):
+            provider = getattr(self, "icon_provider", None)
+            if provider is not None and is_qobject_alive(provider):
+                provider.shutdown(wait=True, timeout_ms=2000)
 
     def done(self, r: int) -> None:
         self._shutdown_workers()

@@ -10,6 +10,7 @@ Exclusively utilizes native FreeDesktop vector icons with zero font emoji glyphs
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, cast
 
 from PyQt6.QtCore import (
@@ -59,6 +60,8 @@ from dendro.core.taxonomy import (
     taxonomy_input_scope_label,
 )
 from dendro.core.versionlock import VersionlockSnapshot
+from dendro.core.worker_lifecycle import is_qobject_alive
+from dendro.ui.design_tokens import ICON_SIZE_HERO
 from dendro.ui.external_links import open_external_web_url
 from dendro.ui.fonts import (
     DETAIL_PT_DELTA,
@@ -90,6 +93,7 @@ from dendro.ui.inspector_widgets import (
     build_stats_card,
     install_event_filter,
 )
+from dendro.ui.package_icons import PackageIconProvider, apply_icon_to_label
 from dendro.ui.segmented_tabs import SegmentedTabWidget
 from dendro.ui.styles import get_delegate_palette, get_resolved_theme_key
 
@@ -155,6 +159,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._versionlock_snapshot: VersionlockSnapshot | None = None
         self._versionlock_helper_installed: bool = True
         self._mark_helper_installed: bool = is_mark_helper_installed()
+        self._icon_provider: PackageIconProvider | None = None
 
         self._query_debounce_timer = QTimer(self)
         self._query_debounce_timer.setSingleShot(True)
@@ -267,6 +272,59 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
                 self._sync_metadata_toggle_ui()
             if hasattr(self, "_panel_scroll"):
                 self._sync_header_scroll_alignment()
+        elif a0.type() == QEvent.Type.DevicePixelRatioChange:
+            self._refresh_pkg_icon()
+
+    def set_icon_provider(self, provider: PackageIconProvider | None) -> None:
+        """Attach or replace the shared async package icon provider."""
+        previous = self._icon_provider
+        if previous is provider:
+            return
+        if previous is not None and is_qobject_alive(previous):
+            with contextlib.suppress(TypeError, RuntimeError):
+                previous.icons_ready.disconnect(self._on_icons_ready)
+        self._icon_provider = provider
+        if provider is not None and is_qobject_alive(provider):
+            provider.icons_ready.connect(self._on_icons_ready)
+        self._refresh_pkg_icon()
+
+    def _refresh_pkg_icon(self) -> None:
+        if not hasattr(self, "pkg_icon_label"):
+            return
+        pkg = self._current_package
+        provider = self._icon_provider
+        if (
+            pkg is None
+            or provider is None
+            or not is_qobject_alive(provider)
+            or provider.is_shut_down
+        ):
+            self.pkg_icon_label.clear()
+            self.pkg_icon_label.setVisible(False)
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        icon = provider.package_icon(pkg, size_px=ICON_SIZE_HERO, dpr=dpr)
+        apply_icon_to_label(self.pkg_icon_label, icon, ICON_SIZE_HERO)
+
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        if not is_qobject_alive(self):
+            return
+        pkg = self._current_package
+        provider = self._icon_provider
+        if (
+            pkg is None
+            or provider is None
+            or not is_qobject_alive(provider)
+            or not isinstance(ready_keys, frozenset)
+        ):
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        req = provider.package_request(
+            pkg, preferred_px=max(64, round(ICON_SIZE_HERO * dpr))
+        )
+        if req.cache_key in ready_keys:
+            self._refresh_pkg_icon()
 
     def _refresh_stat_name_gutter(self) -> None:
         if not hasattr(self, "_stat_name_labels"):
@@ -315,6 +373,12 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         header_layout = QHBoxLayout()
         header_layout.setSpacing(8)
 
+        self.pkg_icon_label = QLabel()
+        self.pkg_icon_label.setObjectName("InspectorPkgIcon")
+        self.pkg_icon_label.setFixedSize(ICON_SIZE_HERO, ICON_SIZE_HERO)
+        self.pkg_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pkg_icon_label.setVisible(False)
+
         self.pkg_name_label = QLabel(tr("Package Details"))
         self.pkg_name_label.setProperty("messageId", "Package Details")
         self.pkg_name_label.setObjectName("InspectorPkgTitle")
@@ -357,6 +421,9 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self.close_btn.clicked.connect(self.closed.emit)
         self._sync_close_button_size()
 
+        header_layout.addWidget(
+            self.pkg_icon_label, alignment=Qt.AlignmentFlag.AlignTop
+        )
         header_layout.addWidget(self.pkg_name_label, stretch=1)
         header_layout.addWidget(self.history_btn, alignment=Qt.AlignmentFlag.AlignTop)
         header_layout.addWidget(self.close_btn, alignment=Qt.AlignmentFlag.AlignTop)
@@ -930,6 +997,9 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         self._query_debounce_timer.stop()
         self._reset_copy_button()
         self._current_package = None
+        if hasattr(self, "pkg_icon_label"):
+            self.pkg_icon_label.clear()
+            self.pkg_icon_label.setVisible(False)
         self._all_files = []
         self._files_loaded = False
         self._files_requested = False
@@ -1104,6 +1174,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
         if hasattr(self, "files_model"):
             self.files_model.set_theme(theme_choice)
         pkg = self._current_package
+        self._refresh_pkg_icon()
         if pkg is not None:
             self.refresh_package_status(pkg)
             if pkg.state not in _INSTALLED_INSPECTION_STATES:
@@ -1488,6 +1559,7 @@ class PackageInspectorPanel(_InspectorTabsMixin, PackageManifestMixin, QWidget):
     def _populate_package_overview(self, pkg: PackageInfo) -> None:
         """Render package identity, classification, metadata card, and action state."""
         self._current_package = pkg
+        self._refresh_pkg_icon()
         self.pkg_name_label.setText(f"{pkg.name} {pkg.version}")
         self.summary_label.setText(pkg.summary or tr("No summary provided."))
 

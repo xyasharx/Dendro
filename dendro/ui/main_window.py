@@ -158,6 +158,7 @@ from dendro.ui.main_window_queries import MainWindowQueriesMixin
 from dendro.ui.main_window_transactions import MainWindowTransactionsMixin
 from dendro.ui.manifest_export_dialog import SystemManifestDialog
 from dendro.ui.offline_banner import OfflineUpdateBanner
+from dendro.ui.package_icons import PackageIconProvider
 from dendro.ui.repo_dialog import RepoManagerDialog
 from dendro.ui.restart_banner import RestartImpactBanner
 from dendro.ui.sidebar import CategorySidebar
@@ -425,7 +426,12 @@ class MainWindow(
         self.proxy_model.setSourceModel(self.tree_model)
         self.tree_view.setModel(self.proxy_model)
 
-        self.tree_delegate = PackageTreeItemDelegate(self.tree_view)
+        self.icon_provider = PackageIconProvider(self)
+        self.icon_provider.icons_ready.connect(self._on_package_icons_ready)
+
+        self.tree_delegate = PackageTreeItemDelegate(
+            self.tree_view, icon_provider=self.icon_provider
+        )
         self.tree_view.setItemDelegate(self.tree_delegate)
 
         self._configure_tree_columns()
@@ -440,6 +446,7 @@ class MainWindow(
         self.main_splitter.addWidget(self.workspace_splitter)
 
         self.inspector_panel = PackageInspectorPanel()
+        self.inspector_panel.set_icon_provider(self.icon_provider)
         self.inspector_panel.set_host_environment(self.host_environment)
         self.inspector_panel.set_dock_compact_floor(True)
         self.inspector_panel.setAccessibleName(tr("Package details dock"))
@@ -650,6 +657,13 @@ class MainWindow(
         self.proxy_model.set_category_filter("user_apps")
         _refresh_window_empty_state(self)
 
+    def _on_package_icons_ready(self, _ready_keys: object) -> None:
+        if not is_qobject_alive(self) or not hasattr(self, "tree_view"):
+            return
+        viewport = self.tree_view.viewport()
+        if viewport is not None and is_qobject_alive(viewport):
+            viewport.update()
+
     def _configure_tree_columns(self) -> None:
         header = self.tree_view.header()
         if header is None:
@@ -672,7 +686,7 @@ class MainWindow(
             DependencyTreeModel.COL_SUMMARY, QHeaderView.ResizeMode.Stretch
         )
 
-        self.tree_view.setColumnWidth(DependencyTreeModel.COL_NAME, 230)
+        self.tree_view.setColumnWidth(DependencyTreeModel.COL_NAME, 256)
         self.tree_view.setColumnWidth(
             DependencyTreeModel.COL_STATUS, self._status_column_minimum_width()
         )
@@ -1343,6 +1357,7 @@ class MainWindow(
             sync_settings()
 
         for runner_attr in (
+            "icon_provider",
             "transaction_controller",
             "repository_addition_runner",
             "repository_deletion_runner",

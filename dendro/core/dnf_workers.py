@@ -1496,6 +1496,10 @@ class RemotePackageSearchWorker(ShutdownSafeRunnable):
                     size_bytes=record.size_bytes,
                     state=PackageState.AVAILABLE,
                     repository=record.repository or "Repositories",
+                    desktop_entry_ids=tuple(owned_desktop_files),
+                    metainfo_files=tuple(sorted(anatomy.provided_metainfo_files))
+                    if record.files and anatomy.provided_metainfo_files
+                    else (),
                     provides=list(record.provides),
                     requires=list(record.requires),
                     requires_pre=record.requires_pre,

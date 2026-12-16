@@ -195,6 +195,7 @@ class DesktopEntryMetadata:
         "desktop_id",
         "entry_type",
         "exec_cmd",
+        "icon",
         "is_auxiliary",
         "is_hidden",
         "is_im",
@@ -218,6 +219,7 @@ class DesktopEntryMetadata:
         )
         self.entry_type = ""
         self.name = ""
+        self.icon = ""
         self.exec_cmd = ""
         self.try_exec = ""
         self.try_exec_available = True
@@ -241,6 +243,7 @@ class DesktopEntryMetadata:
             "DBusActivatable",
             "Exec",
             "Hidden",
+            "Icon",
             "Name",
             "NoDisplay",
             "NotShowIn",
@@ -296,6 +299,8 @@ class DesktopEntryMetadata:
                 self.is_nodisplay = True
         elif key == "Name" and not self.name:
             self.name = _unescape_desktop_string(value)
+        elif key == "Icon" and not self.icon:
+            self.icon = _unescape_desktop_string(value)
         elif key == "NoDisplay":
             if _unescape_desktop_string(value).lower() == "true":
                 self.is_nodisplay = True
@@ -413,6 +418,12 @@ class SystemDesktopIndex:
             return cls._instance
 
     @classmethod
+    def peek_instance(cls) -> SystemDesktopIndex | None:
+        """Return the loaded singleton without triggering a filesystem scan."""
+        with cls._lock:
+            return cls._instance
+
+    @classmethod
     def reset_instance(cls) -> None:
         """Clear the singleton cache (intended for tests or desktop-index reload)."""
         with cls._lock:
@@ -437,6 +448,44 @@ class SystemDesktopIndex:
         ):
             return None
         return entry
+
+    def icon_for_desktop_ids(
+        self,
+        desktop_ids: Sequence[str],
+        *,
+        respect_desktop_environment: bool = False,
+        current_desktop: str | Sequence[str] | None = None,
+    ) -> str:
+        """Return the best ``Icon=`` value across ``desktop_ids``, or ``""``.
+
+        Prefers visible, launchable entries with a specific (non-generic) icon,
+        then any entry with a specific icon, then a generic fallback if present.
+        """
+        generic_names = {"application-x-executable", "exec"}
+        fallback_specific = ""
+        fallback_generic = ""
+        for raw_id in desktop_ids:
+            entry = self.lookup(
+                raw_id,
+                respect_desktop_environment=respect_desktop_environment,
+                current_desktop=current_desktop,
+            )
+            if entry is None:
+                continue
+            icon = entry.icon.strip()
+            if not icon:
+                continue
+            is_generic = icon in generic_names
+            if entry.is_launchable(current_desktop):
+                if not is_generic:
+                    return icon
+                if not fallback_generic:
+                    fallback_generic = icon
+            elif not is_generic and not fallback_specific:
+                fallback_specific = icon
+            elif not fallback_generic:
+                fallback_generic = icon
+        return fallback_specific or fallback_generic
 
     def _load_all_desktop_files(self) -> None:
         seen_desktop_ids: set[str] = set()

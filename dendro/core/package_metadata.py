@@ -13,7 +13,11 @@ from __future__ import annotations
 import glob
 import shutil
 
-from dendro.core.appstream_catalog import AppStreamCatalog, AppStreamComponent
+from dendro.core.appstream_catalog import (
+    AppStreamCatalog,
+    AppStreamComponent,
+    AppStreamIcon,
+)
 from dendro.core.comps_catalog import FedoraCompsCatalog
 from dendro.core.desktop_entries import (
     _SYSTEM_APPLICATIONS_DIRS,
@@ -89,6 +93,7 @@ __all__ = (
     "_ZSTD_ERROR_TYPES",
     "AppStreamCatalog",
     "AppStreamComponent",
+    "AppStreamIcon",
     "DesktopEntryMetadata",
     "FedoraCompsCatalog",
     "PackagePhysicalAnatomy",

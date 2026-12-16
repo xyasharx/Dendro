@@ -1065,6 +1065,9 @@ class ThemeCoordinator:
             if tree_vp is not None:
                 tree_vp.setPalette(tree_pal)
 
+            icon_provider = getattr(self, "icon_provider", None)
+            if icon_provider is not None and is_qobject_alive(icon_provider):
+                icon_provider.invalidate_theme_icons()
             self.tree_delegate.set_theme(resolved_key)
             self.sidebar.set_theme(resolved_key)
             self.inspector_panel.set_theme(resolved_key)

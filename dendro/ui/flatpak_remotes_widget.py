@@ -14,7 +14,15 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, Final, cast
 
-from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThreadPool, pyqtSlot
+from PyQt6.QtCore import (
+    QEvent,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QCloseEvent, QResizeEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -53,6 +61,7 @@ from dendro.core.flatpak_remotes import (
     validate_remote_url,
 )
 from dendro.core.i18n import format_number, tr, tr_plural
+from dendro.core.package_icons import build_flatpak_remote_app_icon_request
 from dendro.core.worker_lifecycle import (
     WeakBoundSlot,
     WorkerScope,
@@ -60,8 +69,14 @@ from dendro.core.worker_lifecycle import (
     is_qobject_alive,
     start_scoped_worker,
 )
-from dendro.ui.design_tokens import DIALOG_MARGINS, SPACE_MD, SPACE_SM
+from dendro.ui.design_tokens import (
+    DIALOG_MARGINS,
+    ICON_SIZE_LIST_ROW,
+    SPACE_MD,
+    SPACE_SM,
+)
 from dendro.ui.fonts import DETAIL_PT_DELTA, apply_labelled_fonts, scaled_font
+from dendro.ui.package_icons import PackageIconProvider, synchronous_fallback_icon
 from dendro.ui.table_rows import (
     WholeRowFitter,
     configure_eliding_table,
@@ -88,6 +103,8 @@ APP_COLUMN_HEADERS: Final[tuple[str, ...]] = (
     "Download size",
     "Description",
 )
+_ICON_KEY_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_VISIBLE_ICON_OVERSCAN = 20
 
 
 class _AddRemoteDialog(QDialog):
@@ -208,6 +225,7 @@ class FlatpakRemotesWidget(QWidget):
         on_action_failed: Callable[[int, str, str], bool] | None = None,
         thread_pool: QThreadPool | None = None,
         worker_scope: WorkerScope | None = None,
+        icon_provider: PackageIconProvider | None = None,
     ) -> None:
         # PyQt6 6.12 stubs annotate QWidget.__init__(parent: Self).
         super().__init__(cast(Any, parent_dialog))
@@ -244,6 +262,20 @@ class FlatpakRemotesWidget(QWidget):
 
         self._remotes_serial = 0
         self._apps_serial = 0
+        self._apps_scope = ""
+        self._apps_serial_scopes: dict[int, str] = {}
+        self._icon_provider: PackageIconProvider | None = icon_provider
+        if self._icon_provider is not None and is_qobject_alive(self._icon_provider):
+            connect_scoped_signal(
+                self._worker_scope,
+                self._icon_provider.icons_ready,
+                self._on_icons_ready,
+                worker=None,
+            )
+        self._visible_icons_timer = QTimer(self)
+        self._visible_icons_timer.setSingleShot(True)
+        self._visible_icons_timer.setInterval(30)
+        self._visible_icons_timer.timeout.connect(self._load_visible_app_icons)
         self._remotes: tuple[FlatpakRemote, ...] = ()
         self._remote_apps: tuple[FlatpakRemoteApp, ...] = ()
         self._pending_mutations: dict[int, tuple[str, bool]] = {}
@@ -403,6 +435,7 @@ class FlatpakRemotesWidget(QWidget):
             QAbstractItemView.SelectionMode.SingleSelection
         )
         self.apps_table.setAlternatingRowColors(True)
+        self.apps_table.setIconSize(QSize(ICON_SIZE_LIST_ROW, ICON_SIZE_LIST_ROW))
         configure_eliding_table(self.apps_table)
         if (apps_vh := self.apps_table.verticalHeader()) is not None:
             apps_vh.setVisible(False)
@@ -411,6 +444,9 @@ class FlatpakRemotesWidget(QWidget):
         if apps_hh is not None:
             apps_hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             apps_hh.setStretchLastSection(False)
+            apps_hh.sortIndicatorChanged.connect(self._schedule_visible_app_icons)
+        if (apps_vsb := self.apps_table.verticalScrollBar()) is not None:
+            apps_vsb.valueChanged.connect(self._schedule_visible_app_icons)
         self.apps_table.itemSelectionChanged.connect(self._update_controls)
         self._apps_row_fitter = WholeRowFitter(self.apps_table)
         browser_layout.addWidget(self.apps_table, stretch=1)
@@ -459,7 +495,13 @@ class FlatpakRemotesWidget(QWidget):
         self._closing = True
         self._remotes_serial += 1
         self._apps_serial += 1
+        self._apps_serial_scopes.clear()
         self._pending_mutations.clear()
+        if (
+            is_qobject_alive(self._visible_icons_timer)
+            and self._visible_icons_timer.isActive()
+        ):
+            self._visible_icons_timer.stop()
         if self._owns_worker_scope:
             self._worker_scope.shutdown(wait=self._owns_thread_pool, timeout_ms=2000)
 
@@ -484,6 +526,7 @@ class FlatpakRemotesWidget(QWidget):
             return
         super().resizeEvent(a0)
         self.fit_columns()
+        self._schedule_visible_app_icons()
 
     def selected_remote(self) -> FlatpakRemote | None:
         items = self.remotes_table.selectedItems()
@@ -704,6 +747,7 @@ class FlatpakRemotesWidget(QWidget):
             return
         self._apps_serial += 1
         serial = self._apps_serial
+        self._apps_serial_scopes[serial] = scope
         self.browser_status.setText(
             tr("Loading app catalog from {remote}…").format(remote=remote_name)
         )
@@ -730,6 +774,7 @@ class FlatpakRemotesWidget(QWidget):
                 self._worker_scope, self._thread_pool, worker, raise_on_error=True
             )
         except Exception as error:
+            self._apps_serial_scopes.pop(serial, None)
             self.browser_status.setText(
                 tr(
                     "Could not start remote app catalog load: {error_type}: {error}"
@@ -741,8 +786,10 @@ class FlatpakRemotesWidget(QWidget):
 
     @pyqtSlot(int, object)
     def _on_remote_apps_loaded(self, serial: int, apps: object) -> None:
+        loaded_scope = self._apps_serial_scopes.pop(serial, "")
         if self._closing or serial != self._apps_serial:
             return
+        self._apps_scope = loaded_scope
         validated = (
             tuple(item for item in apps if isinstance(item, FlatpakRemoteApp))
             if isinstance(apps, (list, tuple))
@@ -753,6 +800,7 @@ class FlatpakRemotesWidget(QWidget):
 
     @pyqtSlot(int, str)
     def _on_remote_apps_failed(self, serial: int, detail: str) -> None:
+        self._apps_serial_scopes.pop(serial, None)
         if self._closing or serial != self._apps_serial:
             return
         self._remote_apps = ()
@@ -803,6 +851,84 @@ class FlatpakRemotesWidget(QWidget):
                 ).format(count=total_formatted)
             )
 
+    def _schedule_visible_app_icons(self, *_args: object) -> None:
+        if (
+            self._closing
+            or self._icon_provider is None
+            or not is_qobject_alive(self._icon_provider)
+            or self.apps_table.rowCount() == 0
+        ):
+            return
+        if is_qobject_alive(self._visible_icons_timer):
+            self._visible_icons_timer.start()
+
+    @pyqtSlot()
+    def _load_visible_app_icons(self) -> None:
+        provider = self._icon_provider
+        if (
+            self._closing
+            or provider is None
+            or not is_qobject_alive(provider)
+            or provider.is_shut_down
+        ):
+            return
+        row_count = self.apps_table.rowCount()
+        if row_count <= 0:
+            return
+        vp = self.apps_table.viewport()
+        vp_height = vp.height() if vp is not None else 0
+        top_row = self.apps_table.rowAt(0)
+        if top_row < 0:
+            top_row = 0
+        bottom_row = (
+            self.apps_table.rowAt(max(0, vp_height - 1)) if vp_height > 0 else -1
+        )
+        if bottom_row < 0:
+            bottom_row = min(row_count - 1, top_row + 25)
+        start = max(0, top_row - _VISIBLE_ICON_OVERSCAN)
+        end = min(row_count, bottom_row + _VISIBLE_ICON_OVERSCAN + 1)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        for row in range(start, end):
+            item = self.apps_table.item(row, 0)
+            if item is None:
+                continue
+            app = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(app, FlatpakRemoteApp):
+                continue
+            req = build_flatpak_remote_app_icon_request(app, scope=self._apps_scope)
+            row_icon = provider.request_icon(
+                req, size_px=ICON_SIZE_LIST_ROW, dpr=dpr, enqueue=True
+            )
+            if not row_icon.isNull():
+                item.setIcon(row_icon)
+
+    @pyqtSlot(object)
+    def _on_icons_ready(self, ready_keys: object) -> None:
+        provider = self._icon_provider
+        if (
+            self._closing
+            or not is_qobject_alive(self)
+            or provider is None
+            or not is_qobject_alive(provider)
+            or not isinstance(ready_keys, frozenset)
+            or not ready_keys
+        ):
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        for row in range(self.apps_table.rowCount()):
+            item = self.apps_table.item(row, 0)
+            if item is None or item.data(_ICON_KEY_ROLE) not in ready_keys:
+                continue
+            app = item.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(app, FlatpakRemoteApp):
+                continue
+            req = build_flatpak_remote_app_icon_request(app, scope=self._apps_scope)
+            row_icon = provider.request_icon(
+                req, size_px=ICON_SIZE_LIST_ROW, dpr=dpr, enqueue=False
+            )
+            if not row_icon.isNull():
+                item.setIcon(row_icon)
+
     def _populate_apps_table(self, apps: tuple[FlatpakRemoteApp, ...]) -> None:
         was_sorting = self.apps_table.isSortingEnabled()
         sel_model = self.apps_table.selectionModel()
@@ -833,10 +959,32 @@ class FlatpakRemotesWidget(QWidget):
                         item.setToolTip(text)
                         if col == 0:
                             item.setData(Qt.ItemDataRole.UserRole, app)
+                            req = build_flatpak_remote_app_icon_request(
+                                app, scope=self._apps_scope
+                            )
+                            item.setData(_ICON_KEY_ROLE, req.cache_key)
+                            provider = self._icon_provider
+                            if (
+                                provider is not None
+                                and is_qobject_alive(provider)
+                                and not provider.is_shut_down
+                            ):
+                                # Never enqueue thousands of jobs at once; load visible ±20 lazily.
+                                row_icon = provider.request_icon(
+                                    req,
+                                    size_px=ICON_SIZE_LIST_ROW,
+                                    dpr=max(1.0, float(self.devicePixelRatioF())),
+                                    enqueue=False,
+                                )
+                            else:
+                                row_icon = synchronous_fallback_icon(req)
+                            if not row_icon.isNull():
+                                item.setIcon(row_icon)
                         self.apps_table.setItem(row, col, item)
             finally:
                 self.apps_table.setSortingEnabled(was_sorting)
         self.fit_columns()
+        self._schedule_visible_app_icons()
         self._update_controls()
 
     # ------------------------------------------------------------------
