@@ -12,7 +12,7 @@ the full DNF5 transaction plan before anything changes.
 [**Project site**](https://xyasharx.github.io/Dendro/) &mdash; the same information
 as a page, if you would rather read it in a browser.
 
-[![Fedora](https://img.shields.io/badge/Platform-Fedora%2044%2B%20%7C%20Rawhide-3c6eb4?logo=fedora&logoColor=white)](https://getfedora.org)
+[![Fedora](https://img.shields.io/badge/Platform-Fedora%2044%2B%20%7C%20Rawhide-3c6eb4?logo=fedora&logoColor=white)](https://fedoraproject.org)
 [![Fedora COPR](https://copr.fedorainfracloud.org/coprs/xyasharx/dendro/package/dendro/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/xyasharx/dendro/)
 [![CI & QA](https://github.com/xyasharx/Dendro/actions/workflows/ci.yml/badge.svg)](https://github.com/xyasharx/Dendro/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/xyasharx/Dendro?logo=github&color=blue)](https://github.com/xyasharx/Dendro/releases/latest)
@@ -84,7 +84,8 @@ dendro
 ```
 
 The RPM pulls in `dnf5daemon-server`, `dnf5daemon-server-polkit`, and the rest
-of the DNF5 runtime, and installs the constrained repository helper with its
+of the DNF5 runtime, and installs the three constrained RPM-only helpers
+(repository files, versionlock rules, and install-reason marks) with their
 Polkit policy (`org.dendro.policy`).
 
 ### Standalone AppImage
@@ -98,9 +99,10 @@ chmod +x Dendro-x86_64.AppImage
 ```
 
 The AppImage bundles the application, not a package-management service. Package
-changes still go through your host's DNF5 daemon, and adding or removing
-repository files needs the RPM-installed helper, so that part is unavailable
-here. It is not a portable package manager for non-RPM distributions.
+changes still go through your host's DNF5 daemon, and the RPM-only Polkit
+helpers (adding/removing repository files, editing versionlock rules, and
+updating install reasons) are unavailable here. It is not a portable package
+manager for non-RPM distributions.
 
 ### From source
 
@@ -545,7 +547,7 @@ asks for a password to manage them.
 - An optional GitHub Personal Access Token raises GitHub's unauthenticated
   60-request/hour cap to 5,000. Tokens are stored in the desktop Secret
   Service (`org.freedesktop.secrets`) when a keyring is available, otherwise in
-  `~/.config/dendro/github_pat` with mode `0600`. Unchanged GitHub responses are
+  `${XDG_CONFIG_HOME:-~/.config}/dendro/github_pat` with mode `0600`. Unchanged GitHub responses are
   cached with ETags so they do not spend quota.
 - When GitHub returns 403 or 429, a banner shows when the quota resets. Direct
   `.zsync` checks that do not use GitHub continue.
@@ -701,10 +703,10 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 Fedora 44 and 45 ship everything below except Bandit, which is test-only:
 
 ```bash
-sudo dnf install -y appstream desktop-file-utils flatpak-builder \
-  python3-defusedxml python3-devel python3-pip python3-pyqt6-base \
-  python3-pytest python3-pytest-qt python3-rpm pyproject-rpm-macros \
-  python3-setuptools python3-wheel rpm rpm-build ruff
+sudo dnf install -y appstream desktop-file-utils flatpak-builder mypy \
+  python3-defusedxml python3-devel python3-jeepney python3-pip \
+  python3-pyqt6-base python3-pytest python3-pytest-qt python3-rpm \
+  pyproject-rpm-macros python3-setuptools python3-wheel rpm rpm-build ruff
 
 python3 -m venv --system-site-packages .dendro-ci-venv
 .dendro-ci-venv/bin/python -m pip install "bandit>=1.7"
@@ -713,23 +715,20 @@ python3 -m venv --system-site-packages .dendro-ci-venv
 ### Running the checks CI runs
 
 ```bash
-export XDG_CONFIG_HOME="$(mktemp -d)"
-export XDG_CACHE_HOME="$(mktemp -d)"
+XDG_CONFIG_HOME="$(mktemp -d)"
+XDG_CACHE_HOME="$(mktemp -d)"
+export XDG_CONFIG_HOME XDG_CACHE_HOME
 trap 'rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"' EXIT
 
 python3 -m compileall -q dendro tools setup.py
 ruff check .
 ruff format --check .
+python3 -m mypy
 python3 tools/dendro-i18n.py check
-bash -n data/AppRun data/dendro.bash build_appimage.sh ci/smoke_test_appimage.sh
-.dendro-ci-venv/bin/python -m bandit -q -r \
-  dendro/core/taxonomy.py dendro/core/taxonomy_schema.py dendro/core/taxonomy_registry.py \
-  dendro/core/i18n.py dendro/core/package_metadata.py dendro/core/package_classifier.py \
-  dendro/core/package_taxonomy_policies.py dendro/core/package_subcategories.py \
-  dendro/core/ecosystems.py dendro/core/host_environment.py dendro/core/rpmostree_status.py \
-  dendro/core/classification_audit.py dendro/core/build_provenance.py \
-  dendro/core/network_updates.py dendro/core/restart_awareness.py \
-  dendro/core/system_manifest.py -lll
+bash -n data/AppRun data/dendro.bash build_appimage.sh \
+  ci/prepare_appstream_validator.sh ci/smoke_test_appimage.sh
+python3 -c 'import defusedxml.ElementTree as ET; ET.parse("data/org.dendro.policy")'
+.dendro-ci-venv/bin/python -m bandit -q -c pyproject.toml -r dendro tools setup.py -lll
 QT_QPA_PLATFORM=offscreen PYTHONPATH=. python3 -m pytest -q tests
 desktop-file-validate data/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net data/io.github.xyasharx.Dendro.metainfo.xml
@@ -910,7 +909,7 @@ sha256sum Dendro-x86_64.AppImage
 ```text
 dendro/   Application package (main.py, core/ RPM/DNF/Flatpak/AppImage logic, ui/ PyQt6 interface)
 data/     Desktop entry, AppStream metadata, Polkit policy, man page, icons, screenshots
-tools/    Repository helper, taxonomy audit, i18n, release-tag verification
+tools/    Repository/versionlock/mark helpers, taxonomy audit & evaluation, i18n, pin updater, release-tag check
 tests/    Unit and headless Qt tests
 ```
 

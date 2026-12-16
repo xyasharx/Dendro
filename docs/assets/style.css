@@ -1,8 +1,7 @@
 /* Dendro — https://xyasharx.github.io/Dendro/
  *
- * The palette below is copied from dendro/ui/styles.py so the site and the application
- * are the same thing rather than two things that resemble each other. Every
- * value here appears in the app's theme dictionaries; none is invented.
+ * The palette below follows Dendro's Catppuccin-derived dark and light theme
+ * styling (see dendro/ui/theme_palettes.py) with WCAG AA+ contrast (>= 5:1).
  *
  * Design intent: the page is documentation-shaped, not marketing-shaped. One
  * column, generous line height, no gradients, no stock photography, no
@@ -29,6 +28,9 @@
   --installed-fg: #a6e3a1;
   --installed-bg: #1e3a2f;
   --installed-border: #2d5a47;
+  --error-fg: #f38ba8;
+  --error-bg: #3b1e29;
+  --error-border: #6e3346;
 
   --font-ui: "Inter", "SF Pro Text", "Cantarell", "DejaVu Sans", system-ui,
     -apple-system, "Segoe UI", sans-serif;
@@ -59,6 +61,9 @@
   --installed-fg: #256d1b;
   --installed-bg: #eaf5ed;
   --installed-border: #b5dfc0;
+  --error-fg: #a61c3c;
+  --error-bg: #fceef1;
+  --error-border: #e5b3bf;
 
   color-scheme: light;
 }
@@ -81,8 +86,32 @@
     --installed-fg: #256d1b;
     --installed-bg: #eaf5ed;
     --installed-border: #b5dfc0;
+    --error-fg: #a61c3c;
+    --error-bg: #fceef1;
+    --error-border: #e5b3bf;
 
     color-scheme: light;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border: #6c7086;
+    --border-subtle: #585b70;
+    --text-dim: #bac2de;
+  }
+  :root[data-theme="light"] {
+    --border: #6c7086;
+    --border-subtle: #8c8fa1;
+    --text-dim: #383b52;
+  }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --border: #6c7086;
+    --border-subtle: #8c8fa1;
+    --text-dim: #383b52;
   }
 }
 
@@ -95,8 +124,13 @@
 }
 
 html {
-  scroll-behavior: smooth;
   -webkit-text-size-adjust: 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -199,6 +233,7 @@ img {
   top: 0;
   z-index: 5;
   background: color-mix(in srgb, var(--bg-base) 88%, transparent);
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -294,6 +329,32 @@ img {
   height: 1rem;
 }
 
+.theme-toggle .icon-moon {
+  display: none;
+}
+
+:root[data-theme="light"] .theme-toggle .icon-sun {
+  display: none;
+}
+
+:root[data-theme="light"] .theme-toggle .icon-moon {
+  display: block;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .theme-toggle .icon-sun {
+    display: none;
+  }
+
+  :root:not([data-theme="dark"]) .theme-toggle .icon-moon {
+    display: block;
+  }
+}
+
+html:not(.has-js) .theme-toggle {
+  display: none;
+}
+
 /* --- Hero --------------------------------------------------------------- */
 
 .hero {
@@ -382,11 +443,14 @@ img {
   padding: 3.5rem 0 0;
 }
 
-/* Cap the showcase at the screenshot's own pixel width. The source is 1920px,
-   so a full-width frame on a 2560px display would upscale it and soften the
-   very text the page is asking the visitor to read. */
+/* Cap the showcase near the screenshot's native pixel width (1439-1575px) so a
+   full-width frame on a 2560px display does not upscale and soften UI text. */
 .showcase .wrap {
   width: min(100% - 3rem, 82rem);
+}
+
+.showcase-figure {
+  margin: 0;
 }
 
 .frame {
@@ -673,6 +737,12 @@ html.has-js .code-block pre {
   border-color: var(--installed-border);
 }
 
+.copy-btn.is-error {
+  color: var(--error-fg);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
 html:not(.has-js) .copy-btn {
   display: none;
 }
@@ -692,6 +762,7 @@ pre .cmd {
   margin-top: 2rem;
   border-top: 1px solid var(--border-subtle);
   padding-top: 1.5rem;
+  scroll-margin-top: 5rem;
   color: var(--text-secondary);
   font-size: 0.9375rem;
 }
