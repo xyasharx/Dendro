@@ -67,6 +67,7 @@ fi
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.splitlines()
@@ -649,6 +650,7 @@ def test_diagnostics_runs_under_python_dash_S() -> None:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)

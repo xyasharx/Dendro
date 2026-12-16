@@ -155,6 +155,7 @@ def test_cli_gates_are_fail_closed_and_never_accept_draft(tmp_path):
             text=True,
             capture_output=True,
             check=False,
+            timeout=30,
         )
 
     path.write_text(json.dumps(_corpus([case])), encoding="utf-8")

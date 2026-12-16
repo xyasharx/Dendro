@@ -71,6 +71,7 @@ def test_prepare_appstream_validator_installs_a_read_only_wrapper(
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
     assert result.returncode == 0, result.stderr
@@ -101,6 +102,7 @@ def test_prepare_appstream_validator_installs_a_read_only_wrapper(
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
     assert validation.returncode == 0, validation.stderr
@@ -112,6 +114,7 @@ def test_prepare_appstream_validator_installs_a_read_only_wrapper(
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
     assert tree_validation.returncode == 0, tree_validation.stderr

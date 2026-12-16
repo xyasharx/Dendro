@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
@@ -258,12 +260,8 @@ def test_ensure_daemon_groups_does_not_swallow_broken_in_project_import(
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
-    try:
+    with pytest.raises(ImportError, match="simulated broken in-project import"):
         catalog.ensure_daemon_groups()
-    except ImportError as exc:
-        assert "simulated broken in-project import" in str(exc)
-    else:
-        raise AssertionError("broken in-project import was swallowed")
 
 
 def test_local_comps_xml_fallback_and_xxe_protection(

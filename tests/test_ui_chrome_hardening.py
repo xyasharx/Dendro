@@ -19,6 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._qt_helpers import skip_if_missing_qt_native_lib
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,10 +39,7 @@ def _require_qt_widgets():
     try:
         from PyQt6 import QtCore, QtGui, QtWidgets
     except ImportError as exc:
-        msg = str(exc)
-        if any(lib in msg for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Headless host lacks native GUI library: {msg}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     from typing import Any
 
     app: Any = QtWidgets.QApplication.instance()

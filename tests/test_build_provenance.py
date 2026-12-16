@@ -215,25 +215,37 @@ def test_run_git_ignores_caller_git_dir_override_and_preserves_global_config(
         repo = tmp_path / name
         repo.mkdir()
         base_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
-        subprocess.run([git_bin, "init", "-q"], cwd=repo, env=base_env, check=True)
+        subprocess.run(
+            [git_bin, "init", "-q"], cwd=repo, env=base_env, check=True, timeout=30
+        )
         subprocess.run(
             [git_bin, "config", "user.email", "test@example.invalid"],
             cwd=repo,
             env=base_env,
             check=True,
+            timeout=30,
         )
         subprocess.run(
             [git_bin, "config", "user.name", "Tester"],
             cwd=repo,
             env=base_env,
             check=True,
+            timeout=30,
         )
         (repo / "marker.txt").write_text(name, encoding="utf-8")
         subprocess.run(
-            [git_bin, "add", "marker.txt"], cwd=repo, env=base_env, check=True
+            [git_bin, "add", "marker.txt"],
+            cwd=repo,
+            env=base_env,
+            check=True,
+            timeout=30,
         )
         subprocess.run(
-            [git_bin, "commit", "-q", "-m", name], cwd=repo, env=base_env, check=True
+            [git_bin, "commit", "-q", "-m", name],
+            cwd=repo,
+            env=base_env,
+            check=True,
+            timeout=30,
         )
         commit = subprocess.check_output(
             [git_bin, "rev-parse", "HEAD"], cwd=repo, env=base_env, text=True

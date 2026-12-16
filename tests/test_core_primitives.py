@@ -237,18 +237,27 @@ def test_restored_host_desktop_env_is_minimal_reentrant_and_thread_safe(
     assert "LD_LIBRARY_PATH" in unset_keys
     assert ("PATH", "/usr/bin:/bin") in set_items
 
-    with pytest.raises(RuntimeError, match="boom"), restored_host_desktop_env():
-        assert os.environ["PATH"] == "/usr/bin:/bin"
-        assert "LD_LIBRARY_PATH" not in os.environ
-        # Re-entrant call on the same thread must not deadlock.
-        assert get_clean_env()["PATH"] == "/usr/bin:/bin"
-        os.environ["ADDED_INSIDE"] = "1"
-        raise RuntimeError("boom")
+    monkeypatch.delenv("ADDED_INSIDE", raising=False)
 
-    assert os.environ["PATH"] == f"{appdir}/usr/bin:/usr/bin:/bin"
-    assert os.environ["LD_LIBRARY_PATH"] == f"{appdir}/usr/lib"
-    assert os.environ["ADDED_INSIDE"] == "1"
-    assert os.environ["KEEP"] == "yes"
+    def _enter_and_fail() -> None:
+        with restored_host_desktop_env():
+            assert os.environ["PATH"] == "/usr/bin:/bin"
+            assert "LD_LIBRARY_PATH" not in os.environ
+            # Re-entrant call on the same thread must not deadlock.
+            assert get_clean_env()["PATH"] == "/usr/bin:/bin"
+            os.environ["ADDED_INSIDE"] = "1"
+            raise RuntimeError("boom")
+
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            _enter_and_fail()
+
+        assert os.environ["PATH"] == f"{appdir}/usr/bin:/usr/bin:/bin"
+        assert os.environ["LD_LIBRARY_PATH"] == f"{appdir}/usr/lib"
+        assert os.environ["ADDED_INSIDE"] == "1"
+        assert os.environ["KEEP"] == "yes"
+    finally:
+        os.environ.pop("ADDED_INSIDE", None)
 
     # Concurrent reader sees consistent clean env while another thread holds the context.
     inside = threading.Event()
@@ -301,6 +310,7 @@ def test_apprun_and_process_utils_round_trip(tmp_path: Path) -> None:
         },
         capture_output=True,
         check=True,
+        timeout=30,
     )
     captured = {
         k.decode(): v.decode()

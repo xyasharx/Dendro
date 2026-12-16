@@ -64,7 +64,13 @@ def _project_version() -> str:
 
 
 def _documented_paths(document: Path) -> list[str]:
-    return sorted(set(_DOC_PATH_PATTERN.findall(document.read_text(encoding="utf-8"))))
+    return sorted(
+        {
+            match
+            for match in _DOC_PATH_PATTERN.findall(document.read_text(encoding="utf-8"))
+            if not match.startswith("/")
+        }
+    )
 
 
 def _resolves(reference: str) -> bool:
@@ -438,6 +444,7 @@ def test_the_sitemap_is_valid_and_lists_only_the_page_that_exists() -> None:
     assert locations, "the sitemap lists no URLs"
 
     for location in locations:
+        assert location is not None, "sitemap <loc> element is empty"
         slug = location.split("/Dendro/", 1)[-1].strip("/")
         assert (SITE / (slug or "index.html")).exists(), (
             f"sitemap lists {location}, which the site does not serve"

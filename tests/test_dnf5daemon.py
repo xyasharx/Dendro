@@ -1244,10 +1244,10 @@ def test_jeepney_dbus_transport_marshals_unix_fd_and_maps_unsupported_errors(
                 transport.close()
                 bus.close()
 
-    with pytest.raises(Dnf5DaemonUnsupportedError):
-        raise_err = DbusTransportError("unsupported", "Unsupported", "missing")
-        from dendro.core.dnf5daemon_transport import _map_transport_error
+    from dendro.core.dnf5daemon_transport import _map_transport_error
 
+    raise_err = DbusTransportError("unsupported", "Unsupported", "missing")
+    with pytest.raises(Dnf5DaemonUnsupportedError):
         raise _map_transport_error(raise_err)
 
 

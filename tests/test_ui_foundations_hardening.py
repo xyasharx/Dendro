@@ -33,6 +33,7 @@ from dendro.ui.window_presentation import (
     refresh_window_empty_state,
 )
 from tests._dbus_wire_harness import FakeDBusDaemon, _ServerWireConnection
+from tests._qt_helpers import skip_if_missing_qt_native_lib
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -129,9 +130,7 @@ def _require_qt_widgets() -> Any:
     try:
         from PyQt6 import QtWidgets
     except ImportError as exc:
-        if any(lib in str(exc) for lib in ("libxkbcommon", "libGL", "libEGL")):
-            pytest.skip(f"Qt GUI native library unavailable: {exc}")
-        raise
+        skip_if_missing_qt_native_lib(exc)
     return QtWidgets
 
 
@@ -162,6 +161,7 @@ def test_window_presentation_imports_without_qtgui() -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
 
