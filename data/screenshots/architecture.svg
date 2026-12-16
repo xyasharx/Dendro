@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1760" width="100%" height="100%" role="img" aria-labelledby="title" aria-describedby="description">
   <title id="title">Dendro evidence-driven RPM, Flatpak, and AppImage architecture</title>
-  <desc id="description">Dendro's PyQt6 interface uses standardized HIG design tokens, Packages and System header dropdowns, a multi-signal RPM/AppStream/Comps/SOURCERPM taxonomy engine, multi-repo DNF5 5.4.9.0 transactions, versionlock rules, install-reason marking, config drift diffs, running-kernel-safe kernel cleanup, and separate user-space Flatpak and AppImage companion scopes under kernel-verified Fedora host guardrails.</desc>
+  <desc id="description">Dendro's PyQt6 interface and read-only CLI use standardized HIG design tokens, async offline HiDPI app icons, Packages and System header dropdowns, a multi-signal RPM/AppStream/Comps/SOURCERPM taxonomy engine, per-repository DNF5 transactions, manifest import/compare, release-upgrade readiness, offline recovery diagnostics, versionlock rules, install-reason marking, config drift diffs, running-kernel-safe kernel cleanup, and separate user-space Flatpak and AppImage companion scopes under kernel-verified Fedora host guardrails.</desc>
 
   <defs>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -40,11 +40,11 @@
   <!-- Header -->
   <g transform="translate(30, 26)">
     <text x="0" y="18" class="title">Dendro — Evidence-Driven RPM &amp; Lifecycle Architecture</text>
-    <text x="0" y="38" class="subtitle">Manifest-first classification, host-environment guardrails, typed DNF5 &amp; Offline authority, and separate Flatpak &amp; AppImage scopes</text>
+    <text x="0" y="38" class="subtitle">Manifest-first classification, offline HiDPI icons, host guardrails, typed DNF5, read-only CLI &amp; Flatpak/AppImage scopes</text>
 
     <g transform="translate(856, 0)">
       <rect width="76" height="23" rx="4" class="pill"/>
-      <text x="38" y="15" text-anchor="middle" class="code">v2.27.0</text>
+      <text x="38" y="15" text-anchor="middle" class="code">v2.28.0</text>
       <rect x="85" width="103" height="23" rx="4" class="pill"/>
       <text x="136" y="15" text-anchor="middle" class="code">Fedora 44+</text>
       <rect x="197" width="87" height="23" rx="4" class="pill"/>
@@ -55,14 +55,14 @@
   <!-- Layer 1 -->
   <g transform="translate(30, 82)">
     <rect width="1140" height="118" rx="5" class="layer"/>
-    <text x="14" y="18" class="layer-title">1. PRESENTATION, NAVIGATION &amp; LIFECYCLE UI — PYQT6</text>
+    <text x="14" y="18" class="layer-title">1. PRESENTATION, NAVIGATION, CLI &amp; LIFECYCLE UI — PYQT6</text>
 
     <g transform="translate(14, 29)">
       <rect width="268" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">MainWindow, Icons &amp; HIG Tokens</text>
-      <text x="10" y="35" class="card-copy">Workarea-clamped UI, checkout/bundle</text>
-      <text x="10" y="49" class="card-copy">icons, tray, 8-locale i18n &amp; HIG tokens</text>
-      <text x="10" y="65" class="code">main_window · icons · design_tokens</text>
+      <text x="10" y="18" class="card-title">MainWindow, Icons &amp; CLI</text>
+      <text x="10" y="35" class="card-copy">Async HiDPI app icons, motion-aware UI,</text>
+      <text x="10" y="49" class="card-copy">tray, 8-locale i18n &amp; read-only CLI</text>
+      <text x="10" y="65" class="code">main_window · package_icons · cli.py</text>
     </g>
 
     <g transform="translate(295, 29)">
@@ -83,10 +83,10 @@
 
     <g transform="translate(865, 29)">
       <rect width="261" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Plans, Kernels, Cache &amp; Upgrade</text>
-      <text x="10" y="35" class="card-copy">Plan comments, running-kernel-safe cleanup,</text>
-      <text x="10" y="49" class="card-copy">selective cache clean, upgrade &amp; manifest</text>
-      <text x="10" y="65" class="code">transaction_plan · kernels · upgrade</text>
+      <text x="10" y="18" class="card-title">Plans, Offline, Upgrade &amp; Diff</text>
+      <text x="10" y="35" class="card-copy">Plan comments, kernel cleanup, offline</text>
+      <text x="10" y="49" class="card-copy">diagnostics, upgrade &amp; manifest diff</text>
+      <text x="10" y="65" class="code">transaction_plan · manifest · upgrade</text>
     </g>
   </g>
 
@@ -125,8 +125,8 @@
 
     <g transform="translate(865, 29)">
       <rect width="261" height="75" rx="4" class="card"/>
-      <text x="10" y="18" class="card-title">Catalogs, OSTree &amp; Net status</text>
-      <text x="10" y="35" class="card-copy">AppStream 1.0, DEP-11 YAML, zck/zstd</text>
+      <text x="10" y="18" class="card-title">Catalogs, Icons, OSTree &amp; Net</text>
+      <text x="10" y="35" class="card-copy">AppStream v4 icons, DEP-11, zck/zstd</text>
       <text x="10" y="49" class="card-copy">Comps, OSTree, Bodhi &amp; QNetworkInfo</text>
       <text x="10" y="65" class="code">catalog origin != verified RPM identity</text>
     </g>
@@ -237,7 +237,7 @@
     <g transform="translate(686, 29)">
       <rect width="214" height="72" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">DNF5 Daemon &amp; Workers</text>
-      <text x="10" y="35" class="card-copy">Per-repo install/upgrade/sync,</text>
+      <text x="10" y="35" class="card-copy">Per-repo candidate/upgrade/sync,</text>
       <text x="10" y="49" class="card-copy">Advisory, History &amp; WorkerScope</text>
       <text x="10" y="64" class="code">dnf5daemon · http_utils · WorkerScope</text>
     </g>
@@ -250,37 +250,45 @@
       <text x="10" y="64" class="code">config_drift · inspector_widgets</text>
     </g>
 
-    <!-- Row 2: Lifecycle, schedule, restart & export -->
+    <!-- Row 2: Icons, schedule, restart/offline, upgrade readiness & manifests -->
     <g transform="translate(14, 113)">
-      <rect width="268" height="74" rx="4" class="card-blue"/>
+      <rect width="214" height="74" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Offline Icon Provider</text>
+      <text x="10" y="35" class="card-copy">AppStream, XDG, Flatpak &amp; SquashFS;</text>
+      <text x="10" y="49" class="card-copy">async QImageReader &amp; LRU caches</text>
+      <text x="10" y="65" class="code-green">package_icons.py · WorkerScope</text>
+    </g>
+
+    <g transform="translate(238, 113)">
+      <rect width="214" height="74" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">Metered Check Scheduler</text>
       <text x="10" y="35" class="card-copy">QNetworkInformation metered gate;</text>
       <text x="10" y="49" class="card-copy">0/1/6/12/24h checks &amp; tray alerts</text>
       <text x="10" y="65" class="code">network_updates.py</text>
     </g>
 
-    <g transform="translate(295, 113)">
-      <rect width="272" height="74" rx="4" class="card-amber"/>
-      <text x="10" y="18" class="card-title">Restart Impact &amp; Logind</text>
-      <text x="10" y="35" class="card-copy">Plan heuristics, dnf5 needs-restarting</text>
-      <text x="10" y="49" class="card-copy">probe &amp; confirmed logind Reboot(True)</text>
-      <text x="10" y="65" class="code-amber">restart_awareness · system_reboot</text>
+    <g transform="translate(462, 113)">
+      <rect width="214" height="74" rx="4" class="card-amber"/>
+      <text x="10" y="18" class="card-title">Restart, Offline &amp; Logind</text>
+      <text x="10" y="35" class="card-copy">needs-restarting, offline probe,</text>
+      <text x="10" y="49" class="card-copy">journal logs &amp; logind Reboot(True)</text>
+      <text x="10" y="65" class="code-amber">offline_diagnostics.py · reboot</text>
     </g>
 
-    <g transform="translate(580, 113)">
-      <rect width="272" height="74" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Release Upgrade Discovery</text>
-      <text x="10" y="35" class="card-copy">Bounded Bodhi &amp; releases.json feeds,</text>
-      <text x="10" y="49" class="card-copy">local fallback &amp; Rpm.system_upgrade</text>
-      <text x="10" y="65" class="code">fedora_releases.py</text>
+    <g transform="translate(686, 113)">
+      <rect width="214" height="74" rx="4" class="card-blue"/>
+      <text x="10" y="18" class="card-title">Upgrade &amp; Readiness</text>
+      <text x="10" y="35" class="card-copy">Bodhi feeds, pre-stage disk/repo</text>
+      <text x="10" y="49" class="card-copy">safeguards &amp; Rpm.system_upgrade</text>
+      <text x="10" y="65" class="code">release_upgrade_readiness.py</text>
     </g>
 
-    <g transform="translate(865, 113)">
-      <rect width="261" height="74" rx="4" class="card-green"/>
-      <text x="10" y="18" class="card-title">Reproducible Manifests</text>
-      <text x="10" y="35" class="card-copy">Read-only sanitized JSON, TOML &amp;</text>
-      <text x="10" y="49" class="card-copy">Kickstart export; zero host IDs/secrets</text>
-      <text x="10" y="65" class="code-green">system_manifest.py</text>
+    <g transform="translate(910, 113)">
+      <rect width="216" height="74" rx="4" class="card-green"/>
+      <text x="10" y="18" class="card-title">Manifest Export &amp; Diff</text>
+      <text x="10" y="35" class="card-copy">JSON/TOML/KS export; preview-only</text>
+      <text x="10" y="49" class="card-copy">import, compare &amp; plan handoff</text>
+      <text x="10" y="65" class="code-green">system_manifest · manifest_import</text>
     </g>
   </g>
 
@@ -315,7 +323,7 @@
       <rect width="214" height="84" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">Remotes browser &amp; install</text>
       <text x="10" y="35" class="card-copy">Inspect, toggle &amp; add HTTPS</text>
-      <text x="10" y="49" class="card-copy">remotes; search &amp; install apps</text>
+      <text x="10" y="49" class="card-copy">remotes; lazy icons &amp; app install</text>
       <text x="10" y="63" class="card-copy">on user or Polkit system scope</text>
       <text x="10" y="77" class="code">flatpak_remotes.py</text>
     </g>
@@ -356,8 +364,8 @@
       <rect width="268" height="84" rx="4" class="card-blue"/>
       <text x="10" y="18" class="card-title">AppImage companion UI</text>
       <text x="10" y="35" class="card-copy">System menu opens a dedicated window;</text>
-      <text x="10" y="49" class="card-copy">installs local AppImages, inspects metadata</text>
-      <text x="10" y="63" class="card-copy">&amp; never mixes with RPM or DNF5 plans</text>
+      <text x="10" y="49" class="card-copy">drag-and-drop import, 0700 installs,</text>
+      <text x="10" y="63" class="card-copy">HiDPI icons &amp; never mixes with RPM</text>
       <text x="10" y="77" class="code">dendro/ui/appimage_dialog.py</text>
     </g>
 
@@ -365,26 +373,26 @@
       <rect width="272" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Pure-Python ELF inspector</text>
       <text x="10" y="35" class="card-copy">Type 1/2 ELF, PT_LOAD uruntime, SquashFS/</text>
-      <text x="10" y="49" class="card-copy">DwarFS/ISO payloads, .upd_info, .sha256_sig</text>
-      <text x="10" y="63" class="card-copy">&amp; AppMan slugs without running binaries</text>
+      <text x="10" y="49" class="card-copy">DwarFS/ISO payloads, .upd_info, optional</text>
+      <text x="10" y="63" class="card-copy">unsquashfs icons (no binary execution)</text>
       <text x="10" y="77" class="code-green">appimage_elf · appimage_inventory</text>
     </g>
 
     <g transform="translate(580, 29)">
       <rect width="272" height="84" rx="4" class="card-blue"/>
-      <text x="10" y="18" class="card-title">Verified HTTPS &amp; .zsync updater</text>
-      <text x="10" y="35" class="card-copy">Strict HTTPS redirects, SHA-1/SHA-256 &amp;</text>
-      <text x="10" y="49" class="card-copy">ELF checks before atomic os.replace();</text>
-      <text x="10" y="63" class="card-copy">custom URLs, pre-releases &amp; WorkerScope</text>
-      <text x="10" y="77" class="code">appimage_updater · http_utils</text>
+      <text x="10" y="18" class="card-title">Verified HTTPS &amp; GitHub updater</text>
+      <text x="10" y="35" class="card-copy">Strict HTTPS, SHA-1/SHA-256 &amp; ELF checks,</text>
+      <text x="10" y="49" class="card-copy">ETag cache, optional PAT (Secret Service</text>
+      <text x="10" y="63" class="card-copy">or 0600 file) &amp; atomic os.replace()</text>
+      <text x="10" y="77" class="code">appimage_updater · github_api</text>
     </g>
 
     <g transform="translate(865, 29)">
       <rect width="261" height="84" rx="4" class="card-green"/>
       <text x="10" y="18" class="card-title">Desktop &amp; tool integration</text>
       <text x="10" y="35" class="card-copy">User ~/.local/share/applications</text>
-      <text x="10" y="49" class="card-copy">launchers, chmod +x, plus fixed-argv</text>
-      <text x="10" y="63" class="card-copy">AppManager / appman / updatetool</text>
+      <text x="10" y="49" class="card-copy">launchers, 0700/chmod, Open Folder,</text>
+      <text x="10" y="63" class="card-copy">plus fixed-argv appman / updatetool</text>
       <text x="10" y="77" class="code-green">~/Applications · ~/.local/bin</text>
     </g>
 
@@ -449,8 +457,8 @@
 
     <rect x="14" y="123" width="1112" height="44" rx="4" class="host"/>
     <text x="26" y="140" class="card-copy">Defense-in-depth across UI, workers, Dnf5DaemonClient, operation_gate, restart_awareness, system_reboot &amp; dendro-repo-helper.</text>
-    <text x="1114" y="140" text-anchor="end" class="code">host_environment.py · rpmostree_status.py</text>
-    <text x="26" y="156" class="card-copy">mountinfo &amp; /sysroot/composefs run before statvfs('/usr'); env vars and os-release never unlock privileged gates.</text>
+    <text x="1114" y="140" text-anchor="end" class="code">host_environment.py · host_support.py</text>
+    <text x="26" y="156" class="card-copy">mountinfo &amp; /sysroot/composefs run before statvfs('/usr'); env vars never unlock gates; native-workflow handoff on constrained hosts.</text>
   </g>
 
   <path d="M600 1438 L600 1464" class="line-blue" marker-end="url(#arrow-blue)"/>
@@ -521,7 +529,7 @@
       <text x="12" y="68" class="card-copy">Host state</text>
       <text x="98" y="68" class="code">/run/ostree-booted · bootc · /usr</text>
       <text x="324" y="68" class="card-copy">Config &amp; apps</text>
-      <text x="412" y="68" class="code">repos.d · .rpmnew/.rpmsave · AppStream · comps</text>
+      <text x="412" y="68" class="code">repos.d · .rpmnew/.rpmsave · AppStream · icons</text>
       <text x="680" y="68" class="card-copy">Safety rule</text>
       <text x="742" y="68" class="code">missing or contradictory facts → unresolved</text>
     </g>

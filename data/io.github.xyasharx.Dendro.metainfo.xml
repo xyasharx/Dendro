@@ -50,6 +50,19 @@
   </languages>
 
   <releases>
+    <release version="2.28.0" date="2026-12-16">
+      <description>
+        <p>Offline HiDPI package icons, manifest import/compare, per-repo search candidates, upgrade readiness, read-only CLI, and full-codebase hardening:</p>
+        <ul>
+          <li>Add offline HiDPI app icons and package logos across the main package tree, inspector, local RPM dialog, Flatpak inventory and remotes (viewport-lazy), and AppImage manager, decoded asynchronously from local metadata and optional non-executing unsquashfs extraction with bundled category-glyph fallbacks.</li>
+          <li>Keep the newest remote search candidate per (name, arch, repository) so packages from multiple repositories can be inspected and queued with their exact NEVRA and repository.</li>
+          <li>Add preview-only JSON and TOML system manifest import and comparison against the current host, with optional read-only availability checks and explicit handoff to a reviewable DNF5 transaction plan.</li>
+          <li>Add richer offline transaction diagnostics (distinguishing scheduled, pre-staged, interrupted, and invalidated states with prior-attempt journal logs) and pre-stage release-upgrade readiness safeguards covering host, network, disk space, and third-party repositories.</li>
+          <li>Add read-only native-workflow guidance for constrained hosts (Fedora Atomic, composefs bootc, read-only /usr, and unbooted containers) and read-only CLI subcommands for diagnostics, manifest export, repos, search, updates, and list.</li>
+          <li>Complete a 33-component hardening sweep across core backends, Flatpak/AppImage/D-Bus handling, UI dialogs and lifecycle, CLI, packaging, COPR Source0 fetching, CI workflows, landing-site CSP, and test hygiene.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.27.0" date="2026-12-10">
       <description>
         <p>Modernized UI surfaces, reduced-motion-aware transitions, and hardened Flatpak/AppImage/import handling:</p>

@@ -196,6 +196,14 @@ That is what makes the sidebar trustworthy rather than decorative.
   (`DIRINDEXES`/`OLDFILENAMES`) and Desktop Entry 1.5 metadata to tell a
   desktop launcher under `/usr/share/applications/` apart from an autostart
   entry or a background service.
+- **Offline HiDPI app icons & package logos** displays real application icons
+  across the main package tree, inspector, local `.rpm` dialog, Flatpak
+  inventory and remotes (viewport-lazy), and AppImage manager, decoded
+  asynchronously from local AppStream 1.0/DEP-11, `.desktop`, XDG icon theme,
+  Flatpak icon cache, and (when `squashfs-tools` / `unsquashfs` is installed)
+  non-executing Type-2 AppImage extraction. Libraries, CLI tools, system
+  packages, and Flatpak runtimes fall back to bundled category glyphs, and
+  AppStream `remote` icon URLs are never fetched.
 
 ### Change packages safely
 
@@ -215,14 +223,19 @@ That is what makes the sidebar trustworthy rather than decorative.
   severity, title, affected NEVRA, and validated clickable CVE or Bugzilla
   references, and lets you queue security-only updates or trigger remediation
   directly.
-- **Full offline update lifecycle & `systemd-logind` reboot** stages
+- **Full offline update lifecycle, diagnostics & `systemd-logind` reboot** stages
   download-only plans (`org.rpm.dnf.v0.Offline`) with interactive Polkit
-  authorization, exposes an inline banner to switch `reboot` / `poweroff`
-  finish actions, cancel/clear staged runs, and trigger a confirmation-gated
-  `systemd-logind` reboot to apply from `dnf5-offline-transaction.service`.
+  authorization, exposes an inline banner and diagnostics dialog distinguishing
+  scheduled, pre-staged, interrupted, and invalidated prepared states (with
+  prior-attempt journal logs and a Flatpak-safe manual command fallback), lets
+  you switch `reboot` / `poweroff` finish actions or cancel/clear staged runs,
+  and triggers a confirmation-gated `systemd-logind` reboot to apply from
+  `dnf5-offline-transaction.service`.
 - **Guided Fedora system release upgrade (`Ctrl+Shift+U`)** discovers available
-  target releases, validates host readiness, and resolves an offline
-  `system-upgrade` transaction (`upgrade` or `distrosync`) through DNF5 daemon.
+  target releases, runs read-only pre-stage readiness safeguards (host, network,
+  disk-space, and enabled third-party repository checks plus plan-level
+  safeguards in the review dialog), and resolves an offline `system-upgrade`
+  transaction (`upgrade` or `distrosync`) through DNF5 daemon.
 - **Post-update restart, session & service awareness** evaluates executed plans
   alongside bounded read-only `dnf5 needs-restarting` probes on booted
   traditional Fedora hosts to show an inline banner when a reboot, desktop
@@ -238,9 +251,11 @@ That is what makes the sidebar trustworthy rather than decorative.
 
 - **On-demand remote search & scope toggle** queries enabled Fedora, RPM
   Fusion, and COPR repositories without loading every available package into the
-  tree, lets you toggle search scope between **All packages** and the current
-  category, and lets you filter by capabilities (`provides:`, `whatprovides:`,
-  `whatrequires:`) or pending security severity (`security:`, `severity:`).
+  tree, keeps the newest candidate per `(name, arch, repository)` so queuing a
+  remote candidate row pins that exact version and repository, lets you toggle
+  search scope between **All packages** and the current category, and lets you
+  filter by capabilities (`provides:`, `whatprovides:`, `whatrequires:`) or
+  pending security severity (`security:`, `severity:`).
 - **Filter syntax** narrows the tree by architecture, status, security
   advisory, category, evidence source, ecosystem, capability, size, repository,
   or license. See [Search syntax](#search-syntax).
@@ -273,10 +288,14 @@ That is what makes the sidebar trustworthy rather than decorative.
 - **Optional close to tray** can be enabled in Preferences to keep Dendro
   running when the main window is closed. Choose **Quit** from the tray menu to
   exit; the option is off by default.
-- **Reproducible system manifest export (`Ctrl+E`)** exports sanitized
-  explicitly installed RPMs, active third-party and COPR repos, Fedora Atomic
-  `rpm-ostree` layered/overridden state, and Flatpak apps and remotes to
-  **JSON**, **TOML**, or **Kickstart** (`.ks`) without secrets or host IDs.
+- **Reproducible system manifest export & import compare (`Ctrl+E`)** exports
+  sanitized explicitly installed RPMs, active third-party and COPR repos, Fedora
+  Atomic `rpm-ostree` layered/overridden state, and Flatpak apps and remotes to
+  **JSON**, **TOML**, or **Kickstart** (`.ks`) without secrets or host IDs. You
+  can also import a Dendro **JSON** or **TOML** manifest in preview-only mode to
+  compare it against the current system, run an optional read-only availability
+  check, and hand missing packages off into a normal reviewable DNF5 install
+  plan (Kickstart import is rejected).
 - **Themes & high-contrast palettes** follow the desktop (using XDG Desktop
   Portal colour-scheme & contrast settings, with fallback for XFCE and
   portal-less desktops) or pin Light/Dark explicitly, including automatic
@@ -329,7 +348,9 @@ local `.rpm` inspection, `rpm -V --nomtime`, Comps data from
 `/var/cache/rpm-ostree`, deployment and layered-package inspection through
 `org.projectatomic.rpmostree1` (via read-only `jeepney` D-Bus `Properties.Get` when
 `rpm-ostreed` is active), full Flatpak management, and user-space AppImage
-management stay available.
+management stay available. Across all constrained hosts (Atomic/OSTree,
+composefs `bootc`, read-only `/usr`, and unbooted containers), the host mode
+banner also surfaces read-only native-workflow guidance and documentation links.
 
 The Flatpak manifest grants only `--system-talk-name=org.rpm.dnf.v0`. It does not
 use `flatpak-spawn --host`, a host filesystem mount, generic system-bus access,
@@ -482,7 +503,10 @@ newer one.
 
 AppImage work is also off the event loop. Inventory scans, update checks, and
 downloads run on `QThreadPool` with the same queued signals and request serials,
-read ELF metadata directly, and never leave user space.
+read ELF metadata directly, and never leave user space. Offline package icons
+likewise decode asynchronously on a dedicated bounded `QThreadPool` with LRU
+caching, and optional AppImage icon extraction caches decoded bytes under
+`${XDG_CACHE_HOME:-~/.cache}/dendro/package-icons/appimage/` with mode `0600`.
 
 <div align="center">
   <img src="data/screenshots/architecture.svg" alt="Dendro subsystem data flow" width="100%">
@@ -542,8 +566,10 @@ asks for a password to manage them.
   creates or removes a user-space `.desktop` launcher, inspects metadata, and
   deletes the binary without touching the RPM database.
 - Checks for updates over HTTPS `.zsync` and GitHub Releases, verifies any
-  published SHA-1 or SHA-256 digest, then replaces the existing file with an
-  atomic rename.
+  published SHA-1 or SHA-256 digest, writes owner-only (`0700`) permissions,
+  then replaces the existing file with an atomic rename. When `squashfs-tools`
+  (`unsquashfs`) is installed, embedded Type-2 AppImage icons are read without
+  executing the binary or extracting symlinks to disk.
 - An optional GitHub Personal Access Token raises GitHub's unauthenticated
   60-request/hour cap to 5,000. Tokens are stored in the desktop Secret
   Service (`org.freedesktop.secrets`) when a keyring is available, otherwise in
@@ -686,7 +712,7 @@ whitespace, for example `arch:noarch status:available`; every filter must match.
 | <kbd>Ctrl</kbd> + <kbd>G</kbd> | Open browsable Fedora Comps software groups |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>U</kbd> | Open the guided Fedora system release upgrade assistant |
 | <kbd>Ctrl</kbd> + <kbd>O</kbd> | Open a local `.rpm` package file |
-| <kbd>Ctrl</kbd> + <kbd>E</kbd> | Export a reproducible system manifest (JSON, TOML, or Kickstart) |
+| <kbd>Ctrl</kbd> + <kbd>E</kbd> | Export or import/compare a reproducible system manifest (JSON, TOML, or Kickstart export) |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> | Open DNF5 `/etc/dnf/versionlock.toml` rule manager |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>D</kbd> | Open read-only `.rpmnew` / `.rpmsave` configuration drift scanner |
 | <kbd>Ctrl</kbd> + <kbd>I</kbd> | Toggle the package inspector panel |
@@ -913,14 +939,20 @@ tools/    Repository/versionlock/mark helpers, taxonomy audit & evaluation, i18n
 tests/    Unit and headless Qt tests
 ```
 
-The primary modules are `dendro/core/rpm_inspection.py` and `dendro/core/*_workers.py`
+The primary modules are `dendro/cli.py` (read-only CLI),
+`dendro/core/rpm_inspection.py` and `dendro/core/*_workers.py`
 (re-exported through `dendro/core/backend.py` for RPM and DNF5 reads),
 `dendro/core/package_classifier.py` (evidence-aware taxonomy and removal guidance),
-`dendro/core/ecosystems.py` (the declarative ecosystem registry), `dendro/core/dnf5daemon.py`
-with `dendro/core/dnf5daemon_{types,transport,parsers}.py` (typed `org.rpm.dnf.v0`
-client), `dendro/core/fedora_releases.py`, `dendro/core/system_reboot.py`,
+`dendro/core/package_icons.py` and `dendro/ui/package_icons.py` (offline HiDPI icon
+resolution and async decode), `dendro/core/ecosystems.py` (the declarative
+ecosystem registry), `dendro/core/dnf5daemon.py` with
+`dendro/core/dnf5daemon_{types,transport,parsers}.py` (typed `org.rpm.dnf.v0`
+client), `dendro/core/fedora_releases.py`,
+`dendro/core/release_upgrade_readiness.py`, `dendro/core/offline_diagnostics.py`,
+`dendro/core/host_support.py`, `dendro/core/system_reboot.py`,
 `dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`,
-`dendro/core/system_manifest.py`, `dendro/core/flatpak_{maintenance,remotes,permissions}.py`,
+`dendro/core/system_manifest.py`, `dendro/core/manifest_import.py`,
+`dendro/core/flatpak_{maintenance,remotes,permissions}.py`,
 `dendro/core/github_api.py`, `dendro/core/appimage_{elf,inventory,updater,workers}.py`,
 `dendro/ui/appimage_dialog.py`,
 `dendro/ui/inspector_panel.py` (metadata, capabilities, virtualized manifest & `rpm -V`,

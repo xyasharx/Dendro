@@ -259,24 +259,52 @@ jobs:
           copr_out="$(mktemp -d)"
           srpm_extract="$(mktemp -d)"
           trap 'rm -rf "$copr_out" "$srpm_extract" "$GITHUB_WORKSPACE/rpmbuild"' EXIT
-          make -f .copr/Makefile srpm outdir="$copr_out" > /tmp/copr-srpm.log 2>&1
-          status=$?
-          cat /tmp/copr-srpm.log
-          if [ $status -ne 0 ]; then
-            report /tmp/copr-srpm.log ".copr/Makefile srpm" "$status"
-            exit 1
-          fi
 
+          # Exercise .copr/Makefile when the upstream release tag already exists.
+          # Pre-tag version-bump PRs intentionally have no v<version> tag yet;
+          # validate Makefile syntax with `make -n` instead of failing on HTTP 404.
+          upstream_repo="https://github.com/xyasharx/Dendro.git"
+          git ls-remote --exit-code --tags "$upstream_repo" "refs/tags/v${version}" >/dev/null 2>&1
+          tag_status=$?
+          if [ $tag_status -eq 0 ]; then
+            make -f .copr/Makefile srpm outdir="$copr_out" > /tmp/copr-srpm.log 2>&1
+            status=$?
+            cat /tmp/copr-srpm.log
+            if [ $status -ne 0 ]; then
+              report /tmp/copr-srpm.log ".copr/Makefile srpm" "$status"
+              exit 1
+            fi
+            rpm2cpio "$copr_out"/dendro-*.src.rpm | (cd "$srpm_extract" && cpio -idmu --no-absolute-filenames)
+            status=$?
+            if [ $status -ne 0 ] || [ ! -s "$srpm_extract/dendro-${version}.tar.gz" ]; then
+              srpm_files=$(ls -la "$srpm_extract" 2>&1 | tr '\n' '~')
+              echo "::error title=rpm-build-failed::COPR SRPM extract status=$status files=$srpm_files"
+              exit 1
+            fi
+          elif [ $tag_status -eq 2 ]; then
+            echo "Upstream tag v${version} is not published yet; checking .copr/Makefile syntax only."
+            make -n -f .copr/Makefile srpm outdir="$copr_out" > /tmp/copr-srpm.log 2>&1
+            status=$?
+            if [ $status -ne 0 ]; then
+              cat /tmp/copr-srpm.log
+              report /tmp/copr-srpm.log ".copr/Makefile -n" "$status"
+              exit 1
+            fi
+          else
+            echo "::warning title=copr-tag-check::git ls-remote for v${version} exited $tag_status; skipping .copr/Makefile download check"
+          fi
+          rm -rf "$copr_out" "$srpm_extract" "$GITHUB_WORKSPACE/rpmbuild"
+
+          # Always build the RPM against an immutable archive of the checked-out
+          # commit so PR changes (not the previous release tag) are tested.
           mkdir -p "$HOME/rpmbuild/SOURCES"
-          rpm2cpio "$copr_out"/dendro-*.src.rpm | (cd "$srpm_extract" && cpio -idmu --no-absolute-filenames)
+          git archive --format=tar.gz --prefix="Dendro-${version}/" HEAD \
+            > "$HOME/rpmbuild/SOURCES/dendro-${version}.tar.gz"
           status=$?
-          if [ $status -ne 0 ] || [ ! -s "$srpm_extract/dendro-${version}.tar.gz" ]; then
-            srpm_files=$(ls -la "$srpm_extract" 2>&1 | tr '\n' '~')
-            echo "::error title=rpm-build-failed::COPR SRPM extract status=$status files=$srpm_files"
+          if [ $status -ne 0 ] || [ ! -s "$HOME/rpmbuild/SOURCES/dendro-${version}.tar.gz" ]; then
+            echo "::error title=rpm-build-failed::git archive HEAD exited $status"
             exit 1
           fi
-          cp -f "$srpm_extract/dendro-${version}.tar.gz" "$HOME/rpmbuild/SOURCES/"
-          rm -rf "$copr_out" "$srpm_extract" "$GITHUB_WORKSPACE/rpmbuild"
 
           # One full build. Phase-by-phase only when it fails, so a green run
           # does not pay for building twice.

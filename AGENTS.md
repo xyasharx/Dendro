@@ -2,7 +2,7 @@
 
 Instructions for AI coding agents working in **Dendro** (`io.github.xyasharx.Dendro`), a native PyQt6 graphical package manager and dependency tree explorer for Fedora Linux (Python 3.12+, Fedora 44+, targeting `dnf5daemon-server >= 5.2.17`).
 
-This file describes the project as of **2.27.0**. It is not a changelog: it states the
+This file describes the project as of **2.28.0**. It is not a changelog: it states the
 invariants an agent must not break and the commands that prove they hold. When the code
 and this file disagree, the code is right and this file is a bug — fix it in the same
 change.
@@ -18,7 +18,7 @@ change.
   checking that the section still tells an agent to read `.github/workflows/ci.yml` instead of a copy of its
   file list. A stale map is worse than no map, because an agent trusts it and then edits a
   module that no longer exists.
-- **Keep user state untouched:** Always isolate `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in temporary directories when running tests or CLI checks so `~/.cache/dendro/capabilities_v6.db` and user config are never mutated.
+- **Keep user state untouched:** Always isolate `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in temporary directories when running tests or CLI checks so `~/.cache/dendro/` (capabilities, AppStream, and package-icon caches) and user config are never mutated.
 - **Verify external APIs and protocol quirks via live web search & official docs before coding:** Before generating or refactoring code, use live web search and documentation tools to consult current official documentation and confirmed repository examples; never assume submodule paths, method signatures, wire/header formats, or backend quirks from memory, and never introduce deprecated or outdated code, packages, or solutions.
 - **Prefer modern, optimized architecture and remove obsolete code:** Prioritize the most modern, idiomatic, up-to-date architecture and optimized code for Dendro's target stack, verify real-world backend/desktop quirks (e.g., KDE vs. GNOME, KeePassXC vs. gnome-keyring), and actively remove inefficient, redundant, dead, or obsolete code.
 - **Never mask import or setup errors inside runtime fallbacks:** Gate optional dependencies explicitly (e.g., via `importlib.util.find_spec`) so broken submodule imports fail loudly when the package is installed, reserve fallback paths strictly for runtime unavailability, and add tests asserting installed dependencies import cleanly.
@@ -116,7 +116,7 @@ change.
 │   │   ├── transaction_controller.py # Daemon plan resolution, review, & execution
 │   │   ├── versionlock.py         # Pure-Python tomllib /etc/dnf/versionlock.toml parser, matcher & serializer
 │   │   ├── versionlock_runner.py  # Polkit-authorized pkexec runner for dendro-versionlock-helper
-│   │   └── worker_lifecycle.py    # Shutdown-safe QRunnable base (teardown no-op)
+│   │   └── worker_lifecycle.py    # WorkerScope, WeakBoundSlot & ShutdownSafeRunnable (teardown-safe lifecycle)
 │   └── ui/                        # PyQt6 UI layer (never blocks event loop)
 │       ├── advisory_dialog.py     # Security advisory list & detail pane
 │       ├── appimage_dialog.py     # Isolated user-space AppImage companion manager window
@@ -253,7 +253,8 @@ change.
 12. **Keep scheduled update checks non-intrusive and manifest exports sanitized & read-only.**
     - `dendro/core/network_updates.py` inspects Qt `QNetworkInformation` state (preferring `Feature.Metered`) strictly to skip automatic scheduled checks on metered links and never auto-installs packages without a reviewed transaction.
     - `dendro/core/fedora_releases.py` bounds HTTPS release metadata fetches (`bodhi.fedoraproject.org` / `fedoraproject.org`) with deterministic local fallback. `dendro/core/release_upgrade_readiness.py` + `dendro/ui/system_upgrade_dialog.py` surface best-effort pre-stage safeguards (host/network/disk-space checks, enabled third-party repo summary, and recovery guidance); `dendro/ui/transaction_plan_dialog.py` shows plan-specific disk/repo-impact safeguards before staging. Upgrades are submitted exclusively through `org.rpm.dnf.v0` (`Rpm.system_upgrade`) + retain-and-confirm plan review.
-    - `dendro/core/system_manifest.py` is strictly read-only, strips control characters and newlines from repository/package strings, validates Kickstart/TOML tokens (`shlex.quote`, regex allowlists) against directive or key injection, and never exports credentials, proxy passwords, GPG keys, or machine IDs.
+    - `dendro/core/system_manifest.py` is strictly read-only, strips control characters and newlines from repository/package strings, validates Kickstart/TOML tokens (`shlex.quote`, regex allowlists) against directive or key injection, and never exports credentials, proxy passwords, GPG keys, or machine IDs. `dendro/core/manifest_import.py` is strictly preview-only (JSON/TOML import and comparison; Kickstart import is rejected) and hands missing packages off only through the standard retain-and-confirm DNF5 transaction plan.
+    - Keep `dendro/core/package_icons.py` and `dendro/ui/package_icons.py` strictly offline: never fetch AppStream `remote` icon URLs, keep file/decompression/decode reads bounded, never execute AppImages or extract symlinks to disk during optional `unsquashfs` extraction, and call `peek_instance()` (never blocking catalog loads) inside `paint()` or UI constructors.
 
 ---
 
@@ -267,7 +268,7 @@ change.
 - **Respect explicit D-Bus integer widths:** `org.rpm.dnf.v0.History.list` requires signed 64-bit `limit` (`INT64` via `dendro/core/dnf5daemon_types.py::DbusInt64`), whereas bare Python `int` values in `a{sv}` variants marshal as signed 32-bit `INT32` (such as `Rpm.list_fd`'s `'latest-limit'`). Do not conflate them or break depth-bounded `_unwrap_dbus_value` / `unwrap_message_body` validation.
 - **Keep `rpm -V` parsing C-locale deterministic:** Force `LC_ALL=C` in `PackageVerifyWorker`, preserve parenthesized filenames by matching only recognized C-locale errno/state suffixes, and render unreadable root-only entries as `[UNREADABLE]` rather than missing/modified (`dendro/core/backend_parsers.py`, `dendro/ui/inspector_manifest.py`).
 - **Isolate AppImage child environments on desktop handoffs:** Preserve pre-bundle host paths under `DENDRO_ORIG_*` in `data/AppRun` and launch desktop URLs (`dendro/ui/external_links.py`, `dendro/core/process_utils.py`) with a sanitized host environment.
-- **Workers outlive the widgets that own them.** A `QThreadPool` runnable can still be running when the window closes and Qt destroys the window's children; emitting a signal from it then raises `RuntimeError: wrapped C/C++ object ... has been deleted` inside the pool thread. Build every background worker on `dendro/core/worker_lifecycle.py::ShutdownSafeRunnable`, which turns that specific teardown error into a silent terminal no-op while letting genuine programming errors propagate. Do not catch `RuntimeError` by hand and do not swallow it broadly — a blanket catch also hides the bugs that are not teardown.
+- **Workers outlive the widgets that own them.** A `QThreadPool` runnable can still be running when the window closes and Qt destroys the window's children; emitting a signal from it then raises `RuntimeError: wrapped C/C++ object ... has been deleted` inside the pool thread. Build every background worker on `dendro/core/worker_lifecycle.py::ShutdownSafeRunnable`, which turns that specific teardown error into a silent terminal no-op while letting genuine programming errors propagate. Do not catch `RuntimeError` by hand and do not swallow it broadly — a blanket catch also hides the bugs that are not teardown. Keep every `QThreadPool` managed by `WorkerScope` unparented (`QThreadPool()`, never `QThreadPool(self)`): Qt's `~QObject()` destroys a child pool via `waitForDone()` without `WorkerScope`'s cancel/timeout and can deadlock against PyQt6's GIL if a worker is still active during teardown.
 - **Never `setFont` from inside a model notification.** A font change starts its own cascade; if it begins inside `rowsInserted`/`layoutChanged`, the cascade reaches a shared header's `updateGeometries` while the model is still being mutated, which segfaults. Follow the font from the widget's `FontChange` event instead, where a cascade is the event being handled rather than something started inside a notification.
 - **Never mutate a sibling scrollbar from inside `rangeChanged`.** Setting a bar's value while it is delivering a range change re-enters the same delivery. Where two views must share a scroll position, give them **one bar object** (`setVerticalScrollBar`) rather than copying values between two.
 - **SQLite WAL cache:** Capability lookups cache in `~/.cache/dendro/capabilities_v6.db`. Respect `XDG_CACHE_HOME` and keep schema/versioning consistent if changing cached shapes.

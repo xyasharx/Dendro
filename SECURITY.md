@@ -10,7 +10,7 @@ Security fixes are backported only to the active release line and supported Fedo
 
 | Version / Target | Support Status | Notes |
 | --- | --- | --- |
-| Latest `2.x` release (`2.27.0`, `main`) | Supported | Receives security fixes and GitHub Security Advisories |
+| Latest `2.x` release (`2.28.0`, `main`) | Supported | Receives security fixes and GitHub Security Advisories |
 | Earlier `2.x` / `1.x` releases | Unsupported | Upgrade to the latest release; no backports |
 | Fedora 44+ (`dnf5daemon-server >= 5.2.17`) | Supported | Requires supported `dnf5daemon-server` and `polkit` |
 | End-of-life Fedora releases | Unsupported | Upstream platform packages no longer receive fixes |
@@ -70,7 +70,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Any code path allowing non-RPM distributions (Flatpak, AppImage, source checkout) to spawn or reach a host helper.
 
 2. **DNF5 Daemon Transactions, Release Upgrades, Offline Lifecycle & Operation Serialization**
-   (`dendro/core/dnf5daemon.py`, `dendro/core/transaction_controller.py`, `dendro/core/operation_gate.py`, `dendro/core/fedora_releases.py`, `dendro/core/system_reboot.py`, `dendro/core/restart_awareness.py`, `dendro/ui/transaction_plan_dialog.py`, `dendro/ui/system_upgrade_dialog.py`, `dendro/ui/downgrade_dialog.py`, `dendro/ui/groups_dialog.py`, `dendro/ui/offline_banner.py`, `dendro/ui/restart_banner.py`)
+   (`dendro/core/dnf5daemon.py`, `dendro/core/transaction_controller.py`, `dendro/core/operation_gate.py`, `dendro/core/fedora_releases.py`, `dendro/core/release_upgrade_readiness.py`, `dendro/core/offline_diagnostics.py`, `dendro/core/system_reboot.py`, `dendro/core/restart_awareness.py`, `dendro/ui/transaction_plan_dialog.py`, `dendro/ui/system_upgrade_dialog.py`, `dendro/ui/downgrade_dialog.py`, `dendro/ui/groups_dialog.py`, `dendro/ui/offline_banner.py`, `dendro/ui/offline_diagnostics_dialog.py`, `dendro/ui/restart_banner.py`)
    - Any ability to execute or stage a transaction different from the resolved and retained plan displayed to the user (including single/batch installs, removals, reinstalls, downgrades, distro-syncs, history undo/reverse plans, Comps group plans, local `.rpm` paths, or `system-upgrade` plans).
    - Bypasses of `/etc/dnf/protected.d/` protected-package removal warnings.
    - Any regression introducing privileged `dnf` CLI execution (`pkexec dnf ...` / `sudo dnf ...`) instead of `org.rpm.dnf.v0`.
@@ -99,21 +99,23 @@ Dendro is explicitly structured around least privilege. Security reports affecti
    - Unintended Flatpak permission expansion (anything beyond `--system-talk-name=org.rpm.dnf.v0` on the system bus, host filesystem mounts, `flatpak-spawn --host`, or host RPM MIME claims).
    - Unpinned, unverified, or non-reproducible external downloads in `io.github.xyasharx.Dendro.yml` or `build_appimage.sh`.
 
-6. **Untrusted Metadata, XML, Catalogs, Advisories & Repository Origin Parsing**
-   (`dendro/core/package_metadata.py`, `dendro/ui/advisory_dialog.py`, repository origin validation)
+6. **Untrusted Metadata, XML, Catalogs, Package Icons, Advisories & Repository Origin Parsing**
+   (`dendro/core/package_metadata.py`, `dendro/core/package_icons.py`, `dendro/ui/package_icons.py`, `dendro/ui/advisory_dialog.py`, repository origin validation)
    - XML entity expansion (XXE / Billion Laughs) or unbounded memory/CPU/decompression bombs across Comps XML, AppStream 1.0 XML, DEP-11 YAML, and `.zck`/`.zst` metadata streams (must use streaming `defusedxml` and bounded reads).
+   - Any bypass in `dendro/core/package_icons.py` or `dendro/ui/package_icons.py` fetching AppStream `remote` icon URLs over the network, bypassing `O_NONBLOCK` regular-file / `.svgz` decompression / `QImageReader` dimension bounds, rendering unsafe SVG constructs, executing AppImages or extracting symlinks to disk during optional `unsquashfs` extraction, or writing AppImage cache files outside `$XDG_CACHE_HOME/dendro/package-icons/appimage/` with mode wider than `0600`.
    - Spoofing Fedora, COPR, or RPM Fusion trust badges/origins via URL path, query, user-info (`@`), or lookalike hostname tricks rather than strict parsed `baseurl` hostname matching.
    - Rendering unescaped repository advisory descriptions as HTML or building clickable CVE/Bugzilla links from unvalidated, unencoded identifiers.
 
-7. **Subprocess, Host-Environment, Network Checks, Manifest Export & External Helpers**
-   (`dendro/core/backend.py`, `dendro/core/host_environment.py`, `dendro/core/rpmostree_status.py`, `dendro/core/rpm_inspection.py`, `dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`, `dendro/core/system_manifest.py`, `dendro/ui/manifest_export_dialog.py`, `dendro/core/process_utils.py`, `dendro/ui/external_links.py`, Flatpak helpers)
+7. **Subprocess, Host-Environment, CLI, Network Checks, Manifest Export/Import & External Helpers**
+   (`dendro/cli.py`, `dendro/core/backend.py`, `dendro/core/host_environment.py`, `dendro/core/host_support.py`, `dendro/core/rpmostree_status.py`, `dendro/core/rpm_inspection.py`, `dendro/core/restart_awareness.py`, `dendro/core/network_updates.py`, `dendro/core/system_manifest.py`, `dendro/core/manifest_import.py`, `dendro/ui/manifest_export_dialog.py`, `dendro/core/process_utils.py`, `dendro/ui/external_links.py`, Flatpak helpers)
    - Argument injection, unsafe shell invocation (`shell=True`), missing `--` option terminators, or leaking AppImage `LD_LIBRARY_PATH` / `PYTHONHOME` / `QT_PLUGIN_PATH` variables when launching external desktop URL handlers (`DENDRO_ORIG_*` restoration in `data/AppRun` / `dendro/core/process_utils.py`).
    - Executing package scriptlets or mutating host state when inspecting a local `.rpm` file path (`dendro/core/rpm_inspection.py` / `dendro/main.py`).
    - Any bypass allowing live `org.rpm.dnf.v0` mutations or `tools/dendro-repo-helper.py` execution on Fedora Atomic / OSTree (including unlocked `usroverlay`), native composefs `bootc` deployments (including `bootc usr-overlay`), or read-only `/usr` hosts, or allowing container-to-host system-bus cross-talk from an unbooted container.
    - Any bypass allowing scheduled `network_updates.py` checks to mutate host packages silently or bypass `QNetworkInformation` metered-connection deferral when enabled.
-   - Injection of Kickstart directives, TOML keys, control characters, or accidental leakage of secrets/credentials/machine IDs in `dendro/core/system_manifest.py` exports.
+   - Injection of Kickstart directives, TOML keys, control characters, or accidental leakage of secrets/credentials/machine IDs in `dendro/core/system_manifest.py` exports; or any bypass in `dendro/core/manifest_import.py` accepting Kickstart imports or mutating host state without handing off to the retain-and-confirm DNF5 transaction plan.
+   - Any path in `dendro/cli.py` performing package/host mutations or bypassing host-environment guardrails (the CLI subcommands `diagnostics`, `manifest export`, `repos`, `search`, `updates`, and `list` are strictly read-only).
    - Any code path in `dendro/core/rpmostree_status.py` performing privileged mutations, invoking root-privileged `bootc status`, connecting to `rpm-ostree` transaction sockets, or trusting caller environment variables for host capability gating.
-   - Any bypass in `dendro/core/appimage_elf.py`, `dendro/core/appimage_inventory.py`, `dendro/core/appimage_updater.py`, or `dendro/core/appimage_workers.py` executing untrusted AppImage binaries during inspection/desktop integration, allowing non-HTTPS downloads or redirects, skipping `.zsync` SHA-1 / SHA-256 / ELF verification prior to `os.replace`, scanning system directories (`/usr`, `/etc`, `/opt`), or invoking root-privileged `am` instead of user-space `appman`/`app-manager`.
+   - Any bypass in `dendro/core/appimage_elf.py`, `dendro/core/appimage_inventory.py`, `dendro/core/appimage_updater.py`, or `dendro/core/appimage_workers.py` executing untrusted AppImage binaries during inspection/desktop integration, allowing non-HTTPS downloads or redirects, skipping `.zsync` SHA-1 / SHA-256 / ELF verification prior to `os.replace`, installing AppImages with permissions wider than owner-only `0700`, scanning system directories (`/usr`, `/etc`, `/opt`), or invoking root-privileged `am` instead of user-space `appman`/`app-manager`.
 
 ### Out of Scope / Non-Vulnerabilities
 
