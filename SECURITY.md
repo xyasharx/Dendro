@@ -16,9 +16,9 @@ Security fixes are backported only to the active release line and supported Fedo
 | End-of-life Fedora releases | Unsupported | Upstream platform packages no longer receive fixes |
 
 **Distribution scope:**
-- **Native RPM (COPR `xyasharx/dendro`):** Full feature set on traditional mutable Fedora RPM hosts, including the constrained Polkit repository-file helper (`tools/dendro-repo-helper.py` + `data/org.dendro.policy`).
-- **AppImage / Source checkout:** Uses the host's DNF5 system daemon (`org.rpm.dnf.v0`) on mutable Fedora hosts; the `/etc/yum.repos.d/` helper is intentionally absent and unsupported outside RPM installations. On Fedora Atomic / OSTree, native composefs `bootc`, and read-only `/usr` hosts, operates strictly in read-only RPM inspection + Flatpak management mode.
-- **Flatpak:** Targets traditional mutable Fedora DNF5 hosts through `--system-talk-name=org.rpm.dnf.v0` only; host RPM database reads, Flatpak management, and the repository helper are unavailable inside the sandbox.
+- **Native RPM (COPR `xyasharx/dendro`):** Full feature set on traditional mutable Fedora RPM hosts, including the three constrained Polkit helpers (`tools/dendro-repo-helper.py`, `tools/dendro-versionlock-helper.py`, `tools/dendro-mark-helper.py` + `data/org.dendro.policy`).
+- **AppImage / Source checkout:** Uses the host's DNF5 system daemon (`org.rpm.dnf.v0`) on mutable Fedora hosts; the three RPM-only Polkit helpers (repository files, versionlock rules, and install-reason marks) are intentionally absent and unsupported outside RPM installations. On Fedora Atomic / OSTree, native composefs `bootc`, and read-only `/usr` hosts, operates strictly in read-only RPM inspection + Flatpak + user-space AppImage management mode.
+- **Flatpak:** Targets traditional mutable Fedora DNF5 hosts through `--system-talk-name=org.rpm.dnf.v0` only; host RPM database reads, Flatpak management, the AppImage companion manager, and the RPM-only Polkit helpers are unavailable inside the sandbox.
 - **Unbooted containers (`toolbx`, `distrobox`):** Read-only container RPM and DNF5 inspection only; `org.rpm.dnf.v0` and Polkit helpers are refused when the container does not run its own booted `systemd` PID 1.
 
 ---
@@ -120,7 +120,7 @@ Dendro is explicitly structured around least privilege. Security reports affecti
 The following are generally **not** considered vulnerabilities in Dendro:
 
 - **Upstream component bugs:** Vulnerabilities inside `dnf5daemon-server`, `libdnf5`, `librpm`, `polkit`, `flatpak`, `PyQt6`, or Qt itself should be reported to Fedora / Red Hat Bugzilla or the respective upstream project (though reports explaining how Dendro triggers or amplifies an upstream bug are welcome).
-- **Expected Polkit-authorized actions:** Installing, updating, or removing packages or adding/removing a signed HTTPS `.repo` file after the user explicitly authenticates to Polkit.
+- **Expected Polkit-authorized actions:** Installing, updating, or removing packages, adding/removing a signed HTTPS `.repo` file, editing /etc/dnf/versionlock.toml, or updating package install reasons after the user explicitly authenticates to Polkit.
 - **Malicious third-party repositories or packages:** Risks arising from a user intentionally adding an untrusted repository or installing untrusted packages/scriptlets (Dendro exposes `%pre`/`%post`/`%preun`/`%postun` scriptlets for user review prior to installation).
 - **Container / non-systemd limitations:** Unavailability of DNF5/Polkit mutations inside unbooted containers (e.g., `toolbox`, `webtop`) lacking systemd PID 1 and system D-Bus.
 - **Build provenance strings:** `dendro --version` reports the source snapshot's Git commit and tree ID for diagnostics; it is not a cryptographic attestation of the build environment.
@@ -131,8 +131,8 @@ The following are generally **not** considered vulnerabilities in Dendro:
 
 Dendro relies on layered preventive checks in development and CI (`.github/workflows/ci.yml`):
 
-- **Static & dependency security:** GitHub CodeQL (workflow and Python), Dependabot and Renovate for dependencies and pinned actions, GitHub secret scanning and code scanning, and `bandit -lll` over the security-sensitive modules. Actions are pinned by commit SHA.
+- **Static & dependency security:** GitHub CodeQL (workflow and Python), Dependabot (`.github/dependabot.yml`) and the scheduled pin updater (`.github/workflows/update-release-pins.yml`) for dependencies and pinned actions, GitHub secret scanning and code scanning, and `bandit -lll` over `dendro`, `tools`, and `setup.py`. Actions are pinned by commit SHA.
 - **Hardened parsing & pinned inputs:** Streaming `defusedxml` for all catalog XML, hash-pinned (`sha256`) offline Flatpak runtime dependencies, and checksum-verified AppImage build inputs. Build provenance (`dendro --version`) reports the Git commit and tree ID for diagnostics; it is not a build attestation, and is out of scope as a claim of one.
-- **Privilege isolation:** Host mutations go exclusively through `org.rpm.dnf.v0` (for DNF5), Flatpak's own Polkit helper (system-wide Flatpak), or the single-purpose repository helper (RPM-only). Dendro never holds root, never reads a password, and serialises every host-affecting operation through `dendro/core/operation_gate.py`.
+- **Privilege isolation:** Host mutations go exclusively through `org.rpm.dnf.v0` (for DNF5), Flatpak's own Polkit helper (system-wide Flatpak), or the three single-purpose RPM-only Polkit helpers (`dendro-repo-helper`, `dendro-versionlock-helper`, `dendro-mark-helper`). Dendro never holds root, never reads a password, and serialises every host-affecting operation through `dendro/core/operation_gate.py`.
 - **No live host mutations in CI:** `tests/` uses a typed fake D-Bus transport and mocked subprocess/Flatpak responses, so the suite runs in containers without Polkit, system D-Bus, or a real package database. A test that needs any of those is a bug in the test.
 - **The trust model is a test surface, not just prose:** the invariants above — declining key prompts, no `sudo`/`pkexec`/`flatpak-spawn` in the Flatpak path, `--user`-only Flatpak permission overrides, strict `baseurl`/COPR hostname matching, `TRADITIONAL_FEDORA`-only reboot/`needs-restarting` gating, sanitized Kickstart/TOML/JSON manifest export, `operation_gate.py` serialization, and read-only behaviour on Atomic/OSTree/composefs `bootc` — are asserted by the suite, so a regression fails CI rather than shipping.

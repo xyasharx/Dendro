@@ -179,7 +179,7 @@ change.
 ├── build_appimage.sh              # x86_64 AppImage builder (pinned downloads)
 ├── .editorconfig / .gitattributes # Formatting & LF line-ending enforcement
 ├── .copr/Makefile                 # COPR SRPM build hook
-├── .github/                       # dependabot.yml & workflows (ci, release, update-release-pins)
+├── .github/                       # dependabot.yml & workflows (ci, pages, release, update-release-pins)
 ├── ci/                            # CI helper scripts (AppStream, AppImage smoke test)
 ├── docs/                          # Published GitHub Pages landing site, assets & sitemap
 ├── data/
@@ -188,7 +188,7 @@ change.
 │   ├── AppRun / dendro.bash / dendro.1 # AppImage entry point, completion, man page
 │   ├── io.github.xyasharx.Dendro.desktop
 │   ├── io.github.xyasharx.Dendro.metainfo.xml
-│   └── org.dendro.policy          # Polkit policy for constrained repo helper
+│   └── org.dendro.policy          # Polkit policy for constrained repo, versionlock & mark helpers
 ├── tools/
 │   ├── dendro-i18n.py             # Translation extractor & catalog coverage check
 │   ├── dendro-mark-helper.py      # Root libdnf5 helper for package install-reason updates (user/dependency/weak)
@@ -198,7 +198,7 @@ change.
 │   ├── dendro-versionlock-helper.py # Root helper for /etc/dnf/versionlock.toml add/exclude/delete/clear
 │   ├── update_release_pins.py     # Hash-verified AppImage & release pin updater
 │   └── verify_release_tag.py      # Tag-to-pyproject version gate
-└── tests/                         # 90 test files; unit & headless Qt (fake D-Bus)
+└── tests/                         # Unit & headless Qt tests (fake D-Bus)
 ```
 
 
@@ -227,7 +227,7 @@ change.
    - Classify Fedora, COPR, and RPM Fusion origins strictly from parsed `baseurl` hostnames—never by substring matching in paths, queries, userinfo fields, or lookalike hostnames.
 6. **Preserve the Flatpak sandbox contract (`io.github.xyasharx.Dendro.yml`).**
    - Only `--system-talk-name=org.rpm.dnf.v0` is permitted on the system bus. Never add `--talk-name=org.freedesktop.Flatpak`, `flatpak-spawn --host`, host filesystem mounts, generic system-bus access, or generic Polkit actions.
-   - Never add networked `pip install` or PyPI dependencies inside the Flatpak manifest; dependencies outside `PyQt.BaseApp` (such as `defusedxml`) must be hash-pinned (`sha256`) and installed offline (`--no-index --no-deps`).
+   - Never add networked `pip install` or PyPI dependencies inside the Flatpak manifest; dependencies outside `PyQt.BaseApp` (such as `defusedxml` and `jeepney`) must be hash-pinned (`sha256`) and installed offline (`--no-index --no-deps`).
    - Keep `MimeType=` and `%[fFuU]` stripped from the Flatpak-installed `.desktop` file.
 7. **Parse all external/catalog XML with `defusedxml`.**
    - Stream Comps and AppStream XML via `defusedxml` in `dendro/core/package_metadata.py` without retaining full DOM trees; index every `pkgname` in multi-package components.
@@ -260,7 +260,7 @@ change.
 - **Never block the Qt main/event loop:** Run RPM inspections, catalog parsing, `rpm -V`, D-Bus daemon calls, and Flatpak CLI/helper actions off the UI thread via `QThreadPool` workers (`dendro/core/backend.py`, `dendro/ui/main_window.py`).
 - **Guard native bindings with `RPM_GLOBAL_LOCK`:** Every native `librpm` call must hold `RPM_GLOBAL_LOCK`.
 - **Degrade optional bindings explicitly:** Missing native `librpm` bindings (e.g., in AppImage/Flatpak/non-host environments) must result in explicit reduced capability or subprocess fallback, never silent failure or crashes.
-- **Handle RPM pseudo-packages cleanly:** In `_query_native_librpm` (`dendro/core/backend.py`), skip `gpg-pubkey` pseudo-package records (which intentionally lack an architecture) rather than treating them as malformed and triggering a full `'rpm -qa'` fallback. Reserve fallback for genuinely incomplete package records.
+- **Handle RPM pseudo-packages cleanly:** In `_query_native_librpm` (`dendro/core/rpm_workers.py`), skip `gpg-pubkey` pseudo-package records (which intentionally lack an architecture) rather than treating them as malformed and triggering a full `'rpm -qa'` fallback. Reserve fallback for genuinely incomplete package records.
 - **Keep DNF5 vs DNF4 `Provides:` framing honest:** DNF5 remote search safely record-frames newline-valued `Provides:` records before classification; keep legacy DNF4 scalar-only rather than guessing list boundaries.
 - **Respect explicit D-Bus integer widths:** `org.rpm.dnf.v0.History.list` requires signed 64-bit `limit` (`INT64` via `dendro/core/dnf5daemon_types.py::DbusInt64`), whereas bare Python `int` values in `a{sv}` variants marshal as signed 32-bit `INT32` (such as `Rpm.list_fd`'s `'latest-limit'`). Do not conflate them or break depth-bounded `_unwrap_dbus_value` / `unwrap_message_body` validation.
 - **Keep `rpm -V` parsing C-locale deterministic:** Force `LC_ALL=C` in `PackageVerifyWorker`, preserve parenthesized filenames by matching only recognized C-locale errno/state suffixes, and render unreadable root-only entries as `[UNREADABLE]` rather than missing/modified (`dendro/core/backend_parsers.py`, `dendro/ui/inspector_manifest.py`).
@@ -321,8 +321,9 @@ change.
 Always run checks with isolated XDG state:
 
 ```bash
-export XDG_CONFIG_HOME="$(mktemp -d)"
-export XDG_CACHE_HOME="$(mktemp -d)"
+XDG_CONFIG_HOME="$(mktemp -d)"
+XDG_CACHE_HOME="$(mktemp -d)"
+export XDG_CONFIG_HOME XDG_CACHE_HOME
 trap 'rm -rf "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"' EXIT
 ```
 
@@ -377,7 +378,7 @@ done
 ```
 
 Use that form, not a single-process run, when a failure looks non-deterministic.
-A single Python process shares one Qt state across 74 test files, so a fault takes the
+A single Python process shares one Qt state across the entire test suite, so a fault takes the
 whole interpreter with it and reports only the file that died — losing every
 result after it. CI's `-u` is not cosmetic either: on a segfault the interpreter
 dies before `atexit` flushes buffered pipes, so a crash once arrived with an
@@ -434,6 +435,8 @@ ones whose users see the banners.
 desktop-file-validate data/io.github.xyasharx.Dendro.desktop
 appstreamcli validate --no-net data/io.github.xyasharx.Dendro.metainfo.xml
 flatpak-builder --show-manifest io.github.xyasharx.Dendro.yml >/dev/null
+bash -n data/AppRun data/dendro.bash build_appimage.sh ci/prepare_appstream_validator.sh ci/smoke_test_appimage.sh
+python3 -c 'import defusedxml.ElementTree as ET; ET.parse("data/org.dendro.policy")'
 python3 tools/verify_release_tag.py --tag "v$(rpmspec -q --qf '%{VERSION}' dendro.spec)"
 ```
 
@@ -484,7 +487,7 @@ Dendro ships its own JSON message catalogs instead of Qt Linguist `.qm` files. `
 
 When your changes touch cross-cutting parts of the project, keep these synchronized:
 
-- **Version bumps — core metadata and documentation surfaces pinned by tests.** Keep `pyproject.toml` (canonical), `dendro.spec` (`Version:`, `Release: 1`, and top `%changelog`), the newest `<release>` in `data/io.github.xyasharx.Dendro.metainfo.xml`, `AGENTS.md`, `SECURITY.md`, and the version badge in `data/screenshots/architecture.svg` in sync. `tests/test_entrypoint.py` and `tests/test_project_docs.py` enforce version parity across metadata and policy docs before a tag is created.
+- **Version bumps — core metadata and documentation surfaces pinned by tests.** Keep `pyproject.toml` (canonical), `dendro.spec` (`Version:`, `Release: 1`, and top `%changelog`), the newest `<release>` in `data/io.github.xyasharx.Dendro.metainfo.xml`, `docs/index.html` (`softwareVersion`), `AGENTS.md`, `SECURITY.md`, and the version badge in `data/screenshots/architecture.svg` in sync. `tests/test_entrypoint.py` and `tests/test_project_docs.py` enforce version parity across metadata and policy docs before a tag is created.
 - **Releasing.** The tag drives everything: pushing a `v*.*.*` tag runs `.github/workflows/release.yml`, which runs `tools/verify_release_tag.py` (tag must equal `project.version`), builds the AppImage and distributions, publishes the release with all assets, and triggers COPR. Publish a version bump through a PR and let CI pass **before** tagging; a tag that fails validation publishes nothing and the tag must then be deleted, which is a worse position than a red PR. Never re-use or move a pushed tag.
 - **Release notes are curated, not generated.** The workflow creates the release with GitHub's auto-generated notes; the maintainer then replaces the body with hand-written notes. Match the existing shape: an opening paragraph, `### Highlights`, themed sections, `### Upgrade notes`, `## What's Changed` (one line per PR, in the `* title by @author in <url>` form), the `**Full Changelog**` link, and `### Special Thanks`. Never put a contributor's or tool's name in the title, body, or branch.
 - **New Python modules or data files:** Verify inclusion in `pyproject.toml`/`setup.py`, `dendro.spec` (`%files`), `io.github.xyasharx.Dendro.yml` (`cp -a ...`), and `build_appimage.sh`.
