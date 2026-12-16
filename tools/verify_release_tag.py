@@ -9,11 +9,17 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
+__all__ = ("main",)
+
 
 def _parse_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Validate a release tag against project.version in pyproject.toml."
-    )
+    parser_kwargs: dict[str, object] = {
+        "description": "Validate a release tag against project.version in pyproject.toml.",
+        "allow_abbrev": False,
+    }
+    if sys.version_info >= (3, 14):
+        parser_kwargs["color"] = False
+    parser = argparse.ArgumentParser(**parser_kwargs)  # type: ignore[arg-type]
     parser.add_argument(
         "--tag",
         required=True,
@@ -63,6 +69,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         version = _project_version(options.pyproject)
     except ValueError as error:
         print(f"Release version validation failed: {error}", file=sys.stderr)
+        return 2
+
+    if any(ch in options.tag for ch in ("\x00", "\r", "\n")):
+        print(
+            f"Release tag contains invalid control characters: {options.tag!r}.",
+            file=sys.stderr,
+        )
         return 2
 
     expected_tag = f"v{version}"

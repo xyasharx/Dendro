@@ -32,7 +32,7 @@ modules:
   - name: python3-defusedxml
     buildsystem: simple
     build-commands:
-      - python3 -m pip install --no-index --no-deps --prefix=/app defusedxml-0.7.1-py2.py3-none-any.whl
+      - python3 -m pip install --no-index --no-deps --no-build-isolation --disable-pip-version-check --no-cache-dir --prefix=/app defusedxml-0.7.1-py2.py3-none-any.whl
     sources:
       - type: file
         url: https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl
@@ -43,7 +43,7 @@ modules:
   - name: python3-jeepney
     buildsystem: simple
     build-commands:
-      - python3 -m pip install --no-index --no-deps --prefix=/app jeepney-0.9.0-py3-none-any.whl
+      - python3 -m pip install --no-index --no-deps --no-build-isolation --disable-pip-version-check --no-cache-dir --prefix=/app jeepney-0.9.0-py3-none-any.whl
     sources:
       - type: file
         url: https://files.pythonhosted.org/packages/b2/a3/e137168c9c44d18eff0376253da9f1e9234d0239e0ee230d2fee6cea8e55/jeepney-0.9.0-py3-none-any.whl
@@ -63,7 +63,7 @@ modules:
         cat > /app/bin/dendro <<'EOF'
         #!/bin/sh
         export PYTHONPATH="/app/share/dendro${PYTHONPATH:+:${PYTHONPATH}}"
-        exec python3 -m dendro "$@"
+        exec python3 -s -m dendro "$@"
         EOF
       - chmod 0755 /app/bin/dendro
       # A sandbox cannot safely claim a host-local RPM MIME handler, and Flatpak exports icons prefixed with the app ID.

@@ -47,6 +47,12 @@ if [[ "${1:-}" == 'validate-tree' ]]; then
 fi
 exec docker run --rm \
     --network none \
+    --read-only \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --tmpfs /tmp:rw,noexec,nosuid \
+    --env HOME=/tmp \
+    --env XDG_CACHE_HOME=/tmp \
     --volume "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:ro" \
     --workdir "${GITHUB_WORKSPACE}" \
     dendro-appstream-validator:1.0.2 "$@"

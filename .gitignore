@@ -54,6 +54,7 @@ coverage.xml
 build-dir/
 _build/
 AppDir/
+rpmbuild/
 squashfs-root/
 wheelhouse/
 *.AppImage

@@ -4,23 +4,57 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import ssl
+import stat
+import sys
+import tempfile
 import tomllib
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+__all__ = (
+    "PROJECT_ROOT",
+    "FetchJson",
+    "PinChange",
+    "ResolvedArtifact",
+    "ResolvedPins",
+    "apply_updates",
+    "format_markdown_summary",
+    "main",
+    "resolve_latest_pins",
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+_SAFE_PIN_URL_RE = re.compile(r"^https://[^\s'\"\\<>\x00-\x1f\x7f]+$")
 _MANYLINUX_VERSION_RE = re.compile(r"manylinux_(\d+)_(\d+)_x86_64\b")
 _MAX_APPIMAGE_GLIBC = (2, 35)  # Ubuntu 22.04 (Jammy) runner and AppImage baseline
 _REQUEST_TIMEOUT_SECONDS = 25
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on upstream JSON metadata
+_MAX_REDIRECTS = 5
+_MAX_PYQT6_VERSIONS_TO_PROBE = 20
 
-_GITHUB_HOSTS = ("https://api.github.com/",)
+_GITHUB_API_HOST = "api.github.com"
+_ALLOWED_REQUEST_HOSTS = frozenset({_GITHUB_API_HOST, "pypi.org"})
+_ALLOWED_REDIRECT_HOSTS = frozenset(
+    {
+        _GITHUB_API_HOST,
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "pypi.org",
+    }
+)
 _SKIPPED_GITHUB_TAGS = frozenset({"continuous", "old", "latest"})
 
 
@@ -61,9 +95,78 @@ class ResolvedPins:
 FetchJson = Callable[[str], Any]
 
 
-def _default_fetch_json(url: str) -> Any:
-    if not url.startswith("https://"):
+def _validate_metadata_url(url: str, *, for_redirect: bool = False) -> str:
+    """Validate that a metadata request targets an allowlisted HTTPS host."""
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise ValueError(
+            f"Refusing metadata URL containing control characters: {url!r}"
+        )
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
         raise ValueError(f"Refusing non-HTTPS metadata request: {url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Refusing metadata URL with embedded credentials: {url}")
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    allowed = _ALLOWED_REDIRECT_HOSTS if for_redirect else _ALLOWED_REQUEST_HOSTS
+    if not hostname or hostname not in allowed:
+        raise ValueError(f"Refusing metadata request to untrusted host: {hostname!r}")
+    return hostname
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Restrict HTTP redirects to allowlisted HTTPS hosts and strip auth headers."""
+
+    max_redirections = _MAX_REDIRECTS
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        target_host = _validate_metadata_url(resolved, for_redirect=True)
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is None:
+            return None
+        if target_host != _GITHUB_API_HOST:
+            sensitive = frozenset({"authorization", "cookie", "proxy-authorization"})
+            for header_map in (redirected.headers, redirected.unredirected_hdrs):
+                for existing in [k for k in header_map if k.lower() in sensitive]:
+                    del header_map[existing]
+        return redirected
+
+
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    """Create an opener supporting only HTTPS (no HTTP, FTP, or file handlers)."""
+    ssl_context = ssl.create_default_context()
+    ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _HttpsOnlyRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl_context),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _is_safe_pin_url(url: str) -> bool:
+    return bool(_SAFE_PIN_URL_RE.fullmatch(url))
+
+
+def _is_safe_tag(tag: str) -> bool:
+    return bool(_SAFE_TAG_RE.fullmatch(tag)) and tag not in {".", ".."}
+
+
+def _default_fetch_json(url: str) -> Any:
+    hostname = _validate_metadata_url(url, for_redirect=False)
 
     headers = {
         "User-Agent": "Dendro-Release-Pin-Updater/1.0",
@@ -73,15 +176,23 @@ def _default_fetch_json(url: str) -> Any:
             else "application/json"
         ),
     }
-    if url.startswith(_GITHUB_HOSTS):
-        token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if hostname == _GITHUB_API_HOST:
+        raw_token = os.environ.get("GITHUB_TOKEN", "")
+        token = raw_token.strip()
+        if any(ch in token for ch in ("\r", "\n", "\x00")):
+            raise ValueError("GITHUB_TOKEN contains invalid control characters")
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
     request = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler())
+    opener = _build_https_opener()
     with opener.open(request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
-        return json.loads(response.read().decode("utf-8"))
+        payload = response.read(_MAX_RESPONSE_BYTES + 1)
+    if len(payload) > _MAX_RESPONSE_BYTES:
+        raise ValueError(
+            f"Metadata response from {url} exceeded {_MAX_RESPONSE_BYTES} bytes"
+        )
+    return json.loads(payload.decode("utf-8"))
 
 
 def _parse_stable_version(raw_version: str) -> tuple[int, ...] | None:
@@ -162,7 +273,11 @@ def _satisfies_specifier_set(version: str, specifiers: str) -> bool:
         if op == "<" and cmp >= 0:
             return False
         if op == "~=":
-            upper_parts = list(target[: max(1, len(target_raw.split(".")) - 1)])
+            base_raw = re.sub(r"\.post\d+$", "", target_raw.lstrip("v"))
+            base_segments = base_raw.split(".")
+            if len(base_segments) < 2:
+                return False
+            upper_parts = [int(seg) for seg in base_segments[:-1]]
             upper_parts[-1] += 1
             if cmp < 0 or _compare_versions(parsed, tuple(upper_parts)) >= 0:
                 return False
@@ -261,7 +376,14 @@ def _select_pypi_wheel(
             sha256 = (
                 str(digests.get("sha256", "")) if isinstance(digests, Mapping) else ""
             )
-            if not url.startswith("https://files.pythonhosted.org/"):
+            if (
+                not filename.endswith(".whl")
+                or "/" in filename
+                or ".." in filename
+                or not url.startswith("https://files.pythonhosted.org/")
+                or not _is_safe_pin_url(url)
+                or url.rsplit("/", 1)[-1] != filename
+            ):
                 continue
             if not _SHA256_RE.fullmatch(sha256):
                 continue
@@ -356,17 +478,23 @@ def _supported_sip_minor_versions(
 
 
 def _resolve_python_runtime(
-    pbs_releases: Sequence[Mapping[str, Any]],
+    pbs_releases: Any,
     setup_python_versions: set[str],
     supported_sip_minors: set[tuple[int, int]],
     min_python: tuple[int, ...],
 ) -> ResolvedArtifact:
+    if not isinstance(pbs_releases, list):
+        raise ValueError("python-build-standalone releases payload must be a JSON list")
     candidates: list[tuple[tuple[int, ...], str, ResolvedArtifact]] = []
 
     for release in pbs_releases:
+        if not isinstance(release, Mapping):
+            continue
         if release.get("draft") or release.get("prerelease"):
             continue
         tag = str(release.get("tag_name", ""))
+        if not _is_safe_tag(tag):
+            continue
         assets = release.get("assets")
         if not isinstance(assets, list):
             continue
@@ -395,7 +523,7 @@ def _resolve_python_runtime(
             if not _SHA256_RE.fullmatch(sha256):
                 continue
             url = str(asset.get("browser_download_url", ""))
-            if not url.startswith(
+            if not _is_safe_pin_url(url) or not url.startswith(
                 f"https://github.com/astral-sh/python-build-standalone/releases/download/{tag}/"
             ):
                 continue
@@ -417,16 +545,22 @@ def _resolve_python_runtime(
 
 
 def _resolve_github_release_asset(
-    releases: Sequence[Mapping[str, Any]],
+    releases: Any,
     *,
     repo_prefix: str,
     asset_name: str,
 ) -> ResolvedArtifact:
+    if not isinstance(releases, list):
+        raise ValueError(
+            f"GitHub releases payload for {repo_prefix} must be a JSON list"
+        )
     for release in releases:
+        if not isinstance(release, Mapping):
+            continue
         if release.get("draft") or release.get("prerelease"):
             continue
         tag = str(release.get("tag_name", ""))
-        if not tag or tag.lower() in _SKIPPED_GITHUB_TAGS:
+        if not _is_safe_tag(tag) or tag.lower() in _SKIPPED_GITHUB_TAGS:
             continue
         assets = release.get("assets")
         if not isinstance(assets, list):
@@ -441,7 +575,7 @@ def _resolve_github_release_asset(
             if not _SHA256_RE.fullmatch(sha256):
                 continue
             url = str(asset.get("browser_download_url", ""))
-            if not url.startswith(
+            if not _is_safe_pin_url(url) or not url.startswith(
                 f"https://github.com/{repo_prefix}/releases/download/{tag}/"
             ):
                 continue
@@ -459,7 +593,10 @@ def resolve_latest_pins(
 ) -> ResolvedPins:
     """Resolve the newest mutually-compatible, SHA-256-verified release pins."""
     project = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    requires_python = str(project["project"].get("requires-python", ">=3.12"))
+    project_table = project.get("project")
+    if not isinstance(project_table, Mapping):
+        raise ValueError(f"{pyproject_path} must contain a [project] table")
+    requires_python = str(project_table.get("requires-python", ">=3.12"))
     min_python_match = re.search(r">=\s*(\d+(?:\.\d+)*)", requires_python)
     min_python = (
         _parse_stable_version(min_python_match.group(1))
@@ -505,25 +642,41 @@ def resolve_latest_pins(
     )
 
     parsed_py = _parse_stable_version(python_runtime.version)
-    assert parsed_py is not None
+    if parsed_py is None:
+        raise RuntimeError(
+            f"Resolved Python version is invalid: {python_runtime.version!r}"
+        )
     py_major_minor = (parsed_py[0], parsed_py[1])
+
+    raw_deps = project_table.get("dependencies", [])
+    project_deps = raw_deps if isinstance(raw_deps, list) else []
+    pyqt6_spec = _extract_requires_dist_specifier(project_deps, "PyQt6") or ""
+
+    if not isinstance(pyqt6_meta, Mapping) or not isinstance(
+        pyqt6_meta.get("releases"), Mapping
+    ):
+        raise ValueError("PyPI metadata for PyQt6 is missing releases map")
+    pyqt6_release_map = pyqt6_meta["releases"]
 
     # Pick newest PyQt6 whose requires_dist constraints on PyQt6-Qt6 and PyQt6-sip
     # can both be satisfied by compatible manylinux/cp wheels.
     pyqt6_releases = sorted(
         (
-            (_parse_stable_version(ver), ver)
-            for ver in pyqt6_meta.get("releases", {})
-            if _parse_stable_version(ver) is not None
+            (parsed_ver, ver)
+            for ver in pyqt6_release_map
+            if isinstance(ver, str)
+            and (parsed_ver := _parse_stable_version(ver)) is not None
+            and (not pyqt6_spec or _satisfies_specifier_set(ver, pyqt6_spec))
         ),
         reverse=True,
     )
     pyqt6_art: ResolvedArtifact | None = None
     pyqt6_qt6_art: ResolvedArtifact | None = None
     pyqt6_sip_art: ResolvedArtifact | None = None
+    probed = 0
 
     for _parsed_ver, pyqt6_ver in pyqt6_releases:
-        release_files = pyqt6_meta.get("releases", {}).get(pyqt6_ver, [])
+        release_files = pyqt6_release_map.get(pyqt6_ver, [])
         try:
             _select_pypi_wheel(
                 {"releases": {pyqt6_ver: release_files}},
@@ -532,13 +685,21 @@ def resolve_latest_pins(
         except RuntimeError:
             continue
 
+        if probed >= _MAX_PYQT6_VERSIONS_TO_PROBE:
+            break
+        probed += 1
         ver_meta = fetch_json(f"https://pypi.org/pypi/PyQt6/{pyqt6_ver}/json")
+        if not isinstance(ver_meta, Mapping):
+            continue
         try:
             candidate_pyqt6 = _select_pypi_wheel(
                 {"releases": {pyqt6_ver: ver_meta.get("urls", [])}},
                 python_major_minor=py_major_minor,
             )
-            requires_dist = ver_meta.get("info", {}).get("requires_dist")
+            info = ver_meta.get("info")
+            requires_dist = (
+                info.get("requires_dist") if isinstance(info, Mapping) else None
+            )
             qt6_spec = (
                 _extract_requires_dist_specifier(requires_dist, "PyQt6-Qt6") or ""
             )
@@ -566,7 +727,6 @@ def resolve_latest_pins(
     if pyqt6_art is None or pyqt6_qt6_art is None or pyqt6_sip_art is None:
         raise RuntimeError("Could not find mutually compatible PyQt6/Qt6/sip wheels")
 
-    project_deps = project["project"].get("dependencies", [])
     defusedxml_spec = _extract_requires_dist_specifier(project_deps, "defusedxml") or ""
     jeepney_spec = _extract_requires_dist_specifier(project_deps, "jeepney") or ""
 
@@ -605,6 +765,20 @@ def resolve_latest_pins(
     )
 
 
+def _validate_artifact_for_pin(artifact: ResolvedArtifact, component: str) -> None:
+    if not _is_safe_pin_url(artifact.url):
+        raise ValueError(f"Unsafe artifact URL for {component}: {artifact.url!r}")
+    if not _SHA256_RE.fullmatch(artifact.sha256):
+        raise ValueError(f"Invalid SHA-256 digest for {component}: {artifact.sha256!r}")
+
+
+def _validate_version_for_pin(version: str, component: str) -> None:
+    if _parse_stable_version(version) is None or any(
+        ch in version for ch in ("'", '"', "\\", "\r", "\n")
+    ):
+        raise ValueError(f"Unsafe version token for {component}: {version!r}")
+
+
 def _replace_readonly_pin(
     content: str,
     prefix: str,
@@ -612,6 +786,7 @@ def _replace_readonly_pin(
     component: str,
     changes: list[PinChange],
 ) -> str:
+    _validate_artifact_for_pin(artifact, component)
     pattern = re.compile(
         rf"^(readonly {prefix}_URL=')([^']+)('\nreadonly {prefix}_SHA256=')([0-9a-f]{{64}})(')$",
         re.MULTILINE,
@@ -655,6 +830,7 @@ def _update_build_appimage(
 def _update_release_workflow(
     text: str, pins: ResolvedPins, changes: list[PinChange]
 ) -> str:
+    _validate_version_for_pin(pins.python_runtime.version, "setup-python (release.yml)")
     updated = text
     py_pattern = re.compile(r"^(\s*python-version:\s*')([^']+)(')$", re.MULTILINE)
     old_py_versions = [m.group(2) for m in py_pattern.finditer(updated)]
@@ -668,12 +844,14 @@ def _update_release_workflow(
                 pins.python_runtime.version,
             )
         )
-        updated = py_pattern.sub(rf"\g<1>{pins.python_runtime.version}\g<3>", updated)
+        new_py = pins.python_runtime.version
+        updated = py_pattern.sub(lambda m: f"{m.group(1)}{new_py}{m.group(3)}", updated)
 
     for pkg, new_ver in (
         ("build", pins.build_version),
         ("setuptools", pins.setuptools_version),
     ):
+        _validate_version_for_pin(new_ver, f"{pkg} (release.yml)")
         pkg_pattern = re.compile(
             rf"^(\s*'{re.escape(pkg)}==)([^']+)('.*)$", re.MULTILINE
         )
@@ -683,7 +861,11 @@ def _update_release_workflow(
         old_ver = match.group(2)
         if old_ver != new_ver:
             changes.append(PinChange(f"{pkg} (release.yml)", old_ver, new_ver))
-            updated = pkg_pattern.sub(rf"\g<1>{new_ver}\g<3>", updated)
+
+            def _replace_pkg(found: re.Match[str], version_value: str = new_ver) -> str:
+                return f"{found.group(1)}{version_value}{found.group(3)}"
+
+            updated = pkg_pattern.sub(_replace_pkg, updated)
 
     return updated
 
@@ -695,6 +877,7 @@ def _update_flatpak_wheel_block(
     artifact: ResolvedArtifact,
     changes: list[PinChange],
 ) -> str:
+    _validate_artifact_for_pin(artifact, f"{pkg} (Flatpak)")
     wheel_name = artifact.url.rsplit("/", 1)[-1]
     block_pattern = re.compile(
         rf"(?ms)(^\s*- name:\s*python3-{re.escape(pkg)}\b.*?--prefix=/app\s+)({re.escape(pkg)}-[^\s]+\.whl)"
@@ -727,6 +910,41 @@ def _update_flatpak_manifest(
     )
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically replace ``path`` via a sibling temp file, preserving file mode."""
+    mode: int | None
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _escape_markdown_cell(value: str) -> str:
+    return (
+        value.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("|", "\\|")
+        .replace("`", "'")
+    )
+
+
 def apply_updates(
     repo_root: Path,
     pins: ResolvedPins,
@@ -742,11 +960,17 @@ def apply_updates(
         (repo_root / "io.github.xyasharx.Dendro.yml", _update_flatpak_manifest),
     ]
 
+    # Compute and validate every file before touching disk so a parse/validation
+    # error in a later target cannot leave earlier targets half-updated.
+    pending_writes: list[tuple[Path, str]] = []
     for path, updater in targets:
         original = path.read_text(encoding="utf-8")
         updated = updater(original, pins, changes)
         if write and updated != original:
-            path.write_text(updated, encoding="utf-8")
+            pending_writes.append((path, updated))
+
+    for path, updated in pending_writes:
+        _atomic_write_text(path, updated)
 
     return changes
 
@@ -763,7 +987,9 @@ def format_markdown_summary(changes: Sequence[PinChange]) -> str:
         "| --- | --- | --- |",
     ]
     lines.extend(
-        f"| {change.component} | `{change.old}` | `{change.new}` |"
+        f"| {_escape_markdown_cell(change.component)} | "
+        f"`{_escape_markdown_cell(change.old)}` | "
+        f"`{_escape_markdown_cell(change.new)}` |"
         for change in changes
     )
     lines.append("")
@@ -771,9 +997,13 @@ def format_markdown_summary(changes: Sequence[PinChange]) -> str:
 
 
 def _parse_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Check or update hash-verified release runtime pins."
-    )
+    parser_kwargs: dict[str, object] = {
+        "description": "Check or update hash-verified release runtime pins.",
+        "allow_abbrev": False,
+    }
+    if sys.version_info >= (3, 14):
+        parser_kwargs["color"] = False
+    parser = argparse.ArgumentParser(**parser_kwargs)  # type: ignore[arg-type]
     parser.add_argument(
         "--repo-root",
         type=Path,
@@ -803,15 +1033,35 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = _parse_arguments(arguments)
     repo_root = options.repo_root.resolve()
 
-    pins = resolve_latest_pins(pyproject_path=repo_root / "pyproject.toml")
-    changes = apply_updates(repo_root, pins, write=options.write)
+    try:
+        pins = resolve_latest_pins(pyproject_path=repo_root / "pyproject.toml")
+        changes = apply_updates(repo_root, pins, write=options.write)
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+        json.JSONDecodeError,
+        urllib.error.URLError,
+    ) as error:
+        print(f"Release pin update failed: {error}", file=sys.stderr)
+        return 2
+
     summary = format_markdown_summary(changes)
 
     if options.summary_file is not None:
-        options.summary_file.parent.mkdir(parents=True, exist_ok=True)
-        options.summary_file.write_text(summary, encoding="utf-8")
+        try:
+            options.summary_file.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(options.summary_file, summary)
+        except OSError as error:
+            print(f"Failed to write summary file: {error}", file=sys.stderr)
+            return 2
 
-    print(summary, end="")
+    try:
+        print(summary, end="")
+    except BrokenPipeError:
+        return 0
     if options.check and changes:
         return 1
     return 0
