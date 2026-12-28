@@ -78,6 +78,27 @@ jobs:
             --break-system-packages \
             "bandit>=1.7"
 
+      # The Qt/PyQt6 versions a release ships differ per surface (Fedora's
+      # packaged PyQt6 here, the wheel pinned by build_appimage.sh in the
+      # AppImage). Dendro probes newer Qt hints at runtime, so the audit needs
+      # to know which stack each job actually exercised. Check-run annotations
+      # survive when a runner's full logs are unavailable.
+      - name: Report the Qt stack under test
+        run: |
+          python3 - <<'PY'
+          import platform
+
+          from PyQt6 import sip
+          from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+
+          report = (
+              f"Fedora container with Python {platform.python_version()}: "
+              f"PyQt6 {PYQT_VERSION_STR}, Qt {QT_VERSION_STR}, sip {sip.SIP_VERSION_STR}"
+          )
+          print(report)
+          print(f"::notice title=Qt stack under test::{report}")
+          PY
+
       - name: Validate repository and release metadata
         run: |
           git diff --check

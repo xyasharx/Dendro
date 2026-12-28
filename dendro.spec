@@ -21,6 +21,13 @@ BuildRequires:  python3-devel
 BuildRequires:  python3-gobject
 BuildRequires:  python3-jeepney >= 0.9.0
 BuildRequires:  python3-pip
+# Qt stack under test: the version floors below are the oldest PyQt6 the code
+# supports, while the surfaces Dendro actually ships are narrower — Fedora 44
+# packages PyQt6 6.11.0 with qt6-qtbase 6.11.3, Fedora 45 packages PyQt6 6.11.0
+# with qt6-qtbase 6.12.1, and the AppImage pins PyQt6 6.12.2 against
+# PyQt6-Qt6 6.12.1. Newer Qt hints are probed at runtime, never assumed:
+# QStyleHints.setColorScheme (6.8), QAccessibleHints.contrastPreference (6.10)
+# and motionPreference (6.12).
 BuildRequires:  python3-pyqt6-base >= 6.6.0
 BuildRequires:  python3-rpm
 BuildRequires:  python3-setuptools >= 77

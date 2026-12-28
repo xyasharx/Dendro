@@ -109,11 +109,17 @@ module = [
     "dendro.core.versionlock_runner",
     "dendro.ui.*",
 ]
-# PyQt6 6.12.x upstream stubs declare pyqtSignal.__init__(..., arguments)
-# without a default, which makes every pyqtSignal(...) definition a false
-# call-arg error. Keep this scoped to modules that declare pyqtSignal (and
-# ui.* where Qt widget stubs also surface this). Do not broaden to unrelated
-# modules: that would hide real call-arg bugs.
+# PyQt6 6.12.1 alone ships stubs whose pyqtSignal.__init__ adds keyword-only
+# `revision`/`arguments` parameters *without* defaults, so every
+# pyqtSignal(...) definition becomes a false call-arg error. Verified stub
+# shapes: 6.11.0 and 6.12.0 declare `(*types, name: str = ...)`; 6.12.1 adds
+# `revision: int = ..., arguments: Sequence[str]` (no defaults); 6.12.2 restores
+# `arguments: Sequence[str] = ...`. Fedora 44/45 currently package 6.11.0 and
+# could land on 6.12.1, so this stays scoped to modules that declare pyqtSignal
+# (and ui.*, where Qt widget stubs surface the same false positive). Re-check
+# with `python3 -m mypy` after deleting this block once every supported surface
+# ships PyQt6 >= 6.12.2; never broaden it to unrelated modules, because that
+# would hide real call-arg bugs.
 disable_error_code = ["call-arg"]
 
 [tool.ruff]
