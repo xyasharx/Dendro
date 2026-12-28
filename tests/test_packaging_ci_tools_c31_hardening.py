@@ -51,18 +51,18 @@ _SHA_F = "f" * 64
 
 def _sample_catalog() -> dict[str, Any]:
     return {
-        "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10": [
+        "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=5": [
             {
                 "tag_name": "20261201",
                 "draft": False,
                 "prerelease": False,
                 "assets": [
                     {
-                        "name": "cpython-3.15.3+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                        "name": "cpython-3.15.3+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                         "digest": f"sha256:{_SHA_A}",
                         "browser_download_url": (
                             "https://github.com/astral-sh/python-build-standalone/releases/download/"
-                            "20261201/cpython-3.15.3%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz"
+                            "20261201/cpython-3.15.3%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
                         ),
                     }
                 ],

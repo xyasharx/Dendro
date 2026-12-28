@@ -160,3 +160,32 @@ def test_appimage_pinned_downloads_carry_valid_sha256_digests() -> None:
         assert re.fullmatch(r"[0-9a-f]{64}", digest), (
             f"XCB bundle {soname} has an invalid SHA-256 digest: {digest!r}"
         )
+
+
+def test_appimage_pins_the_documented_stripped_python_archive() -> None:
+    """Bundle the debug-symbol-free python-build-standalone archive.
+
+    Its documentation states that ``install_only_stripped`` is equivalent to
+    ``install_only`` without debug symbols, which keeps the interpreter users
+    execute identical while removing ~39 MB from the published AppImage.
+    ``tools/update_release_pins.py`` resolves that exact flavor, so this pins
+    the contract from the packaging side as well.
+    """
+    appimage_script = (ROOT / "build_appimage.sh").read_text(encoding="utf-8")
+
+    python_url_match = re.search(
+        r"^readonly PYTHON_URL='([^']+)'$", appimage_script, re.MULTILINE
+    )
+    assert python_url_match is not None, "build_appimage.sh must pin PYTHON_URL"
+    python_url = python_url_match.group(1)
+
+    assert python_url.endswith(
+        "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+    ), f"PYTHON_URL must pin the stripped archive flavor, found {python_url!r}"
+    assert "-install_only.tar.gz" not in python_url
+    # The baseline x86_64 target keeps the AppImage runnable on any x86-64 CPU;
+    # x86_64_v2/v3 builds crash on pre-2008/pre-2013 hardware.
+    assert "-x86_64_v" not in python_url
+    assert re.search(
+        r"^readonly PYTHON_SHA256='[0-9a-f]{64}'$", appimage_script, re.MULTILINE
+    ), "the stripped archive must stay hash-verified"

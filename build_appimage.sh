@@ -13,8 +13,17 @@ readonly PYTHON_ARCHIVE='python-standalone.tar.gz'
 readonly APPIMAGETOOL='appimagetool-x86_64.AppImage'
 readonly APPIMAGE_RUNTIME='runtime-x86_64'
 
-readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.15.3%2B20261211-x86_64-unknown-linux-gnu-install_only.tar.gz'
-readonly PYTHON_SHA256='26f40486b03841eb86fe056e5e8d264b6f54d9ce7f6159dd50f81e37b5a7684d'
+readonly PYTHON_URL='https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.15.3%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz'
+readonly PYTHON_SHA256='8b24d2ebd7326059c68fabc9101526523421fc54b3a56e89e77b113111677da5'
+# python-build-standalone documents ``install_only_stripped`` as equivalent to
+# ``install_only`` without debug symbols, so this pins the same audited CPython
+# 3.15.3 build while dropping ~39 MB from the archive and from the AppImage
+# every user downloads. ``install_only`` already selects the fastest available
+# build configuration (PGO+BOLT), so no ``pgo+lto`` asset is needed, and the
+# baseline ``x86_64`` target is kept instead of ``x86_64_v2``/``v3`` because
+# those crash on CPUs older than ~2008/~2013 and an AppImage must run anywhere.
+# ``tools/update_release_pins.py`` resolves this exact flavor, so the weekly
+# pin refresh cannot silently swap it back for the debug-symbol archive.
 # Pin an immutable appimagetool release rather than its moving `continuous`
 # asset so a release build remains reproducible and the recorded hash remains
 # meaningful.

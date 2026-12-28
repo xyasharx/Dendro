@@ -27,21 +27,21 @@ SHA_1 = "1" * 64
 
 def _fake_catalog() -> dict[str, object]:
     return {
-        "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10": [
+        "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=5": [
             {
                 "tag_name": "20261201",
                 "draft": False,
                 "prerelease": False,
                 "assets": [
                     {
-                        "name": "cpython-3.16.0+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                        "name": "cpython-3.16.0+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                         "digest": f"sha256:{SHA_1}",
-                        "browser_download_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.16.0%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                        "browser_download_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.16.0%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                     },
                     {
-                        "name": "cpython-3.15.3+20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                        "name": "cpython-3.15.3+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                         "digest": f"sha256:{SHA_A}",
-                        "browser_download_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.15.3%2B20261201-x86_64-unknown-linux-gnu-install_only.tar.gz",
+                        "browser_download_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.15.3%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
                     },
                 ],
             }
@@ -269,3 +269,64 @@ def test_apply_updates_rewrites_copied_repo_cleanly(tmp_path: Path) -> None:
 def test_default_fetcher_rejects_non_https_urls() -> None:
     with pytest.raises(ValueError, match="Refusing non-HTTPS"):
         updater._default_fetch_json("http://pypi.org/pypi/PyQt6/json")
+
+
+def test_python_runtime_resolver_pins_the_stripped_archive_flavor() -> None:
+    """Resolve only the debug-symbol-free archive the AppImage pins.
+
+    python-build-standalone publishes ``install_only`` and the documented
+    ``install_only_stripped`` flavor of the same CPython build. The AppImage
+    ships the stripped one, so a refresh that resolved the larger archive would
+    silently rewrite ``build_appimage.sh`` back to a ~39 MB bigger download.
+    """
+
+    def asset(flavor: str, digest: str) -> dict[str, object]:
+        name = f"cpython-3.15.3+20261201-x86_64-unknown-linux-gnu-{flavor}.tar.gz"
+        return {
+            "name": name,
+            "digest": f"sha256:{digest}",
+            "browser_download_url": (
+                "https://github.com/astral-sh/python-build-standalone/releases/"
+                f"download/20261201/{name.replace('+', '%2B')}"
+            ),
+        }
+
+    release = {
+        "tag_name": "20261201",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            asset("install_only", SHA_B),
+            asset("install_only_stripped", SHA_C),
+        ],
+    }
+
+    resolved = updater._resolve_python_runtime(
+        [release], {"3.15.3"}, {(3, 15)}, (3, 12)
+    )
+
+    assert resolved.version == "3.15.3"
+    assert resolved.sha256 == SHA_C
+    assert resolved.url.endswith("-install_only_stripped.tar.gz")
+
+    # A release that only carries the debug-symbol archive is a hard error, not
+    # a silent downgrade of the AppImage download size.
+    debug_only = dict(release, assets=[asset("install_only", SHA_B)])
+    with pytest.raises(RuntimeError, match="install_only_stripped"):
+        updater._resolve_python_runtime([debug_only], {"3.15.3"}, {(3, 15)}, (3, 12))
+
+
+def test_python_standalone_listing_stays_within_the_response_budget() -> None:
+    """Keep the weekly refresh inside its own metadata cap.
+
+    python-build-standalone publishes ~991 assets per release, and the GitHub
+    listing embeds every asset object (~2.2 MB per release). Querying ten
+    releases produced a 21.7 MB body, which the previous 16 MiB cap rejected —
+    so `--write` failed every week and no pin was ever refreshed. The page size
+    and the cap must stay consistent with that real asset volume.
+    """
+    assert updater._PYTHON_RUNTIME_RELEASES_URL.endswith("per_page=5")
+
+    observed_bytes_per_release = 3 * 1024 * 1024  # ceiling for a 991-asset release
+    page_size = int(updater._PYTHON_RUNTIME_RELEASES_URL.rsplit("per_page=", 1)[1])
+    assert observed_bytes_per_release * page_size <= updater._MAX_RESPONSE_BYTES

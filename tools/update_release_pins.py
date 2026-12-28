@@ -39,8 +39,21 @@ _SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 _SAFE_PIN_URL_RE = re.compile(r"^https://[^\s'\"\\<>\x00-\x1f\x7f]+$")
 _MANYLINUX_VERSION_RE = re.compile(r"manylinux_(\d+)_(\d+)_x86_64\b")
 _MAX_APPIMAGE_GLIBC = (2, 35)  # Ubuntu 22.04 (Jammy) runner and AppImage baseline
+# The AppImage ships python-build-standalone's debug-symbol-free archive: the
+# documented `install_only_stripped` flavor is equivalent to `install_only`,
+# just smaller. Resolve only that flavor so a refresh cannot regress the pin to
+# the ~39 MB larger archive that build_appimage.sh deliberately stopped using.
+_PYTHON_RUNTIME_ASSET_RE = re.compile(
+    r"cpython-(\d+\.\d+\.\d+)\+(\d+)-x86_64-unknown-linux-gnu-install_only_stripped\.tar\.gz"
+)
 _REQUEST_TIMEOUT_SECONDS = 25
-_MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on upstream JSON metadata
+# 32 MiB cap on upstream JSON metadata. The largest legitimate response is
+# python-build-standalone's release listing: every release publishes ~991
+# assets (~2.2 MB of JSON per release), so the bounded page size below is
+# roughly 11 MB. The cap must stay above that or the weekly refresh fails
+# with a bogus "response exceeded" error, which is exactly how pin updates
+# silently stopped running before this bound was raised.
+_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _MAX_REDIRECTS = 5
 _MAX_PYQT6_VERSIONS_TO_PROBE = 20
 
@@ -56,6 +69,12 @@ _ALLOWED_REDIRECT_HOSTS = frozenset(
     }
 )
 _SKIPPED_GITHUB_TAGS = frozenset({"continuous", "old", "latest"})
+# Only recent daily builds can satisfy the CPython <=> actions/python-versions
+# <=> PyQt6-sip ABI intersection, and each release carries the whole supported
+# matrix, so a short page keeps the response bounded without changing choices.
+_PYTHON_RUNTIME_RELEASES_URL = (
+    "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=5"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,10 +521,12 @@ def _resolve_python_runtime(
             if not isinstance(asset, Mapping):
                 continue
             name = str(asset.get("name", ""))
-            match = re.fullmatch(
-                r"cpython-(\d+\.\d+\.\d+)\+(\d+)-x86_64-unknown-linux-gnu-install_only\.tar\.gz",
-                name,
-            )
+            # The release flavor is part of the contract, not a detail: the
+            # AppImage pins ``install_only_stripped`` (identical contents to
+            # ``install_only`` minus debug symbols) so the published download
+            # stays small. Matching the debug-symbol archive here would rewrite
+            # build_appimage.sh back to the larger asset on the next refresh.
+            match = _PYTHON_RUNTIME_ASSET_RE.fullmatch(name)
             if match is None:
                 continue
             version_str, build_tag = match.groups()
@@ -537,8 +558,9 @@ def _resolve_python_runtime(
 
     if not candidates:
         raise RuntimeError(
-            "No compatible CPython release matched python-build-standalone, "
-            "actions/python-versions, and PyQt6-sip wheels"
+            "No compatible CPython release matched python-build-standalone "
+            "(install_only_stripped x86_64 assets), actions/python-versions, "
+            "and PyQt6-sip wheels"
         )
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return candidates[0][2]
@@ -614,9 +636,7 @@ def resolve_latest_pins(
                     _parse_stable_version(floor_match.group(1)) or setuptools_floor
                 )
 
-    pbs_releases = fetch_json(
-        "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=10"
-    )
+    pbs_releases = fetch_json(_PYTHON_RUNTIME_RELEASES_URL)
     setup_python_manifest = fetch_json(
         "https://api.github.com/repos/actions/python-versions/contents/versions-manifest.json"
     )
