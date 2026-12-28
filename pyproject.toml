@@ -114,12 +114,13 @@ module = [
 # pyqtSignal(...) definition becomes a false call-arg error. Verified stub
 # shapes: 6.11.0 and 6.12.0 declare `(*types, name: str = ...)`; 6.12.1 adds
 # `revision: int = ..., arguments: Sequence[str]` (no defaults); 6.12.2 restores
-# `arguments: Sequence[str] = ...`. Fedora 44/45 currently package 6.11.0 and
-# could land on 6.12.1, so this stays scoped to modules that declare pyqtSignal
-# (and ui.*, where Qt widget stubs surface the same false positive). Re-check
-# with `python3 -m mypy` after deleting this block once every supported surface
-# ships PyQt6 >= 6.12.2; never broaden it to unrelated modules, because that
-# would hide real call-arg bugs.
+# `arguments: Sequence[str] = ...`. Fedora 45 packages 6.12.1 today (see the CI
+# "Qt stack under test" annotation), so this suppression is required now.
+# Delete the block only once every supported surface ships PyQt6 >= 6.12.2 and
+# `python3 -m mypy` stays clean without it. Keep it scoped to modules that
+# declare pyqtSignal (and ui.*, where Qt widget stubs surface the same false
+# positive); never broaden it to unrelated modules — that would hide real
+# call-arg bugs.
 disable_error_code = ["call-arg"]
 
 [tool.ruff]
