@@ -630,9 +630,18 @@ def _timeout_ms_to_seconds(timeout_ms: int | None) -> float | None:
 class _ManagedDBusConnection(DBusConnection):
     """``DBusConnection`` that also closes ``jeepney``'s internal stop pipe.
 
-    ``jeepney`` creates ``(_stop_r, _stop_w)`` in ``DBusConnection.__init__`` but
-    ``DBusConnection.close()`` only writes an interrupt byte and closes the
-    selector and socket, leaking two pipe file descriptors per connection.
+    Upstream defect, still present in jeepney 0.9.0 (the newest release):
+    ``jeepney/io/threading.py`` creates ``(_stop_r, _stop_w)`` in
+    ``DBusConnection.__init__`` (lines 41-42) but ``DBusConnection.close()``
+    (lines 101-104) only interrupts, then closes the selector and socket, so
+    every connection leaks two pipe file descriptors - two per one-shot call and
+    two per long-lived transport. Dendro opens a transport for the daemon, one
+    for rpm-ostree and one for logind, plus a connection per bounded one-shot
+    probe, so the leak is unbounded in a long-running session.
+
+    Keep this override until the upstream ``close()`` closes the pipe; the
+    regression tests in ``tests/test_dbus_dnf5_hardening.py`` fail if it is
+    removed while jeepney still leaks.
     """
 
     def __init__(self, sock: socket.socket, enable_fds: bool = False) -> None:
@@ -1025,8 +1034,11 @@ def _shutdown_transport_resources(resources: _TransportResources) -> None:
         if queued is not None:
             _close_unconverted_fds(queued.body)
 
-    # Stop the router thread before removing the catch-all filter to avoid
-    # mutating jeepney's MessageFilters dict while its receiver iterates it.
+    # Stop the router thread before removing the catch-all filter. Upstream
+    # ``jeepney/io/common.py`` dispatches by iterating ``MessageFilters.filters``
+    # (``matches()``, lines 11-14) while ``FilterHandle.close()`` (lines 26-27)
+    # deletes from that same dict, which raises "dictionary changed size during
+    # iteration" if a filter is closed while the receiver is mid-dispatch.
     try:
         resources.router.close()
     except Exception:
