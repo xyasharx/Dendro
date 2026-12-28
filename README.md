@@ -547,8 +547,19 @@ sudo dnf install flatpak
 
 System-wide changes run through Flatpak's own helper, which raises the Polkit
 prompt; Dendro never handles your password. Flatpak 1.16.4 or newer is required,
-1.18.6 is recommended, and Dendro shows a notice on older versions. The Flatpak
-packaging targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImage.
+1.18.6 is recommended, and Dendro shows a notice on older versions. The
+recommendation is a security floor, not a feature gate: Flatpak 1.18.4 fixed
+CVE-2026-97023 to CVE-2026-97029 (privileged file handling during install,
+token visibility, temporary-directory permissions, `.desktop`/D-Bus allowlists)
+and 1.18.6 fixed CVE-2026-133842 (extra data installing setuid root files) and
+CVE-2026-133845 (a sandbox escape through `flatpak-portal`), all reachable
+through the installs and updates Dendro starts. Fedora 44 ships 1.18.6 and
+Fedora 45 ships `flatpak-1.19.0^really1.18.6` (the 1.18.6 code), so both satisfy
+it; Dendro reads `flatpak --version` rather than RPM package versions, because
+that EVR would otherwise claim 1.19. Every option Dendro passes is checked
+against the version it probed, so a newer-only flag such as `flatpak list
+--bytes` (1.19.1+) is simply omitted on older releases. The Flatpak packaging
+targets writable Fedora DNF5 hosts; for Fedora Atomic, use the AppImage.
 
 ### AppImage applications
 

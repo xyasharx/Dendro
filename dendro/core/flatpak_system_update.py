@@ -80,6 +80,20 @@ Version = tuple[int, int, int]
 # Flatpak names the system-wide installation "system" on Fedora (confirmed on a real
 # machine); "default" is the internal id of the same installation in other builds.
 SYSTEM_INSTALLATIONS: Final[frozenset[str]] = frozenset({"system", "default"})
+# Version floors, checked against upstream, not against an RPM EVR: Fedora 45
+# ships ``flatpak-1.19.0^really1.18.6``, so package metadata advertises 1.19.0
+# while ``flatpak --version`` (the only thing this module parses) prints 1.18.6.
+# * Minimum 1.16.4: the system-helper and CLI behaviour this module drives.
+# * Recommended 1.18.6 (upstream's current stable branch, 2026-11-24): 1.18.4
+#   fixed CVE-2026-97023 … CVE-2026-97029 (privileged file overwrite/deletion
+#   during install, token visibility, temp-dir permissions, .desktop and D-Bus
+#   allowlist handling, signal-driven DoS) and 1.18.6 fixed CVE-2026-133842
+#   (extra-data creating setuid root files on the host) and CVE-2026-133845
+#   (sandbox escape through flatpak-portal fd passing) - all reachable through
+#   the app installs and updates Dendro drives. Fedora 44 (1.18.6) and Fedora 45
+#   (1.19.0^really1.18.6) both satisfy it, so the notice is actionable.
+# * 1.19.0: ``-y`` no longer implies ``flatpak_transaction_set_no_interaction``,
+#   which is what keeps Polkit prompts interactive (see the module docstring).
 SYSTEM_MIN_VERSION: Final[Version] = (1, 16, 4)
 SYSTEM_RECOMMENDED_VERSION: Final[Version] = (1, 18, 6)
 SYSTEM_POLKIT_INTERACTIVE_MIN_VERSION: Final[Version] = (1, 19, 0)

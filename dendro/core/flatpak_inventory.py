@@ -18,9 +18,13 @@ Output format: ``flatpak list --app|--runtime --columns=...`` writes one
 tab-separated row per installed ref when stdout is not a terminal, in the
 column order requested, with no header row. The ``ref`` column holds the
 partial ref (``id/arch/branch``), so the kind comes from which listing ran.
-``--json`` and ``--bytes`` are omitted by default because Flatpak releases
-prior to 1.19.1 reject ``--bytes`` (callers targeting Flatpak 1.19.1+ can opt
-in via ``build_flatpak_list_command(..., exact_bytes=True)``).
+``--json`` and ``--bytes`` are omitted by default: ``--bytes`` only exists from
+Flatpak 1.19.1, while the supported floor (``flatpak_system_update.
+SYSTEM_MIN_VERSION``) and both current Fedora releases are 1.18.x, where
+``flatpak list`` rejects the flag outright. Callers that have already probed
+``flatpak --version`` can request it via ``build_flatpak_list_command(...,
+exact_bytes=True, flatpak_version=version)``; the flag is emitted only when that
+version is at least ``EXACT_BYTES_MIN_VERSION``.
 """
 
 from __future__ import annotations
@@ -58,6 +62,16 @@ FLATPAK_TIMEOUT_SECONDS: Final[int] = 60
 MAX_FLATPAK_OUTPUT_BYTES: Final[int] = 8 * 1024 * 1024
 _MAX_SIZE_DIGITS: Final[int] = 32
 _MAX_SIZE_BYTES: Final[int] = (1 << 64) - 1
+
+# ``flatpak list --bytes`` (``-b``) first shipped in 1.19.1 ("`flatpak list
+# --bytes`, `-b` lists sizes in bytes", NEWS for 1.19.1). It is absent from the
+# 1.16.x and 1.18.x option tables, where ``flatpak list`` exits with
+# "Unknown option --bytes" instead of listing anything, and every Fedora release
+# Dendro supports ships a 1.18.x Flatpak: Fedora 44 carries flatpak 1.18.6 and
+# Fedora 45 carries ``flatpak-1.19.0^really1.18.6`` (the 1.18.6 code under a
+# higher EVR), so ``flatpak --version`` still prints 1.18.6 there. Passing the
+# flag is therefore gated on the probed version rather than assumed.
+EXACT_BYTES_MIN_VERSION: Final[tuple[int, int, int]] = (1, 19, 1)
 
 # Requested column order. Parsing depends on it, so it lives in one place.
 _COLUMNS: tuple[str, ...] = (
@@ -127,12 +141,30 @@ class FlatpakInventory:
     entries: tuple[FlatpakEntry, ...]
 
 
-def build_flatpak_list_command(kind: str, *, exact_bytes: bool = False) -> list[str]:
-    """Return the exact argv listing one kind (no shell, fixed binary)."""
+def supports_exact_bytes(version: tuple[int, int, int] | None) -> bool:
+    """True only for a Flatpak release that accepts ``list --bytes``."""
+    if version is None:
+        return False
+    return tuple(version) >= EXACT_BYTES_MIN_VERSION
+
+
+def build_flatpak_list_command(
+    kind: str,
+    *,
+    exact_bytes: bool = False,
+    flatpak_version: tuple[int, int, int] | None = None,
+) -> list[str]:
+    """Return the exact argv listing one kind (no shell, fixed binary).
+
+    ``--bytes`` is only appended when the caller passes the host's probed
+    ``flatpak --version`` and it is at least ``EXACT_BYTES_MIN_VERSION``.
+    Without that evidence the sizes stay human-readable, which every supported
+    release parses and sorts correctly (the parser reads both formats).
+    """
     if kind not in _KINDS:
         raise ValueError(f"unknown Flatpak kind: {kind!r}")
     cmd = [FLATPAK_BINARY, "list", f"--{kind}"]
-    if exact_bytes:
+    if exact_bytes and supports_exact_bytes(flatpak_version):
         cmd.append("--bytes")
     cmd.append(f"--columns={','.join(_COLUMNS)}")
     return cmd
@@ -406,6 +438,7 @@ class FlatpakInventoryWorker(ShutdownSafeRunnable):
 
 
 __all__: Sequence[str] = (
+    "EXACT_BYTES_MIN_VERSION",
     "FLATPAK_BINARY",
     "FLATPAK_TIMEOUT_SECONDS",
     "MAX_FLATPAK_OUTPUT_BYTES",
@@ -418,4 +451,5 @@ __all__: Sequence[str] = (
     "build_flatpak_list_command",
     "load_flatpak_inventory",
     "parse_flatpak_list_output",
+    "supports_exact_bytes",
 )

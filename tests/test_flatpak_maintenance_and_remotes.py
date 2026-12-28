@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import subprocess
 
 import pytest
@@ -521,17 +522,19 @@ def test_remote_ls_cached_option_and_cancellable_progress_paths(
                 real_close(fd)
 
 
-def test_build_remote_ls_command_supports_cached_and_exact_bytes() -> None:
+def test_build_remote_ls_command_supports_cached_and_never_asks_for_bytes() -> None:
     default_cmd = fr.build_remote_ls_command("flathub", scope="user")
     assert "--cached" not in default_cmd
     assert "--bytes" not in default_cmd
 
-    opt_in_cmd = fr.build_remote_ls_command(
-        "flathub", scope="system", cached=True, exact_bytes=True
-    )
+    opt_in_cmd = fr.build_remote_ls_command("flathub", scope="system", cached=True)
     assert "--cached" in opt_in_cmd
-    assert "--bytes" in opt_in_cmd
     assert opt_in_cmd[-1] == "flathub"
+
+    # No upstream release (1.16.4 through 1.19.4) gives ``remote-ls`` a
+    # ``--bytes`` option, so the builder must not accept the idea of one.
+    assert "exact_bytes" not in inspect.signature(fr.build_remote_ls_command).parameters
+    assert "--bytes" not in fr.build_remote_ls_command("flathub", scope="system")
 
 
 def test_run_flatpak_action_subprocess_formats_failure_verbs() -> None:
