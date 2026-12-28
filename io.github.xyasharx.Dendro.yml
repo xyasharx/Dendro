@@ -1,4 +1,11 @@
 id: io.github.xyasharx.Dendro
+# The runtime, SDK, and BaseApp pins move together.
+# com.riverbankcomputing.PyQt.BaseApp 6.11 is
+# built against org.kde.Platform/org.kde.Sdk 6.11 and supplies PyQt6 6.11.0 (the
+# BaseApp caps its PyQt6 source at <6.12). Flathub publishes BaseApp branches
+# only up to 6.11, even though a 6.12 branch exists upstream, so 6.11 is the
+# newest coherent combination: raising runtime-version alone leaves no BaseApp
+# and the build fails before any module runs.
 runtime: org.kde.Platform
 runtime-version: '6.11'
 sdk: org.kde.Sdk
@@ -81,14 +88,25 @@ modules:
       # source only so provenance can be stamped; it is never copied into /app.
       - type: dir
         path: .
+        # flatpak-builder resolves `skip` entries as exact relative paths (no
+        # globbing), so every build-artifact directory this repository's tooling
+        # can create in-tree is listed by name.
         skip:
           - .venv
+          - venv
           - .pytest_cache
           - .ruff_cache
           - .mypy_cache
+          - .tox
           - .coverage
+          - __pycache__
+          - .flatpak-builder
           - AppDir
+          - _build
           - build
+          - build-dir
           - dist
-          - wheelhouse
+          - dendro.egg-info
+          - rpmbuild
           - squashfs-root
+          - wheelhouse
