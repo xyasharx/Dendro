@@ -112,6 +112,8 @@ def _run_git(source_root: Path, *arguments: str) -> str | None:
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_GIT_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError, UnicodeError):

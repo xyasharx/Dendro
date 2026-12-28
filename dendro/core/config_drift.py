@@ -302,6 +302,7 @@ def _collect_config_paths_via_rpm_cli(
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace",
         env=env,
         check=False,
