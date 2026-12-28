@@ -4208,3 +4208,34 @@ def test_list_packages_fd_passes_interactive_and_advisory_filters() -> None:
     assert opts["reference_cves"] == ("CVE-2026-0001",)
     assert opts["reference_bzs"] == ("2400001",)
     assert opts["names"] == ("FEDORA-2026-abcdef1234",)
+
+
+def test_list_history_explains_the_5_4_3_requirement_when_the_daemon_lacks_it() -> None:
+    """An old daemon must produce a version hint, not a generic D-Bus error.
+
+    ``History.list`` was added in DNF5 5.4.3. The RPM declares a 5.4.10.0 floor,
+    but the AppImage and the Flatpak drive whatever daemon the host runs, so the
+    client still meets 5.2.x/5.3.x servers and has to say what is missing.
+    """
+    transport = _FdAndHistoryTransport(
+        history_error=Dnf5DaemonUnsupportedError(
+            "D-Bus interface or method unsupported",
+            "History.list is not registered on this session object.",
+            dbus_name="org.freedesktop.DBus.Error.UnknownMethod",
+        )
+    )
+    client = Dnf5DaemonClient(
+        transport=transport,
+        flatpak_detector=lambda: True,
+        environment_detector=HostEnvironment.flatpak,
+    )
+
+    with pytest.raises(Dnf5DaemonUnsupportedError) as exc_info:
+        client.list_history(limit=5)
+
+    error = exc_info.value
+    assert isinstance(error, Dnf5DaemonCallError)
+    assert error.title == "Transaction history requires DNF5 5.4.3+"
+    assert "History.list" in error.detail
+    assert "5.4.10.0" in error.detail
+    assert error.dbus_name == "org.freedesktop.DBus.Error.UnknownMethod"

@@ -1206,17 +1206,30 @@ class _Dnf5DaemonQueriesMixin:
             if normalized_pkgs:
                 options["contains_pkgs"] = normalized_pkgs
 
-        response = self._with_session(
-            lambda session_path: self._call(
-                session_path,
-                HISTORY_INTERFACE,
-                "list",
-                ("a{sv}",),
-                (options,),
-            ),
-            load_system_repo=False,
-            load_available_repos=False,
-        )
+        try:
+            response = self._with_session(
+                lambda session_path: self._call(
+                    session_path,
+                    HISTORY_INTERFACE,
+                    "list",
+                    ("a{sv}",),
+                    (options,),
+                ),
+                load_system_repo=False,
+                load_available_repos=False,
+            )
+        except Dnf5DaemonUnsupportedError as exc:
+            # History.list only exists since DNF5 5.4.3. The RPM has a 5.4.10.0
+            # floor, but the AppImage and the Flatpak talk to the host's daemon,
+            # so an older server is reachable and deserves a precise message
+            # instead of the generic "interface or method unsupported".
+            raise Dnf5DaemonUnsupportedError(
+                "Transaction history requires DNF5 5.4.3+",
+                "The running DNF5 daemon does not expose 'History.list' (added in "
+                "DNF5 5.4.3). Update the dnf5daemon-server package to 5.4.10.0 or "
+                "newer to browse transaction history from Dendro.",
+                dbus_name=exc.dbus_name,
+            ) from exc
         return _parse_history_transactions(response)
 
     def list_recent_changes(

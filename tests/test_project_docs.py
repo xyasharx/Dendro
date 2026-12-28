@@ -624,7 +624,7 @@ def test_spec_and_docs_agree_on_dnf5daemon_minimum_version() -> None:
     """Packaging Requires and user/agent docs must declare the same dnf5daemon-server floor."""
     spec_text = (PROJECT_ROOT / "dendro.spec").read_text(encoding="utf-8")
     spec_match = re.search(
-        r"^Requires:\s+dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)\s*$",
+        r"^Requires:\s+dnf5daemon-server\s+>=\s+(\d+(?:\.\d+)+)\s*$",
         spec_text,
         re.MULTILINE,
     )
@@ -632,24 +632,27 @@ def test_spec_and_docs_agree_on_dnf5daemon_minimum_version() -> None:
         "dendro.spec must declare Requires: dnf5daemon-server >= X.Y.Z"
     )
     declared = spec_match.group(1)
-    assert tuple(int(part) for part in declared.split(".")) >= (5, 2, 17), (
-        f"dendro.spec dnf5daemon-server floor {declared} predates Fedora 43 GA (5.2.17) "
-        "and fixed confirm_key_with_options / *_with_options support"
+    assert tuple(int(part) for part in declared.split(".")) >= (5, 4, 10), (
+        f"dendro.spec dnf5daemon-server floor {declared} predates 5.4.10.0, which is "
+        "both the API floor (History.list in 5.4.3, write_to_fd_finished failure "
+        "reporting in 5.4.8, Offline.schedule_for_next_boot in 5.4.2) and the "
+        "security floor (CVE-2026-3836, CVE-2026-111253, CVE-2026-144748, "
+        "CVE-2026-144981: offline transaction staging must be authorized)"
     )
 
     readme_match = re.search(
-        r"`dnf5daemon-server`\s+(\d+\.\d+\.\d+)\s+or newer", _readme()
+        r"`dnf5daemon-server`\s+(\d+(?:\.\d+)+)\s+or newer", _readme()
     )
     assert readme_match is not None and readme_match.group(1) == declared
 
     security_match = re.search(
-        r"dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)",
+        r"dnf5daemon-server\s+>=\s+(\d+(?:\.\d+)+)",
         SECURITY.read_text(encoding="utf-8"),
     )
     assert security_match is not None and security_match.group(1) == declared
 
     agents_match = re.search(
-        r"dnf5daemon-server\s+>=\s+(\d+\.\d+\.\d+)",
+        r"dnf5daemon-server\s+>=\s+(\d+(?:\.\d+)+)",
         AGENTS.read_text(encoding="utf-8"),
     )
     assert agents_match is not None and agents_match.group(1) == declared
