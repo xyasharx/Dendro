@@ -776,6 +776,7 @@ class PackageQueryWorker(ShutdownSafeRunnable):
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             env=clean_env,
             check=False,

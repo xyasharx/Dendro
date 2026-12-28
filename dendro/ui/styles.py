@@ -495,6 +495,8 @@ def _query_gsettings_dark_mode() -> bool | None:
             [gsettings_bin, "get", "org.gnome.desktop.interface", "color-scheme"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=1,
         )
@@ -509,6 +511,8 @@ def _query_gsettings_dark_mode() -> bool | None:
                     [gsettings_bin, "get", "org.gnome.desktop.interface", "gtk-theme"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                     timeout=1,
                 )

@@ -350,7 +350,14 @@ def _run_capture(
         list(args),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        # journal fields are arbitrary bytes and journalctl can emit entries
+        # that are not valid UTF-8. Decode explicitly so the result does not
+        # depend on the locale (Python 3.15 defaults to UTF-8, Python 3.14 on
+        # Fedora 44 does not) and so an undecodable field renders as U+FFFD
+        # instead of raising UnicodeDecodeError in the diagnostics dialog.
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=timeout_seconds,
         env=get_clean_env(),
