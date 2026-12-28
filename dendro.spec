@@ -86,6 +86,14 @@ Recommends:     bash-completion
 # qt6-qtwayland-adwaita-decoration and only supplements (qt6-qtbase and
 # gnome-shell), so containers such as Toolbox omit it unless declared here.
 Recommends:     qt6-qtwayland-adwaita-decoration
+# libappstream's GObject-Introspection typelib (AppStream-1.0.typelib) and the
+# swcatalog pool cache live in the `appstream` package, which nothing else in
+# this dependency chain pulls in (libdnf5 does not depend on it). Without it
+# Dendro silently falls back to its pure-Python AppStream parser: correct, but
+# slower and unable to use libappstream's cache and icon refinement. It stays a
+# weak dependency because the Python parser is a complete fallback for minimal,
+# Container, AppImage, and Flatpak surfaces that cannot install it.
+Recommends:     appstream
 
 %description
 Dendro is an unprivileged PyQt6 package manager for Fedora.
