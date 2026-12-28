@@ -160,7 +160,7 @@ class WholeRowFitter(QObject):
             else:
                 self.fit()
             return False
-        if watched is view:
+        if watched is view and view is not None:
             if event_type == QEvent.Type.ParentAboutToChange:
                 self._replace_watched_parent(parent, None)
             elif event_type == QEvent.Type.ParentChange:

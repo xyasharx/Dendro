@@ -185,3 +185,18 @@ def test_argument_parser_options_disable_color_only_when_supported(monkeypatch) 
 
     monkeypatch.setattr(dendro_main.sys, "version_info", (3, 14, 0))
     assert dendro_main._argument_parser_options()["color"] is False
+
+
+def test_gui_cli_dispatch_list_matches_cli_read_only_commands() -> None:
+    # dendro.main keeps its own copy of the CLI command list so that
+    # ``dendro --version`` works without importing dendro.cli in minimal
+    # bundles. That copy must never drift from the real CLI registry: a new
+    # read-only command added to dendro.cli but missing here would silently
+    # launch the GUI instead of running the command.
+    from dendro import cli as dendro_cli
+
+    assert dendro_main._CLI_COMMANDS == dendro_cli.READ_ONLY_COMMANDS
+    assert dendro_main._looks_like_cli_argv(["search", "vim"]) is True
+    assert dendro_main._looks_like_cli_argv(["--debug", "updates"]) is True
+    assert dendro_main._looks_like_cli_argv(["--", "search"]) is False
+    assert dendro_main._looks_like_cli_argv(["--version"]) is False

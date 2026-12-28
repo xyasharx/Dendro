@@ -43,6 +43,20 @@ def test_capability_cache_configures_busy_timeout_and_wal(tmp_path: Path) -> Non
     cache.close()
 
 
+def test_capability_cache_treats_cache_file_schema_as_untrusted(tmp_path: Path) -> None:
+    # The cache DB sits in user-writable ~/.cache storage, so every connection
+    # must disable trusted schema (no function/vtab invocation from triggers,
+    # views, CHECK constraints, or index expressions) and enable defensive mode.
+    cache = SQLiteCapabilityCache(db_path=tmp_path / "caps.sqlite3")
+    conn = cache._get_connection()
+    assert conn.execute("PRAGMA trusted_schema;").fetchone() == (0,)
+    # ``PRAGMA defensive`` is a no-op (empty result) on SQLite builds that do
+    # not know the pragma; where it is queryable it must read back as ON.
+    defensive = conn.execute("PRAGMA defensive;").fetchone()
+    assert defensive is None or defensive == (1,)
+    cache.close()
+
+
 def test_capability_cache_default_dir_is_private(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

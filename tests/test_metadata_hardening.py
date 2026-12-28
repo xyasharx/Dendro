@@ -318,6 +318,15 @@ def test_json_cache_rejects_fifo_bool_version_recursion_and_sets_0700_dir(
         lambda _text: (_ for _ in ()).throw(RecursionError("deep")),
     )
     assert _read_validated_json_cache(str(valid_file), [], expected_version=1) is None
+    monkeypatch.undo()
+
+    # NaN/Infinity are not valid JSON; a cache containing them is corrupt and
+    # must be rejected (regenerated) rather than trusted.
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text(
+        '{"version": 1, "fingerprint": [], "extra": NaN}', encoding="utf-8"
+    )
+    assert _read_validated_json_cache(str(nan_file), [], expected_version=1) is None
 
     out_path = tmp_path / "private_cache" / "index.json"
     _write_json_cache_atomically(str(out_path), {"version": 1, "fingerprint": []})
