@@ -35,6 +35,13 @@ BuildRequires:  python3-pyqt6-base >= 6.6.0
 # resolves on every supported release while still rejecting rpm 4.x bindings,
 # which would silently report a v6 package as unsigned.
 BuildRequires:  python3-rpm >= 6.0
+# The backend floor is set by pyproject.toml, not by taste: the PEP 639 license
+# metadata (SPDX `license` expression plus `license-files`) needs setuptools 77,
+# and 76.1.0 refuses the project with "`project.license` must be valid exactly
+# by one definition". Fedora 44 and 45 both ship setuptools 80.10.2, so the
+# floor resolves with room to spare while staying below any future release.
+# python3-wheel stays because pyproject-rpm-macros builds the wheel through pip,
+# even though setuptools has shipped its own bdist_wheel since 70.1.
 BuildRequires:  python3-setuptools >= 77
 BuildRequires:  python3-wheel
 %if %{with check}

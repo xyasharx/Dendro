@@ -1,3 +1,12 @@
+# The PEP 639 metadata below (an SPDX `license` expression plus `license-files`)
+# is what sets this floor: setuptools 76.1.0 rejects the project outright with
+# "`project.license` must be valid exactly by one definition", while 77.0.1 --
+# the lowest release still on PyPI, since 77.0.0 was yanked -- emits
+# Metadata-Version 2.4 with License-Expression and License-File. The backend
+# needs no `wheel` distribution (bdist_wheel has shipped inside setuptools since
+# 70.1), and the floor stays satisfied on every surface that builds dendro:
+# Fedora 44 and 45 ship setuptools 80.10.2, and the release workflow pins
+# 84.2.1. Raise the floor only with a build that proves the current one fails.
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"

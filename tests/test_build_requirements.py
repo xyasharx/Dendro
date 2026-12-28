@@ -222,3 +222,102 @@ def test_pyqt6_floor_matches_between_pyproject_and_rpm_spec() -> None:
         "PyQt6 floor drifted: pyproject.toml declares "
         f"{pyproject_floor}, dendro.spec declares {spec_floor}"
     )
+
+
+def _release_workflow() -> str:
+    return (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+
+def _pyproject() -> dict[str, object]:
+    return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+def _declared_setuptools_floor() -> tuple[int, ...]:
+    requires = _pyproject()["build-system"]["requires"]  # type: ignore[index]
+    requirement = next(
+        item
+        for item in requires
+        if item.startswith("setuptools")  # type: ignore[union-attr]
+    )
+    return _version_floor(requirement)
+
+
+def test_build_backend_is_the_modern_setuptools_backend() -> None:
+    """No legacy shim and no hidden backend: PEP 517 goes straight to setuptools."""
+    build_system = _pyproject()["build-system"]
+    assert build_system["build-backend"] == "setuptools.build_meta"  # type: ignore[index]
+
+    requires = build_system["requires"]  # type: ignore[index]
+    assert all(requirement.startswith("setuptools") for requirement in requires), (
+        f"[build-system] must only require setuptools, found {requires!r}"
+    )
+    # setuptools has bundled bdist_wheel since 70.1, well below the floor, so a
+    # `wheel` requirement would be dead weight that can drift out of date.
+    assert not any(requirement.startswith("wheel") for requirement in requires)
+
+
+def test_no_legacy_packaging_configuration_is_used() -> None:
+    """setup.py carries provenance hooks only; the rest lives in pyproject.toml."""
+    assert not (ROOT / "setup.cfg").exists(), "setup.cfg would shadow pyproject.toml"
+    assert not (ROOT / "MANIFEST.in").exists(), "MANIFEST.in is superseded by metadata"
+    setup_py = (ROOT / "setup.py").read_text(encoding="utf-8")
+    assert "setup_requires" not in setup_py
+    assert "setuptools.setup(" not in setup_py
+    assert "cmdclass" in setup_py
+
+
+def test_rpm_declares_exactly_the_pyproject_floor() -> None:
+    """A higher RPM floor than pip's would fail a buildroot pip would accept."""
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    match = re.search(
+        r"^BuildRequires:\s*python3-setuptools\s*>=\s*([\d.]+)\s*$", spec, re.MULTILINE
+    )
+    assert match is not None
+    assert _version_floor(f">={match.group(1)}") == _declared_setuptools_floor()
+
+
+def test_release_workflow_pins_a_backend_that_satisfies_the_floor() -> None:
+    """The published wheel is built by the pinned backend, not by an implicit one."""
+    workflow = _release_workflow()
+    setuptools_match = re.search(r"'setuptools==(\d+(?:\.\d+)+)'", workflow)
+    assert setuptools_match is not None, "release.yml must pin setuptools=="
+    pinned = tuple(int(part) for part in setuptools_match.group(1).split("."))
+    assert pinned >= _declared_setuptools_floor(), (
+        f"release.yml pins setuptools {setuptools_match.group(1)}, below the "
+        f"declared floor {_declared_setuptools_floor()}"
+    )
+
+    build_match = re.search(r"'build==(\d+(?:\.\d+)+)'", workflow)
+    assert build_match is not None, "release.yml must pin the build frontend"
+    # The pins only mean something if the build runs without isolation.
+    assert "python -m build --no-isolation" in workflow
+
+
+def test_pin_updater_fallback_floor_matches_pyproject() -> None:
+    """The updater's hard-coded fallback must track the declared floor."""
+    source = (ROOT / "tools" / "update_release_pins.py").read_text(encoding="utf-8")
+    match = re.search(
+        r"setuptools_floor:\s*tuple\[int, \.\.\.\] = \((\d+), (\d+), (\d+)\)",
+        source,
+    )
+    assert match is not None, (
+        "tools/update_release_pins.py must declare a fallback floor"
+    )
+    fallback = tuple(int(part) for part in match.groups())
+    assert fallback == _declared_setuptools_floor()
+
+
+def test_license_expression_agrees_between_pyproject_spec_and_metainfo() -> None:
+    """One SPDX expression, or the RPM and AppStream metadata disagree with pip."""
+    expression = _pyproject()["project"]["license"]  # type: ignore[index]
+    assert isinstance(expression, str)
+
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    spec_match = re.search(r"^License:\s*(\S+)\s*$", spec, re.MULTILINE)
+    assert spec_match is not None
+    assert spec_match.group(1) == expression
+
+    metainfo = (ROOT / "data" / "io.github.xyasharx.Dendro.metainfo.xml").read_text(
+        encoding="utf-8"
+    )
+    assert f"<project_license>{expression}</project_license>" in metainfo

@@ -751,6 +751,14 @@ python3 -m venv --system-site-packages .dendro-ci-venv
 .dendro-ci-venv/bin/python -m pip install "bandit>=1.7"
 ```
 
+Building the wheel or the RPM needs **setuptools 77 or newer**: the PEP 639
+license metadata (`license = "GPL-3.0-or-later"` with `license-files`) is what
+previous releases reject, and 77.0.1 is the oldest such release still on PyPI.
+Fedora 44 and 45 both ship 80.10.2, and the release workflow builds with 84.2.1;
+`python -m build --no-isolation` after `pip install "setuptools>=77"` reproduces
+it anywhere else. The AppImage and Flatpak surfaces copy the source tree instead
+of building a wheel, so they never need setuptools at all.
+
 ### Running the checks CI runs
 
 ```bash
