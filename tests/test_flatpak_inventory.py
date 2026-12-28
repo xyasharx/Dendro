@@ -418,7 +418,16 @@ def test_build_flatpak_list_command_supports_optional_exact_bytes() -> None:
     assert "--bytes" not in default_cmd
     assert default_cmd == [FLATPAK_BINARY, "list", "--app", COLUMNS_ARG]
 
-    bytes_cmd = build_flatpak_list_command("runtime", exact_bytes=True)
+    # ``--bytes`` only exists from Flatpak 1.19.1 (NEWS for 1.19.1); the
+    # supported floor and both current Fedora releases are 1.18.x, where
+    # ``flatpak list`` rejects the option, so it never goes out unproven.
+    assert "--bytes" not in build_flatpak_list_command("runtime", exact_bytes=True)
+    assert "--bytes" not in build_flatpak_list_command(
+        "runtime", exact_bytes=True, flatpak_version=(1, 18, 6)
+    )
+    bytes_cmd = build_flatpak_list_command(
+        "runtime", exact_bytes=True, flatpak_version=(1, 19, 1)
+    )
     assert bytes_cmd == [FLATPAK_BINARY, "list", "--runtime", "--bytes", COLUMNS_ARG]
 
 

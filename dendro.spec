@@ -94,6 +94,14 @@ Recommends:     qt6-qtwayland-adwaita-decoration
 # weak dependency because the Python parser is a complete fallback for minimal,
 # Container, AppImage, and Flatpak surfaces that cannot install it.
 Recommends:     appstream
+# Flatpak is deliberately not a declared dependency: it is an optional feature,
+# every Fedora desktop edition already installs it, and RPM metadata cannot pin
+# the version Dendro actually talks to. Dendro reads `flatpak --version` instead,
+# because Fedora 45 ships flatpak-1.19.0^really1.18.6 (1.18.6 code under a 1.19.0
+# EVR). Flatpak < 1.16.4 is refused and < 1.18.6 gets a notice: 1.18.4 and 1.18.6
+# fixed CVE-2026-97023…97029, CVE-2026-133842 (extra-data setuid escape) and
+# CVE-2026-133845 (flatpak-portal fd-passing sandbox escape), and Fedora 44/45
+# both ship 1.18.6.
 
 %description
 Dendro is an unprivileged PyQt6 package manager for Fedora.

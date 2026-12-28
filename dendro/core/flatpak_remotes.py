@@ -376,13 +376,13 @@ def build_remote_ls_command(
     *,
     scope: str = "system",
     cached: bool = False,
-    exact_bytes: bool = False,
 ) -> list[str]:
     """Build argv for ``flatpak remote-ls --app --columns=...``.
 
-    Note: upstream ``flatpak remote-ls`` does not accept ``--bytes`` (unlike
-    ``flatpak list --bytes``). ``exact_bytes`` is retained as an opt-in flag
-    for forward/caller compatibility and must remain ``False`` for live calls.
+    Note: upstream ``flatpak remote-ls`` accepts no ``--bytes`` option in any
+    release from 1.16.4 through 1.19.4 (only ``flatpak list --bytes`` gained
+    one, in 1.19.1), so the size column stays human-readable here and is parsed
+    as such. ``--cached`` is the only optional flag and exists on both series.
     """
     if not isinstance(remote_name, str):
         raise ValueError(f"Invalid Flatpak remote name: {remote_name!r}")
@@ -395,8 +395,6 @@ def build_remote_ls_command(
     ]
     if cached:
         cmd.append("--cached")
-    if exact_bytes:
-        cmd.append("--bytes")
     cmd.append(f"--columns={','.join(_REMOTE_LS_COLUMNS)}")
     if remote_name.strip():
         cmd.append(validate_remote_name(remote_name))
