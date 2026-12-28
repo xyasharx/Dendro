@@ -42,11 +42,19 @@ BuildRequires:  python3-pytest-qt
 
 # The application is an unprivileged D-Bus client.  dnf5daemon-server owns
 # package-manager authority and invokes Polkit for privileged operations.
-# Fedora 43 GA shipped dnf5daemon-server 5.2.17 (with *_with_options, the
-# fixed confirm_key_with_options D-Bus signature, History.recent_changes, and
-# unprivileged expire-cache).  PyQt6, defusedxml, and jeepney requirements are
-# generated automatically from pyproject.toml metadata during %%pyproject_install.
-Requires:       dnf5daemon-server >= 5.2.17
+# 5.4.10.0 is both the API and the security floor:
+#   * API the client calls: comps translated_name/translated_description
+#     (5.4.0), Offline.schedule_for_next_boot (5.4.2), History.list (5.4.3) and
+#     list_fd failures reported through write_to_fd_finished (5.4.8).
+#   * daemon fixes that no client can work around: CVE-2026-3836 (crash on an
+#     invalid session locale, 5.4.1), CVE-2026-111253 (session sender ownership,
+#     5.4.7), and CVE-2026-144748 / CVE-2026-144981 (offline transaction staging
+#     must be authorized and must keep OpenPGP checks enabled, 5.4.10).
+# The *_with_options fallbacks stay in the client because the AppImage and the
+# Flatpak talk to whatever daemon the host runs, which RPM metadata cannot pin.
+# PyQt6, defusedxml, and jeepney requirements are generated automatically from
+# pyproject.toml metadata during %%pyproject_install.
+Requires:       dnf5daemon-server >= 5.4.10.0
 Requires:       dnf5daemon-server-polkit
 Requires:       polkit
 Requires:       ca-certificates

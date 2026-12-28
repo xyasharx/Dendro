@@ -738,7 +738,14 @@ class Dnf5DaemonClient(
         legacy_arguments: tuple[Any, ...] = (),
         fallback_on_invalid_args: bool = False,
     ) -> tuple[Any, ...]:
-        """Call a ``*_with_options`` D-Bus method, falling back to its legacy form."""
+        """Call a ``*_with_options`` D-Bus method, falling back to its legacy form.
+
+        These fallbacks are not dead code even though the RPM declares a
+        5.4.10.0 floor: the AppImage and the Flatpak run against whatever
+        dnf5daemon-server the host provides, and RPM metadata cannot constrain
+        that. They also keep the client usable against an older daemon on a
+        system that has not taken the security update yet.
+        """
         try:
             return self._call(
                 path,
