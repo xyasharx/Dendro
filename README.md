@@ -73,7 +73,9 @@ RPM tree or DNF transactions. See [AppImages](#appimage-applications).
 
 ## Installation
 
-Dendro needs Fedora 44 or newer with `dnf5daemon-server` 5.4.10.0 or newer.
+Dendro needs Fedora 44 or newer with `dnf5daemon-server` 5.4.10.0 or newer,
+`python3-rpm` 6.0 or newer (RPM 6 headers and `RPMTAG_OPENPGP` inspection), and
+`polkit`.
 
 ### COPR repository (recommended)
 

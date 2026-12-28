@@ -28,7 +28,13 @@ BuildRequires:  python3-pip
 # are probed at runtime, never assumed: QStyleHints.setColorScheme (6.8),
 # QAccessibleHints.contrastPreference (6.10) and motionPreference (6.12).
 BuildRequires:  python3-pyqt6-base >= 6.6.0
-BuildRequires:  python3-rpm
+# The native header reader targets the RPM 6 format: v6 packages store 64-bit
+# per-file and payload sizes only (RPMTAG_LONGFILESIZES / RPMTAG_LONGSIZE) and
+# keep their OpenPGP signatures in RPMTAG_OPENPGP, a tag the bindings gained in
+# rpm 6.0. Fedora 44 ships rpm 6.0.1 and Fedora 45 ships rpm 6.1.0, so the floor
+# resolves on every supported release while still rejecting rpm 4.x bindings,
+# which would silently report a v6 package as unsigned.
+BuildRequires:  python3-rpm >= 6.0
 BuildRequires:  python3-setuptools >= 77
 BuildRequires:  python3-wheel
 %if %{with check}
@@ -61,7 +67,12 @@ Requires:       ca-certificates
 Requires:       hicolor-icon-theme
 Requires:       python3dist(libdnf5)
 Requires:       python3dist(pygobject)
-Requires:       python3dist(rpm)
+# rpm's Python bindings are versioned with librpm, so the package EVR is the
+# binding version; require it explicitly (see the rpm 6 rationale above the
+# BuildRequires) instead of the unversioned python3dist(rpm) alias. The
+# AppImage and Flatpak surfaces ship no bindings at all and fall back to the
+# host `rpm` CLI, so this floor only constrains the Fedora package.
+Requires:       python3-rpm >= 6.0
 # Hindi ships as a translated locale. Without a Devanagari-capable font the UI
 # renders placeholder boxes on installations that omit desktop fonts (minimal
 # spins, containers, and the Flatpak runtime). Fedora's default font package
