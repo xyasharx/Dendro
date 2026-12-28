@@ -413,7 +413,15 @@ def verify_rpm_file_signature(file_path: str) -> RpmSignatureReport:
 
 
 def _fallback_header_signature_presence(file_path: str) -> RpmSignatureReport:
-    """Fallback when ``rpmkeys`` is absent: inspect header signature tag presence."""
+    """Fallback when ``rpmkeys`` is absent: inspect header signature tag presence.
+
+    ``rpmReadPackageFile()`` merges the signature header into the package header
+    it returns (``headerMergeLegacySigs()`` in ``lib/package.cc``), so the
+    presence of a signature is readable from the header alone. RPM 6 drops the
+    legacy ``RSAHEADER``/``DSAHEADER``/``SIGPGP`` tags for v6 packages and keeps
+    every OpenPGP signature in ``RPMTAG_OPENPGP`` (rpm 6.0), which is why that
+    tag is probed first and why the package requires the rpm 6 bindings.
+    """
     create_ts = _backend_hook("create_rpm_transaction_set", create_rpm_transaction_set)
     rpm_mod = _backend_hook("rpm", rpm)
     ts = create_ts()
@@ -476,7 +484,14 @@ def _create_read_only_rpm_transaction_set_unlocked() -> object:
 
 
 def read_rpm_size_bytes(header: Any, rpm_mod: Any) -> int:
-    """Return installed payload size preferring 64-bit ``RPMTAG_LONGSIZE``."""
+    """Return installed payload size preferring 64-bit ``RPMTAG_LONGSIZE``.
+
+    RPM 6 writes v6 packages with 64-bit sizes only: ``build/files.cc`` stores
+    ``RPMTAG_LONGSIZE`` for every v6 package and stores the 32-bit
+    ``RPMTAG_SIZE`` only for v4 packages whose payload fits in 32 bits. A
+    header that carries neither therefore reports 0 bytes instead of raising
+    ``KeyError`` out of a helper whose contract is to return a size.
+    """
     long_tag = getattr(rpm_mod, "RPMTAG_LONGSIZE", None)
     if long_tag is not None:
         try:
@@ -485,11 +500,24 @@ def read_rpm_size_bytes(header: Any, rpm_mod: Any) -> int:
             long_value = None
         if long_value is not None:
             return int(long_value)
-    return int(header[rpm_mod.RPMTAG_SIZE] or 0)
+    size_tag = getattr(rpm_mod, "RPMTAG_SIZE", None)
+    if size_tag is not None:
+        try:
+            legacy_value = header[size_tag]
+        except (KeyError, TypeError):
+            legacy_value = None
+        if legacy_value is not None:
+            return int(legacy_value or 0)
+    return 0
 
 
 def read_rpm_file_sizes(header: Any, rpm_mod: Any) -> Sequence[Any]:
-    """Return per-file sizes preferring 64-bit ``RPMTAG_LONGFILESIZES``."""
+    """Return per-file sizes preferring 64-bit ``RPMTAG_LONGFILESIZES``.
+
+    Same RPM 6 rule as :func:`read_rpm_size_bytes`: v6 packages carry per-file
+    sizes exclusively in ``RPMTAG_LONGFILESIZES``, so the 32-bit
+    ``RPMTAG_FILESIZES`` fallback only ever serves v4 packages.
+    """
     long_values: Any = None
     long_tag = getattr(rpm_mod, "RPMTAG_LONGFILESIZES", None)
     if long_tag is not None:
