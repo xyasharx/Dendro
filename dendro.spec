@@ -3,7 +3,7 @@
 %bcond check 1
 
 Name:           dendro
-Version:        2.28.0
+Version:        2.29.0
 Release:        2%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -264,6 +264,15 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Mon Dec 28 2026 Dendro maintainers <yashar@duck.com> - 2.29.0-1
+- Raise the dnf5daemon-server floor to 5.4.10.0, which is both the API floor (comps translated_name/description in 5.4.0, Offline.schedule_for_next_boot in 5.4.2, History.list in 5.4.3, list_fd failures reported through write_to_fd_finished in 5.4.8) and the security floor (CVE-2026-3836, CVE-2026-111253, CVE-2026-144748, CVE-2026-144981): offline transaction staging must be authorized and keep OpenPGP checks enabled.
+- Require python3dist(rpm) >= 6.0 and read RPM 6 v6 headers safely: v6 packages store 64-bit per-file and payload sizes only (RPMTAG_LONGFILESIZES/LONGSIZE) and keep OpenPGP signatures in RPMTAG_OPENPGP (a tag gained in rpm 6.0), so the 32-bit SIZE/FILESIZES tags and unsigned-v6 reporting are avoided.
+- Pin text decoding to UTF-8 everywhere (subprocess, open, os.fdopen, journalctl readers) with errors="replace", and lock XML parsing to defusedxml defaults so entity expansion and external entities stay blocked.
+- Gate the Flatpak `list --bytes` flag on the probed `flatpak --version` (EXACT_BYTES_MIN_VERSION 1.19.1) and record 1.18.6 as the recommended/security floor (CVE-2026-97023…97029, CVE-2026-133842, CVE-2026-133845); the AppImage and Flatpak surfaces still fall back to the host `rpm` CLI.
+- Rebuild the AppImage on a stripped CPython 3.15.3 install_only runtime (drops ~39 MB from the download) and pin PyQt6 6.12.2 with sip 13.13.2; the Flatpak BaseApp runtime/sdk/base-version move together to 6.11 and document the per-surface Qt stack.
+- Pin the build backend floor at setuptools>=77 for PEP 639 SPDX license metadata, document the PyQt6 6.12.1 pyqtSignal stub workaround for mypy, and add PyYAML to check-time BuildRequires so the workflow-contract guard runs in the buildroot.
+- Document and regression-test the jeepney 0.9.0 workarounds (stop-pipe leak per DBusConnection and the MessageFilters close-during-iteration race), and add runtime/static contracts covering the AppStream/Gio, RPM 6, XML, D-Bus/DNF5, Flatpak, AppImage, CI workflow, and build-requirement surfaces.
+
 * Wed Dec 16 2026 Dendro maintainers <yashar@duck.com> - 2.28.0-2
 - Declare BuildRequires: git-core (per Fedora's ChangeToGitCore guideline) so tests/test_build_provenance.py runs inside minimal Mock/COPR buildroots where git is not preinstalled.
 - Gate check-only BuildRequires and %%check behind modern RPM %%bcond check 1 (enabled by default).
