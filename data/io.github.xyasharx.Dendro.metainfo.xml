@@ -50,6 +50,20 @@
   </languages>
 
   <releases>
+    <release version="2.29.0" date="2026-12-28">
+      <description>
+        <p>Hardened dependency floors, RPM 6 header reading, safer text/XML decoding, a slimmer AppImage runtime, and deeper backend/packaging contracts:</p>
+        <ul>
+          <li>Raise the dnf5daemon-server floor to 5.4.10.0, the API floor and the security floor for offline transaction staging authorization and OpenPGP checks (CVE-2026-3836, CVE-2026-111253, CVE-2026-144748, CVE-2026-144981).</li>
+          <li>Require the RPM 6 bindings and read v6 package headers safely: 64-bit per-file and payload sizes only, with OpenPGP signatures read from RPMTAG_OPENPGP so v6 packages are not reported as unsigned.</li>
+          <li>Decode all text as UTF-8 with replace-on-error, and keep XML parsing locked to defusedxml defaults so entity expansion and external entities stay blocked across catalogs and AppStream data.</li>
+          <li>Gate the Flatpak list --bytes flag on the probed flatpak version and record 1.18.6 as the security floor (CVE-2026-97023…97029, CVE-2026-133842, CVE-2026-133845), never assuming a flag exists before the release that introduced it.</li>
+          <li>Ship a stripped CPython 3.15.3 AppImage runtime (about 39 MB smaller) with PyQt6 6.12.2 and sip 13.13.2 pinned, and align the Flatpak BaseApp runtime, SDK, and base-version on the 6.11 branch.</li>
+          <li>Pin the PEP 639 build backend floor at setuptools 77, document the PyQt6 6.12.1 pyqtSignal mypy workaround, and add PyYAML to check-time build requirements so workflow-contract guards run in the buildroot.</li>
+          <li>Document and regression-test the jeepney 0.9.0 workarounds, and expand the runtime and static contracts covering AppStream/Gio, RPM 6, XML, D-Bus/DNF5, Flatpak, AppImage, CI workflow, and build-requirement surfaces.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.28.0" date="2026-12-16">
       <description>
         <p>Offline HiDPI package icons, manifest import/compare, per-repo search candidates, upgrade readiness, read-only CLI, and full-codebase hardening:</p>
