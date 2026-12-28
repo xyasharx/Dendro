@@ -842,3 +842,114 @@ def test_parsers_hardening_edges(monkeypatch: pytest.MonkeyPatch) -> None:
         deep = {"k": deep}
     with pytest.raises(types_mod.Dnf5DaemonCallError):
         parsers._parse_offline_status((False, {"status": deep}))
+
+
+def test_shutdown_stops_the_router_before_closing_the_signal_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards the jeepney ``MessageFilters`` mutation race.
+
+    ``jeepney.io.common.MessageFilters.matches()`` iterates ``filters`` while
+    ``FilterHandle.close()`` deletes from it, so closing the catch-all filter
+    before the router thread stops raises "dictionary changed size during
+    iteration" inside the receiver. ``_shutdown_transport_resources`` must keep
+    router-first ordering; this test fails if the order is ever swapped.
+    """
+    order: list[str] = []
+    from jeepney.io.common import FilterHandle
+
+    orig_router_close = dbus_transport.DBusRouter.close
+    orig_handle_close = FilterHandle.close
+
+    def _record_router_close(self: Any) -> None:
+        order.append("router")
+        orig_router_close(self)
+
+    def _record_filter_close(self: Any) -> None:
+        order.append("filter")
+        orig_handle_close(self)
+
+    monkeypatch.setattr(dbus_transport.DBusRouter, "close", _record_router_close)
+    monkeypatch.setattr(FilterHandle, "close", _record_filter_close)
+
+    sock_path = tmp_path / "order.sock"
+    with FakeDBusDaemon(sock_path) as daemon:
+        bus = dbus_transport.SystemDbusTransport(address=daemon.address)
+        bus.close()
+
+    assert order == ["router", "filter"]
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected_detail"),
+    [
+        ("auth", "EXTERNAL authentication refused by the bus"),
+        ("fd", "unix fd passing is not supported by this bus"),
+    ],
+)
+def test_connect_maps_authentication_and_fd_negotiation_failures_to_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raised: str,
+    expected_detail: str,
+) -> None:
+    """Auth and FD-negotiation errors are locatable, not generic failures.
+
+    ``jeepney.auth`` raises ``AuthenticationError`` / ``FDNegotiationError`` from
+    ``prep_socket``. Both mean "this bus is not usable here" (a sandbox without
+    credentials, or a bus without ``NEGOTIATE_UNIX_FD``), so they must surface as
+    the ``unavailable`` kind with the upstream message preserved.
+    """
+    from jeepney.auth import AuthenticationError, FDNegotiationError
+
+    def _explode(*args: Any, **kwargs: Any) -> Any:
+        if raised == "auth":
+            raise AuthenticationError(b"EXTERNAL authentication refused by the bus")
+        raise FDNegotiationError("unix fd passing is not supported by this bus")
+
+    monkeypatch.setattr(dbus_transport, "prep_socket", _explode)
+
+    with pytest.raises(dbus_transport.DbusTransportError) as exc_info:
+        dbus_transport.SystemDbusTransport(
+            address=f"unix:path={tmp_path / 'missing.sock'}"
+        )
+
+    error = exc_info.value
+    assert error.kind == "unavailable"
+    assert expected_detail in error.detail
+
+
+def test_call_maps_oversize_messages_to_a_call_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply that exceeds jeepney's size limit is a protocol error, not an outage.
+
+    ``jeepney.low_level.SizeLimitError`` means the peer sent something Dendro
+    cannot marshal or decode. Reporting it as ``unavailable`` would tell the user
+    to restart the daemon or the bus, which cannot help; it must stay a ``call``
+    error naming the limit.
+    """
+    from jeepney.low_level import SizeLimitError
+
+    sock_path = tmp_path / "oversize.sock"
+    with FakeDBusDaemon(sock_path) as daemon:
+        bus = dbus_transport.SystemDbusTransport(address=daemon.address)
+        try:
+
+            def _oversize(*args: Any, **kwargs: Any) -> Any:
+                raise SizeLimitError("Message exceeds maximum size")
+
+            monkeypatch.setattr(bus._router, "send_and_get_reply", _oversize)
+            with pytest.raises(dbus_transport.DbusTransportError) as exc_info:
+                bus.call(
+                    "org.example.Svc",
+                    "/org/example",
+                    "org.example.I",
+                    "Ping",
+                    (),
+                    (),
+                )
+            assert exc_info.value.kind == "call"
+            assert "size limit" in exc_info.value.title.lower()
+        finally:
+            bus.close()
