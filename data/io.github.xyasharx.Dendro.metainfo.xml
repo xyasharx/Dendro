@@ -50,6 +50,16 @@
   </languages>
 
   <releases>
+    <release version="2.28.1" date="2026-12-28">
+      <description>
+        <p>Security and reliability patch: 12-component codebase audit plus test-toolchain floor guards:</p>
+        <ul>
+          <li>Complete a component-by-component security and quality audit covering the CLI/entrypoints, metadata codecs, persistence caches, OS/subprocess adapters, D-Bus and DNF5 daemon transport, network fetchers, package intelligence, Flatpak subsystem, concurrency/workers/transactions, system lifecycle, UI layer, and build/CI packaging.</li>
+          <li>Harden atomic file writes (fsync before rename) for CLI/manifest output, reject NaN/Infinity in cached JSON metadata and in DNF5 daemon package streams, and enable SQLite trusted_schema=OFF plus defensive=ON on every cache connection.</li>
+          <li>Add regression tests pinning each hardening change and guarding the test-toolchain dependency floors against the versions Fedora ships.</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.28.0" date="2026-12-16">
       <description>
         <p>Offline HiDPI package icons, manifest import/compare, per-repo search candidates, upgrade readiness, read-only CLI, and full-codebase hardening:</p>

@@ -3,7 +3,7 @@
 %bcond check 1
 
 Name:           dendro
-Version:        2.28.0
+Version:        2.28.1
 Release:        2%{?dist}
 Summary:        Fedora DNF5 daemon package manager and dependency inspector
 
@@ -264,6 +264,10 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.xyasharx.De
 %{_datadir}/icons/hicolor/scalable/apps/dendro.svg
 
 %changelog
+* Mon Dec 28 2026 Dendro maintainers <yashar@duck.com> - 2.28.1-1
+- Complete a 12-component security and quality audit of the codebase: fsync-before-rename atomic CLI/manifest writes, strict JSON parsing that rejects NaN/Infinity in cached metadata and DNF5 daemon package streams, per-connection SQLite trusted_schema=OFF + defensive=ON, and an explicit None guard in the UI table-row event filter.
+- Guard the test-toolchain dependency floors against the versions Fedora actually ships (pytest, pytest-qt, ruff, mypy, bandit ceilings) with a dedicated test file and an AGENTS.md note.
+
 * Wed Dec 16 2026 Dendro maintainers <yashar@duck.com> - 2.28.0-2
 - Declare BuildRequires: git-core (per Fedora's ChangeToGitCore guideline) so tests/test_build_provenance.py runs inside minimal Mock/COPR buildroots where git is not preinstalled.
 - Gate check-only BuildRequires and %%check behind modern RPM %%bcond check 1 (enabled by default).
