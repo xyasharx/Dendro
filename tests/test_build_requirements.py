@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import tomllib
 from pathlib import Path
@@ -321,3 +322,86 @@ def test_license_expression_agrees_between_pyproject_spec_and_metainfo() -> None
         encoding="utf-8"
     )
     assert f"<project_license>{expression}</project_license>" in metainfo
+
+
+def _check_buildrequires_block() -> str:
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    inner = spec.split("%if %{with check}", 1)[1]
+    return inner.split("%endif", 1)[0]
+
+
+def test_check_dependencies_let_the_workflow_guard_run() -> None:
+    """A self-skipping test only guards what the buildroot can actually import."""
+    block = _check_buildrequires_block()
+    assert re.search(r"^BuildRequires:\s+python3-pyyaml\s*$", block, re.MULTILINE), (
+        "tests/test_packaging_ci_tools_c31_hardening.py only parses the workflow "
+        "files when PyYAML is importable, so %check must build-require it"
+    )
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"^\s+python3-pyyaml\s*\\$", ci, re.MULTILINE), (
+        "the Fedora CI job mirrors the spec's test dependencies"
+    )
+
+
+def test_optional_python_accelerators_stay_weak_dependencies() -> None:
+    """PyYAML improves DEP-11 parsing; zstd already comes from the stdlib."""
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    assert re.search(r"^Recommends:\s+python3dist\(pyyaml\)\s*$", spec, re.MULTILINE), (
+        "PyYAML only sharpens the bundled DEP-11 reader, so it is a weak dependency"
+    )
+    assert not re.search(r"^Requires:\s+python3dist\(pyyaml\)\s*$", spec, re.MULTILINE)
+    assert not re.search(
+        r"^(?:Requires|Recommends):\s+python3(?:dist\(zstandard\)|-zstandard)\s*$",
+        spec,
+        re.MULTILINE,
+    ), (
+        "Python 3.14+ ships compression.zstd (PEP 784), and metadata_codecs also "
+        "falls back to the zstd CLI, so zstandard must stay undeclared"
+    )
+
+
+def test_metadata_codecs_imports_optional_codecs_guarded() -> None:
+    """If one of them became a hard import, the weak dependency would be a bug."""
+    source = (ROOT / "dendro" / "core" / "metadata_codecs.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(source)
+
+    def guarded_imports() -> set[str]:
+        guarded: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.With):
+                continue
+            calls = {"suppress", "ImportError"}
+            text = ast.unparse(node)
+            if not all(token in text for token in calls):
+                continue
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Import):
+                    guarded.update(alias.name for alias in inner.names)
+                elif isinstance(inner, ast.ImportFrom) and inner.module:
+                    guarded.add(inner.module)
+        return guarded
+
+    guarded = guarded_imports()
+    for module in ("yaml", "zstandard"):
+        assert module in guarded, (
+            f"{module} must stay imported inside suppress(ImportError) so the "
+            "package works without it"
+        )
+
+
+def test_dnf5_cli_is_a_weak_dependency_for_restart_probes() -> None:
+    """The daemon package does not pull the CLI that the restart probes run."""
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    assert re.search(r"^Recommends:\s+dnf5\s*$", spec, re.MULTILINE), (
+        "restart_awareness shells out to /usr/bin/dnf5 needs-restarting, and "
+        "dnf5daemon-server only pulls libdnf5/libdnf5-cli"
+    )
+    assert not re.search(r"^Requires:\s+dnf5\s*$", spec, re.MULTILINE)
+    source = (ROOT / "dendro" / "core" / "restart_awareness.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"/usr/bin/dnf5"' in source
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "python3-rpm dnf5 dnf5daemon-server" in readme
