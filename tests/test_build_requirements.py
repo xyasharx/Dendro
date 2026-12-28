@@ -189,3 +189,36 @@ def test_appimage_pins_the_documented_stripped_python_archive() -> None:
     assert re.search(
         r"^readonly PYTHON_SHA256='[0-9a-f]{64}'$", appimage_script, re.MULTILINE
     ), "the stripped archive must stay hash-verified"
+
+
+def test_pyqt6_floor_matches_between_pyproject_and_rpm_spec() -> None:
+    """One declared PyQt6 floor for pip metadata and the RPM build requirement.
+
+    The RPM's runtime ``Requires`` are generated from ``pyproject.toml`` during
+    ``%pyproject_install``, but ``BuildRequires: python3-pyqt6-base`` is written
+    by hand. If the two floors drift, a Fedora buildroot can satisfy the
+    BuildRequires while ``%pyproject_buildrequires`` rejects the same tree.
+    """
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+    pyqt6_requirement = next(
+        dependency
+        for dependency in project["dependencies"]
+        if dependency.startswith("PyQt6")
+    )
+    pyproject_floor = _version_floor(pyqt6_requirement)
+
+    spec = (ROOT / "dendro.spec").read_text(encoding="utf-8")
+    match = re.search(
+        r"^BuildRequires:\s*python3-pyqt6-base\s*(>=\s*[\d.]+)\s*$",
+        spec,
+        re.MULTILINE,
+    )
+    assert match is not None, "dendro.spec must floor python3-pyqt6-base"
+    spec_floor = _version_floor(match.group(1))
+
+    assert pyproject_floor == spec_floor, (
+        "PyQt6 floor drifted: pyproject.toml declares "
+        f"{pyproject_floor}, dendro.spec declares {spec_floor}"
+    )
