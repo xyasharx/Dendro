@@ -33,8 +33,11 @@ BuildRequires:  python3-pyqt6-base >= 6.6.0
 # keep their OpenPGP signatures in RPMTAG_OPENPGP, a tag the bindings gained in
 # rpm 6.0. Fedora 44 ships rpm 6.0.1 and Fedora 45 ships rpm 6.1.0, so the floor
 # resolves on every supported release while still rejecting rpm 4.x bindings,
-# which would silently report a v6 package as unsigned.
-BuildRequires:  python3-rpm >= 6.0
+# which would silently report a v6 package as unsigned. python3-rpm provides
+# python3dist(rpm) at that same version (python3dist(rpm) = 6.0.1 on Fedora 44),
+# so the dist alias carries the floor and names the binding API rather than the
+# binary package.
+BuildRequires:  python3dist(rpm) >= 6.0
 # The backend floor is set by pyproject.toml, not by taste: the PEP 639 license
 # metadata (SPDX `license` expression plus `license-files`) needs setuptools 77,
 # and 76.1.0 refuses the project with "`project.license` must be valid exactly
@@ -51,6 +54,11 @@ BuildRequires:  appstream
 BuildRequires:  git-core
 BuildRequires:  python3-pytest
 BuildRequires:  python3-pytest-qt
+# tests/test_packaging_ci_tools_c31_hardening.py parses the workflow files and
+# skips itself when PyYAML is missing. Declaring it here makes the guard that
+# verifies SHA-pinned actions, timeouts and concurrency actually run in the
+# buildroot instead of silently skipping.
+BuildRequires:  python3-pyyaml
 %endif
 
 # The application is an unprivileged D-Bus client.  dnf5daemon-server owns
@@ -74,12 +82,15 @@ Requires:       ca-certificates
 Requires:       hicolor-icon-theme
 Requires:       python3dist(libdnf5)
 Requires:       python3dist(pygobject)
-# rpm's Python bindings are versioned with librpm, so the package EVR is the
-# binding version; require it explicitly (see the rpm 6 rationale above the
-# BuildRequires) instead of the unversioned python3dist(rpm) alias. The
+# rpm's Python bindings are versioned with librpm, and python3-rpm publishes
+# that version through python3dist(rpm) (see the rpm 6 rationale above the
+# BuildRequires). Naming the dist alias follows Fedora's Python dependency
+# guideline and matches the other Python requirements in this spec, and it keeps
+# rpmlint's python-leftover-require heuristic quiet: `rpm` cannot appear in
+# PyPI metadata, so a manual `python3-rpm` require looks like a leftover. The
 # AppImage and Flatpak surfaces ship no bindings at all and fall back to the
 # host `rpm` CLI, so this floor only constrains the Fedora package.
-Requires:       python3-rpm >= 6.0
+Requires:       python3dist(rpm) >= 6.0
 # Hindi ships as a translated locale. Without a Devanagari-capable font the UI
 # renders placeholder boxes on installations that omit desktop fonts (minimal
 # spins, containers, and the Flatpak runtime). Fedora's default font package
@@ -101,6 +112,20 @@ Recommends:     qt6-qtwayland-adwaita-decoration
 # weak dependency because the Python parser is a complete fallback for minimal,
 # Container, AppImage, and Flatpak surfaces that cannot install it.
 Recommends:     appstream
+# `dendro/core/metadata_codecs.py` imports PyYAML inside `suppress(ImportError)`
+# and falls back to its own bounded DEP-11 YAML reader, so PyYAML only improves
+# fidelity and speed and stays a weak dependency. Zstandard needs no package at
+# all: Fedora 44 and 45 run Python 3.14/3.15, whose standard library provides
+# `compression.zstd` (PEP 784), and the module also falls back to `backports.zstd`,
+# the `zstandard` wheel, or a bounded `zstd` CLI call.
+Recommends:     python3dist(pyyaml)
+# The daemon package does not pull the dnf5 CLI (it depends on libdnf5 and
+# libdnf5-cli only), while `dendro/core/restart_awareness.py` shells out to
+# `/usr/bin/dnf5 needs-restarting` for the optional read-only reboot and service
+# hints. Every probe is best-effort and disappears when the binary is missing,
+# so the CLI is a weak dependency: install it and the hints work, omit it and
+# nothing else changes.
+Recommends:     dnf5
 # Flatpak is deliberately not a declared dependency: it is an optional feature,
 # every Fedora desktop edition already installs it, and RPM metadata cannot pin
 # the version Dendro actually talks to. Dendro reads `flatpak --version` instead,

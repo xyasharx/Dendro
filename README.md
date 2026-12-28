@@ -110,8 +110,8 @@ manager for non-RPM distributions.
 
 ```bash
 sudo dnf install -y git python3 python3-defusedxml python3-gobject python3-jeepney \
-  python3-pyqt6-base python3-rpm dnf5daemon-server dnf5daemon-server-polkit polkit \
-  appstream qt6-qtwayland-adwaita-decoration
+  python3-pyqt6-base python3-rpm dnf5 dnf5daemon-server dnf5daemon-server-polkit \
+  polkit appstream qt6-qtwayland-adwaita-decoration
 git clone https://github.com/xyasharx/Dendro.git
 cd Dendro
 python3 -m dendro
@@ -745,7 +745,7 @@ Fedora 44 and 45 ship everything below except Bandit, which is test-only:
 sudo dnf install -y appstream desktop-file-utils flatpak-builder mypy \
   python3-defusedxml python3-devel python3-gobject python3-jeepney python3-pip \
   python3-pyqt6-base python3-pytest python3-pytest-qt python3-rpm \
-  pyproject-rpm-macros python3-setuptools python3-wheel rpm rpm-build ruff
+  pyproject-rpm-macros python3-pyyaml python3-setuptools python3-wheel rpm rpm-build ruff
 
 python3 -m venv --system-site-packages .dendro-ci-venv
 .dendro-ci-venv/bin/python -m pip install "bandit>=1.7"

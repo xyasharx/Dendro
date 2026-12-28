@@ -44,6 +44,9 @@ jobs:
 
       - name: Install build, test, and metadata tools
         run: |
+          # python3-pyyaml lets tests/test_packaging_ci_tools_c31_hardening.py
+          # parse the workflow files instead of skipping itself; dendro.spec
+          # build-requires it for the same reason.
           dnf install -y \
             appstream \
             bash-completion \
@@ -61,6 +64,7 @@ jobs:
             python3-pyqt6-base \
             python3-pytest \
             python3-pytest-qt \
+            python3-pyyaml \
             python3-rpm \
             pyproject-rpm-macros \
             python3-setuptools \

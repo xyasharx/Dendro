@@ -134,16 +134,29 @@ def test_legacy_size_queryformat_detector(code: str, violates: bool) -> None:
 def test_declared_python3_rpm_floor_is_consistent() -> None:
     """The packaging floor and the user-facing docs must state the same version."""
     spec_text = (PROJECT_ROOT / "dendro.spec").read_text(encoding="utf-8")
+    # The spec names the dist alias: python3-rpm publishes python3dist(rpm) at
+    # the binding version (python3dist(rpm) = 6.0.1 on Fedora 44), and Fedora's
+    # Python dependency guideline prefers it. The docs keep naming the package a
+    # user installs, so both spellings stay checked here.
     requires = re.search(
-        r"^Requires:\s+python3-rpm\s+>=\s+(\d+(?:\.\d+)+)\s*$", spec_text, re.MULTILINE
-    )
-    build_requires = re.search(
-        r"^BuildRequires:\s+python3-rpm\s+>=\s+(\d+(?:\.\d+)+)\s*$",
+        r"^Requires:\s+python3dist\(rpm\)\s+>=\s+(\d+(?:\.\d+)+)\s*$",
         spec_text,
         re.MULTILINE,
     )
-    assert requires is not None, "dendro.spec must declare Requires: python3-rpm >="
-    assert build_requires is not None
+    build_requires = re.search(
+        r"^BuildRequires:\s+python3dist\(rpm\)\s+>=\s+(\d+(?:\.\d+)+)\s*$",
+        spec_text,
+        re.MULTILINE,
+    )
+    assert requires is not None, (
+        "dendro.spec must declare Requires: python3dist(rpm) >="
+    )
+    assert build_requires is not None, (
+        "dendro.spec must declare BuildRequires: python3dist(rpm) >="
+    )
+    assert not re.search(
+        r"^(?:Requires|BuildRequires):\s+python3-(?:rpm)\s", spec_text, re.MULTILINE
+    ), "a manual python3-rpm require trips rpmlint's python-leftover-require check"
     declared = requires.group(1)
     assert build_requires.group(1) == declared
     floor = tuple(int(part) for part in declared.split("."))
@@ -163,7 +176,7 @@ def test_declared_python3_rpm_floor_is_consistent() -> None:
 def test_installed_bindings_satisfy_the_declared_floor() -> None:
     rpm = _native_rpm_bindings()
     declared = re.search(
-        r"^Requires:\s+python3-rpm\s+>=\s+(\d+(?:\.\d+)+)\s*$",
+        r"^Requires:\s+python3dist\(rpm\)\s+>=\s+(\d+(?:\.\d+)+)\s*$",
         (PROJECT_ROOT / "dendro.spec").read_text(encoding="utf-8"),
         re.MULTILINE,
     )
