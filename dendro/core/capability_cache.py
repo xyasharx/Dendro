@@ -126,6 +126,15 @@ class SQLiteCapabilityCache:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA temp_store=MEMORY;")
+            # The cache file lives in user-writable storage, so treat its schema
+            # as untrusted (SQLite "Defense Against The Dark Arts" guidance):
+            # schema objects (triggers/views/CHECK/DEFAULT/index expressions)
+            # must not be able to invoke functions or vtabs indirectly, and
+            # defensive mode blocks writes to sqlite_dbpage and friends. Unknown
+            # pragmas are silently ignored by older SQLite, so this is a no-op
+            # there rather than an error.
+            conn.execute("PRAGMA trusted_schema=OFF;")
+            conn.execute("PRAGMA defensive=ON;")
         except BaseException:
             conn.close()
             raise

@@ -1089,6 +1089,16 @@ def _read_bounded_regular_file(
                 os.close(fd)
 
 
+def _reject_non_standard_json_constant(value: str) -> Any:
+    """Reject ``NaN``/``Infinity``/``-Infinity``, which are not valid JSON.
+
+    ``json.loads`` accepts these extensions by default; a cache carrying them is
+    treated as corrupt and regenerated rather than trusted (ASVS v5.0.0 safe
+    deserialization / consistent-parser guidance).
+    """
+    raise ValueError(f"Non-standard JSON constant rejected: {value}")
+
+
 def _read_validated_json_cache(
     cache_path: str,
     expected_fingerprint: list[list[Any]],
@@ -1102,7 +1112,9 @@ def _read_validated_json_cache(
         )
         if not raw:
             return None
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_non_standard_json_constant
+        )
     except (OSError, RecursionError, ValueError, TypeError):
         return None
     if not isinstance(data, dict):

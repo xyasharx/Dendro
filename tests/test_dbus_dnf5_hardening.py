@@ -788,10 +788,16 @@ def test_parsers_hardening_edges(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recs[0].build_time == 0
 
     monkeypatch.setattr(
-        json, "loads", lambda _s: (_ for _ in ()).throw(RecursionError("deep"))
+        json,
+        "loads",
+        lambda _s, **_kw: (_ for _ in ()).throw(RecursionError("deep")),
     )
     with pytest.raises(ValueError, match="Invalid package JSON line"):
         parsers._parse_fd_package_json_line("{}")
+    monkeypatch.undo()
+
+    with pytest.raises(ValueError, match="Invalid package JSON line"):
+        parsers._parse_fd_package_json_line('{"name": NaN}')
 
     with pytest.raises(types_mod.Dnf5DaemonCallError) as exc_info:
         parsers._parse_recent_changes(

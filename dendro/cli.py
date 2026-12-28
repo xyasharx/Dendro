@@ -104,6 +104,10 @@ def _write_text_atomically(path: Path, content: str) -> None:
         with handle:
             handle.write(content)
             handle.flush()
+            # Persist the bytes before the atomic rename so a crash cannot
+            # leave a truncated manifest behind (same contract as the token
+            # file writer in dendro.core.github_api).
+            os.fsync(handle.fileno())
         os.replace(tmp_name, path)
     except BaseException:
         with suppress(OSError):

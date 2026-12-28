@@ -374,11 +374,17 @@ def _parse_package_records(
     return tuple(records)
 
 
+def _reject_non_standard_json_constant(value: str) -> Any:
+    """Reject NaN/Infinity/-Infinity: not valid JSON and unsafe to deserialize."""
+    raise ValueError(f"Non-standard JSON constant is not allowed: {value}")
+
+
 def _parse_fd_package_json_line(line: str) -> dict[str, Any]:
     """Decode one NDJSON package record emitted by ``Rpm.list_fd``."""
     try:
-        payload = json.loads(line)
-    except (json.JSONDecodeError, RecursionError) as exc:
+        payload = json.loads(line, parse_constant=_reject_non_standard_json_constant)
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers JSONDecodeError and the parse_constant rejection.
         raise ValueError(f"Invalid package JSON line from DNF5 daemon: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError("DNF5 daemon package stream item is not a JSON object.")
